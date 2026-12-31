@@ -53,7 +53,7 @@ from nonfinite arithmetic. Check each sensitivity solve separately.
 A derivative of the converged solution assumes the declared uniqueness
 and adequate convergence. A specified trace requires the finite
 algorithm, including its initial state and parameter dependencies.
-The remaining tape and planning work is tracked in 290.09 and 290.10.
+See [execution and differentiation](solver-execution.md) and [explicit reuse](mix-acquisitions.md#explicit-recycled-cg) for 290.09 and 290.10.
 
 ## Structural checks and reconstruction error
 

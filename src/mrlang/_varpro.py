@@ -6,10 +6,13 @@ The loop, its small linear systems and the derivatives at the solution are in C+
 from __future__ import annotations
 
 import ctypes
+import math
+import operator
 
 import torch
 
 from ._autograd import Once
+from ._model import SignalModel
 from ._native import Pool, _run
 from ._nlop import NonlinearOperator
 from ._sequences import SequenceModel
@@ -73,7 +76,10 @@ def varpro(
     predicting the series for unit amplitude (for BlochSim, a
     ``ModelOperator`` with ``amplitude=False``).  A signal is linear in its
     amplitude, so for any parameters the best one per voxel is ``a = <s, y> /
-    <s, s>``; only the other parameters are iterated on.
+    <s, s>`` where the signal is nonzero. This requires image-domain
+    residuals that separate over voxels and an unrestricted amplitude.
+    Encoded data, shared amplitudes and amplitude penalties generally need
+    a coupled fit.
 
     Each voxel's step is a small system solved directly, with a damping of
     its own that grows when a step does not reduce the misfit (Levenberg and
@@ -81,16 +87,40 @@ def varpro(
     ``lam`` adds ``lam ||x - x0||^2``, relative to a signal of unit norm.
     Returns the parameters and the amplitude map, differentiable by the
     images and ``x0`` in both of PyTorch's modes as ``gauss_newton`` is, with
-    one small solve per voxel.
+    one small Gauss-Newton solve per voxel. This assumes a locally
+    identifiable solution and omits residual curvature and derivatives
+    of the finite iteration trace.
     """
     compiled = isinstance(model, SequenceModel)
+    if not compiled and not isinstance(model, SignalModel):
+        raise TypeError("varpro requires a voxelwise SignalModel or SequenceModel")
+    iters = operator.index(iters)
+    if not 0 <= iters < (1 << 63) - 1:
+        raise ValueError("iters must be a nonnegative iteration count")
+    lam = float(lam)
+    rounded = ctypes.c_float(lam).value
+    if lam < 0 or not math.isfinite(rounded) or (lam != 0 and rounded == 0):
+        raise ValueError("lam must be nonnegative and representable in float32")
+    if images.device != x0.device:
+        raise ValueError("images and x0 must be on the same device")
+    if not images.ndim or not x0.ndim or not images.numel() or not x0.numel():
+        raise ValueError("varpro requires nonempty images and unknowns")
     spatial = images.shape[1:]
-    if (x0.shape[1:] if compiled else x0.shape[:-1]) != spatial:
+    if compiled:
+        if images.shape != model.oshape or x0.shape != model.ishape:
+            raise ValueError(
+                f"sequence expects images {model.oshape} and x0 {model.ishape}"
+            )
+    elif x0.is_complex():
+        raise ValueError("SignalModel requires real parameters")
+    elif x0.shape[:-1] != spatial:
         raise ValueError(
             f"images of {tuple(images.shape)}, contrasts first, and unknowns of "
             f"{tuple(x0.shape)} do not have the same voxels"
         )
     unknowns = x0.shape[0] - 1 if compiled else x0.shape[-1]
+    if unknowns < 1:
+        raise ValueError("varpro needs at least one unknown besides amplitude")
     if unknowns > UNKNOWNS:
         raise ValueError(f"{unknowns} unknowns in a voxel, more than {UNKNOWNS}")
     if compiled:
@@ -141,7 +171,7 @@ class PerVoxel:
             return self.model._slabs(p.device)
         return [slice(0, p.shape[1])]
 
-    def signal(self, now: _Signal, p: torch.Tensor, c: slice):
+    def signal(self, now: _Signal, p: torch.Tensor, c: slice, rows: int):
         """Points ``now`` to the signal and its derivatives at ``p (unknowns, V)``,
         the voxels ``c``.  Returns what has to be kept meanwhile."""
         if self.compiled:
@@ -151,8 +181,21 @@ class PerVoxel:
         else:
             p = torch.movedim(p.reshape(-1, *self.spatial), 0, -1)
             s, J = self.model._dense(p)
-            s = s.flatten(1).resolve_conj().contiguous()
-            J = J.flatten(2).resolve_conj().contiguous()
+            # The native loop indexes these pointers with dimensions supplied
+            # by images and x0. Validate every callback, including the pullback.
+            k = p.shape[-1]
+            if s.shape != (rows, *self.spatial) or J.shape != (rows, k, *self.spatial):
+                raise ValueError(
+                    f"expected signal {(rows, *self.spatial)} and Jacobian "
+                    f"{(rows, k, *self.spatial)}, got {tuple(s.shape)} "
+                    f"and {tuple(J.shape)}"
+                )
+            if any(t.device != p.device or t.dtype != torch.complex64 for t in (s, J)):
+                raise ValueError(
+                    "expected complex64 signal and Jacobian on x0's device"
+                )
+            s = s.reshape(rows, -1).resolve_conj().contiguous()
+            J = J.reshape(rows, k, -1).resolve_conj().contiguous()
         now.s, now.s_row = s.data_ptr(), s.stride(0)
         now.J, now.J_row, now.J_column = J.data_ptr(), J.stride(0), J.stride(1)
         return s, J
@@ -188,7 +231,7 @@ class PerVoxel:
                     given = trial, y, a * size, bool(derivatives), c
                     held.extend(self.products(run.now, *given))
                 else:
-                    held.extend(self.signal(run.now, trial, c))
+                    held.extend(self.signal(run.now, trial, c, len(y)))
 
             return pool.guard(call)
 
@@ -234,7 +277,7 @@ class _Varpro(Once):
                     setattr(run, name, t[..., c].data_ptr())
             run.voxels = a[c].numel()
             run.unknowns, run.lam = len(x), ctx.lam
-            held = ctx.dense.signal(run.now, x[:, c], c)
+            held = ctx.dense.signal(run.now, x[:, c], c, len(y))
             _run("varpro_along", Pool([a]), run, back)
             del held
 

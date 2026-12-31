@@ -7,10 +7,9 @@ excluding added progress entries. Test names are relative to `src/tests/test_*.p
 or to the compiler reference suites listed below.
 
 The [solver decisions](solver-decisions.md) settle 259.03, 290.02,
-290.03, 290.05 and 290.11. The two remaining numerical-method
-requirements are integration with the tape and derivative contracts,
-and legal selection with reuse and diagnostics. Device and package
-verification remain delivery gates for the issue as a whole.
+290.03, 290.05 and 290.11. See [elimination](elimination-decisions.md)
+for 259.04 and the [CPU review](#cpu-review) for the numerical-method
+decisions and outstanding delivery evidence.
 
 ## #259 — Who chooses the algorithm?
 
@@ -21,7 +20,7 @@ verification remain delivery gates for the issue as a whole.
 | M0.3 Explicit control | The new entry points are opt-in. Explicit CG, proximal steps, user loops and callbacks remain independent. See `cg_steps`, `step_gradients` and `precond`. | Custom algorithms remain the caller's responsibility. |
 | M0.4 Locks | `_precision_solve.py` accepts method, precision, preconditioner, accuracy and memory controls. `problem_jacobi` and `solve_policy` exercise refusal and replay. | No unified lock for every partition, lowering and approximation. |
 | M1.1 Direct blocks | `_least_squares.py` checks regular alias groups, pointwise normals and local Mix. Compare `least_squares_aliases`, `problem_pointwise`, `problem_mix` and [Cartesian timings](cpu-integration.md#cartesian-reconstruction). | Independent solves require actual separation. Coupled regularization is outside this problem class. |
-| M1.2 Elimination | `runtime/varpro.h` eliminates amplitude in a voxelwise fit (`varpro`). The selection reference checks Schur recovery and broken coupling. | The Schur example is a mathematical reference. Spatial encoding can couple amplitudes. |
+| M1.2 Elimination | [Variable projection and Schur elimination](elimination-decisions.md) check recovered variables, constrained solves, damping, derivatives and rejection of a spatial shortcut. | Keep unverified reductions out of selection. |
 | M1.3 Structure | [Shifted reductions](shifted-choice.md), `shifted` and `shifted_fft` check axes, unitary factors and compact weights against the original system. | No general packed-IR reformulation pass. Dense local factors do not authorize a global dense normal. |
 | M2.1 Preconditioning | [Jacobi](jacobi-budget.md) competes with no scaling in `tune_solve`. [Field splits](field-split.md) add two CG preconditioners for sampled Cartesian mixtures. [ScreenedPoisson](screened-poisson.md) compares plain CG, Jacobi and a two-level correction for fixed masked diffusion. The private shifted path screens circulant setup. | No joint public search over circulant, coarse and low-rank alternatives. |
 | M2.2 Methods | `_tune_solve.py` compares eligible direct, CG, LSQR and LSMR solves. `tune_toeplitz` checks optional convolution with direct residuals. [PeriodicPoisson](periodic-poisson.md) restricts automatic selection to eligible direct Fourier solves with a supplied gauge. | No automatic swap of proximal algorithms, nonlinear fits or unrolled steps. |
@@ -47,8 +46,8 @@ The setup probes #463, #472, #475 and #482 concern the private shifted path.
 | M2.1 Gauges | `nullspace_solver_reference` checks compatibility and representative choice. Zero-start rectangular solvers have an exact-arithmetic minimum-norm convention. [Periodic gradient systems and fits](periodic-poisson.md) check structural null spaces, compatibility, mask and gauge. See `test_periodic_poisson.py`. Arbitrary declared bases and changing gauges remain outside this path. |
 | M2.2 Blocks | `opt_in_algorithm_selection_reference` checks coupled elimination. [Block reference](block-krylov-contract.md) distinguishes batching, shared subspaces and recycling. [Bounded field splits](field-split.md) retain the original coupling and check recovery with native CG. See `test_field_split.py`. Other encodings and changing preconditioners remain open. |
 | M2.3 Multilevel | [Masked screened Poisson](screened-poisson.md#cpu-development-comparison) checks connected aggregates, symmetric smoothing and Galerkin correction against the original fine system. On one CPU image the smaller shift benefited and the larger shift favored plain CG. General encoding operators remain outside this path. |
-| M3.1 Execution | Native bounded vectors, `least_squares_grad`, `problem_grad` and `cg_steps` cover selected CPU paths. No general distributed plan or finite LSQR/LSMR differentiation. |
-| M3.2 Diagnostics | `least_squares_choice`, `problem_jacobi` and `solve_policy` cover explicit choices, method, residuals, status, work and refusal. #260 recycling and restart diagnostics remain outside this policy. |
+| M3.1 Execution | [Execution and differentiation](solver-execution.md) distinguish the finite PCG trace from converged sensitivities. Includes native programs, basis bounds, version checks and replicated reductions. No finite LSQR, LSMR or GMRES derivative is exposed. |
+| M3.2 Diagnostics | [Explicit reuse](mix-acquisitions.md#explicit-recycled-cg), [method and gauge contracts](solver-decisions.md#admission-and-failure) and [execution checks](solver-execution.md) cover pins, preconditioners, work, restart, memory, refusals and returned residuals. |
 | M3.3 Imaging evidence | See the imaging comparisons and condition sweep. See [hard constraints and coil completion](square-mri-solvers.md) and [masked diffusion](screened-poisson.md). General device and deployment comparisons remain open. |
 
 ## Sensitivity to the stopping test
@@ -89,3 +88,35 @@ python src/tests/bench_least_squares.py
   AOT planning and matched unrestricted and tight-budget measurements of
   total peak memory, setup and communications on CPU, A40 and multiple
   devices are outstanding. Solver-array budgets exclude operator scratch.
+
+## CPU review
+
+All eleven original numerical-method rows have evidence for their
+admitted scope. The cross-cutting delivery checks are still open.
+
+- [x] 290.01–05 and 290.11. [Compare equations and methods](solver-decisions.md)
+  including rank loss, hard constraints, negative results, library
+  choices and communication. Keep the true residual separate from
+  solution error. Defer changing-preconditioner and pipelined variants.
+- [x] 290.06–08. Check [component gauges](periodic-poisson.md),
+  [coupling and recovery](field-split.md) and [coarse correction](screened-poisson.md)
+  against independent solutions. These depend on explicit structural
+  assumptions. Decline an unsupported gauge or reduction.
+- [x] 290.09–10. [Validate the differentiated algorithm](solver-execution.md)
+  and [bounded reuse](mix-acquisitions.md#explicit-recycled-cg) on top of
+  8fd959e7. With the CPU environment above, repeat the following
+  subset without the compiler. It passed 120 tests in this checkout.
+
+```bash
+MRLANG_JIT=0 MRLANG_OPT=/missing/opt python -m pytest -q \
+  src/tests/test_{recycled_cg,gmres,least_squares,gmres_parameters,field_split,screened_poisson,solver_execution,elimination_decisions,periodic_poisson}.py
+```
+
+- [ ] Verify the installed AOT package on a compiler-free host. JIT-off
+  tests here use a local native build. Projection and policy still use
+  Python orchestration. Verify native planning and guard correspondence
+  before declaring the general deployment requirement complete.
+- [ ] Extend the isolated default and tight-cap peak measurements from
+  recycled solves to the square, rectangular, coupled and coarse paths.
+  Compare against each strongest alternative including setup, operator
+  scratch and returned results. Keep device measurements separate.

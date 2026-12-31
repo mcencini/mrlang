@@ -34,11 +34,11 @@ and closures into a percentage.
 
 For a requirement that also calls for hardware measurements, check the
 host work independently. Its numbered box still needs all evidence in
-the original scope. Keep the 65 baseline IDs fixed. **54 remain open**
-after completing 259.03, 290.01–08, 290.11 and 412.03. Of these, 44 are
-in phase 1 and 10 in phase 2. The two remaining #290 items are execution
-and derivative integration (290.09) and selection, reuse and diagnostics
-(290.10). The separate CPU review still needs both.
+the original scope. Keep the 65 baseline IDs fixed. **50 remain open**
+after completing 254.09, 259.03–04, 290.01–11 and 412.03. Of these, 40 are
+in phase 1 and 10 in phase 2. All eleven numbered #290 requirements have
+evidence. The [delivery review](solver-acceptance.md#cpu-review) still
+needs packaged native execution and comparable peak measurements.
 
 These checks follow the original requirements. Checked examples apply
 only to the paths named. The open steps below can proceed on CPU.
@@ -111,8 +111,8 @@ only to the paths named. The open steps below can proceed on CPU.
 - [x] (290.09 → 259.07, 294.02) Differentiate converged CPU GMRES in
   [trainable gains and mixing](square-mri-solvers.md#trainable-gains-and-mixing) and data. Compare joint Hessian
   products and shared parameters with direct inverses and finite differences.
-- [ ] (290.09 → 259.07) Validate finite-step derivatives and compare
-  further square systems before automatic entry.
+- [x] (290.09) [Check finite PCG derivatives](solver-execution.md) including the initial iterate, preconditioner and replay after mutation.
+- [ ] (259.07) Compare further square systems before automatic entry.
 - [x] (287.01 → 287.02) [Lower channel routes and shared coefficients](local-sparse-contract.md#channel-routes-and-shared-coefficients)
   and compare CPU boundaries and both adjoints independently (#919).
 - [x] (287.01 → 287.02) [Lower products of shifted fields](local-sparse-contract.md#products-of-two-local-samples)
@@ -165,7 +165,8 @@ The remaining implementation work can proceed in parallel. The completed A40 com
 - [ ] **254.06** M1. Lower matching and dictionary priors through common passes. Preserve complex correlation, normalization, amplitude, phase, ties and active-set derivatives.
 - [ ] **254.07** Compare exhaustive FP32, FP16, BF16 and scaled INT8 at fixed rank, including Tensor Core matching. Consider INT4 only with supporting evidence.
 - [ ] **254.08** Check hardware candidate selection and near-tie FP32 rescoring. Require conservative exclusion or exhaustive fallback for any exact guarantee. Measure approximate misses separately.
-- [ ] **254.09** Bound dictionary search and refinement including originals, packed tables, scales, candidates, calibration, regeneration and transfers. Verify peak use without a voxel-by-atom score array.
+- [x] **254.09** Bound dictionary search and refinement including originals, packed tables, scales, candidates, calibration, regeneration and transfers. Verify peak use without a voxel-by-atom score array.
+  - [x] [Count live CPU arrays](dictionary-memory.md) under wide and tight budgets, including original rows and second scans. Measure calibration separately and report the net cost of refinement.
 - [ ] **254.11** M2. Fuse decoding and scaling into consumers. Compare FP16, BF16 and scaled INT8 with FP32, including heterogeneous ranges and group or block scales.
   - [x] Check split Jacobian workspace against live buffers and per-worker scratch at one, two and four CPU workers in `test_jacobian_precision.py` (#936).
   - [x] [Reduce duplicate Jacobian storage under an explicit cap](jacobian-precision.md#regenerating-a-compact-matrix-in-tiles) and charge the live buffer (#904).
@@ -185,7 +186,8 @@ The remaining implementation work can proceed in parallel. The completed A40 com
 - [ ] **259.02** Lock formulation, algorithm, preconditioner, stopping, precision, partition and replay independently. Test explicit, custom and unrolled programs and refusal of invalid pins.
 - [x] **259.03** M1. Infer valid diagonal, block, Cartesian alias and batch separations. Compare small direct and iterative solves including preprocessing. Reject coupled splits.
   - [x] [Evidence](solver-decisions.md#structural-checks-and-reconstruction-error) — Compare diagonal, batched block and alias solves with CG, including factorization and memory. Refuse coupled splits.
-- [ ] **259.04** Check variable projection and Schur elimination against coupled references, including invertibility, constraints, recovered variables and differentiation.
+- [x] **259.04** Check variable projection and Schur elimination against coupled references, including invertibility, constraints, recovered variables and differentiation.
+  - [x] [Check amplitude recovery and coupled elimination](elimination-decisions.md) against complex128 and constrained solves. Keep unverified spatial reductions out of automatic selection.
 - [ ] **259.05** Lower equivalent formulations through general normal, axis and packed rules. Preserve conditioning and solution correspondence without global dense normals.
 - [ ] **259.06** M2. Select among no preconditioner, diagonal, block, circulant and justified low-rank or coarse options using setup, memory, spectral evidence and original residuals.
   - [x] [Select plain or preconditioned CG for masked diffusion](screened-poisson.md#selection-and-cost) under a workspace cap and verify the residual after rounding (#930).
@@ -211,10 +213,12 @@ The remaining implementation work can proceed in parallel. The completed A40 com
   - [x] [Recover coupled fields](field-split.md#coupling-and-recovery) with bounded tiled setup, native CG and a residual check on the original damped problem (#925).
 - [x] **290.08** Evaluate mask- and boundary-aware transfer, smoothing and coarse correction on eligible problems. Verify convergence against the fine system.
   - [x] [Check connected aggregates and symmetric smoothing](screened-poisson.md) on fixed 2D face operators with positive shift and periodic or closed boundaries (#930).
-- [ ] **290.09** M3. Integrate native tapes, fused vectors, basis memory, precision and communication. Check converged and exposed finite-step derivatives including preconditioner dependence.
+- [x] **290.09** M3. Integrate native tapes, fused vectors, basis memory, precision and communication. Check converged and exposed finite-step derivatives including preconditioner dependence.
+  - [x] [Check native bindings, solver state and derivatives](solver-execution.md) including invalidation and two-rank reductions.
   - [x] [Guard the implicit GMRES contract](square-mri-solvers.md#converged-right-hand-side-derivatives) with tiled rank checks, saved weight versions and independent convergence checks for each solve.
   - [x] [Run explicit restarted GMRES on one CPU operator program](square-mri-solvers.md#cpu-execution) with caller-owned basis storage and a checked residual on the returned iterate.
-- [ ] **290.10** Expose explicit methods and legal #259 choices, with #260 sharing where compatible. Report breakdown, restart, gauge, work, memory and refusal reasons.
+- [x] **290.10** Expose explicit methods and legal #259 choices, with #260 sharing where compatible. Report breakdown, restart, gauge, work, memory and refusal reasons.
+  - [x] [Project onto prior solutions on explicit request](mix-acquisitions.md#explicit-recycled-cg) and report the active preconditioner, basis actions, work, bytes and residuals. Preserve independent iterative pins.
 
 ### Stencils and mechanics · [#287](https://github.com/mcencini/mrlang/issues/287) · [evidence](mechanics-acceptance.md)
 

@@ -27,6 +27,13 @@ class LeastSquares:
     damp: float
 
 
+class Recycling(NamedTuple):
+    limit: int
+    rank_used: int
+    action: str
+    projected_residual: float
+
+
 class Decision(NamedTuple):
     result: ls.LeastSquaresResult | _poisson.PoissonResult | _screened.ScreenedResult
     precision: str | None
@@ -35,6 +42,8 @@ class Decision(NamedTuple):
     tile: int = 0
     peak_planned_bytes: int = 0
     adjoint_tile: int = 0
+    preconditioner: str | None = None
+    recycling: Recycling | None = None
 
     @property
     def x(self):
@@ -159,7 +168,8 @@ def solve(
     Alias and Mix adjoints use double precision and report .adjoint_tile.
 
     Inspect .result for method and residuals, .precision and .tile for
-    direct factors, .peak_planned_bytes for the largest modeled attempt
+    direct factors, .preconditioner for the applied scaling,
+    .peak_planned_bytes for the largest modeled attempt
     and .refusals for alternatives rejected during selection.
     """
     if isinstance(problem, _screened.ScreenedPoisson):
@@ -191,7 +201,12 @@ def solve(
                 _stream.budget(torch.device("cpu")),
             )
         return Decision(
-            result, "double", 0, refusals, peak_planned_bytes=result.state_bytes
+            result,
+            "double",
+            0,
+            refusals,
+            peak_planned_bytes=result.state_bytes,
+            preconditioner=result.preconditioner,
         )
     if isinstance(problem, _poisson.PeriodicPoisson):
         ls._settings(0, accuracy, iters, check, None, False, False)
@@ -500,12 +515,20 @@ def _iterate(a, b, policy, method, cap, reason):
         if policy.split or (
             method == "cg" and not policy.require_jacobi and _field_split.eligible(a)
         ):
+            scaling = policy.split or "schur"
             attempt = _field_split.attempt(a, b, policy, cap)
         else:
+            scaling = "jacobi"
             attempt = _jacobi_solve.attempt(a, b, policy, cap, method)
         if attempt.result is not None:
             return Decision(
-                attempt.result, None, attempt.gram, (), attempt.tile, attempt.peak
+                attempt.result,
+                None,
+                attempt.gram,
+                (),
+                attempt.tile,
+                attempt.peak,
+                preconditioner=scaling,
             )
         if policy.require_jacobi or policy.split:
             if attempt.over_budget:
