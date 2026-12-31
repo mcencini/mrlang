@@ -414,6 +414,7 @@ def test_some_images_at_a_time(together, storage, device, fused, monkeypatch):
     room = {device: together * 8 * COILS * SPATIAL[0] * SPATIAL[1]}
     monkeypatch.setattr(FrameByFrame, "TOGETHER", room)
     monkeypatch.setattr(FrameByFrame, "FUSED", (device,) if fused else ())
+    monkeypatch.setattr(FrameByFrame, "_whole_pays", lambda *_: True)
     monkeypatch.setattr(FrameByFrame, "by_formula", lambda _: False)
     M = mr.LookLocker(TIMES.to(device), SPATIAL)
     G = mr.JointCoils(M, COILS)
@@ -447,6 +448,75 @@ def test_some_images_at_a_time(together, storage, device, fused, monkeypatch):
     # And as steps of a loop in C++.
     solved = [mr.cg(N, gradient, iters=4, lam=0.1) for N in (normal, whole)]
     assert rel(*solved) < 10 * close
+
+
+@pytest.mark.parametrize("wins", ["whole", "groups"])
+def test_one_kernel_for_all_images_or_groups_is_found_once(wins, monkeypatch):
+    """Both are tried and are the same step; a next fit knows which, and makes no
+    function that the one found does not read."""
+    from mrlang import _choices, _encodings
+    from mrlang._joint import FrameByFrame
+    from mrlang._model import _Problem
+    from mrlang._runtime import line_kernel
+    from mrlang._samples import FewSamples
+
+    monkeypatch.setattr(FewSamples, "MOST", {"cpu": 0})
+    room = {"cpu": 5 * 8 * COILS * math.prod(SPATIAL)}
+    monkeypatch.setattr(FrameByFrame, "TOGETHER", room)
+    tried, known = [], []
+
+    def pick(what, case, costs, runs, device, **_):
+        tried.append({name: run() for name, run in runs().items()})
+        assert min(costs.values()) > 0
+        known.append((wins, {}))
+        return wins
+
+    monkeypatch.setattr(_choices, "pick", pick)
+    monkeypatch.setattr(_choices, "remembered", lambda *_: known[0] if known else None)
+    made, series = [], _encodings.series_normal
+    monkeypatch.setattr(
+        _encodings, "series_normal", lambda *a: made.append(1) or series(*a)
+    )
+    G = mr.JointCoils(mr.LookLocker(TIMES, SPATIAL), COILS)
+    F = mr.DynamicNUFFT(spokes(len(TIMES), 3, "cpu"), G.oshape) @ G
+    x, y = cplx(*G.ishape, seed=4), cplx(*F.oshape, seed=5)
+    x[0] = x[0].abs()
+    problem = _Problem(F, y)
+    gradient, normal, _ = problem.step(x)
+    if not tried:
+        J = mr.Joint(cplx(16, 2, *SPATIAL), cplx(16, *SPATIAL), cplx(COILS, *SPATIAL))
+        N = series(problem.framed.terms, COILS)
+        assert not line_kernel(J.H @ N @ J, torch.device("cpu"))
+        pytest.skip("no kernel for all images is built here")
+    assert (normal.fused is not None) == (wins == "whole") and len(tried) == 1
+    d = cplx(*G.ishape, seed=6)
+    want, whole, _ = problem.step(x, whole=True)
+    assert rel(gradient, want) < 1e-4 and rel(normal(d), whole(d)) < 1e-4
+    made.clear()
+    _, again, _ = _Problem(F, y).step(x)
+    assert rel(again(d), whole(d)) < 1e-4
+    assert len(made) == (wins == "whole")
+
+
+def test_images_with_encodings_of_their_own_in_a_list(monkeypatch):
+    """A solver that is a list has its arrays while it runs only: an image of a group
+    lies where the group does."""
+    from mrlang._joint import FrameByFrame
+
+    G = mr.JointCoils(balanced((6, 8), True), 2)
+    k = torch.rand(12, 90, 2, generator=torch.manual_seed(1)) - 0.5
+    F = mr.DynamicNUFFT(k * torch.tensor([8.0, 6.0]), G.oshape, toeplitz=False) @ G
+    x = torch.zeros(G.ishape, dtype=torch.complex64)
+    x[1:3] = 1.0
+    G.coefficients(x)[:, 1, 1] = 10.0
+    y = F(x + 0.02 * cplx(*G.ishape, seed=5))
+    prior = mr.priors.Parts((3, mr.priors.L1(1.0)), (G.pages, None))
+    how = dict(iters=1, alpha=0.01, alpha_min=0.01, ridge=torch.ones(1), prior=prior)
+    found = []
+    for room in (0, 1 << 30):
+        monkeypatch.setattr(FrameByFrame, "TOGETHER", {"cpu": room})
+        found.append(mr.irgnm(F, y, x, precond=mr.Voxelwise(0.01, 2, 3), **how))
+    assert rel(*found) < 1e-4
 
 
 @pytest.mark.parametrize("device", DEVICES)

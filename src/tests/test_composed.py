@@ -1148,6 +1148,57 @@ REFUSED = (
 )
 
 
+def _images_behind(seed, longest):
+    """Transforms along one or two axes with one to three axes of images behind them,
+    along which some weights are alike and some are not."""
+    r, g = random.Random(seed), torch.Generator().manual_seed(seed)
+    cplx = functools.partial(torch.randn, dtype=torch.complex64, generator=g)
+    lengths = [n for n in (2, 3, 4, 6, 8, 12) if n <= longest]
+    grid = [r.choice(lengths) for _ in range(r.choice([1, 2]))]
+    behind = [r.choice([1, 2, 3, 5]) for _ in range(r.choice([1, 2, 2, 3]))]
+    images, out = r.randint(1, 4), []
+
+    def spread():
+        """The last axes: all of their own, all alike, or alike along the last few."""
+        n = r.randint(0, len(behind))
+        return behind[:n] + [1] * (len(behind) - n)
+
+    if r.random() < 0.4:
+        out.append(mr.RealPart((images, *grid, *behind), r.randint(0, images)))
+    if r.random() < 0.6:
+        many = r.randint(1, 4)
+        w = cplx(many, images, *grid, *spread()).expand(many, images, *grid, *behind)
+        out.append(mr.Mix(w, (images, *grid, *behind), axis=0))
+        images = many
+    shape = (images, *grid, *behind)
+    out.append(mr.Diagonal(cplx(r.choice([1, images]), *grid, *spread()), shape))
+    axes = tuple(range(1, 1 + len(grid)))
+    if r.random() < 0.4:
+        wide = (images, *(n + 2 * r.randint(0, 2) for n in grid), *behind)
+        out.append(Pad(shape, wide))
+        shape = wide
+    out.append(FFT(shape, axes=axes, centred=r.random() < 0.5))
+    kept = torch.rand(*shape[1 : 1 + len(grid)], *spread(), generator=g) < 0.7
+    out.append(mr.Diagonal(kept.float(), shape))
+    if (way := r.randrange(3)) == 1:
+        return [f.H for f in reversed(out)]
+    return out if way == 0 else [*out, *(f.H for f in reversed(out))]
+
+
+@pytest.mark.parametrize("some", range(4))
+def test_images_behind_what_is_transformed(some, library, monkeypatch):
+    """The axes behind are one to the passes, where no factor tells them apart."""
+    lib, most, longest = library
+    refused = [
+        _checked(seed, lib, monkeypatch, factors=_images_behind(seed, longest))
+        for seed in range(some, most, 4)
+    ]
+    refused = [why for why in refused if why is not None]
+    # Of two axes in the middle and three behind some have no two to join.
+    assert set(refused) <= {"transforms along more than three axes"}, refused
+    assert len(refused) < 0.3 * most / 4 + 3, refused
+
+
 @pytest.mark.parametrize("some", range(4))
 def test_random_products_are_their_factors_written_out(some, library, monkeypatch):
     lib, most, longest = library
@@ -1391,9 +1442,10 @@ def test_transforms_with_nothing_between_them(some, library, monkeypatch):
     for seed in range(100 * some, 100 * some + many // 10):
         r, g = random.Random(seed), torch.Generator().manual_seed(seed)
         cplx = functools.partial(torch.randn, dtype=torch.complex64, generator=g)
-        coils, n = r.randint(1, 9), [
-            r.choice([1, 2, 4, 6, 8, 9, 12, 16]) for _ in "zyx"
-        ]
+        coils, n = (
+            r.randint(1, 9),
+            [r.choice([1, 2, 4, 6, 8, 9, 12, 16]) for _ in "zyx"],
+        )
         grid = [m + r.choice([0, 0, 0, 2, m]) if m > 1 else m for m in n]
         lead, full = (coils, *n), (coils, *grid)
         axes = r.choice([(1, 2, 3), (1, 2, 3), (1, 2), (2, 3), (1, 3)])
@@ -2028,6 +2080,35 @@ def test_planes_are_refused_with_their_reason(library, monkeypatch):
     _card_is(lib, 1000)
     # Four planes beside each other go as one: a block has a multiple of four columns.
     assert "share evenly" in refused(_along_the_readout(0)[0])["planes 6"]
+
+
+@pytest.mark.parametrize("rows, middle", [(1, 3), (2, 2), (1, 4), (2, 3), (3, 1)])
+def test_planes_have_one_list_of_weights_between_transforms(
+    rows, middle, library, monkeypatch
+):
+    """The three passes have a list each, one launch over planes has one for all: with
+    more than it holds that way is not there, where a launch was refused before."""
+    lib, many, _ = library
+    if many != 40:
+        pytest.skip("a processor has strips")
+    monkeypatch.setattr(_composed, "_library", lambda device: _composed._entries(lib))
+    g, shape = torch.Generator().manual_seed(7), (4, 12, 10)
+    cplx = lambda *n: torch.randn(n, dtype=torch.complex64, generator=g)  # noqa: E731
+    F0, F1 = FFT(shape, (1,)), FFT(shape, (2,))
+    A = [F0, *[mr.Diagonal(cplx(12, 1), shape) for _ in range(rows)], F1]
+    A += [mr.Diagonal(cplx(12, 10), shape) for _ in range(middle)] + [F1.H, F0.H]
+    op, host = _Compose(list(reversed(A)), simple=True), torch.device("cpu")
+    _card_is(lib, 100)
+    found = {n: w for n, w in _composed.ways(op, host).items() if "/ planes" in n}
+    names = [n for n, w in found.items() if not isinstance(w, str)]
+    if rows + middle > 4:
+        why = "more weights between the transforms than one launch over planes lists"
+        assert not names and why in found.values()
+    else:
+        assert names
+    for way in (*names, None):
+        assert _checked(7, lib, monkeypatch, factors=A, way=way) is None
+    _card_is(lib, 2)
     _card_is(lib, 2)
 
 
@@ -2192,7 +2273,9 @@ def test_all_coils_of_a_plane_go_in_one_launch(some, library, monkeypatch):
         factors, blocks = _planes(seed, 12)
         _card_is(lib, (blocks + 1) // 2)
         before = lib.card_ran_together()
-        assert _checked(seed, lib, monkeypatch, factors=factors) is None
+        for held in "01":  # the image is read for each coil, or once
+            monkeypatch.setenv("MRLANG_PLANES_HELD", held)
+            assert _checked(seed, lib, monkeypatch, factors=factors) is None
         together += lib.card_ran_together() > before
     _card_is(lib, 2)
     assert together > 2
@@ -2750,3 +2833,26 @@ def test_coils_add_in_turn_behind_a_basis_too(frames, coefficients):
         if not isinstance(way, str):
             got = way._apply_native(y, None)
             assert (got - want).norm() < 1e-5 * want.norm(), name
+
+
+def test_a_derivative_written_over_is_read_anew():
+    """Where a solver begins the maps are alike everywhere, and so are the matrices of
+    the derivative; the next ones, in the same arrays, are not."""
+    M = mr.LookLocker(torch.linspace(0.1, 3, 5), (24, 20))
+    start = torch.tensor([0.2, 1.0, 1.4])[:, None, None].expand(3, 24, 20)
+    g = torch.Generator().manual_seed(1)
+    v, u = (
+        torch.randn(*n, dtype=torch.complex64, generator=g)
+        for n in (M.ishape, M.oshape)
+    )
+
+    def each(J):
+        return J(v), J.H(u), (J.H @ J)(v)
+
+    _, J = M._solver_linearization(start + 0j, None)
+    each(J)
+    x = start * (1 + 0.3 * torch.randn(3, 24, 20, generator=g)) + 0j
+    _, again = M._solver_linearization(x, J)
+    assert again is J
+    for got, want in zip(each(J), each(M.linearize(x)), strict=True):
+        assert (got - want).norm() < 1e-2 * want.norm()  # bfloat16

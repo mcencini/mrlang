@@ -112,6 +112,10 @@ order of the images) and nothing about encodings.
 - **Reshape moves nothing.** The grid is that of the first transform, and weights or a matrix
   given for two of its axes in one are read with the strides of the axes apart.
 - **A roll** is a copy of up to eight boxes, one for each side of the seam along each axis.
+- **Images behind the transformed axes**, such as echoes as the last axis, are one axis to the
+  passes where no factor tells them apart (`as_one` in `compose.h`): with transforms along y
+  and x of (coils, y, x, echoes, slices), echoes and slices are the last axis of a volume.
+  Where that leaves more than three axes the product runs in its parts.
 - **Samples picked one by one** are a pass of their own, along one to three axes, with the
   weights before and behind it at its ends. On the way back every place of the grid adds up its
   own samples, so no two threads write to one. A transform along an axis that is not
