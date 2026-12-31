@@ -309,7 +309,7 @@ zero-based indices per displacement in the order used by
 Each triple names an output channel, an input channel and a coefficient
 slot. The verifier checks the channel and slot ranges. The leading
 channel axis has no displacement or exterior rule. The input and output
-may have different channel counts on the same spatial grid.
+may have different channel counts. Unit strides preserve the spatial grid.
 
 For example, the following divergence-like sum takes two forward
 differences with the same pair of coefficients. The row extension
@@ -402,9 +402,9 @@ The internal frontend copies overlapping input buffers to respect
 restricted reads. This can require a field-sized copy when the two
 inputs coincide. Bundles include all three adjoints, sharing identical
 forms for equal displacements. The current representation covers one
-product of two field samples per term. General expression graphs,
-different channel indices for the two samples and decimation remain
-open. Any future tiling rule must cover both sets of offsets.
+product of two field samples per term. General expression graphs and
+different channel indices for the two samples remain open. Any future
+tiling rule must cover both sets of offsets.
 
 Run `python -m pytest -q src/tests/test_stencil_products.py` with the
 CPU compiler. The checks include tied inputs, independent 2D and 3D
@@ -413,6 +413,56 @@ zero exterior with a nonfinite dummy read and JIT-disabled replay.
 `compiler/test/test_stencil_lowering.py` checks the same operation as
 a linear map in the first field and in the weights against NumPy sums,
 scatters and coefficient basis probes with AddressSanitizer.
+
+## Decimated CPU stencils
+
+The optional `strides` attribute on `mri.stencil` gives one positive
+integer per spatial axis. With stride `s` and input length `n`, the
+output has length `ceil(n/s)`. Output coordinate `p` uses the anchor
+`s*p` on the input grid. Both offsets of a product are relative to
+that anchor, with the usual boundary rule on the input grid. Spatially
+varying weights use the output grid. The CPU loop visits only retained
+anchors and needs no full-resolution intermediate.
+
+The internal frontend infers the fine shape from a forward input. A
+decimated transpose needs `input_spatial` because both seven and eight
+samples yield four pairs at stride two. Omit the channel axis from
+this argument. For example, these two Haar bands use a zero exterior
+for the last unmatched sample.
+
+```python
+import torch
+from mrlang._stencil import stencil
+
+x = torch.arange(7, dtype=torch.float64).view(1, 7)
+w = x.new_tensor([1., -1.]) / 2**0.5
+rule = dict(
+    channels=(1, 2),
+    offsets=[(0,), (1,), (0,), (1,)],
+    periodic=[False],
+    routes=[(0, 0, 0), (0, 0, 0), (1, 0, 0), (1, 0, 1)],
+    strides=(2,),
+    input_spatial=(7,),
+)
+bands = stencil(x, w, **rule)
+recovered = stencil(bands, w, adjoint=True, **rule)
+torch.testing.assert_close(recovered, x)
+```
+
+The transpose gathers on the fine grid. It inverts the boundary map
+before checking stride alignment, which matters for odd periodic
+lengths. A clamped preimage interval `[lo, hi)` contributes all coarse
+indices in `[ceil(lo/s), ceil(hi/s))`. The reach query in
+`LocalStencil.h` projects inverse intervals similarly. Forward queries
+preserve gaps between anchors by enumerating retained coordinates
+separately on each strided axis. The metadata cost can grow with the
+width of a requested tile along that axis.
+
+Run `python -m pytest -q src/tests/test_stencil_strides.py` for direct
+2D and 3D comparisons, derivatives, adjoints and one-level Haar bundle
+replay with JIT disabled. `compiler/test/local_stencil.cpp` checks
+tile reach against enumeration. Automatic multilevel wavelet lowering
+and scheduling across levels remain open.
 
 ## Differentiable finite differences
 

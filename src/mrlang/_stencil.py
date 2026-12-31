@@ -39,6 +39,7 @@ class _Spec(NamedTuple):
     output_shape: tuple[int, ...]
     routes: tuple[tuple[int, int, int], ...]
     factor_offsets: tuple[tuple[int, ...], ...]
+    strides: tuple[int, ...]
 
 
 def _offset(d):
@@ -61,6 +62,8 @@ def stencil(
     routes: Sequence[tuple[int, int, int]] | None = None,
     factor: torch.Tensor | None = None,
     factor_offsets: Sequence[Sequence[int]] | None = None,
+    strides: Sequence[int] | None = None,
+    input_spatial: Sequence[int] | None = None,
     adjoint: bool = False,
 ) -> torch.Tensor:
     """Sum weights[t,p] * field[p + offsets[t]], or apply the field adjoint.
@@ -75,6 +78,9 @@ def stencil(
     sample on the same input channel. Pass field as factor to express
     a quadratic rule. adjoint transposes only the first field with
     factor fixed. Autograd differentiates all supplied tensors.
+    With positive spatial strides, sample at strides*p + offset.
+    Sitewise weights use the decimated grid. The decimated adjoint
+    needs the original input_spatial extents without channels.
     Uses a prebuilt CPU bundle or the CPU compiler with MRLANG_JIT=1.
     """
     for x in (field, weights):
@@ -88,7 +94,8 @@ def stencil(
     ):
         raise TypeError("use real or complex f32/f64 and matching or real weights")
     shifts = tuple(tuple(_offset(d) for d in row) for row in offsets)
-    shape = output_shape = spatial = tuple(field.shape)
+    spatial = tuple(field.shape)
+    incoming = outgoing = ()
     mapping = ()
     nslots = len(shifts)
     if channels is not None or routes is not None:
@@ -98,8 +105,8 @@ def stencil(
         if min(inputs, outputs) <= 0 or field.ndim < 2:
             raise ValueError("need positive channel counts and a spatial grid")
         spatial = tuple(field.shape[1:])
-        shape, output_shape = (inputs, *spatial), (outputs, *spatial)
-        if field.shape != (output_shape if adjoint else shape):
+        incoming, outgoing = (inputs,), (outputs,)
+        if field.shape[0] != (outputs if adjoint else inputs):
             raise ValueError("field channel count does not match the stencil")
         mapping = tuple(tuple(_offset(i) for i in row) for row in routes)
         if len(mapping) != len(shifts) or any(len(row) != 3 for row in mapping):
@@ -108,6 +115,19 @@ def stencil(
         for o, i, s in mapping:
             if not (0 <= o < outputs and 0 <= i < inputs and 0 <= s < nslots):
                 raise ValueError("channel or slot outside its declared extent")
+    rank = len(spatial)
+    steps = (1,) * rank if strides is None else tuple(map(_offset, strides))
+    if len(steps) != rank or any(s <= 0 for s in steps):
+        raise ValueError("give one positive stride per spatial axis")
+    if adjoint and input_spatial is None and any(s != 1 for s in steps):
+        raise ValueError("decimated adjoint needs input_spatial")
+    fine = spatial if input_spatial is None else tuple(map(_offset, input_spatial))
+    if len(fine) != rank or any(n <= 0 for n in fine):
+        raise ValueError("need positive input_spatial extents")
+    coarse = tuple(1 + (n - 1) // s for n, s in zip(fine, steps, strict=True))
+    if spatial != (coarse if adjoint else fine):
+        raise ValueError("field shape is inconsistent with input_spatial and strides")
+    shape, output_shape = (*incoming, *fine), (*outgoing, *coarse)
     flags = tuple(periodic)
     if not shifts or any(len(row) != len(spatial) for row in shifts):
         raise ValueError("give one or more full-rank offsets")
@@ -118,8 +138,8 @@ def stencil(
         raise ValueError("give one boolean clamp flag per grid axis")
     if any(wrap and edge for wrap, edge in zip(flags, edges, strict=True)):
         raise ValueError("an axis cannot be both periodic and clamped")
-    if weights.shape not in ((nslots,), (nslots, *spatial)):
-        raise ValueError("weights must have shape (slots,) or (slots, *spatial)")
+    if weights.shape not in ((nslots,), (nslots, *coarse)):
+        raise ValueError("weights must have shape (slots,) or (slots, *output_spatial)")
     extra = ()
     if factor is not None or factor_offsets is not None:
         if factor is None or factor_offsets is None:
@@ -145,6 +165,7 @@ def stencil(
         output_shape,
         mapping,
         extra,
+        steps if any(s != 1 for s in steps) else (),
     )
     slots = (None, weights, field) if adjoint else (field, weights, None)
     if factor is not None:
@@ -217,6 +238,10 @@ def _form(spec, missing):
     if spec.routes:
         entries = ", ".join(str(i) for route in spec.routes for i in route)
         routes = f", routes = array<i64: {entries}>"
+    strides = ""
+    if spec.strides:
+        entries = ", ".join(map(str, spec.strides))
+        strides = f", strides = array<i64: {entries}>"
     op = f"!mri.linop<{domain} -> {grid}>"
     before, after = (domain, grid) if missing == 2 else (grid, domain)
     tin, given, out = (t.replace("tensor", "memref") for t in (before, fixed, after))
@@ -236,7 +261,8 @@ def _form(spec, missing):
         lines.append(f"  %z = bufferization.to_tensor %c restrict : {memref}")
     lines += [
         f"  %s = mri.stencil %v{factor} {{{by}offsets = array<i64: {shifts}>, "
-        f"periodic = array<i1: {flags}>{clamp}{routes}{attr}}} : {fixed} as {op}",
+        f"periodic = array<i1: {flags}>{clamp}{routes}{attr}{strides}}} "
+        f": {fixed} as {op}",
     ]
     name = "%s"
     if missing != 2:

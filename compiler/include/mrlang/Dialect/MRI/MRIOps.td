@@ -206,6 +206,11 @@ def MRI_StencilOp : MRI_Op<"stencil", [Pure]> {
     gathers with the conjugated weight at each source point. Include
     every preimage of a clamped endpoint, including at corners.
 
+    Optional positive strides s decimate the output. The output extent
+    on each axis is ceil(input extent / s). Offsets are measured on
+    the input grid from the anchor s*p. Sitewise coefficients are on
+    the output grid and the transpose gathers only from retained sites.
+
     With routes, fields have a leading channel dimension. One triple
     (output channel, input channel, weight slot) per term specifies the
     sum at each output channel. Weights have shape (slots) or (slots,
@@ -224,6 +229,7 @@ def MRI_StencilOp : MRI_Op<"stencil", [Pure]> {
   }];
   let arguments = (ins AnyRankedTensor:$given, Optional<AnyRankedTensor>:$factor,
                        DenseI64ArrayAttr:$offsets,
+                       OptionalAttr<DenseI64ArrayAttr>:$strides,
                        OptionalAttr<DenseI64ArrayAttr>:$factor_offsets,
                        DenseBoolArrayAttr:$periodic,
                        OptionalAttr<DenseBoolArrayAttr>:$clamp,

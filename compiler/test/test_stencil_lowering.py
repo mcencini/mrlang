@@ -213,16 +213,20 @@ def test_invalid_stencil_route(route, reason, by_weights):
 
 class Routed(Form):
     product_terms = False
+    decimate = False
 
     def written(self):
         self.known = self.double = True
-        field, grid = (2, 3, 5), (3, 3, 5)
-        weights = (2,) if self.seed < 6 else (2, 3, 5)
+        field = (2, 3, 5)
+        grid = (3, 2, 2) if self.decimate else (3, 3, 5)
+        weights = (2,) if self.seed < 6 else (2, *grid[1:])
         domain, given = field, weights
         by = ""
         if self.seed % 6 >= 3:
             domain, given = weights, field
             by = "by_weights, "
+        if self.decimate:
+            by += "strides = array<i64: 2, 3>, "
         arg = self.argument(self.noise(given), self.tensor(given))
         if self.product_terms:
             factor = self.argument(self.noise(field), self.tensor(field))
@@ -272,6 +276,37 @@ def test_invalid_product_stencil(factor, shifts, reason):
       %a = mri.stencil %w{extra} {{offsets = array<i64: 0>,
                            periodic = array<i1: false>{shifts}}}
         : tensor<1xf32> as !mri.linop<tensor<5xf32> -> tensor<5xf32>>
+      return
+    }}
+    """
+    parsed = subprocess.run([OPT, "-"], input=text, capture_output=True, text=True)
+    assert parsed.returncode != 0 and reason in parsed.stderr, parsed.stderr
+
+
+class Decimated(Products):
+    decimate = True
+
+
+def test_decimated_products():
+    assert not differences([Decimated(i) for i in range(12)], _levels()[-1])
+
+
+@pytest.mark.parametrize(
+    "steps,output,reason",
+    [
+        ("2, 3", 3, "one stride"),
+        ("0", 3, "positive strides"),
+        ("-1", 3, "positive strides"),
+        ("2", 2, "decimated input grid"),
+        ("2", 5, "decimated input grid"),
+    ],
+)
+def test_invalid_stencil_stride(steps, output, reason):
+    text = f"""
+    func.func @check(%w: tensor<1xf32>) {{
+      %a = mri.stencil %w {{offsets = array<i64: 0>,
+                           periodic = array<i1: false>, strides = array<i64: {steps}>}}
+        : tensor<1xf32> as !mri.linop<tensor<5xf32> -> tensor<{output}xf32>>
       return
     }}
     """

@@ -13,7 +13,7 @@ namespace mrlang::mri::stencil {
 enum class Boundary { Zero, Periodic, Clamp };
 enum class Direction { Forward, Adjoint };
 
-/// A term at output (o, p) reads input (i, boundary(p + offset)).
+/// A term at output (o, p) reads input (i, boundary(strides*p + offset)).
 /// The coefficient slot is evaluated at p, even for an adjoint read.
 /// Distinct terms may share slots and/or read the same point.
 struct Term {
@@ -26,6 +26,8 @@ struct Stencil {
   std::vector<int64_t> shape;
   std::vector<Boundary> boundary;
   std::vector<Term> terms;
+  // Empty selects unit strides. Shape always describes the input.
+  std::vector<int64_t> strides = {};
 };
 
 /// Cartesian product of unions of closed integer intervals. Splitting a
@@ -113,6 +115,30 @@ inline Axis shift(const Axis &axis, int64_t n, Boundary boundary, int64_t delta,
   return merged;
 }
 
+/// Keep the holes in a sampled forward tile. Enumerate retained
+/// coordinates on this axis alone, never the Cartesian product. For an
+/// adjoint, project whole fine-grid preimage intervals to the coarse
+/// grid without enumerating the preimages of a clamped endpoint.
+inline Axis sampled(const Axis &axis, int64_t n, Boundary boundary, int64_t delta,
+                    Direction direction, int64_t stride) {
+  if (stride == 1)
+    return shift(axis, n, boundary, delta, direction);
+  Axis result;
+  if (direction == Direction::Forward) {
+    for (auto [lo, hi] : axis)
+      for (int64_t i = lo; i <= hi; ++i)
+        result.push_back({i * stride, i * stride});
+    return shift(result, n, boundary, delta, direction);
+  }
+  for (auto [lo, hi] : shift(axis, n, boundary, delta, direction)) {
+    int64_t first = lo / stride + (lo % stride != 0);
+    int64_t last = hi / stride;
+    if (first <= last)
+      result.push_back({first, last});
+  }
+  return result;
+}
+
 } // namespace detail
 
 /// Compute structural source regions before masks, stored zeros or
@@ -126,6 +152,7 @@ reads(const Stencil &s, const Region &requested, Direction direction) {
   const bool adjoint = direction == Direction::Adjoint;
   if ((!adjoint && direction != Direction::Forward) || !rank ||
       rank != s.boundary.size() || requested.axes.size() != rank ||
+      (!s.strides.empty() && s.strides.size() != rank) ||
       s.inputs <= 0 || s.outputs <= 0 || s.slots < 0 ||
       requested.channel < 0 ||
       requested.channel >= (adjoint ? s.inputs : s.outputs))
@@ -135,8 +162,12 @@ reads(const Stencil &s, const Region &requested, Direction direction) {
                             s.boundary[a] != Boundary::Periodic &&
                             s.boundary[a] != Boundary::Clamp))
       return std::nullopt;
+    int64_t stride = s.strides.empty() ? 1 : s.strides[a];
+    if (stride <= 0)
+      return std::nullopt;
+    int64_t last = (s.shape[a] - 1) / (adjoint ? 1 : stride);
     for (auto [lo, hi] : requested.axes[a])
-      if (lo < 0 || lo > hi || hi >= s.shape[a])
+      if (lo < 0 || lo > hi || hi > last)
         return std::nullopt;
   }
   std::vector<Read> result;
@@ -150,8 +181,9 @@ reads(const Stencil &s, const Region &requested, Direction direction) {
       continue;
     Region source{adjoint ? t.output : t.input, {}};
     for (std::size_t a = 0; a < rank; ++a) {
-      auto spans = detail::shift(requested.axes[a], s.shape[a], s.boundary[a],
-                                 t.offset[a], direction);
+      int64_t stride = s.strides.empty() ? 1 : s.strides[a];
+      auto spans = detail::sampled(requested.axes[a], s.shape[a], s.boundary[a],
+                                   t.offset[a], direction, stride);
       if (spans.empty())
         break;
       source.axes.push_back(std::move(spans));
