@@ -266,7 +266,16 @@ def _accelerated(fixed, source, data, p, state, cap):
     if source.compress or source.storage is not None:
         raise ValueError("need uncompressed full precision Toeplitz storage")
     if p.preview:
-        return plan.Decision(plan._Proposal("cg","Toeplitz CG with direct residual"),None,0,(),peak_planned_bytes=state),None
+        return (
+            plan.Decision(
+                plan._Proposal("cg", "Toeplitz CG with direct residual"),
+                None,
+                0,
+                (),
+                peak_planned_bytes=state,
+            ),
+            None,
+        )
     # Keep the actual residual, partials and stopping scale on the direct
     # pair. The cached normal is detached and local to this solve.
     transform = factors[0]._turned()._turned()

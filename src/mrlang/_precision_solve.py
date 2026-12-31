@@ -179,8 +179,18 @@ def solve(
     .peak_planned_bytes for the largest modeled attempt
     and .refusals for alternatives rejected during selection.
     """
-    return _dispatch(problem, memory=memory, accuracy=accuracy, optimize=optimize,
-        method=method, precision=precision, iters=iters, check=check, implicit=implicit,precond=precond)
+    return _dispatch(
+        problem,
+        memory=memory,
+        accuracy=accuracy,
+        optimize=optimize,
+        method=method,
+        precision=precision,
+        iters=iters,
+        check=check,
+        implicit=implicit,
+        precond=precond,
+    )
 
 
 class _Proposal(NamedTuple):
@@ -231,7 +241,8 @@ def _dispatch(
                 check,
                 precond,
                 optimize == "memory",
-                _stream.budget(torch.device("cpu")),preview=preview,
+                _stream.budget(torch.device("cpu")),
+                preview=preview,
             )
         return Decision(
             result,
@@ -253,7 +264,7 @@ def _dispatch(
             raise ValueError("periodic systems require direct double precision")
         with _stream.memory(budget=_budget(memory), device="cpu"):
             result = _poisson.solve(
-                problem, accuracy, _stream.budget(torch.device("cpu")),preview=preview
+                problem, accuracy, _stream.budget(torch.device("cpu")), preview=preview
             )
         return Decision(result, "double", 0, (), peak_planned_bytes=result.state_bytes)
     if not isinstance(problem, LeastSquares):
@@ -365,7 +376,13 @@ def _pointwise(a, b, policy, cap, replay):
         if policy.direct:
             raise MemoryError(refusal)
     elif policy.preview:
-        return Decision(_Proposal("direct","pointwise normal"),None,0,(),peak_planned_bytes=peak)
+        return Decision(
+            _Proposal("direct", "pointwise normal"),
+            None,
+            0,
+            (),
+            peak_planned_bytes=peak,
+        )
     else:
         try:
             result = ls._normal_solve(
@@ -467,8 +484,20 @@ def _mix(a, b, policy, cap, dual, reduction):
         peak = max(peak, blocks * cols**2 * factor)
         planned = max(planned, state + extra)
         if policy.preview:
-            reason = f"independent {rows} by {cols} " + ("packed Hermitian" if matrix.packed else "dense Mix") + f" blocks along axis {axis}"
-            return Decision(_Proposal("direct",reason),kind,peak,tuple(refusals),tile,planned,tile if policy.implicit else 0)
+            reason = (
+                f"independent {rows} by {cols} "
+                + ("packed Hermitian" if matrix.packed else "dense Mix")
+                + f" blocks along axis {axis}"
+            )
+            return Decision(
+                _Proposal("direct", reason),
+                kind,
+                peak,
+                tuple(refusals),
+                tile,
+                planned,
+                tile if policy.implicit else 0,
+            )
         try:
             with _stream.reserve(b, extra / data):
                 result = ls._normal_solve(
@@ -594,8 +623,10 @@ def _iterate(a, b, policy, method, cap, reason):
             raise ValueError(attempt.refusal)
     if policy.preview:
         refusals = () if attempt is None else (attempt.refusal,)
-        peak = max(peak,attempt.peak) if attempt is not None else peak
-        return Decision(_Proposal(method,reason),None,0,refusals,peak_planned_bytes=peak)
+        peak = max(peak, attempt.peak) if attempt is not None else peak
+        return Decision(
+            _Proposal(method, reason), None, 0, refusals, peak_planned_bytes=peak
+        )
     if compact and image > b.nbytes:
         result = ls._normal_solve(
             a,
@@ -799,8 +830,16 @@ def _aliases(
             planned = max(planned, size + extra)
             if policy.preview:
                 if policy.implicit:
-                    planned=max(planned,adjoint_peak)
-                return Decision(_Proposal("direct",f"Cartesian aliases of size {grid.count}"),kind,peak,tuple(refusals),tile,planned,adjoint_tile)
+                    planned = max(planned, adjoint_peak)
+                return Decision(
+                    _Proposal("direct", f"Cartesian aliases of size {grid.count}"),
+                    kind,
+                    peak,
+                    tuple(refusals),
+                    tile,
+                    planned,
+                    adjoint_tile,
+                )
             try:
                 with _stream.reserve(b, extra / b.nbytes):
                     result = ls._normal_solve(

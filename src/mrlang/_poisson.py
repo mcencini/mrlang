@@ -240,7 +240,11 @@ def solve(problem, accuracy, cap, *, preview=False):
     if preview:
         from ._precision_solve import _Proposal
 
-        return _Proposal("direct",f"periodic inversion on axes {axes} with {problem.gauge} gauge",peak)
+        return _Proposal(
+            "direct",
+            f"periodic inversion on axes {axes} with {problem.gauge} gauge",
+            peak,
+        )
     x = (_inverse(rhs, axes, scales) + target).to(y.dtype)
     point = x.to(dtype)
     gauge_error = (mean(point) - target).abs()

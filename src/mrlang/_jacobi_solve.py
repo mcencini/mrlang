@@ -59,7 +59,7 @@ def attempt(a, b, policy, cap, method):
     if policy.preview:
         from ._precision_solve import _Proposal
 
-        return Attempt(_Proposal(method,plan.reason),"",peak)
+        return Attempt(_Proposal(method, plan.reason), "", peak)
     return scaled(
         a, b, policy, method, rhs, plan.precond.weights.sqrt(), state, peak, plan.reason
     )

@@ -61,7 +61,7 @@ def _facts(p, implicit):
             "minimize ||A x - b||² + damp² ||x||²",
             "isotropic quadratic",
             "none",
-            "linear encoding, strictly convex quadratic, positive definite damped normal",
+            "linear map, strictly convex quadratic, positive definite damped normal",
             derivative,
             (
                 "fit x, trainable encoding and data"
@@ -124,8 +124,16 @@ def _revision(problem):
             if given is not None:
                 tensors.extend(given if isinstance(given, tuple) else (given,))
             if type(op) is ls.NUFFT:
-                transforms.append((op.asked,op.psf_tolerance,op.psf_upsampling,op.compress,str(op.storage)))
-        attrs = (versions,tuple(transforms))
+                transforms.append(
+                    (
+                        op.asked,
+                        op.psf_tolerance,
+                        op.psf_upsampling,
+                        op.compress,
+                        str(op.storage),
+                    )
+                )
+        attrs = (versions, tuple(transforms))
     elif isinstance(problem, PeriodicPoisson):
         g = problem.gradient
         tensors = (problem.mean, problem.mask)
@@ -133,7 +141,7 @@ def _revision(problem):
     else:
         tensors = (problem.active, problem.weights)
         attrs = (problem.boundary,)
-    if any(t.is_inference() for t in tensors if isinstance(t,torch.Tensor)):
+    if any(t.is_inference() for t in tensors if isinstance(t, torch.Tensor)):
         raise ValueError("solver planning requires versioned weights")
     return (
         attrs,

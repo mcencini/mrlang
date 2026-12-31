@@ -192,7 +192,13 @@ def attempt(a, b, policy, cap):
     if policy.preview:
         from ._precision_solve import _Proposal
 
-        return Attempt(_Proposal("cg",reason),"",layout.peak,tile=layout.tile,gram=16*a.ishape[0]**2*layout.tile)
+        return Attempt(
+            _Proposal("cg", reason),
+            "",
+            layout.peak,
+            tile=layout.tile,
+            gram=16 * a.ishape[0] ** 2 * layout.tile,
+        )
     with _stream.reserve(b, layout.state / b.nbytes):
         rhs = a.H(b)
         initial = float(torch.linalg.vector_norm(rhs, dtype=torch.complex128))

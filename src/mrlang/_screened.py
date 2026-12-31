@@ -242,7 +242,7 @@ def solve(problem, accuracy, iters, check, precond, minimal, cap, *, preview=Fal
     if preview:
         from ._precision_solve import _Proposal
 
-        return _Proposal("cg","screened face diffusion",peak,precond), refusals
+        return _Proposal("cg", "screened face diffusion", peak, precond), refusals
     x = (
         _cg_in_python(counted, rhs, shift, None, iters, accuracy, check, scaling)
         if initial
