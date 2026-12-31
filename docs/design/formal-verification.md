@@ -1334,14 +1334,32 @@ indices need three drive rows per shim or six per array, including power.
 Host emulation of averaging also checks the position dimension.
 
 The LLVM witness follows the tail-clamped B1 loads, flip and knots per
-radian to both multiplies and the ordered clamps. NaN would pass both
-clamps and make the conversion undefined. The guard requires a positive
+radian to both multiplies and the clamps. The capacity-zero CPU worker
+sends unordered places to zero in its existing lower clamp. This prevents
+NaN from producing a poison gather address without adding a comparison
+or a branch. The host still rejects invalid products, including for
+older compiled kernels. The guard requires a positive
 scale and bounds the product of the maximum absolute inputs, including
 any drive, with each maximum rounded up to at least one. The 2¹²⁷ limit
 leaves room for intermediate FP32 rounding. It can conservatively refuse
 extreme inputs whose maxima never coincide. At 2²⁸ bins the last endpoint
 rounds up to 2²⁸ in FP32, still within signed i32. The subsequent integer
 minimum with `bins - 2` keeps the last field within 2³¹ − 1.
+
+[ProfileConversion](../../verification/MriVerification/ProfileConversion.lean)
+models binary32 magnitudes in units of 2⁻¹⁴⁹. Given a nonnegative
+nearest binary32 conversion of `bins - 1`, `endpoint` proves the upper
+bound using 2²⁸ as a representable candidate. For every defined lane,
+`conversion` shows that both the generated ordered ≥ 0 and native
+ordered > 0 selects yield a nonnegative signed conversion in range.
+This includes NaN, infinities and both signed zeros. `gather` connects
+the generated i32 result to the field bounds. The extractor pins the
+LLVM compares, selects and conversions. A Clang test executes the
+four-lane LLVM slice up to the signed minimum for six bin counts,
+including 2²⁸, without allocating a full table. This assumes ordinary
+IEEE comparisons and truncation, no upstream poison or undef, and
+faithful translation from the checked LLVM instructions. This result
+does not establish interpolation accuracy or cover other lowerings.
 
 [CPU tests](../../src/tests/test_epg_profile.py) exercise the first and
 last knots, invalid descriptors, mutated inference tables and nonfinite
@@ -1371,11 +1389,11 @@ updates remain outside this result.
 
 Six mutations fail Lean acceptance, including a knot cap one bin too high,
 an overlapping destination band and an out-of-range destination band.
-Twenty further mutations fail extraction.
+Twenty-three further mutations fail extraction.
 
 ```sh
 python -m pytest -q compiler/test/test_indirect_certificate.py src/tests/test_epg_profile.py
-(cd verification && lake build MriVerification.IndirectProducts)
+(cd verification && lake build MriVerification.IndirectProducts MriVerification.ProfileConversion)
 ```
 
 ### Handwritten CPU profile gathers

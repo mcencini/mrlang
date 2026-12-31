@@ -24,6 +24,7 @@ import MriVerification.MaskedProducts
 import MriVerification.IndirectProducts
 import MriVerification.NativeProfileProducts
 import MriVerification.ProfileGuardProducts
+import MriVerification.ProfileConversion
 import MriVerification.PassBindings
 import MriVerification.PassScratch
 import MriVerification.PassBorrow
@@ -567,6 +568,18 @@ import MriVerification.StencilShift
 /-- info: 'MriVerification.IndirectAccess.scatterExclusive' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms MriVerification.IndirectAccess.scatterExclusive
+
+/-- info: 'MriVerification.ProfileConversion.endpoint' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.ProfileConversion.endpoint
+
+/-- info: 'MriVerification.ProfileConversion.conversion' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.ProfileConversion.conversion
+
+/-- info: 'MriVerification.ProfileConversion.gather' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.ProfileConversion.gather
 
 /-- info: 'MriVerification.ProfileGuards.shapeRow' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in

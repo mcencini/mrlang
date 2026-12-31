@@ -1,6 +1,8 @@
 """Check CPU EPG profile gathers and a backend gather/scatter witness."""
 
+import ctypes
 import re
+import shutil
 import subprocess
 from pathlib import Path
 from string import Template
@@ -92,8 +94,8 @@ def extract_profile(text):
             raise ValueError(f"missing definition {ref}")
         return defs[ref]
 
-    (top,) = match(r"add i32 %411, -(\d+)", rhs("%421"))
-    (shift,) = match(r"shl <4 x i32> %424, <i32 (\d+), .*", rhs("%447"))
+    (top,) = match(r"add i32 %411, -(\d+)", rhs("%420"))
+    (shift,) = match(r"shl <4 x i32> %423, <i32 (\d+), .*", rhs("%446"))
     # Check the ABI, shape load, signed min, profile stride and pointer.
     prefix = Template(fixture("profile.ll")).substitute(TOP=top, SHIFT=shift)
     for line in prefix.splitlines():
@@ -111,13 +113,13 @@ def extract_profile(text):
             r" i1 true>, <4 x float> poison\)",
             line,
         )
-        (offset,) = match(r"getelementptr float, ptr %449, <4 x i64> (%\d+)", rhs(ptr))
+        (offset,) = match(r"getelementptr float, ptr %448, <4 x i64> (%\d+)", rhs(ptr))
         (index,) = match(r"sext <4 x i32> (%\d+) to <4 x i64>", rhs(offset))
-        if index == "%447":
+        if index == "%446":
             fields.append("0")
             continue
         op, *values = match(
-            r"(add|or disjoint) <4 x i32> %447, <"
+            r"(add|or disjoint) <4 x i32> %446, <"
             + ", ".join([r"i32 (\d+)"] * 4)
             + ">",
             rhs(index),
@@ -185,16 +187,69 @@ def test_reject_profile_mutations():
         ("ptr %392, i64 8", "ptr %392, i64 7"),
         ("<4 x float> %400, %146", "<4 x float> %400, %128"),
         ("<4 x float> %409, %396", "<4 x float> %409, %400"),
-        ("ptr %70, i64 %448", "ptr %69, i64 %448"),
+        ("fcmp olt <4 x float> %415", "fcmp ogt <4 x float> %415"),
+        ("fcmp oge <4 x float> %417", "fcmp uge <4 x float> %417"),
+        ("%.inv, <4 x float> %417", "%.inv, <4 x float> %410"),
+        ("ptr %70, i64 %447", "ptr %69, i64 %447"),
         ("@llvm.smin.v4i32(", "@llvm.smax.v4i32("),
-        ("sext <4 x i32> %447", "zext <4 x i32> %447"),
+        ("sext <4 x i32> %446", "zext <4 x i32> %446"),
         ("i32 4, i32 4, i32 4, i32 4>", "i32 4, i32 4, i32 4, i32 5>"),
-        ("or disjoint <4 x i32> %447", "xor <4 x i32> %447"),
-        ("<4 x ptr> %451, i32 4", "<4 x ptr> %451, i32 8"),
-        ("ptr %449, <4 x i64> %450", "ptr %70, <4 x i64> %450"),
+        ("or disjoint <4 x i32> %446", "xor <4 x i32> %446"),
+        ("<4 x ptr> %450, i32 4", "<4 x ptr> %450, i32 8"),
+        ("ptr %448, <4 x i64> %449", "ptr %70, <4 x i64> %449"),
     ):
         with pytest.raises(ValueError):
             extract_profile(change(text, old, new))
+
+
+def test_profile_conversion(tmp_path):
+    """Run the emitted clamp without allocating a 2**28-knot profile."""
+    clang = shutil.which("clang-18") or shutil.which("clang")
+    if not clang:
+        pytest.skip("needs clang to execute the LLVM slice")
+    text = profile()
+    extract_profile(text)
+    worker = text.split("define internal void @mrlang_kernel_voxels(")[1]
+    start = worker.index("  %411 =")
+    stop = worker.index("  %424 =", start)
+    # Give numeric SSA names a prefix so LLVM needn't number earlier values.
+    body = re.sub(r"%(\d+)", r"%v\1", worker[start:stop])
+    wrapper = f"""
+declare <4 x i32> @llvm.smin.v4i32(<4 x i32>, <4 x i32>)
+define void @clamp(ptr %input, i64 %v73, ptr %raw, ptr %capped) {{
+  %v410 = load <4 x float>, ptr %input, align 4
+{body}
+  store <4 x i32> %v419, ptr %raw, align 4
+  store <4 x i32> %v423, ptr %capped, align 4
+  ret void
+}}
+"""
+    lib = tmp_path / "clamp.so"
+    subprocess.run(
+        [clang, "-O3", "-shared", "-fPIC", "-x", "ir", "-", "-o", lib],
+        input=wrapper,
+        text=True,
+        check=True,
+        capture_output=True,
+    )
+    clamp = ctypes.CDLL(str(lib)).clamp
+    ptr = ctypes.c_void_p
+    clamp.argtypes = [ptr, ctypes.c_int64, ptr, ptr]
+    clamp.restype = None
+    raw, capped = (ctypes.c_int32 * 4)(), (ctypes.c_int32 * 4)()
+    for bins in (2, 3, 64, 2**24 + 2, 2**28 - 1, 2**28):
+        high = ctypes.c_float(bins - 1).value
+        for places in (
+            (float("nan"), -float("inf"), float("inf"), -0.0),
+            (-(2**-149), 2**-149, -3.4e38, 3.4e38),
+            (0.25, 1.75, bins - 1, bins + 1),
+        ):
+            inputs = (ctypes.c_float * 4)(*places)
+            clamp(inputs, bins, raw, capped)
+            expected = [int(min(x, high)) if x >= 0 else 0 for x in inputs]
+            assert list(raw) == expected
+            assert list(capped) == [min(n, bins - 2) for n in expected]
+            assert max(capped) * 8 + 15 < 2**31
 
 
 def test_reject_move_mutations():
