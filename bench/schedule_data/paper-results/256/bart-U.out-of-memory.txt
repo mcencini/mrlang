@@ -1,0 +1,29 @@
+GPU reconstruction
+Basis: [256 256 256  10   1 500   5   1   1   1   1   1   1   1   1   1 ]
+Max:   [256 256 256  10   1   1   5   1   1   1   1   1   1   1   1   1 ]
+[  1 1678  16  10   1 500   5   1   1   1   1   1   1   1   1   1 ]
+[256 256 256  10   1   1   5   1   1   1   1   1   1   1   1   1 ]
+0 allocated for stream 0 (0 used / 0 unused)
+0 allocated for stream 1 (0 used / 0 unused)
+0 allocated for stream 2 (0 used / 0 unused)
+0 allocated for stream 3 (0 used / 0 unused)
+0 allocated for stream 4 (0 used / 0 unused)
+0 allocated for stream 5 (0 used / 0 unused)
+0 allocated for stream 6 (0 used / 0 unused)
+0 allocated for stream 7 (0 used / 0 unused)
+31139345600 allocated for stream 8 (31139345600 used / 0 unused)
+ptr: 0x7f0f0e000000, len: 2.68e+09B
+ptr: 0x7f0fb0000000, len: 1.07e+08B
+ptr: 0x7f0fb8000000, len: 3.22e+08B
+ptr: 0x7f0fcc000000, len: 1.07e+08B
+ptr: 0x7f0fd4000000, len: 2.68e+10B
+ptr: 0x7f161c000000, len: 3.22e+08B
+ptr: 0x7f1630000000, len: 1.07e+08B
+ptr: 0x7f1640000000, len: 3.22e+08B
+ptr: 0x7f16a6000000, len: 3.22e+08B
+ptr: 0x7f16f3878800, len: 1.00e+05B
+ptr: 0x7f17049e4800, len: 2.00e+04B
+Total: 3.11e+10B
+WARN: Trying to allocate 25 GB failed.
+WARN: Try BART_GPU_GLOBAL_MEMORY=1 environment variable for memory oversubscription.
+ERROR: CUDA Error: out of memory in src/num/gpuops.c:355
