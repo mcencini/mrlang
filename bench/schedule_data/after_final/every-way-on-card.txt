@@ -1,0 +1,354 @@
+PR 1007 713697ff over main 7ed3aa36
+== (a)
+cuda torch (5, 7) None 1.397e-07 1.051e-07 7.453e-08 7.543e-08 2.921e-08 1.226e-07 1.202e-07 3.338e-06 0.0001142
+.scuda torch (4, 5, 6) None 1.001e-07 9.382e-08 5.751e-08 5.662e-08 1.443e-08 1.12e-07 1.197e-07 4.111e-06 0.0004327
+.scuda torch (5, 7) 0.001 0.0005648 0.0005084 0.0004577 0.0004577 0.0001348 1.355e-07 1.707e-07 0.01497 0.534 0.0004867 0.02786 0.3251
+.scuda torch (4, 5, 6) 0.001 0.0002609 0.0005166 0.0005115 0.0005115 6.804e-05 6.499e-08 1.467e-07 0.01189 0.9492 0.000507 0.01592 0.569
+.scuda torch (5, 7) 1e-06 7.549e-07 7.709e-07 7.761e-07 7.627e-07 3.11e-07 1.256e-07 1.177e-07 2.811e-05 0.0009028 9.559e-07 3.084e-05 0.0005474
+.scuda torch (4, 5, 6) 1e-06 4.122e-07 9.603e-07 8.987e-07 8.987e-07 1.631e-07 5.572e-08 1.022e-07 2.852e-05 0.001659 8.099e-07 2.428e-05 0.0009948
+.scuda ridge 0.1 0.001 1 0.7933981269967899 5.804531731899834
+cuda ridge 0.1 0.001 100 0.0015799711193738217 0.010599416746473524
+.cuda ridge 2.0 0.001 1 0.3138332148630928 0.5956350992003209
+cuda ridge 2.0 0.001 100 0.000906521518522899 0.0014337757975141897
+.cuda ridge 0.1 1e-06 1 0.7934017817060993 5.80265259490336
+cuda ridge 0.1 1e-06 100 3.887980572660679e-06 2.3263583682299878e-05
+.cuda ridge 2.0 1e-06 1 0.31384459322727337 0.5954469077689251
+cuda ridge 2.0 1e-06 100 1.5745033601410715e-06 2.4069680148219817e-06
+.cuda moment False False 0.0 1.0 2.6022514787449325e-07 1.8600967344184482e-07
+.cuda moment True False 0.0 1.0 1.8625863285048894e-07 1.3135790499774203e-07
+.cuda moment False True 0.0 1.0 2.919434853865255e-07 1.8603733931144006e-07
+.cuda moment True True 0.0 1.0 2.4205903526031136e-07 1.8261259793206364e-07
+.cuda moment False False 1024.0 0.25 3.705690483357671e-07 2.1467599942148752e-07
+.cuda moment True False 1024.0 0.25 2.850585023583818e-07 2.0997473604289496e-07
+.cuda moment False True 1024.0 0.25 0.0006991813288013127 0.0004801864133163747
+.cuda moment True True 1024.0 0.25 0.0005625376806541738 0.0005304681904175768
+.cuda moment False False 0.0 1099511627776.0 2.6022514787449325e-07 1.8600967344184482e-07
+.cuda moment True False 0.0 1099511627776.0 1.8625863285048894e-07 1.3135790499774203e-07
+.cuda moment False True 0.0 1099511627776.0 2.919434853865255e-07 1.8603733931144006e-07
+.cuda moment True True 0.0 1099511627776.0 2.4205903526031136e-07 1.8261259793206364e-07
+.
+=========================== short test summary info ============================
+SKIPPED [6] src/tests/test_cpu_transform_envelope.py:135: the choice of a processor's library
+22 passed, 6 skipped, 46 deselected in 4.12s
+exit 0
+== (b)
+Traceback (most recent call last):
+  File "bench/every_way_on_card.py", line 103, in <module>
+    raise SystemExit(main())
+  File "bench/every_way_on_card.py", line 89, in main
+    off = off_by(taken, given, want, onto, size)
+  File "bench/every_way_on_card.py", line 39, in off_by
+    got = taken._apply_native(x, out, add=add).cpu()
+  File "src/mrlang/_composed.py", line 775, in _apply_native
+    raise RuntimeError(f"the passes of {self.op!r} did not run ({code})")
+RuntimeError: the passes of FFT.H @ Diagonal.H @ FFT.H @ Diagonal @ Diagonal.H @ Diagonal @ Diagonal @ FFT @ Diagonal @ FFT: (1, 4, 192, 32) -> (1, 4, 192, 32) did not run (4)
+exit 1
+== (c)
+out of time at planes 13
+out of time at kernels 0
+out of time at expanded 0
+alike      images         43
+alike      images 12      1
+alike      images 16      2
+alike      images 2       32
+alike      images 3       11
+alike      images 4       4
+alike      images 8       3
+alike      launches 1     168
+alike      launches 12    2
+alike      launches 16    5
+alike      launches 2     153
+alike      launches 3     42
+alike      launches 32    4
+alike      launches 4     41
+alike      launches 48    2
+alike      launches 6     24
+alike      launches 8     12
+alike      launches 9     10
+alike      planes 16      7
+alike      planes 4       8
+alike      planes 6       4
+alike      planes 8       8
+alike      turned 16      4
+alike      turned 4       4
+alike      turned 6       4
+alike      turned 8       4
+around     images         62
+around     images 2       25
+around     images 3       4
+around     images 4       6
+around     images 7       1
+around     images 8       1
+around     launches 1     156
+around     launches 14    4
+around     launches 2     63
+around     launches 3     16
+around     launches 4     20
+around     launches 5     4
+around     launches 7     2
+around     launches 8     4
+around     launches 9     2
+bases      images         46
+bases      images 2       38
+bases      images 3       5
+bases      images 4       11
+bases      images 5       4
+bases      launches 1     74
+bases      launches 15    2
+bases      launches 2     63
+bases      launches 3     15
+bases      launches 4     18
+bases      launches 5     18
+bases      launches 6     1
+crowd      images         105
+crowd      images 2       79
+crowd      images 3       8
+crowd      images 4       17
+crowd      images 5       3
+crowd      launches 1     116
+crowd      launches 15    2
+crowd      launches 2     86
+crowd      launches 3     13
+crowd      launches 4     24
+crowd      launches 5     12
+few        launches 1     197
+few        launches 2     21
+few        launches 3     8
+few        launches 4     1
+few        planes 16      5
+few        planes 4       5
+few        planes 6       5
+few        planes 8       5
+few        turned 16      2
+few        turned 4       2
+few        turned 6       2
+few        turned 8       2
+flat       launches 1     148
+flat       launches 12    10
+flat       launches 16    2
+flat       launches 18    1
+flat       launches 2     128
+flat       launches 3     24
+flat       launches 36    4
+flat       launches 4     48
+flat       launches 6     6
+flat       launches 8     32
+flat       planes 16      63
+flat       planes 4       63
+flat       planes 6       63
+flat       planes 8       63
+folded     images         21
+folded     launches 1     196
+folded     launches 1024  1
+folded     launches 11    6
+folded     launches 1200  1
+folded     launches 128   3
+folded     launches 14    2
+folded     launches 16    9
+folded     launches 2     129
+folded     launches 24    1
+folded     launches 256   3
+folded     launches 3     18
+folded     launches 32    7
+folded     launches 35    2
+folded     launches 4     61
+folded     launches 5     16
+folded     launches 512   1
+folded     launches 64    5
+folded     launches 7     2
+folded     launches 8     30
+folded     launches 9     3
+folds      launches 1     248
+folds      launches 120   1
+folds      launches 128   4
+folds      launches 16    20
+folds      launches 2     193
+folds      launches 24    3
+folds      launches 256   4
+folds      launches 32    5
+folds      launches 4     134
+folds      launches 48    2
+folds      launches 5     66
+folds      launches 512   4
+folds      launches 576   1
+folds      launches 64    5
+folds      launches 8     67
+folds      launches 9     47
+lattice    launches 1     306
+lattice    launches 2     249
+lattice    launches 3     66
+lattice    launches 4     135
+lattice    launches 6     55
+lattice    launches 8     52
+long       images         54
+long       images 2       36
+long       images 3       7
+long       images 4       10
+long       images 5       2
+long       images 6       1
+long       images 8       4
+long       launches 1     84
+long       launches 2     48
+long       launches 3     17
+long       launches 4     11
+long       launches 5     3
+long       launches 6     4
+long       launches 8     4
+long       launches 9     2
+padded     launches 1     88
+padded     launches 10    2
+padded     launches 12    14
+padded     launches 15    1
+padded     launches 2     88
+padded     launches 20    2
+padded     launches 3     15
+padded     launches 4     37
+padded     launches 5     10
+padded     launches 6     4
+padded     launches 8     11
+planes     images         17
+planes     images 16      2
+planes     images 2       12
+planes     images 24      2
+planes     images 3       3
+planes     images 4       5
+planes     images 8       3
+planes     launches 1     48
+planes     launches 10    1
+planes     launches 14    1
+planes     launches 16    9
+planes     launches 2     39
+planes     launches 24    4
+planes     launches 3     8
+planes     launches 32    5
+planes     launches 4     17
+planes     launches 40    2
+planes     launches 6     1
+planes     launches 64    2
+planes     launches 7     1
+planes     launches 8     12
+planes     planes 16      5
+planes     planes 4       6
+planes     planes 6       5
+planes     planes 8       5
+readout    launches 1     200
+readout    launches 2     160
+readout    launches 3     68
+readout    planes 16      46
+readout    planes 4       55
+readout    planes 8       49
+readout    turned 16      62
+readout    turned 4       65
+readout    turned 6       62
+readout    turned 8       62
+rounds     launches 1     186
+rounds     launches 2     186
+rounds     launches 3     53
+rounds     launches 4     82
+shots      images         39
+shots      images 2       28
+shots      images 3       10
+shots      images 4       4
+shots      images 5       2
+shots      launches 1     107
+shots      launches 10    2
+shots      launches 15    7
+shots      launches 16    5
+shots      launches 2     90
+shots      launches 24    3
+shots      launches 25    2
+shots      launches 3     16
+shots      launches 32    2
+shots      launches 4     41
+shots      launches 40    2
+shots      launches 5     19
+shots      launches 6     2
+shots      launches 8     13
+shots      launches 9     5
+small      images         75
+small      images 2       11
+small      images 3       4
+small      images 4       2
+small      launches 1     126
+small      launches 12    4
+small      launches 2     35
+small      launches 3     8
+small      launches 4     20
+small      launches 8     14
+small      launches 9     1
+uneven     images         48
+uneven     images 2       18
+uneven     launches 1     100
+uneven     launches 2     100
+uneven     launches 3     1
+uneven     launches 4     14
+uneven     launches 6     2
+volume     images         38
+volume     images 2       4
+volume     launches 1     217
+volume     launches 2     74
+volume     launches 3     16
+volume     launches 4     20
+volume     launches 5     2
+volume     planes 16      7
+volume     planes 4       5
+volume     planes 6       2
+volume     planes 8       8
+volume     turned 16      11
+volume     turned 4       11
+volume     turned 6       11
+volume     turned 8       11
+volumes    launches 1     202
+volumes    launches 10    2
+volumes    launches 16    4
+volumes    launches 2     170
+volumes    launches 3     2
+volumes    launches 4     90
+volumes    launches 5     33
+volumes    launches 8     19
+volumes    planes 16      22
+volumes    planes 4       24
+volumes    planes 6       16
+volumes    planes 8       20
+volumes    turned 16      6
+volumes    turned 4       6
+volumes    turned 6       6
+volumes    turned 8       6
+without a way: {'small': 12, 'around': 7}
+cuda: 8983 ways ran, 0 wrong
+exit 0
+
+== (d) the case refused in (b) and (c): family volume, seed 94, every way alone, again after empty_cache and made anew; bytes are allocated, reserved, free, total
+PR 1007 713697ff over main 7ed3aa36
+21:53:40
+volume 0 s
+RAISED volume 94 2d 4*[line1(0|1) inner line1(1|0)] / planes 16 | the passes of FFT.H @ Diagonal.H @ FFT.H @ Diagonal @ Diagonal.H @ Diagonal @ Diagonal @ FFT @ Diagonal @ FFT: (1, 4, 192, 32) -> (1, 4, 192, 32) did not run (4) | allocated, reserved, free, total bytes [1084928, 2097152, 47363981312, 47697690624]
+  the same way again after empty_cache: raised the passes of FFT.H @ Diagonal.H @ FFT.H @ Diagonal @ Diagonal.H @ Diagonal @ Diagonal @ FFT @ Diagonal @ FFT: (1, 4, 192, 32) -> (1, 4, 192, 32) did not run (4) [1281536, 2097152, 47363981312, 47697690624]
+  the way made anew: raised the passes of FFT.H @ Diagonal.H @ FFT.H @ Diagonal @ Diagonal.H @ Diagonal @ Diagonal @ FFT @ Diagonal @ FFT: (1, 4, 192, 32) -> (1, 4, 192, 32) did not run (4) [1776640, 2097152, 47363981312, 47697690624]
+RAISED volume 94 2d 4*[line1(0|1) inner line1(1|0)] / planes 8 | the passes of FFT.H @ Diagonal.H @ FFT.H @ Diagonal @ Diagonal.H @ Diagonal @ Diagonal @ FFT @ Diagonal @ FFT: (1, 4, 192, 32) -> (1, 4, 192, 32) did not run (4) | allocated, reserved, free, total bytes [1580032, 2097152, 47363981312, 47697690624]
+  the same way again after empty_cache: raised the passes of FFT.H @ Diagonal.H @ FFT.H @ Diagonal @ Diagonal.H @ Diagonal @ Diagonal @ FFT @ Diagonal @ FFT: (1, 4, 192, 32) -> (1, 4, 192, 32) did not run (4) [1776640, 2097152, 47363981312, 47697690624]
+  the way made anew: raised the passes of FFT.H @ Diagonal.H @ FFT.H @ Diagonal @ Diagonal.H @ Diagonal @ Diagonal @ FFT @ Diagonal @ FFT: (1, 4, 192, 32) -> (1, 4, 192, 32) did not run (4) [1776640, 4194304, 47361884160, 47697690624]
+RAISED volume 94 2d 4*[line1(0|1) inner line1(1|0)] / planes 6 | the passes of FFT.H @ Diagonal.H @ FFT.H @ Diagonal @ Diagonal.H @ Diagonal @ Diagonal @ FFT @ Diagonal @ FFT: (1, 4, 192, 32) -> (1, 4, 192, 32) did not run (4) | allocated, reserved, free, total bytes [1580032, 4194304, 47361884160, 47697690624]
+  the same way again after empty_cache: raised the passes of FFT.H @ Diagonal.H @ FFT.H @ Diagonal @ Diagonal.H @ Diagonal @ Diagonal @ FFT @ Diagonal @ FFT: (1, 4, 192, 32) -> (1, 4, 192, 32) did not run (4) [1776640, 4194304, 47361884160, 47697690624]
+  the way made anew: raised the passes of FFT.H @ Diagonal.H @ FFT.H @ Diagonal @ Diagonal.H @ Diagonal @ Diagonal @ FFT @ Diagonal @ FFT: (1, 4, 192, 32) -> (1, 4, 192, 32) did not run (4) [1776640, 4194304, 47361884160, 47697690624]
+RAISED volume 94 2d 4*[line1(0|1) inner line1(1|0)] / planes 4 | the passes of FFT.H @ Diagonal.H @ FFT.H @ Diagonal @ Diagonal.H @ Diagonal @ Diagonal @ FFT @ Diagonal @ FFT: (1, 4, 192, 32) -> (1, 4, 192, 32) did not run (4) | allocated, reserved, free, total bytes [1580032, 4194304, 47361884160, 47697690624]
+  the same way again after empty_cache: raised the passes of FFT.H @ Diagonal.H @ FFT.H @ Diagonal @ Diagonal.H @ Diagonal @ Diagonal @ FFT @ Diagonal @ FFT: (1, 4, 192, 32) -> (1, 4, 192, 32) did not run (4) [1776640, 2097152, 47363981312, 47697690624]
+  the way made anew: raised the passes of FFT.H @ Diagonal.H @ FFT.H @ Diagonal @ Diagonal.H @ Diagonal @ Diagonal @ FFT @ Diagonal @ FFT: (1, 4, 192, 32) -> (1, 4, 192, 32) did not run (4) [1776640, 4194304, 47361884160, 47697690624]
+RAISED volume 94 3d [line1(0|1) inner line1(1|0)] / planes 16 | the passes of FFT.H @ Diagonal.H @ FFT.H @ Diagonal @ Diagonal.H @ Diagonal @ Diagonal @ FFT @ Diagonal @ FFT: (1, 4, 192, 32) -> (1, 4, 192, 32) did not run (4) | allocated, reserved, free, total bytes [1580032, 4194304, 47359787008, 47697690624]
+  the same way again after empty_cache: raised the passes of FFT.H @ Diagonal.H @ FFT.H @ Diagonal @ Diagonal.H @ Diagonal @ Diagonal @ FFT @ Diagonal @ FFT: (1, 4, 192, 32) -> (1, 4, 192, 32) did not run (4) [1776640, 4194304, 47359787008, 47697690624]
+  the way made anew: raised the passes of FFT.H @ Diagonal.H @ FFT.H @ Diagonal @ Diagonal.H @ Diagonal @ Diagonal @ FFT @ Diagonal @ FFT: (1, 4, 192, 32) -> (1, 4, 192, 32) did not run (4) [1776640, 4194304, 47359787008, 47697690624]
+RAISED volume 94 3d [line1(0|1) inner line1(1|0)] / planes 8 | the passes of FFT.H @ Diagonal.H @ FFT.H @ Diagonal @ Diagonal.H @ Diagonal @ Diagonal @ FFT @ Diagonal @ FFT: (1, 4, 192, 32) -> (1, 4, 192, 32) did not run (4) | allocated, reserved, free, total bytes [1580032, 4194304, 47359787008, 47697690624]
+  the same way again after empty_cache: raised the passes of FFT.H @ Diagonal.H @ FFT.H @ Diagonal @ Diagonal.H @ Diagonal @ Diagonal @ FFT @ Diagonal @ FFT: (1, 4, 192, 32) -> (1, 4, 192, 32) did not run (4) [1776640, 2097152, 47361884160, 47697690624]
+  the way made anew: raised the passes of FFT.H @ Diagonal.H @ FFT.H @ Diagonal @ Diagonal.H @ Diagonal @ Diagonal @ FFT @ Diagonal @ FFT: (1, 4, 192, 32) -> (1, 4, 192, 32) did not run (4) [1776640, 4194304, 47359787008, 47697690624]
+RAISED volume 94 3d [line1(0|1) inner line1(1|0)] / planes 6 | the passes of FFT.H @ Diagonal.H @ FFT.H @ Diagonal @ Diagonal.H @ Diagonal @ Diagonal @ FFT @ Diagonal @ FFT: (1, 4, 192, 32) -> (1, 4, 192, 32) did not run (4) | allocated, reserved, free, total bytes [1580032, 4194304, 47359787008, 47697690624]
+  the same way again after empty_cache: raised the passes of FFT.H @ Diagonal.H @ FFT.H @ Diagonal @ Diagonal.H @ Diagonal @ Diagonal @ FFT @ Diagonal @ FFT: (1, 4, 192, 32) -> (1, 4, 192, 32) did not run (4) [1776640, 4194304, 47359787008, 47697690624]
+  the way made anew: raised the passes of FFT.H @ Diagonal.H @ FFT.H @ Diagonal @ Diagonal.H @ Diagonal @ Diagonal @ FFT @ Diagonal @ FFT: (1, 4, 192, 32) -> (1, 4, 192, 32) did not run (4) [1776640, 4194304, 47359787008, 47697690624]
+RAISED volume 94 3d [line1(0|1) inner line1(1|0)] / planes 4 | the passes of FFT.H @ Diagonal.H @ FFT.H @ Diagonal @ Diagonal.H @ Diagonal @ Diagonal @ FFT @ Diagonal @ FFT: (1, 4, 192, 32) -> (1, 4, 192, 32) did not run (4) | allocated, reserved, free, total bytes [1580032, 4194304, 47359787008, 47697690624]
+  the same way again after empty_cache: raised the passes of FFT.H @ Diagonal.H @ FFT.H @ Diagonal @ Diagonal.H @ Diagonal @ Diagonal @ FFT @ Diagonal @ FFT: (1, 4, 192, 32) -> (1, 4, 192, 32) did not run (4) [1776640, 2097152, 47361884160, 47697690624]
+  the way made anew: raised the passes of FFT.H @ Diagonal.H @ FFT.H @ Diagonal @ Diagonal.H @ Diagonal @ Diagonal @ FFT @ Diagonal @ FFT: (1, 4, 192, 32) -> (1, 4, 192, 32) did not run (4) [1776640, 4194304, 47359787008, 47697690624]
+volume     launches 1     4
+volume     launches 2     2
+volume     launches 4     2
+without a way: {}
+cuda: 8 ways ran, 8 wrong
+21:53:50
