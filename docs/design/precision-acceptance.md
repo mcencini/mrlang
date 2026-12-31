@@ -66,7 +66,7 @@ below are under [src/mrlang](../../src/mrlang), tests under
 
 | Original requirement | Evidence and remaining work |
 |---|---|
-| Low-precision arithmetic where warranted | **Open.** BF16 storage widens before FP32 computation. Native Tensor Core comparisons at matched accuracy remain outstanding. |
+| Low-precision arithmetic where warranted | **CPU comparison complete.** [Native BF16](subspace-arithmetic.md) beat storage-only. FP32 was faster and more accurate. Native Tensor Core comparisons at matched accuracy remain outstanding. |
 | Mixed CG inner solves and reliable updates | **Met for positively damped Cartesian CPU SENSE.** [Adaptive CG](adaptive-cg.md) uses FP32 corrections, optional BF16 maps, optional Jacobi, complex128 accumulation and symmetric Jacobi rescue. `test_adaptive_cg.py` injects stagnation and nonfinite updates and checks ill-conditioned inputs, fallback and refusal. |
 | Check the original residual or name the approximation | **Met for these solves.** `_adaptive_cg._solve` checks every proposed correction against original maps in complex128. `image_accuracy` adds a separate image bound. [Released-map replay](sense-storage.md) instead estimates original error using stored perturbation metadata and can refuse. Neither a compact residual alone nor a final dtype cast carries the original guarantee. |
 | Extend to ADMM, FISTA and nonlinear solvers | **Partial.** In-loop dictionary projection is explicitly approximate. The Jacobian plan controls fixed-point products at one linearization. Neither provides adaptive arithmetic for an entire nonlinear optimization or ADMM run. |
