@@ -69,6 +69,22 @@ struct Cut {
   const char *why = nullptr; ///< there are none
 };
 
+/// Where axis `at` of an image of shape `a` is where it is read as one of shape `b`, or -1:
+/// the axis as long, with as many entries in front of it and behind.
+inline int64_t viewed(const int64_t *a, int64_t n, const int64_t *b, int64_t m, int64_t at) {
+  const auto product = [](const int64_t *k, const int64_t *end) {
+    int64_t all = 1;
+    while (k != end)
+      all *= *k++;
+    return all;
+  };
+  for (int64_t k = 0; k < m; ++k)
+    if (b[k] == a[at] && product(b, b + k) == product(a, a + at) &&
+        product(b + k, b + m) == product(a + at, a + n))
+      return k;
+  return -1;
+}
+
 /// Where the entries along axis `at` on one side of a factor are on its other side, or -1.
 inline int64_t across(const Factor &f, int64_t at, bool from_in) {
   const int64_t *const a = from_in ? f.in : f.out, *const b = from_in ? f.out : f.in;
@@ -80,13 +96,9 @@ inline int64_t across(const Factor &f, int64_t at, bool from_in) {
     else
       for (int64_t k = 0; k < m; ++k)
         to = f.axes[k] == at ? k : to;
-  } else if (f.kind == Factor::VIEW) { // with as many entries in front of it as before
-    int64_t before = 1, here = 1;
-    for (int64_t k = 0; k < at; ++k)
-      before *= a[k];
-    for (int64_t k = 0; k < m && to < 0; here *= b[k++])
-      to = here == before && b[k] == a[at] ? k : to;
-  } else
+  } else if (f.kind == Factor::VIEW)
+    to = viewed(a, n, b, m, at);
+  else
     to = at + m - n; // new axes come in front
   return to >= 0 && to < m && a[at] == b[to] ? to : -1;
 }
@@ -166,8 +178,17 @@ inline Cut cut(const std::vector<Factor> &given, int64_t axis, int64_t size = 1,
   });
   bool away = false; // whether the places are those of the transform
   int64_t at = axis, was = 0, how = 0;
-  for (Factor f : given) {
+  const Factor *last = nullptr;
+  for (const Factor &whole : given) {
+    Factor f = whole;
     const bool forward = !f.adjoint;
+    // One factor may read as other axes what the one before it left, without a view.
+    if (last)
+      at = viewed(last->adjoint ? last->in : last->out, last->adjoint ? last->in_rank : last->out_rank,
+                  forward ? f.in : f.out, forward ? f.in_rank : f.out_rank, at);
+    if (at < 0)
+      return no("the places are taken apart or left out");
+    last = &whole;
     if (at >= (forward ? f.in_rank : f.out_rank))
       return no("no such axis");
     const int64_t to = across(f, at, forward);
