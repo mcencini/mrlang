@@ -14,7 +14,7 @@ Test names below refer to `bench/test_schedule_*.py`.
 | S0 Loss attribution | `regret` checks losses, exclusions and ties. The producer and independent evaluation are recorded in #431 and #436. | Continue checking actual identity at each call in #618. |
 | S1 Planner trace | `trace` checks wisdom records. [Reference replay](schedule-history.md#enumeration-and-execution-checks) checks #332, #372 and #402 through native enumeration, named restoration and CPU execution. [Draft #737](https://github.com/mcencini/mrlang/pull/737) adds shortlist and per-launch resources. [Cache reconciliation](#which-trial-supplied-a-cache-hit) checks archived measurements offline. [Device replay](#public-launch-resources-on-the-development-archive) matches public plans and observed resources. [Decision replay](#replay-of-refusals-and-trial-choices) checks exclusions, shortlists and choices. [Finalist replay](#replay-the-actual-finalists) checks the draft CPU producer. | Verify the live observer and compiled stack evidence. Integrate provenance with production decisions and integrate the ordered finalists after screening. |
 | S2 Target facts | `cpu_target` checks CPU topology and ISA. `resources` distinguishes measured and unknown facts. | Complete target queries, cost integration and cache invalidation across architectures, flags and drivers. See #590 for AMD and Metal. |
-| S3 Compiler diagnostics | `resources` tests CUDA assembler facts and limits. #414 and #417 describe comparisons. | Complete versioned fixtures and launch limits across toolchains. Static spill counts do not measure traffic. |
+| S3 Compiler diagnostics | `resources` tests CUDA assembler facts and limits. #414 and #417 describe comparisons. | [CUDA 12.6 block dimensions](#cuda-126-block-dimensions) cover a single cubin. Extend to other toolchains and integrate build feedback. Static spill counts do not measure traffic. |
 | S4 Search | `runtime/common/compose.h` enumerates named ways. `search` checks small offline spaces and retention. | Cover combinations by slab, storage versus recomputation and general legality and coverage of new transformations. |
 | S5 Portfolio | `portfolio` and `budget_replay` exercise synthetic pruning, calibration and budgets. | Match build, startup, workspace and trial costs on hardware. A simulated choice gives no speed guarantee. |
 | S6 Integration | CPU public normal checks below exercise reused operators. The three device archives record one target and toolchain. | Complete backend-specific lowering, numerical and performance checks. CPU emulation cannot validate device synchronization. |
@@ -333,3 +333,26 @@ unavailable candidates before recording the shortlist, another run
 matched the separate kernels with both worker counts. Each replay
 matched its own original trial. The runs establish provenance only.
 They cannot recover the missing lists from historical records. The producer stays outside the campaign baseline.
+
+## CUDA 12.6 block dimensions
+
+The [offline checker](../../bench/schedule_launch_limits.py) reads
+one cubin's ELF dump for the requested architecture and full symbol.
+The [fixture](../../bench/fixtures/launch_bounds_sm86_cuda126.txt)
+contains the ELF header and function metadata from
+[three PTX entries](../../bench/fixtures/launch_bounds.ptx) compiled
+for sm_86 by ptxas 12.6.85 and read by cuobjdump 12.6.77. Recheck
+the parsed requirements without a GPU using the toolkit directory.
+
+```sh
+MRLANG_CUDA126_BIN=/path/to/cuda-12.6/bin python -m pytest -q bench/test_schedule_launch_limits.py
+python -m bench.schedule_launch_limits bench/fixtures/launch_bounds_sm86_cuda126.txt sm_86 fixed 32 8 1
+```
+
+The example fails the required 16 × 8 × 2 shape even at the same
+thread count. The maximum in the bounded entry limits the product
+to 128 threads. The third entry supplies neither constraint. Its
+limit stays unknown. Multiple images, duplicate names and malformed
+dimensions are rejected. Meeting a compiled bound leaves device limits,
+shared memory, occupancy and execution unverified. These synthetic
+fixtures have no role in selecting or running a schedule.
