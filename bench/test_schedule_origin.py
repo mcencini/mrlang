@@ -1,8 +1,10 @@
 """The cache slot can outlive a measurement, even in one second."""
 
 import unittest
+from types import SimpleNamespace
 
-from bench.schedule_origin import reconcile
+from bench.schedule_origin import reconcile, replay_finalists
+from bench.schedule_trace import decision
 
 
 class TestOrigin(unittest.TestCase):
@@ -94,3 +96,77 @@ class TestOrigin(unittest.TestCase):
         ]:
             with self.assertRaises(ValueError):
                 reconcile(cold, hit, [self.saved()])
+
+    def test_rounds_survive_sorted_wisdom_and_ties(self):
+        # The preliminary-only c looks faster than either finalist.
+        cold = dict(
+            self.cold,
+            shortlist=list("bac"),
+            preliminary_ms={"a": 0.4, "b": 0.4, "c": 0.51},
+            trial_ms={"a": 1.010012, "b": 1, "c": 0.51},
+            finalists=list("ba"),
+        )
+        for c in cold["candidates"]:
+            c["work_bytes"] = 0 if c["name"] == "a" else 64 << 20
+        entry = dict(
+            shortlist=list("bac"),
+            preliminary_ms=cold["preliminary_ms"],
+            finalists=list("ba"),
+            ms={"a": 1.01, "b": 1, "c": 0.51},
+        )
+        result = reconcile(cold, self.hit, [self.saved(**entry)])
+        self.assertEqual(result["finalists"], list("ba"))
+        policy = SimpleNamespace(
+            MANY=2,
+            near=list,
+            extension=lambda: SimpleNamespace(taken=lambda t, w: w.index(0)),
+        )
+        self.assertEqual(replay_finalists(cold, policy), "a")
+        with self.assertRaisesRegex(ValueError, "final trial order"):
+            replay_finalists(dict(cold, finalists=list("ab")), policy)
+        with self.assertRaisesRegex(ValueError, "memory decision"):
+            replay_finalists(dict(cold, decision="trial"), policy)
+        for change in (
+            dict(shortlist=list("abc")),
+            dict(finalists=list("ab")),
+            dict(preliminary_ms={"a": 0.4, "b": 0.5, "c": 0.51}),
+        ):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                reconcile(cold, self.hit, [self.saved(**(entry | change))])
+
+    def test_round_coverage(self):
+        cold = dict(self.cold, preliminary_ms={}, finalists=["a", "b"])
+        result = decision(cold)
+        self.assertEqual(result["finalists"], ["a", "b"])
+        for change in (
+            dict(finalists=[]),
+            dict(finalists=["a", "a"]),
+            dict(finalists=["b"]),
+            dict(finalists=["b", "a"]),
+            dict(preliminary_ms=None),
+            dict(preliminary_ms={"a": 1}),
+            dict(preliminary_ms={"a": 0, "b": 1}),
+            dict(preliminary_ms={"a": 1, "b": 0.2}, finalists=["a"]),
+        ):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                decision(cold | change)
+        with self.assertRaises(ValueError):
+            decision(dict(self.hit, preliminary_ms={}, finalists=["a"]))
+        with self.assertRaisesRegex(ValueError, "no recorded finalists"):
+            replay_finalists(self.cold, None)
+
+    def test_separate_screening_loss(self):
+        row = dict(
+            self.cold,
+            decision="trial",
+            trial_ms={"a": 1, "b": 2, "c": 0.7},
+            preliminary_ms={"a": 0.2, "b": 0.4, "c": 0.7},
+            finalists=["a", "b"],
+        )
+        report = decision(row, {"a": [3], "b": [2], "c": [1]})
+        self.assertEqual(report["screening_loss"], 1)
+        self.assertEqual(report["selection_loss"], 0.5)
+        self.assertEqual(report["time_gap"], 2)
+        incomplete = decision(row, {"a": [3], "b": [2]})
+        self.assertIsNone(incomplete["screening_loss"])
+        self.assertEqual(incomplete["selection_loss"], 0.5)
