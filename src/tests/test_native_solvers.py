@@ -882,6 +882,8 @@ def test_a_kernel_started_from_python_writes_into_the_loops_array(direct):
                 "_kernel",
                 lambda self, s, x, y: self._through(s.op, x, y, "as on a card"),
             )
+        mr.cg(A.N, b, lam=0.1, iters=5, tol=0.0)
+        seen.clear()  # a first solve may time its kernels, from Python
         x = mr.cg(A.N, b, lam=0.1, iters=5, tol=0.0)
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(_native, "library", lambda *_: None)

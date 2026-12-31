@@ -3,9 +3,10 @@
 
 using namespace mrlang::compose;
 
-extern "C" int inspect_plan(const void *words, int64_t n, int64_t *out, int64_t size) {
+extern "C" int inspect_plan(const void *words, int64_t n, int64_t *out, int64_t size,
+                            char *name, int64_t capacity) {
   // Trusted in-process Factor records only. Some contain live tensor addresses.
-  if (!words || !out || n < 1 || size != 9)
+  if (!words || !out || !name || n < 1 || size != 15 || capacity < 1)
     return 3;
   std::fill_n(out, size, 0);
   try {
@@ -32,6 +33,26 @@ extern "C" int inspect_plan(const void *words, int64_t n, int64_t *out, int64_t 
     out[7] = moved(p);
     for (const auto &group : groups(p, 1024))
       out[8] = std::max(out[8], group.items);
+    // A reference can be constructible without being enumerated. Compare
+    // the actual pass layouts, not just their printed names or counts.
+    const std::string id = name_of(p);
+    if (id.size() >= size_t(capacity))
+      return 4;
+    std::memcpy(name, id.c_str(), id.size() + 1);
+    for (int tables : {0, 1}) {
+      limits.tables = tables != 0;
+      auto *result = out + 9 + 3 * tables;
+      for (const auto &candidate : plans(factors.data(), n, limits)) {
+        if (!detail::same(p, candidate.plan))
+          continue;
+        if (candidate.state == Candidate::ELIGIBLE)
+          ++result[0];
+        else if (candidate.state == Candidate::NOT_COMPILED)
+          ++result[1];
+      }
+      const auto restored = plan(factors.data(), n, limits, id);
+      result[2] = restored.good && detail::same(p, restored);
+    }
     return 0;
   } catch (...) {
     return 2;

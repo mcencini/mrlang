@@ -25,7 +25,7 @@ the snapshot unchanged. Prepare a new plan for a changed encoding.
 
 ## Selection and replay
 
-Following the [storage trials](cg-map-choice.md), try INT8 real and
+By default, following the [storage trials](cg-map-choice.md), try INT8 real and
 imaginary components with one FP32 scale per coil (peak component
 divided by 127), FP16 pairs and FP32 pairs in increasing payload order.
 A zero scale uses one. Use `storage="int8"`, `"fp16"` or `"fp32"` to pin
@@ -34,9 +34,9 @@ raises `MemoryError`. A failed numerical trial can only move to another
 allowed format during calibration. Failure to qualify raises
 `FloatingPointError`. Replay never changes format.
 
-CG uses complex64 products, one decoded coil at a time, with an FP64
+The default path uses complex64 products, one decoded coil at a time, with an FP64
 adjoint projection rounded to complex64 for its right side. The
-default iteration limit is 100. Each candidate solves the example,
+default iteration limit is 100. Each surviving candidate solves the example,
 checks a perturbation estimate and independently evaluates the original
 normal residual using the supplied maps. Both checks use complex128
 centered orthonormal FFTs. `accuracy` is a relative normal residual
@@ -60,7 +60,60 @@ The estimate can reject acceptable solutions, especially for data with
 large components outside the encoding range. If replay fails, recalibrate
 on representative data or use the original encoding.
 
-## Storage and CPU example
+## Choosing precision with a relative image target
+
+```python
+plan = mr.tune_sense_storage(
+    problem, accuracy=0.02, image_accuracy=0.05, generated=True
+)
+print(plan.storage, plan.calibration_image_bound, plan.refusals)
+out = plan.solve(next_data)
+print(out.relative_bound, out.image_bound)
+```
+
+With `generated=True`, CG uses the existing generated CPU normal passes
+and native solver. Selection tries BF16 pairs then FP32 pairs, with
+complex64 products. Pin either with `storage="bf16"` or `"fp32"`.
+Unavailable passes are skipped during selection. If none are available
+within budget, the caller gets an error. The solver and the checker use
+the same retained map storage. The payload includes a shared 4N-byte
+FP32 mask, 16 bytes for the estimates and 4CN or 8CN map bytes for C
+coils and N pixels. Pass workspace is separate. The result has
+`products=None` because counting products via a Python callback would
+change the execution path.
+
+Either path accepts an optional `image_accuracy` target τ between zero
+and one. It bounds relative error against x★, the solution for the
+original maps, measurements and damping. It says nothing about distance
+from an unknown physical ground truth. If g is the upper bound on the
+original gradient above, the original normal plus λI has smallest
+eigenvalue at least λ. Consequently
+
+    ||x − x★|| ≤ g/λ
+    ||x − x★|| / ||x★|| ≤ g / (λ ||x|| − g).
+
+Require a positive denominator and check the last bound against τ on
+every solve. This check can be conservative at weak damping. It needs no
+reference image or retained full-precision map copy. Without this option,
+the result keeps its original three fields.
+
+Before CG, skip formats with δa ≥ λτ/(1 + τ). Their perturbation term
+alone exhausts the allowance in this estimate. For the remaining margin
+m = λτ/(1 + τ) − δa and L = (a + δ)² + λ, request a CG tolerance of
+min(`accuracy`/4, m/(2L + m)). A relative stored-system residual t below
+one implies a residual per unit image norm at most Lt/(1 − t), so this
+aims to spend at most half the margin on iteration error. Rounding,
+the other perturbation term and the iteration limit can still prevent
+acceptance. The measured residual and image checks decide.
+
+For the four-coil 128² case in `test_sense_storage.problem(128)` with
+`accuracy=0.02`, generated selection at τ = 0.05 retained 327,696 bytes
+in BF16 and reported an image bound of 0.02356 or less. At τ = 0.002
+the map test skipped BF16 before CG. FP32 retained 589,840 bytes and
+reported an image bound below 0.00032. Selection minimizes admitted
+payload. It does not rank execution times.
+
+## Default storage and CPU example
 
 For C coils and N pixels, retained bytes include a shared N-byte mask
 and 16 bytes for a and δ. Add 2CN + 4C for INT8, 4CN for FP16 or 8CN
@@ -465,3 +518,105 @@ All passes stayed within the 8 MiB model. Relative errors were below
 0.00166 against the original and 2.07e-7 against stored values. The
 strict speed check still failed for some small cases even on v4.
 The spread across runs warrants keeping the per-pattern check.
+
+### Forcing the other generated schedules
+
+Use `--order all` and `--order reverse` in separate processes to repeat
+the comparison for every listed schedule. The benchmark requires equal
+sets of names in the two precisions and enforces the same memory and
+error limits for every pair. The default `--order first` keeps the
+original comparison. Elapsed time determines `--max-ratio`. The
+`caller_cpu_ms` samples measure only the calling thread, with two extra
+clock reads bracketing the elapsed interval. They help identify time
+spent off CPU in single-thread runs and exclude work on other threads.
+
+```sh
+for order in all reverse; do
+    OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 taskset -c 3 python bench/precision_passes.py \
+        --n 128 --matched-values --order "$order" --rounds 16 --repeats 16 \
+        --budget 8388608 --tolerance 0.005 > "passes-$order.jsonl"
+done
+```
+
+With the same v4 lines build as above, all 28 pattern/schedule pairs
+ran in both orders. The fastest median in each precision gives an
+optimistic estimate of what choosing among the existing plans can do.
+Times in the table are milliseconds per call. Each column picks its
+own winner within that run.
+
+| 128² pattern | Plans | FP32 forward | BF16 forward | FP32 reverse | BF16 reverse |
+|---|---:|---:|---:|---:|---:|
+| Alternating lines | 10 | 0.5415 | 0.5583 | 0.5008 | 0.5254 |
+| Grid | 6 | 0.5765 | 0.5732 | 0.5638 | 0.5614 |
+| Grid complement | 6 | 0.5711 | 0.6117 | 0.5636 | 0.5405 |
+| Irregular | 6 | 0.5734 | 0.5728 | 0.6018 | 0.5704 |
+
+At identical schedule names, BF16 reached parity in 13/28 rows forward,
+17/28 in reverse and only 7/28 in both. The median absolute change in
+ratio between orders was 0.068 on elapsed time and 0.062 on caller CPU
+time. Only 6 of 1,792 timed batches exceeded caller CPU time by over
+10%. Descheduling alone does not explain the variation. In particular,
+on alternating lines even the fastest BF16 plan took 3–5% longer than
+the fastest FP32 plan in both runs. Selecting a slow FP32 control would
+obscure that gap. No timing here changes production selection.
+
+### Full CG on generated CPU normals
+
+[precision_cg.py](../../bench/precision_cg.py) compares full `mr.cg` calls.
+Both precisions use the same named generated schedule, normalized maps
+for eight coils, the same complex64 right hand side and a shift of 0.25.
+The right hand side comes from applying the original shifted normal in
+complex128 to a known synthetic image. The benchmark checks relative image
+error and residual in the original system independently of the solver's
+stopping test on stored weights. Both must be at most `--target`.
+The first solve is recorded separately. Timed solves alternate order and
+must reproduce their first image exactly. Preparation, reference work and
+comparison of the returned images are outside the timed interval.
+
+With the CPU lines and solver libraries built, run from the repository root
+
+```sh
+PYTHONPATH=.:src OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 taskset -c 3 \
+    python bench/precision_cg.py --n 128 --rounds 16 --tol 0.001 --target 0.002
+```
+
+The modeled budget covers one plan's distinct retained tensor storage,
+reported pass workspace, the right hand side and four CG vectors. It
+excludes other process memory, reference data, library caches, allocator
+overhead, setup and the other benchmark variant. This is a feasibility
+check after planning, not a measured peak or hard allocation limit. A
+solve over budget is skipped, a missing comparison has a null ratio,
+and `--max-ratio` requires both solves to fit.
+
+Two runs on the same shared CPU with the v4 lines library above used a
+budget of 8 MiB, seed 254 and 16 alternating rounds per pattern. The
+solvers library SHA-256 was
+`22f313b2d7bfa3ba96f904edfd9ace0a66755b18ede059acebe75317ff7a489f`.
+Each row aggregates four sampling patterns at two sizes run twice.
+
+| CG tolerance | Median BF16 / FP32 time | Ratios ≤ 1 | Worst BF16 image error | Worst BF16 residual |
+|---|---:|---:|---:|---:|
+| 1e-5 | 0.972 | 12/16 | 0.001106 | 0.001080 |
+| 1e-3 | 0.980 | 12/16 | 0.001694 | 0.001396 |
+
+The larger saving came from stopping earlier when the requested quality
+allowed it. At 1e-3 each of the 16 BF16 comparisons took less time than
+at 1e-5, with a median time ratio of 0.572. The analogous FP32 ratio
+was 0.577. These fixtures passed the 0.002 target at both settings.
+A tighter tolerance on the stored problem alone cannot ensure the same
+residual against the original maps.
+
+| Size | Modeled KiB FP32 | Modeled KiB BF16 | Tighter budget in bytes |
+|---|---:|---:|---:|
+| 128² | 1728–1856 | 1216–1344 | 1572864 |
+| 256² | 6912–7424 | 4864–5376 | 6291456 |
+
+Repeating the 1e-3 run with `--budget` set to the last column admitted
+only BF16 on all eight problems. All eight passed both accuracy checks.
+The results do not set a default tolerance or choose a production plan.
+
+The shift matters. At 128² with `--shift 0.01 --tol 1e-5`, the BF16
+grid solve had relative residual 0.001631 against the original maps
+but relative image error 0.003144. A residual-only gate at 0.002 would
+have accepted it. The benchmark rejected it. The known-image check is
+available on these synthetic problems and cannot be assumed on scans.

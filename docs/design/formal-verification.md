@@ -768,3 +768,424 @@ a complex128 Fourier reference. The CPU thread tests in
 `src/tests/test_call.py` and `src/tests/test_composed.py` exercise shared
 read-only plans with independent destinations. Concurrent mutation of
 shared weights requires separate synchronization.
+
+## CPU plan bindings
+
+[PassBindings.lean](../../verification/MriVerification/PassBindings.lean)
+checks an out-of-place call in a single absolute byte address space.
+Given live allocation ranges, every declared weight read has a covering
+owner, every input and output byte is in bounds, and output writes cannot
+overlap any declared read. The output layout admits only one logical
+index and lane per byte. Repeated and broadcast reads are allowed.
+The check uses bounding intervals, so it can reject interleaved views
+even when their individual elements are disjoint.
+
+With Lean 4.19 on PATH and CPU lines built, run from the repository root
+
+```sh
+PYTHONPATH=src python verification/diagnostics/check_pass_bindings.py
+```
+
+The diagnostic copies the actual 44-word factors sent to the native
+enumerator and gets allocation ranges separately from each returned
+plan's retained tensors. It checks every handle shares the same owners
+for that factor list. Lean checks the concrete bindings and rejects
+missing owners, a one-byte-short destination and output aliases with
+inputs or weights. Only the valid calls reach the native executor.
+The diagnostic compares the outputs across schedules and checks that
+the adjacent input stays unchanged.
+
+This covers direct Cartesian SENSE weights, masks and transforms in
+complex64 with FP32 or BF16 map components. The extraction of the
+descriptor fields and the liveness of the reported owners are trusted.
+Neither the native rewrite from factors to passes nor scratch accesses,
+thread synchronization or device execution are proved here. The proof
+and diagnostic add no checks to a production launch.
+
+## Scratch ranges after pass lowering
+
+[PassScratch.lean](../../verification/MriVerification/PassScratch.lean)
+checks working arrays of an unstripped part with a full scratch allocation.
+An array's lifetime includes both its first and last pass. Distinct arrays
+touched by the same pass must occupy disjoint intervals, even when the pass
+is the last reader of one and first writer of the other. The same array
+may occur on both sides of an in-place operation.
+
+For a checked side view, each declared byte belongs to its working array.
+Given a sufficient allocation and a representable address range, those
+bytes fit in the allocation. Workers using distinct indices and the same
+`plan.work` stride have disjoint scratch even at different pass numbers.
+The caller must supply valid worker indices and keep each worker's
+sequential pass order. This does not establish race freedom among threads
+inside a pass or correctness of an in-place algorithm.
+
+The host diagnostic enumerates real plans from `runtime/common/compose.h`
+for FP32 and BF16 weights alternating one and three images with 3D
+transforms, with and without resizing. It reconstructs array lifetimes
+from the final pass list, emits Lean examples for the offsets and for
+each scratch side, and tests deliberately overlapping slots in Lean only.
+From `verification/` after `lake build`, run
+
+```sh
+c++ -std=c++17 -O1 -I ../runtime diagnostics/check_pass_scratch.cpp -o /tmp/check_pass_scratch
+/tmp/check_pass_scratch > /tmp/ScratchProbe.lean
+lake env lean /tmp/ScratchProbe.lean
+```
+
+The correspondence assumes faithful extraction and the ordinary dense
+addressing of `any.cu::sides`. It excludes borrowed input/output storage,
+strips, indirect tables, matrix rows and auxiliary half transforms.
+The check runs in verification only. It adds no allocation, lock or
+per-element work to the generated code.
+
+## Borrowing a boundary image
+
+[PassBorrow.lean](../../verification/MriVerification/PassBorrow.lean)
+models the placement of one working array in an input or output. An
+output loan requires overwrite mode, an input loan requires explicit
+permission to spend the input, and strips forbid both. When both are
+eligible, the output takes priority. The proof bounds each byte within
+the chosen capacity and orders the old value's reads before the new
+value's writes. A tie requires an in-place boundary pass.
+
+The host diagnostic calls the actual `Any::lent`, `lodged`, `held` and
+`sides` methods on generated CPU plans with FP32 and BF16 weights.
+It compares the guards with Lean and checks the returned pointers,
+array extents in the reduced `plan.beside` workspace, and lifetime
+boundaries. It exercises only the policy guard for strips. From
+`verification/` after `lake build`, run
+
+```sh
+g++ -std=c++17 -O0 -DMRLANG_LINES_LIBRARY -ffunction-sections -fdata-sections -Wl,--gc-sections -I ../runtime diagnostics/check_pass_borrow.cpp -o /tmp/check_pass_borrow
+/tmp/check_pass_borrow > /tmp/BorrowProbe.lean
+lake env lean /tmp/BorrowProbe.lean
+```
+
+The correspondence covers a single part, dense disjoint input, output
+and scratch allocations, and no indirect image tables. It assumes the
+caller grants exclusive access for the duration of a loan and that an
+eligible in-place pass reads each required old value before replacing
+it. It does not establish those properties inside a kernel. No check
+runs in the reconstruction path.
+
+## Block synchronization in the final reduction
+
+[PassSync.lean](../../verification/MriVerification/PassSync.lean) models
+the nonempty, enabled block reduction in `mrlang_lines::Last::total`.
+The first barrier retires previous tile accesses before the block reuses
+that memory for one double per lane. Each later barrier separates two
+rounds. For every snapshot respecting those barriers, simultaneous accesses
+to the same slot must be in the same lane and phase. The slots are in
+bounds, including at odd widths. Only lane zero can touch the room in the
+final phase, so its subsequent read of the result needs no further block
+barrier. A two-lane counterexample shows the conflict allowed by removing
+the barrier between publication and the first pairwise sum.
+
+From `verification/` after `lake build`, run
+
+```sh
+c++ -std=c++17 -O1 -pthread -I ../runtime -I ../src/tests diagnostics/check_pass_sync.cpp -o /tmp/check_pass_sync
+timeout 60s /tmp/check_pass_sync > /tmp/SyncProbe.lean
+lake env lean /tmp/SyncProbe.lean
+```
+
+The existing host lane harness supplies a rendezvous at every
+`MRLANG_SYNC()` in the actual reduction. It checks the partial sums left
+in all slots and the final accumulator. Lean checks the observed barrier
+counts and rejects one fewer for each block size. The proof assumes
+uniform participation, barrier visibility, enough shared storage and
+representable index arithmetic. The probe samples these assumptions on
+the CPU. It does not verify emitted device code, inter-block atomics or
+other transform stages. The production kernel is unchanged.
+
+## Indirect image tables
+
+[PassIndirect.lean](../../verification/MriVerification/PassIndirect.lean)
+checks externally supplied input, output and intermediate image pointers.
+The descriptor list combines all three tables so a write cannot overlap a
+read in another table or a second write. Two read-only images may share
+storage. A null image is absent, distinct from an invalid table index.
+For a present selected pointer, both indices must exist and each byte of
+the selected complex64 entry is covered by a declared allocation that
+remains live through the accessing pass. Ownership intervals include
+the first pass and exclude retirement.
+
+The host diagnostic calls `mrlang_lines_any_images` and `Any::sides` from
+`any.cu`. It overwrites the original pointer list after binding and
+compares the native side pointer and missing-member code with Lean. The
+backing images stay live. The diagnostic checks the window extents and
+pair stride in C++. Generated FP32 and BF16 plans exercise real sides.
+Separate two-image descriptors exercise nonzero prefixes and missing
+members. The test also checks reset and rejection of a short intermediate
+table. From `verification/` after `lake build`, run
+
+```sh
+g++ -std=c++17 -O0 -DMRLANG_LINES_LIBRARY -ffunction-sections -fdata-sections -Wl,--gc-sections -I ../runtime diagnostics/check_pass_indirect.cpp -o /tmp/check_pass_indirect
+/tmp/check_pass_indirect > /tmp/IndirectProbe.lean
+lake env lean /tmp/IndirectProbe.lean
+```
+
+The caller still supplies accurate extents, access modes, ownership and
+synchronization. Both pointers of a present pair in this probe are ordered
+within one allocation. Arbitrary pointer subtraction, code dereferencing
+a reconstructed side, and device execution are outside this result. The
+host probe exercises descriptors only. It never enables indirect CPU
+execution or adds checks to reconstruction.
+
+## Publication between blocks
+
+[PassBlocks.lean](../../verification/MriVerification/PassBlocks.lean)
+checks one generation of the curvature sum used by CG. The first event
+clears the accumulator, each block leader publishes its contribution
+to slot `block % count`, and the consumer reads after all publications.
+The checker takes the expected number of blocks separately from the
+trace. It permits arbitrary publication order, including collisions.
+Each checked slot fits the allocated prefix and contains exactly the
+block IDs assigned to it, independently of previous contents. These are
+identities of updates. The order can affect floating-point rounding.
+
+From `verification/` after `lake build`, run
+
+```sh
+c++ -std=c++17 -O1 -I ../runtime diagnostics/check_pass_blocks.cpp -o /tmp/check_pass_blocks
+/tmp/check_pass_blocks > /tmp/BlocksProbe.lean
+lake env lean /tmp/BlocksProbe.lean
+```
+
+A recording backend exercises `Passes::asked`, `last_of`, `Last::total`
+and `Passes::reduce`. It reuses the same accumulator for a second
+generation, reverses publication order and checks every slot after each
+update. The host path uses serial additions. Lean rejects missing clears,
+early reads, duplicate publications and invalid slot counts.
+
+The correspondence assumes a complete trace of a successful fused
+product, including completion of the clear before publication, one
+linearizable addition per block and visibility of all contributions
+before consumption. These are obligations on stream ordering and device
+atomics. Host submission alone does not establish them. The diagnostic
+runs only on CPU and adds no synchronization to a production launch.
+
+## Atomic publication by block leaders
+
+[PassAtomic.lean](../../verification/MriVerification/PassAtomic.lean)
+checks device publication in `Last::total`. For one
+generation between completed clear and consumption, the device contract
+gives a modification order per aligned double. A device-scope atomic RMW
+observes its immediate predecessor in that order. From the launch width,
+leader permutation, observed destinations and reads, Lean derives the
+`PassBlocks` execution and exactly one contribution per eligible leader
+in each slot. Independent slots can interleave arbitrarily. A plain
+read/add/store can lose a contribution when two leaders read zero.
+The checker rejects plain writes even in a lucky serial execution, stale
+atomic reads and swapped destinations.
+
+`diagnostics/check_pass_atomic.cpp` selects the device publication branch
+with a CPU implementation of `atomicAdd(double*, double)` locked per slot.
+Threads call the production reduction with one lane per block. Private
+address windows route intrinsic calls to shared slots and make a plain
+store regression fail without racing the host. Distinct powers of two
+check each observed predecessor and final sum exactly. Lean checks 30
+traces across 1–11 leaders and 1–8 slots. This assumes CUDA implements
+the intrinsic contract and all accesses to a live slot are covered.
+It proves neither GPU code generation nor stream ordering, floating-point
+reproducibility or visibility of unrelated memory under relaxed atomics.
+
+From `verification/` after `lake build`, run
+
+```sh
+c++ -std=c++17 -O1 -pthread -I ../runtime diagnostics/check_pass_atomic.cpp -o /tmp/check_pass_atomic
+/tmp/check_pass_atomic > /tmp/AtomicProbe.lean
+lake env lean /tmp/AtomicProbe.lean
+```
+
+## Stream ordering for the fused CG scalar
+
+[PassOrdering.lean](../../verification/MriVerification/PassOrdering.lean)
+uses stream FIFO or waits covering the relevant command positions.
+The clear of PQ must finish before publication starts. Every block of
+the publishing launch must finish before either reader begins. Combining
+this order with the completed launch's `PassAtomic` contract gives each
+active slot exactly its designated contributors. Reuse must wait through
+`Turn`, the last reader of PQ. Lean rejects missing and stale waits,
+including releasing after `Reduce` alone. By induction, checking each
+handoff suffices to retire every earlier use of the same bank, even
+when the stream changes repeatedly.
+
+The CPU probe runs three iterations per path of the actual `cg` loop through
+`apply`, LINES dispatch and both variants of `Turn`. A recording backend
+and stand-in line kernel check slot identity, stream and `Ends` forwarding.
+Lean checks the resulting submission positions and both reuse edges.
+From `verification/` after `lake build`, run
+
+```sh
+c++ -std=c++17 -O1 -I ../runtime diagnostics/check_pass_ordering.cpp -o /tmp/check_pass_ordering
+/tmp/check_pass_ordering > /tmp/OrderingProbe.lean
+lake env lean /tmp/OrderingProbe.lean
+```
+
+The fused case covers the successful plain path with a single publishing
+launch, a non-null solution buffer and exclusive access to PQ. The CUDA
+backend passes its stream to `cudaMemsetAsync`, the line library via
+`queue()` and `k_pass`. We assume successful submission, actual use of
+the indicated stream, full visibility on completion and correct event
+generations. The probe exercises no driver, device kernels
+or parallel streams. Cross-stream examples are Lean checks only.
+
+## CG curvature fallback and scalar replacement
+
+[PassFallback.lean](../../verification/MriVerification/PassFallback.lean)
+covers two ways that a line kernel can leave work for a curvature pass.
+A kernel that declines fusion leaves the image product in `q`. An older
+kernel can include the diagonal shift and publish PQ while omitting the
+finite differences. In that case the solver clears PQ again. The proof
+requires the first launch to finish before that second clear. In both
+cases the replacement pass waits for `q` and the active clear. Reuse
+waits for both readers, including the final `Turn`.
+
+In `runtime/cuda/solvers.cu`, `k_near` and a non-adding `k_pass` use
+`keep` to replace one scalar part per block. Given the completed block
+log, the checker requires a permutation of all block indices and equal
+producer and reader widths within capacity. The proof establishes that
+the stores are distinct and in bounds. In any store order each reader's
+active slot contains precisely its replacement value, independent of
+the previous contents. Negative examples include a stale wait, missing
+second clear, duplicate and missing writes and excess reader width.
+
+The same CPU probe above exercises plain and stencil fallback, including
+an older kernel's provisional sum. It runs the native `Curvature` and
+`NearCurvature` bodies on a periodic 513-entry input and replays three
+block stores in reverse order. Both readers check the expected scalar,
+including the diagonal shift exactly once. The probe supplies the line
+kernel and records reader submissions. The block layout models a
+256-thread launch. The proof assumes successful completion, a correct
+log of those stores, exclusive bank access and the same visibility and
+stream contract as the fused path. It makes no claim about reduction
+roundoff, generated device instructions or GPU runtime behavior.
+
+## Certificates from bufferized CPU products
+
+[ParallelAccess.lean](../../verification/MriVerification/ParallelAccess.lean)
+checks a single zero-based, unit-step `scf.parallel` loop with static
+bounds. A load index may select a loop variable or a constant, including
+a broadcast position or one component of a complex pair. The store
+must use the induction variables in order and the full output extents.
+If each loop iteration runs once, every logical output byte has a producer.
+With the declared bindings, every accessed lane has an address inside
+its allocation and below the signed 64-bit relative byte limit. Distinct iterations cannot
+store to the same byte, and no store overlaps any load. Repeated reads
+are allowed.
+
+[The compiler test](../../compiler/test/test_parallel_certificate.py)
+runs `mrlang-opt` through the CPU parallel loop conversion. It consumes
+the printed module, checking the signature and extracting the bounds
+and every `memref.load` and `memref.store`. Unrecognized operations,
+including copies and opaque calls, fail extraction. Compiler CI compares
+the result with [ParallelProducts.lean](../../verification/MriVerification/ParallelProducts.lean),
+which formal CI checks as part of the proof library. Five products cover
+BF16 and FP16 component pairs, broadcast reads, coil expansion and a 3D
+complex FP32 product. The checker rejects changing a pair lane to 2,
+fixing a stored row to zero or shortening the loop by one row.
+Further checks reject output aliasing and a one-byte-short destination.
+
+From the repository root with the CPU compiler built, run
+
+```sh
+python -m pytest -q compiler/test/test_parallel_certificate.py
+(cd verification && lake build MriVerification.ParallelProducts)
+```
+
+For intentional lowering changes, run the Python file directly and
+review its printed Lean module against the checked-in certificates.
+The extractor, the printed MLIR semantics and the static identity-layout
+ABI are trusted. The three arguments must be backed by separate live
+allocations with the stated capacities. The result ends before loop
+serialization, OpenMP and LLVM lowering. It does not cover dynamic
+views, external aliasing, numerical agreement or machine code. All
+checking is offline.
+
+## Addresses after CPU lowering
+
+[This compiler test](../../compiler/test/test_lowered_certificate.py)
+runs the same five static products through the last CPU MLIR pass,
+`--reconcile-unrealized-casts`. It checks the expanded argument ABI,
+descriptor field insertions and aligned pointer extractions. It recognizes
+one zero-based OpenMP worksharing loop around one or two serial loops,
+including signed comparisons, branch targets and unit increments.
+It reads every scalar LLVM dialect load and store, checking its element
+size against the corresponding `llvm.getelementptr`. Unknown operations
+or changes to this control-flow pattern fail extraction.
+
+The emitted indices are sums of induction variables or literals multiplied
+by constant strides. For the BF16 example the second weight lane reads
+element `6*i + 2*j + 1` at two bytes per element. The output writes
+element `3*i + j` at eight bytes per element. The extractor retains
+zero broadcast terms, storage identities and the order of the accesses.
+
+[LoweredProducts.lean](../../verification/MriVerification/LoweredProducts.lean)
+checks those extracted addresses against the earlier `ParallelProducts`
+certificates. [LoweredAccess.certified](../../verification/MriVerification/LoweredAccess.lean)
+proves that each lane of each accepted access computes its original
+relative byte inside the allocation and below 2⁶³. The proof models
+unflagged i64 multiplication and addition modulo 2⁶⁴. It uses the original
+capacity bound to recover the exact natural-number byte offset.
+
+Three edits to emitted text fail the Lean comparison. They change the
+BF16 row stride from six to seven, redirect the store to the image input
+and omit the last inner iteration. The Python extractor also rejects
+an extra load, reversed branches, changed increments, extracting the
+allocation pointer instead of the aligned pointer, and a wrong GEP width.
+No edited code executes.
+
+```sh
+python -m pytest -q compiler/test/test_{parallel,lowered}_certificate.py
+(cd verification && lake build MriVerification.LoweredProducts)
+```
+
+This offline comparison trusts valid printed MLIR, the extractor and
+its interpretation of these loop patterns and modular sums. It assumes
+the same disjoint, aligned, zero-offset allocations as the earlier check,
+64-bit pointer indices, an eight-byte pair of f32 values, and execution
+of each worksharing iteration once. It does not check absolute pointer
+validity, the OpenMP implementation, numerical computations, translation
+to LLVM IR, optimization or machine code.
+
+## Addresses after LLVM IR translation
+
+[The LLVM 18 test](../../compiler/test/test_translated_certificate.py)
+sends all five CPU products above through `mlir-translate --mlir-to-llvmir`.
+Outlining an OpenMP region moves the kernel body into a worker function.
+A swapped capture can therefore redirect a load or store even if every
+stride stays the same.
+
+The test rebuilds each descriptor from the declared argument types.
+It matches the [wrapper and worker](../../compiler/test/product-llvm.ll.in)
+against the LLVM 18 form, including capture slots, descriptor reloads,
+the static scheduler's inclusive upper bound, the adjustment from
+worker-local to global iteration, serial loop edges and the barrier.
+It then extracts the worker's scalar GEP indices, checking the descriptor
+field, element type and alignment of each load and store. The check is
+deliberately sensitive to changes in the LLVM printer and outlining
+conventions. A new pattern requires review.
+
+A broadcast index originally written as `0 * 14` in the FP16 product
+becomes a literal zero. [LoweredAccess.translated](../../verification/MriVerification/LoweredAccess.lean)
+proves that this folding preserves the relative byte of every lane,
+including the wrapping arithmetic used in the index calculation.
+[The checked examples](../../verification/MriVerification/TranslatedProducts.lean)
+compare all five translations to the parallel access certificates.
+Lean rejects a changed BF16 row stride and a store redirected to the
+input. Ten further edits fail extraction, including a swapped capture,
+an omitted barrier, an extra load and a stronger alignment claim.
+
+```sh
+python -m pytest -q compiler/test/test_translated_certificate.py
+(cd verification && lake build MriVerification.TranslatedProducts)
+```
+
+This offline check trusts valid printed LLVM IR, the extractor, the
+64-bit ABI and the allocation and worksharing assumptions above. The
+Lean theorem covers scalar accesses to the user buffers. The wrapper's
+stack objects and control flow are checked structurally. The scope ends
+before runtime symbol substitution, optimization and machine code.
+Runtime scheduling, absolute pointer validity and numerical results
+remain separate obligations.

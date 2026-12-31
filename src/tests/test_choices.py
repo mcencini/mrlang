@@ -382,12 +382,20 @@ def test_what_a_processor_goes_over(monkeypatch):
 
 
 def test_close_ways_are_tried_and_remembered(tmp_path, monkeypatch):
-    import time
+    now = [0.0]  # a clock of its own: a busy machine may sleep longer than asked
 
+    def way(seconds):
+        def run():
+            now[0] += seconds
+
+        return run
+
+    clock = types.SimpleNamespace(perf_counter=lambda: now[0])
+    monkeypatch.setattr(_choices, "time", clock)
     monkeypatch.setenv("MRLANG_WISDOM", str(tmp_path / "w.json"))
     monkeypatch.setattr(_wisdom, "_ON", None)
     monkeypatch.setattr(_wisdom, "_KNOWN", None)
-    ways = {"a": lambda: time.sleep(4e-3), "b": lambda: time.sleep(1e-3)}
+    ways = {"a": way(4e-3), "b": way(1e-3)}
 
     def pick(costs, runs=lambda: ways, case=(1,)):
         return _choices.pick("test", case, costs, runs, HOST)
@@ -644,6 +652,21 @@ def test_processes_write_one_file(tmp_path):
     assert [p.wait() for p in running] == [0, 0, 0]
     assert len(json.loads(file.read_text())["winners"]) == 24
     assert os.listdir(tmp_path) == ["w.json"]
+
+
+def test_an_entry_waits_for_a_file_that_is_held(tmp_path, monkeypatch):
+    """By another process, for longer than one waits for it."""
+    monkeypatch.setenv("MRLANG_WISDOM", str(tmp_path / "w.json"))
+    monkeypatch.setattr(_wisdom, "_ON", None)
+    monkeypatch.setattr(_wisdom, "_KNOWN", None)
+    held = tmp_path / "w.json.lock"
+    held.touch()
+    _wisdom.put("winners", "k", {"pick": "x"})
+    assert not (tmp_path / "w.json").exists()
+    held.unlink()
+    _wisdom.put("winners", "l", {"pick": "y"})
+    assert set(json.loads((tmp_path / "w.json").read_text())["winners"]) == {"k", "l"}
+    assert not _wisdom._OWED
 
 
 def test_a_folder_that_cannot_be_written(tmp_path, monkeypatch):
@@ -1245,6 +1268,8 @@ def tries_all(monkeypatch, name=_composed.PARTS) -> list[str]:
 
     monkeypatch.setattr(_choices, "pick", pick)
     monkeypatch.setattr(_choices, "tries", lambda: True)
+    # Not from the wisdom of a whole run (MRLANG_TEST_WISDOM): then nothing is tried.
+    monkeypatch.setattr(_choices, "remembered", lambda *_: None)
     return took
 
 

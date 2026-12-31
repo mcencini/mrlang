@@ -150,6 +150,125 @@ class SignalModel(NonlinearOperator):
         channels)`` to ``(contrasts, *spatial)``; its adjoint is ``Re(J^H v)``."""
         return self._evaluate_and_linearize(x)[1]
 
+    def second_order(
+        self,
+        x: torch.Tensor,
+        direction: torch.Tensor,
+        *,
+        jvp: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
+    ) -> LinearOperator:
+        """Compile the real-linear operator ``v -> D²F(x)[direction, v]``.
+
+        For smooth voxel equations on CPU, with detached real float32
+        parameters and direction. The adjoint applied to a fixed image
+        cotangent gives the Hessian-vector product of its real pairing
+        with the signal. As with linearize, contrasts are first on output.
+
+        By default trace the model's PyTorch JVP. To specify it explicitly,
+        supply ``jvp(p, d)`` returning the tangent with contrasts last, in
+        the layout of the user equation. The caller guarantees that rule
+        and smoothness at the point. Keep captured arrays fixed. Unsupported
+        equations raise without forming a dense derivative.
+        """
+        return self._second_order(x, direction, jvp)[0]
+
+    def _second_order(self, x, direction, jvp):
+        """Keep the private direction map available for sequential products."""
+        if x.device.type != "cpu" or direction.device != x.device:
+            raise NotImplementedError("second-order signal equations require CPU")
+        if x.dtype != torch.float32 or direction.dtype != x.dtype:
+            raise TypeError("expected float32 point and direction")
+        if x.shape != direction.shape or not x.numel() or not 2 <= x.ndim <= 5:
+            raise ValueError("expected matching nonempty (*spatial, channels) arrays")
+        if tracked(x) or tracked(direction) or self._learned():
+            raise ValueError(
+                "second-order signal equations require fixed, detached inputs"
+            )
+        if jvp is None and any(
+            hasattr(self.model, name) for name in ("jacobian", "A_jvp", "A_vjp")
+        ):
+            raise NotImplementedError("pass jvp explicitly for custom derivatives")
+        if not _formula.serves(x):
+            raise NotImplementedError("requires the CPU formula library")
+        # Forward AD expects the same layout for the primal and tangent.
+        point = x.clone(memory_format=torch.contiguous_format)
+        bound = direction.clone(memory_format=torch.contiguous_format)
+        primal, formula = _formula.directional(self.model, point, bound, jvp)
+        mixed = _formula.Derivative(
+            formula, point, lambda p: self._held(formula.matrix(p))
+        )
+        return mixed, bound, primal
+
+    @torch.no_grad()
+    def stationary_jvp(
+        self,
+        y: torch.Tensor,
+        x0: torch.Tensor,
+        dy: torch.Tensor,
+        *,
+        solution: torch.Tensor,
+        lam: float,
+        encoding: LinearOperator | None = None,
+        dx0: torch.Tensor | None = None,
+        dlam: float = 0.0,
+        iters: int = 50,
+    ) -> torch.Tensor:
+        """Local sensitivity of a regularized signal fit.
+
+        Supply a detached stationary point of
+        ``||E F(x) - y||² + lam ||x - x0||²``, e.g. from gauss_newton.
+        Pass a fixed linear acquisition E as ``encoding`` (default identity).
+        Return its directional derivative for data, prior and penalty
+        changes ``dy, dx0, dlam``. Uses the full Hessian including residual
+        curvature. Checks stationarity, a conservative positive curvature
+        bound and solve accuracy. With an encoding the bound uses only
+        the penalty and residual curvature and both residual checks are
+        global because voxels can interact.
+
+        Smooth CPU signal equations with automatic derivatives only.
+        Inputs are fixed, detached float32 parameters and complex64
+        data in acquisition space or contrast-first images. No AD through
+        this explicit product.
+        """
+        from ._signal_sensitivity import response
+
+        return response(
+            self, solution, y, x0, dy, lam, iters, encoding=encoding, dx0=dx0, dlam=dlam
+        )
+
+    @torch.no_grad()
+    def stationary_vjp(
+        self,
+        y: torch.Tensor,
+        x0: torch.Tensor,
+        cotangent: torch.Tensor,
+        *,
+        solution: torch.Tensor,
+        lam: float,
+        encoding: LinearOperator | None = None,
+        iters: int = 50,
+    ) -> tuple[torch.Tensor, torch.Tensor, float]:
+        """Real adjoint of stationary_jvp with the same checks and scope.
+
+        Give a detached float32 cotangent shaped like the solution.
+        Returns cotangents for the complex data, real prior and scalar
+        penalty, in that order. The data pairing takes the real part
+        of the conjugate inner product.
+        """
+        from ._signal_sensitivity import response
+
+        return response(
+            self,
+            solution,
+            y,
+            x0,
+            cotangent,
+            lam,
+            iters,
+            encoding=encoding,
+            adjoint=True,
+        )
+
     def _pulled(self, x: torch.Tensor, v: torch.Tensor) -> torch.Tensor | None:
         own = any(hasattr(self.model, n) for n in ("jacobian", "A_jvp", "A_vjp"))
         if self._learned() and not own:

@@ -1,0 +1,505 @@
+"""Generated JVP and VJP products against independent complex128 signals."""
+
+import math
+
+import mrlang as mr
+import pytest
+import torch
+from mrlang import _runtime
+
+pytestmark = pytest.mark.skipif(_runtime.cpu_lines() is None, reason="needs CPU lines")
+
+
+def fixture(kind):
+    shape = (3, 5)
+    times = torch.tensor([0.01, 0.02, 0.04, 0.08])
+    if kind == "locker":
+        times *= 12
+        model = mr.LookLocker(times, shape)
+
+        def signal(x):
+            rate, ss, m0 = x
+            return ss - (ss + m0) * torch.exp(-t * rate.real)
+
+    else:
+        fat = torch.tensor([0.9 + 0.1j, 0.1 - 0.8j, -0.5 + 0.3j, 0.1j])
+        model = mr.MultiEcho(times, shape, fat=fat, scale={"field": 5, "R2": 10})
+
+        def signal(x):
+            rate, field, water, lipid = x
+            decay = torch.exp(t * (2j * math.pi * 5 * field.real - 10 * rate.real))
+            return (water + fat.cdouble()[:, None, None] * lipid) * decay
+
+    t = times.double()[:, None, None]
+    g = torch.Generator().manual_seed(840)
+    x = torch.randn(model.ishape, generator=g, dtype=torch.complex64)
+    x[0] = x[0].abs() + 0.1
+    dx = torch.randn(model.ishape, generator=g, dtype=x.dtype)
+    dy = torch.randn(model.oshape, generator=g, dtype=x.dtype)
+    return model, signal, x, dx, dy
+
+
+@pytest.mark.parametrize("kind", ["locker", "echo"])
+@pytest.mark.parametrize("limit", [0.0, 0.1])
+def test_products(kind, limit):
+    model, signal, x, dx, dy = fixture(kind)
+    jac = model.linearize(x)
+    point = x.cdouble()
+    tangent = torch.func.jvp(signal, (point,), (dx.cdouble(),))[1]
+    _, pull = torch.func.vjp(signal, point)
+    adjoint = pull(dy.cdouble())[0]
+    normal = pull(tangent)[0]
+    plan = mr.plan_jacobian(model, x, max_error=limit)
+    assert plan.error_bound <= limit
+    assert plan.matrix.weights[0].storage == (
+        torch.bfloat16 if limit else torch.float32
+    )
+    assert plan.retained_bytes == x.numel() * dy.shape[0] * (4 if limit else 8)
+    assert plan.workspace_bytes == max(x.nbytes + 2 * dy.nbytes, 3 * dy.nbytes)
+    f, b = plan.jvp(dx), plan.vjp(dy)
+    for result, want, scale, bound in [
+        (f, tangent, dx, plan.error_bound),
+        (b, adjoint, dy, plan.error_bound),
+        (plan.normal(dx), normal, dx, plan.normal_error_bound),
+    ]:
+        assert (result.cdouble() - want).norm() <= (bound + 4e-6) * scale.norm()
+    # Apply the original linearization's complex coefficient matrices
+    # directly, independent of both generated passes and the signal oracle.
+    matrix, projection = jac._factors()
+    direction = dx.cdouble()
+    direction[: projection.count].imag.zero_()
+    exact = matrix.weights.cdouble()
+    forward = torch.einsum("ij...,j...->i...", exact, direction)
+    backward = torch.einsum("ij...,i...->j...", exact.conj(), dy.cdouble())
+    backward[: projection.count].imag.zero_()
+    for got, ref, arg in [(f, forward, dx), (b, backward, dy)]:
+        assert (got.cdouble() - ref).norm() <= (plan.error_bound + 1e-6) * arg.norm()
+    assert torch.all(b[: plan.reals].imag == 0)
+    torch.testing.assert_close((f.conj() * dy).real.sum(), (dx.conj() * b).real.sum())
+    # No later linearization or mutation can change the stored coefficients.
+    x.zero_()
+    model.linearize(x)
+    model.times.zero_()
+    assert torch.equal(f, plan.jvp(dx))
+    assert torch.equal(b, plan.vjp(dy))
+
+
+def test_budget_and_shared_storage():
+    model, _, x, _, _ = fixture("echo")
+    plan = mr.plan_jacobian(model, x, max_error=0.1)
+    forward, backward = plan.matrix.operator, plan._back
+    assert forward.called and backward.called
+    assert forward._held[0].data_ptr() == backward._held[0].data_ptr()
+    cap = plan.retained_bytes + plan.workspace_bytes
+    mr.plan_jacobian(model, x, max_error=plan.error_bound, max_bytes=cap)
+    with pytest.raises(MemoryError):
+        mr.plan_jacobian(model, x, max_error=0.1, max_bytes=cap - 1)
+    with pytest.raises(MemoryError):
+        mr.plan_jacobian(model, x, max_bytes=cap)
+
+
+def test_refusals():
+    model, _, x, dx, dy = fixture("locker")
+    plan = mr.plan_jacobian(model, x)
+    with pytest.raises(TypeError):
+        mr.plan_jacobian(mr.RealPart(x.shape, 1), x)
+    for bad in [x[1:], x.cdouble(), x.clone().requires_grad_()]:
+        with pytest.raises(ValueError, match="fixed"):
+            mr.plan_jacobian(model, bad)
+    with pytest.raises(ValueError, match="finite"):
+        mr.plan_jacobian(model, x * torch.nan)
+    with pytest.raises(ValueError, match="fixed"):
+        plan.jvp(dx.requires_grad_())
+    with pytest.raises(ValueError, match="fixed"):
+        plan.vjp(dy[:1])
+    with pytest.raises(ValueError, match="fixed"):
+        torch.func.jvp(plan.vjp, (dy,), (dy,))
+    model.times.requires_grad_()
+    with pytest.raises(ValueError, match="fixed model"):
+        mr.plan_jacobian(model, x)
+
+
+def test_no_silent_removal_of_other_factors():
+    model, _, x, _, _ = fixture("locker")
+    encoded = mr.Diagonal(torch.ones(model.oshape)) @ model
+    with pytest.raises(ValueError, match="Mix"):
+        mr.plan_jacobian(encoded, x)
+
+
+def test_custom_model_cannot_reinterpret_a_replaced_matrix():
+    class Model(mr.NonlinearOperator):
+        ishape = (2, 3, 5)
+        oshape = (4, 3, 5)
+
+        def linearize(self, x):
+            m = mr.Mix(torch.ones(4, 2, 5, dtype=x.dtype), self.ishape)
+            m.weights = torch.ones(4, 2, 1, dtype=x.dtype)
+            return m @ mr.RealPart(self.ishape, 1)
+
+    model = Model()
+    with pytest.raises(ValueError, match="direct complex64"):
+        mr.plan_jacobian(model, torch.ones(model.ishape, dtype=torch.complex64))
+
+
+def test_expected_products_count_shared_reads():
+    model, _, x, _, _ = fixture("echo")
+    # Twelve reads tie in the traffic model. A thirteenth favors BF16.
+    short = mr.plan_jacobian(model, x, max_error=0.1, expected_products=(1, 1, 5))
+    long = mr.plan_jacobian(model, x, max_error=0.1, expected_products=(1, 2, 5))
+    assert short.matrix.expected_uses == 12
+    assert long.matrix.expected_uses == 13
+    assert short.matrix.weights[0].storage == torch.float32
+    assert long.matrix.weights[0].storage == torch.bfloat16
+    assert short.retained_bytes == 2 * long.retained_bytes
+    assert long.matrix.operator._held[0].data_ptr() == long._back._held[0].data_ptr()
+
+
+def test_normal_gate_and_paired_workspace():
+    model, _, x, _, _ = fixture("echo")
+    low = mr.plan_jacobian(model, x, max_error=0.1)
+    cap = low.retained_bytes + low.workspace_bytes
+    # Short use prefers a full matrix. It fits in isolation, but not with
+    # the complete staging cost of a normal. Retry the compact candidate.
+    assert 2 * low.retained_bytes < cap
+    options = dict(max_error=0.1, expected_products=(1, 0, 0))
+    fit = mr.plan_jacobian(
+        model, x, max_bytes=cap, max_normal_error=low.normal_error_bound, **options
+    )
+    assert fit.retained_bytes == low.retained_bytes
+    assert any("Jacobian workspace" in reason for reason in fit.matrix.refusals)
+    with pytest.raises(MemoryError):
+        mr.plan_jacobian(model, x, max_bytes=cap - 1, **options)
+    with pytest.raises(MemoryError):
+        mr.plan_jacobian(model, x, max_bytes=cap, max_normal_error=0, **options)
+
+    # A stricter normal target forces exact storage even at high reuse.
+    upper = math.nextafter(low.normal_error_bound, 0.0)
+    full = mr.plan_jacobian(
+        model, x, max_error=0.1, max_normal_error=upper, expected_products=(0, 0, 20)
+    )
+    assert full.normal_error_bound == full.error_bound == 0
+    assert any("normal bound" in reason for reason in full.matrix.refusals)
+
+
+def test_normal_bound_against_real_block_spectra():
+    model, _, x, _, _ = fixture("locker")
+    plan = mr.plan_jacobian(model, x, max_error=0.1)
+    matrix, projection = model.linearize(x)._factors()
+
+    def gram(w):
+        a, b = w.real, w.imag
+        block = torch.cat((torch.cat((a, -b), 1), torch.cat((b, a), 1)), 0)
+        block[:, a.shape[1] : a.shape[1] + projection.count] = 0
+        block = block.movedim((0, 1), (-2, -1))
+        return block.mT @ block
+
+    w = matrix.weights
+    rounded = torch.view_as_complex(torch.view_as_real(w).bfloat16().double())
+    exact_change = torch.linalg.matrix_norm(
+        gram(w.cdouble()) - gram(rounded), ord=2
+    ).amax()
+    assert 0 < exact_change <= plan.normal_error_bound
+
+
+def test_adjoint_rejection_resumes_search(monkeypatch):
+    from mrlang import _composed
+    from mrlang._linop import _Adjoint
+
+    model, _, x, _, _ = fixture("locker")
+    compose = _composed.composed
+
+    def reject_narrow_back(op, device):
+        if isinstance(op, _Adjoint) and op.op.weights.dtype == torch.bfloat16:
+            return "missing compact reverse"
+        return compose(op, device)
+
+    monkeypatch.setattr(_composed, "composed", reject_narrow_back)
+    p = mr.plan_jacobian(model, x, max_error=0.1)
+    assert p.matrix.weights[0].storage == torch.float32
+    assert any("missing compact reverse" in reason for reason in p.matrix.refusals)
+
+    # The second plan would only fit if its missing reverse were available.
+    # An already bound reference can still solve the entire equation.
+    room = p.retained_bytes // 2 + p.workspace_bytes
+    cap = p.retained_bytes + 8 * x.nbytes + room
+    dy = torch.ones(model.oshape, dtype=x.dtype)
+    out = mr.jacobian_step(model, x, dy, lam=1, max_error=0.1, max_bytes=cap)
+    assert out.compact_bytes == 0 and out.relative_residual <= 1e-5
+
+
+def test_stage_constraints_are_validated():
+    model, _, x, _, _ = fixture("locker")
+    for value in (True, math.nan, math.inf, -1):
+        with pytest.raises(ValueError, match="max_normal_error"):
+            mr.plan_jacobian(model, x, max_normal_error=value)
+    for value in (1, (0, 0, 0), (1, 0), (0, 1, -1), (True, 0, 0), (0, 0, 0.5)):
+        with pytest.raises(ValueError, match="expected_products"):
+            mr.plan_jacobian(model, x, expected_products=value)
+
+
+def test_tiny_normal_still_requires_exact_storage_at_zero():
+    class Model(mr.NonlinearOperator):
+        ishape = (2, 3, 5)
+        oshape = (4, 3, 5)
+
+        def linearize(self, x):
+            w = torch.full((4, 2, 3, 5), 1.003e-30 + 0.1e-30j, dtype=x.dtype)
+            return mr.Mix(w, self.ishape) @ mr.RealPart(self.ishape, 1)
+
+    model = Model()
+    x = torch.ones(model.ishape, dtype=torch.complex64)
+    low = mr.plan_jacobian(model, x, max_error=1e-20)
+    assert 0 < low.normal_error_bound < torch.finfo(torch.float32).tiny
+    exact = mr.plan_jacobian(model, x, max_error=1e-20, max_normal_error=0)
+    assert exact.matrix.weights[0].storage == torch.float32
+    assert "normal bound" in exact.matrix.weights[0].reason
+    assert exact.normal_error_bound == 0
+
+
+def acquisition():
+    model, signal, x, dx, _ = fixture("echo")
+    g = torch.Generator().manual_seed(871)
+    maps = torch.randn((3, 3, 5), generator=g, dtype=dx.dtype)
+    mask = (torch.rand(model.oshape, generator=g) > 0.3).float()
+    encoding = mr.Sense(maps, image_shape=model.oshape, mask=mask)
+    dy = torch.randn(encoding.oshape, generator=g, dtype=x.dtype)
+
+    def measured(z):
+        images = signal(z) * maps.cdouble()[:, None]
+        axes = (-2, -1)
+        shifted = torch.fft.ifftshift(images, dim=axes)
+        data = torch.fft.fftn(shifted, dim=axes, norm="ortho")
+        return torch.fft.fftshift(data, dim=axes) * mask
+
+    return model, measured, x, dx, dy, encoding, maps
+
+
+@pytest.mark.parametrize("limit", [0.0, 0.02, 0.04])
+def test_encoded_products(limit):
+    model, measured, x, dx, dy, encoding, maps = acquisition()
+    p = mr.plan_jacobian(model, x, encoding=encoding, max_error=limit)
+    assert p.oshape == encoding.oshape
+    assert p.error_bound <= limit
+    assert p.matrix.weights[0].storage == (torch.bfloat16 if limit else torch.float32)
+    assert p.encoding.weights[-1].storage == (
+        torch.bfloat16 if limit == 0.04 else torch.complex64
+    )
+    point = x.cdouble()
+    tangent = torch.func.jvp(measured, (point,), (dx.cdouble(),))[1]
+    _, pull = torch.func.vjp(measured, point)
+    for result, want, scale, bound in [
+        (p.jvp(dx), tangent, dx, p.error_bound),
+        (p.vjp(dy), pull(dy.cdouble())[0], dy, p.error_bound),
+        (p.normal(dx), pull(tangent)[0], dx, p.normal_error_bound),
+    ]:
+        assert (result.cdouble() - want).norm() <= (bound + 5e-6) * scale.norm()
+    before = p.normal(dx)
+    maps.zero_()
+    assert torch.equal(before, p.normal(dx))
+
+
+def test_encoded_joint_limits_and_reuse():
+    model, _, x, _, dy, encoding, _ = acquisition()
+
+    def plan(products, **kw):
+        return mr.plan_jacobian(
+            model,
+            x,
+            encoding=encoding,
+            max_error=0.04,
+            expected_products=products,
+            **kw,
+        )
+
+    short, long = (1, 0, 0), (0, 0, 7)
+    high, low = plan(short), plan(long)
+    assert high.error_bound == 0 < low.error_bound
+    assert low.matrix.expected_uses == low.encoding.expected_uses == 14
+    assert low.retained_bytes < high.retained_bytes
+    assert low.workspace_bytes >= 3 * math.prod(model.oshape) * 8 + dy.nbytes
+    cap = low.retained_bytes + low.workspace_bytes
+    assert plan(short, max_bytes=cap).retained_bytes == low.retained_bytes
+    with pytest.raises(MemoryError):
+        plan(long, max_bytes=cap - 1)
+    with pytest.raises(MemoryError):
+        plan(long, max_bytes=cap, max_normal_error=0)
+    middle = plan(long, max_normal_error=0.4)
+    assert middle.normal_error_bound <= 0.4 < low.normal_error_bound
+    assert low.retained_bytes < middle.retained_bytes < high.retained_bytes
+    assert any("normal bound" in why for why in middle.matrix.refusals)
+
+
+def test_encoded_refusals():
+    model, _, x, _, _, encoding, maps = acquisition()
+    with pytest.raises(TypeError, match="LinearOperator"):
+        mr.plan_jacobian(model, x, encoding=model)
+    with pytest.raises(ValueError, match="encoding input"):
+        mr.plan_jacobian(model, x, encoding=encoding.H)
+    p = mr.plan_jacobian(model, x, encoding=encoding)
+    with pytest.raises(ValueError, match="shape"):
+        p.vjp(x)
+    maps.requires_grad_()
+    with pytest.raises(ValueError, match="fixed"):
+        mr.plan_jacobian(model, x, encoding=encoding)
+
+
+def test_attenuation_can_admit_a_larger_local_perturbation():
+    model, _, x, _, _ = fixture("locker")
+    local = mr.plan_jacobian(model, x, max_error=0.1)
+    limit = local.error_bound / 2
+    encoding = mr.Diagonal(torch.full(model.oshape, 0.25))
+    p = mr.plan_jacobian(model, x, encoding=encoding, max_error=limit)
+    assert p.matrix.error_bound == local.error_bound > limit
+    assert p.error_bound == local.error_bound / 4
+    assert p.normal_error_bound == local.normal_error_bound / 16
+
+
+def test_encoded_gauss_newton_correction():
+    """Convergence on a rounded equation can leave the original unsolved."""
+    model, measured, x, _, dy, encoding, _ = acquisition()
+
+    def real_signal(v):
+        y = measured(torch.view_as_complex(v.contiguous()))
+        return torch.view_as_real(y).flatten()
+
+    # Small independent dense reference in real coordinates, including
+    # channels where the signal ignores the imaginary parameter.
+    point = torch.view_as_real(x.cdouble())
+    j = torch.autograd.functional.jacobian(real_signal, point).flatten(1)
+    lam = 1.0
+    lhs = j.T @ j + lam * torch.eye(j.shape[1], dtype=j.dtype)
+    rhs = j.T @ torch.view_as_real(dy.cdouble()).flatten()
+    exact = torch.linalg.solve(lhs, rhs)
+    full = mr.plan_jacobian(model, x, encoding=encoding)
+    target = full.vjp(dy)
+    for limit in (0.02, 0.04):
+        plan = mr.plan_jacobian(
+            model, x, encoding=encoding, max_error=limit, expected_products=(0, 1, 80)
+        )
+        opts = dict(lam=lam, iters=80, check=1, tol=1e-6)
+        b = plan.vjp(dy)
+        step = mr.cg(plan.normal, b, **opts)
+        assert (b - plan.normal(step) - lam * step).norm() < 3e-6 * b.norm()
+
+        residual = target - full.normal(step) - lam * step
+        assert residual.norm() > 1e-4 * target.norm()
+        corrected = step + mr.cg(plan.normal, residual, **opts)
+        assert (
+            target - full.normal(corrected) - lam * corrected
+        ).norm() < 2e-5 * target.norm()
+        observed = torch.view_as_real(corrected.cdouble()).flatten()
+        assert (observed - exact).norm() < 2e-5 * exact.norm()
+
+        # The checked solver forms the RHS once with the original
+        # coefficients and applies the compact normal only inside CG.
+        out = mr.jacobian_step(
+            model, x, dy, encoding=encoding, lam=lam, max_error=limit, tol=2e-5
+        )
+        first, second = out.compact_residuals
+        assert first > 1e-4
+        assert second == out.relative_residual <= 2e-5
+        observed = torch.view_as_real(out.step.cdouble()).flatten()
+        assert (observed - exact).norm() < 2e-5 * exact.norm()
+        assert (lhs @ observed - rhs).norm() < 2e-5 * rhs.norm()
+
+
+def test_checked_step_budget_and_fallback():
+    model, _, x, _, dy, encoding, _ = acquisition()
+    ref = mr.plan_jacobian(model, x, encoding=encoding)
+    low = mr.plan_jacobian(model, x, encoding=encoding, max_error=0.04)
+    work = max(ref.workspace_bytes, low.workspace_bytes)
+    cap = ref.retained_bytes + low.retained_bytes + work + 8 * x.nbytes
+    minimum = ref.retained_bytes + ref.workspace_bytes + 6 * x.nbytes
+
+    def solve(budget, **opts):
+        return mr.jacobian_step(
+            model,
+            x,
+            dy,
+            encoding=encoding,
+            lam=1.0,
+            max_error=0.04,
+            max_bytes=budget,
+            **opts,
+        )
+
+    # A tight residual forces a fresh reference solve after two updates.
+    out = solve(cap, tol=2e-6)
+    assert out.total_bytes == cap
+    assert out.reference_bytes == ref.retained_bytes
+    assert out.compact_bytes == low.retained_bytes
+    assert out.workspace_bytes == work
+    assert out.state_bytes == 8 * x.nbytes
+    assert out.relative_residual <= 2e-6 < out.compact_residuals[-1]
+    for budget in (cap - 1, minimum):
+        full = solve(budget, tol=2e-6)
+        assert not full.compact_residuals
+        assert full.total_bytes == minimum
+        assert full.compact_bytes == 0
+        torch.testing.assert_close(full.step, out.step)
+    assert solve(cap, max_normal_error=0).total_bytes == minimum
+    with pytest.raises(MemoryError):
+        solve(minimum - 1)
+    with pytest.raises(RuntimeError, match="original relative residual"):
+        solve(cap, iters=1)
+
+
+def test_checked_step_single_linearization_and_zero_rhs(monkeypatch):
+    model, _, x, _, dy = fixture("locker")
+    calls = []
+    original = model.linearize
+
+    def once(point):
+        calls.append(point)
+        return original(point)
+
+    monkeypatch.setattr(model, "linearize", once)
+    out = mr.jacobian_step(model, x, dy.zero_(), lam=1, max_error=0.1)
+    assert len(calls) == 1
+    assert out.compact_bytes and not out.compact_residuals
+    assert not out.step.any() and out.relative_residual == 0
+
+
+def test_checked_step_refusals():
+    model, _, x, _, dy = fixture("echo")
+    for args in (
+        dict(lam=0),
+        dict(lam=math.inf),
+        dict(lam=True),
+        dict(tol=math.nan),
+        dict(iters=False),
+        dict(max_bytes=True),
+        dict(max_error=-1),
+        dict(max_normal_error=-1),
+    ):
+        with pytest.raises(ValueError):
+            mr.jacobian_step(model, x, dy, **({"lam": 1.0} | args))
+    for bad in (dy * math.nan, dy[1:], dy.clone().requires_grad_()):
+        with pytest.raises(ValueError):
+            mr.jacobian_step(model, x, bad, lam=1)
+    with pytest.raises(MemoryError, match="CG state"):
+        mr.jacobian_step(model, x, dy, lam=1, max_bytes=0)
+
+
+def test_checked_step_reserves_larger_reference_workspace(monkeypatch):
+    from dataclasses import replace
+
+    from mrlang import _jacobian_precision as precision
+
+    model, _, x, _, dy, encoding, _ = acquisition()
+    bind = precision._bind
+
+    def larger_reference(stage, error, *args):
+        plan = bind(stage, error, *args)
+        if error == 0:
+            return replace(plan, workspace_bytes=plan.workspace_bytes + 64)
+        return plan
+
+    opts = dict(encoding=encoding, lam=1.0, max_error=0.04, tol=2e-5)
+    monkeypatch.setattr(precision, "_bind", larger_reference)
+    mixed = mr.jacobian_step(model, x, dy, **opts)
+    assert mixed.compact_bytes
+    cap = mixed.total_bytes - 1
+    out = mr.jacobian_step(model, x, dy, max_bytes=cap, **opts)
+    assert out.total_bytes <= cap
+    assert out.compact_bytes == 0

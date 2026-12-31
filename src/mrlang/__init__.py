@@ -23,6 +23,7 @@ from . import _wisdom as wisdom
 from . import design, nets, priors, trains, uncertainty
 from ._across import joint_series
 from ._adam import adam
+from ._adaptive_cg import adaptive_cg
 from ._algebra import (
     Identity,
     Zero,
@@ -51,6 +52,7 @@ from ._gauss_newton_steps import gauss_newton_steps
 from ._grappa import Grappa, SliceGrappa
 from ._implicit_echo import implicit_echo_fit
 from ._inr import INR
+from ._jacobian_precision import jacobian_step, plan_jacobian
 from ._joint import JointCoils, LookLocker, LookLockerT1, SmoothMaps, SmoothUnknown
 from ._lbfgs import lbfgs
 from ._least_squares import least_squares, lsmr, lsqr
@@ -69,10 +71,12 @@ from ._linop import (
     Sampling,
 )
 from ._many_solve import solve_many
+from ._mechanics import elastic_equilibrium
 from ._misfit import Misfit
 from ._model import IRGNMBlock, SignalModel, gauss_newton, irgnm
 from ._nlop import NonlinearOperator, TorchFunction
 from ._nufft import NUFFT
+from ._operator_precision import plan_precision
 from ._partial_fourier import RealImage
 from ._pocs import POCSBlock, pocs
 from ._precision_solve import LeastSquares, solve
@@ -95,11 +99,14 @@ from ._sequences import FSE, MRF, EPGSequence, SequenceModel
 from ._shape import Convolve, Extract, Permute, Reshape, Roll
 from ._smooth import nmapg
 from ._solvers import admm, cg, fista, max_eig, soft_threshold, solver_plan
+from ._stencil import build_stencils, use_stencils
 from ._stream import memory, pin, release, reserve
 from ._torchop import TorchOp
 from ._transition import PulseShape
+from ._tune_adaptive import tune_adaptive_cg
 from ._tune_dictionary import tune_dictionary
 from ._tune_least_squares import load_least_squares_plan, tune_least_squares
+from ._tune_solve import load_solve_plan, tune_solve
 from ._unfold import SenseUnfolding
 from ._unrolled import Unrolled
 from ._varpro import varpro
@@ -172,15 +179,25 @@ __all__ = [
     "jit_compile_count",
     "threads_attached",
     "cg",
+    "adaptive_cg",
     "cg_plan",
     "cg_steps",
+    "elastic_equilibrium",
+    "build_stencils",
+    "use_stencils",
     "LeastSquares",
     "solve",
     "solve_many",
     "least_squares",
+    "tune_adaptive_cg",
     "tune_least_squares",
+    "tune_solve",
     "tune_sense_storage",
+    "plan_precision",
+    "plan_jacobian",
+    "jacobian_step",
     "load_least_squares_plan",
+    "load_solve_plan",
     "lsmr",
     "lsqr",
     "admm",
