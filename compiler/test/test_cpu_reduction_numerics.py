@@ -33,7 +33,8 @@ def direct_source():
     end = text.index("struct Cpu : Passes<Cpu>", start)
     helpers = text[start:end]
     start = text.index("    const int64_t parts = (n + PART - 1) / PART;")
-    end = text.index("\n  }\n\n  bool failed", start)
+    # Stop at the closing brace of run, independent of other Cpu methods.
+    end = text.index("\n  }\n", start)
     return helpers, text[start:end]
 
 
