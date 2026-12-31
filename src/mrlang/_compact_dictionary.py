@@ -414,17 +414,21 @@ class CompactDictionary:
                     place.view(-1)[start:stop].copy_(at)
             else:
                 at = place.view(-1)[start:stop].long()
-            unit = self._decode(at) if rows is None else rows.index_select(0, at)
-            by = (unit.conj() * s).sum(1)
+            result = self._finish(s, at, rows, out is not None)
             if scale is not None:
-                scale.view(-1)[start:stop] = by * self._over[at]
+                scale.view(-1)[start:stop] = result
             if out is not None:
-                projected = by[:, None] * unit
+                projected = result
                 if direct:
                     out[0, :, j].copy_(projected.mT)
                 else:
                     out[i, :, j] = projected
         return place
+
+    def _finish(self, s, at, rows, project):
+        unit = self._decode(at) if rows is None else rows.index_select(0, at)
+        by = (unit.conj() * s).sum(1)
+        return by[:, None] * unit if project else by * self._over[at]
 
     @torch.no_grad()
     def match(self, x, axis=0):

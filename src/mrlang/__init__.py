@@ -88,6 +88,7 @@ from ._pridu import PRIDUBlock, pridu
 from ._priors import Wavelet, low_rank_threshold
 from ._pulse import play_pulse, spinors
 from ._ramp import RampResampling
+from ._refined_dictionary import RefinedDictionary
 from ._rigid import JointPoses, RigidTransform, ShotSense
 from ._runtime import (
     counters,
@@ -142,6 +143,7 @@ __all__ = [
     "nets",
     "Denoiser",
     "Dictionary",
+    "RefinedDictionary",
     "tune_dictionary",
     "Unrolled",
     "design",
