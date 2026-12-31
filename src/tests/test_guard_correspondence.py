@@ -3,12 +3,11 @@
 import math
 from dataclasses import replace
 
+import mrlang as mr
 import pytest
 import torch
-from test_stencil import compiler  # noqa: F401
-
-import mrlang as mr
 from mrlang._operator_precision import _choices, _stage
+from test_stencil import compiler  # noqa: F401
 
 
 @pytest.mark.usefixtures("compiler")
