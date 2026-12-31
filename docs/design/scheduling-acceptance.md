@@ -140,3 +140,51 @@ x-12 was in start 2. Its packing overlap was in start 3. The largest
 deviation rounds to 0.3% at one decimal place and exceeds 0.3% before
 rounding. The retrospective ledger cannot rule out interference or
 unobserved CPU activity. All records and scoring thresholds stand.
+
+## Which trial supplied a cache hit?
+
+[The offline check](../../bench/schedule_origin.py) requires a measured
+pass report, a subsequent cache-hit report and at least one archived
+wisdom file. Use the reporting fields from [draft #737](https://github.com/mcencini/mrlang/pull/737).
+A report without a trial ID cannot establish the link. Keep a copy of
+the original wisdom file when replacing the winner for the same key.
+
+```sh
+python -m bench.schedule_origin measured.json hit.json newer-wisdom.json original-wisdom.json
+python -m unittest bench.test_schedule_origin bench.test_schedule_trace bench.test_schedule_search
+```
+
+The check matches case, slot, trial ID, library identity and selected
+plan. It compares times and predictions at the precision saved by the
+writer. It preserves the original shortlist, including names left
+untimed, and rejects conflicting copies of a measurement. It cannot
+reconstruct missing evidence or prove that a later execution ran the
+selected kernel. Device observations are a separate part of S1.
+
+For a development check, combine a9688ff2 with draft 4ab1cd79 locally
+(tree 216221f8). In a fresh process with a private `MRLANG_WISDOM` file
+and the CPU lines library, save the output of this example. Repeat with
+the same file in another process to obtain the hit.
+
+```python
+import json
+import torch
+import mrlang as mr
+from mrlang import _composed
+
+torch.set_num_threads(1)
+g = torch.Generator().manual_seed(483)
+maps = torch.randn(4, 16, 16, 16, dtype=torch.complex64, generator=g)
+mask = torch.rand(16, 16, 16, generator=g)
+op = mr.Sense(maps, mask=mask).N
+print(json.dumps(_composed.told(op, torch.device("cpu"))))
+```
+
+At one and four threads each measurement timed six candidates. We
+copied each private file, removed just its measured winner from the copy
+and repeated the measurement and reload. Both replacements changed the
+selected plan. The four fresh-process hits and two additional same-process
+reloads all matched their own trials. All eight mismatched joins failed
+when given the other trial's hit or only the other archive. These checks
+exercise provenance under changing timings. They give no speed ranking.
+The draft remains outside the campaign.
