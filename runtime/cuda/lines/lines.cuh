@@ -180,8 +180,8 @@ struct Differences {
  *
  * Or, with `b`, a step of the image instead: of_p p + of_answer answer + of_b b,
  * written over p, and the answer nowhere (a gradient step, `Descend` in
- * passes.h), and of that sum the proximal step `then` (common/pointwise.h).  Only a kernel that asks `descent_for` knows of it; the others
- * leave `done` as it is. */
+ * passes.h), and of that sum the proximal step `then` (common/pointwise.h).  Only a kernel
+ * that asks `descent_for` knows of it; the others leave `done` as it is. */
 struct Ends {
 
 	const cplx* p;
@@ -238,12 +238,13 @@ struct Descent {
 	mrlang_point::Any<float> then;	/* a proximal step of what that makes */
 	static constexpr bool SUMS = false;
 
-	/* What z at g becomes, which is `old`, as the answer there is v */
-	MRLANG_DEVICE cplx made(size_t g, cplx old, cplx v) const
+	/* The sum that z at g becomes, which is `old`, as the answer there is v: without `then`, for a
+	 * kernel that reads all its entries of b first.  A branch behind a read waits for it. */
+	MRLANG_DEVICE cplx sum(size_t g, cplx old, cplx v) const
 	{
-		return then(cadd(cscale(old, of_z), cadd(cscale(v, of_answer), cscale(b[g], of_b))));
+		return cadd(cscale(old, of_z), cadd(cscale(v, of_answer), cscale(b[g], of_b)));
 	}
-	MRLANG_DEVICE void operator()(size_t g, cplx old, cplx v) const { z[g] = made(g, old, v); }
+	MRLANG_DEVICE void operator()(size_t g, cplx old, cplx v) const { z[g] = then(sum(g, old, v)); }
 
 	/* The same from a pointer to the entry of z, for a copy that writes it (turned.cuh). */
 	MRLANG_DEVICE void store(cplx* to, cplx v) const { (*this)((size_t)(to - z), *to, v); }

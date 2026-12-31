@@ -301,8 +301,12 @@ MRLANG_DEVICE void series_block(const Series& f, const Map& map, L l, const cplx
 
 		entries([&](unsigned i, unsigned r, size_t g, size_t) {
 
-			sum[i][r] = down.made(g, in[i][r], sum[i][r]);
+			sum[i][r] = down.sum(g, in[i][r], sum[i][r]);
 		});
+
+		if (mrlang_point::NONE != down.then.kind)
+			entries([&](unsigned i, unsigned r, size_t, size_t) { sum[i][r] = down.then(sum[i][r]); });
+
 		entries([&](unsigned i, unsigned r, size_t g, size_t) { down.z[g] = sum[i][r]; });
 		return;
 	}
