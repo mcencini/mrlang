@@ -9,19 +9,22 @@ from bench.schedule_cpu_reuse import ARMS, DATA, OBSERVED, admit, replay, report
 
 def case():
     base = source()[0]
-    return dict(
-        seed=base["seed"],
-        repeat=0,
-        prefix_ms=[1000.0, 10.0, 9.0, 11.0],
-        solves_ms={
-            "rule": [10.0] * OBSERVED,
-            "1": [50.0] + [8.0] * (OBSERVED - 1),
-            "5": [90.0] + [7.0] * (OBSERVED - 1),
-        },
-        choices={k: base["executable"][i] for i, k in enumerate(ARMS)},
-        errors=dict.fromkeys(ARMS, 1e-7),
-        groups={"1": 12, "5": 12},
-    ), base
+    return (
+        dict(
+            seed=base["seed"],
+            repeat=0,
+            prefix_ms=[1000.0, 10.0, 9.0, 11.0],
+            solves_ms={
+                "rule": [10.0] * OBSERVED,
+                "1": [50.0] + [8.0] * (OBSERVED - 1),
+                "5": [90.0] + [7.0] * (OBSERVED - 1),
+            },
+            choices={k: base["executable"][i] for i, k in enumerate(ARMS)},
+            errors=dict.fromkeys(ARMS, 1e-7),
+            groups={"1": 12, "5": 12},
+        ),
+        base,
+    )
 
 
 def test_cost_and_projection():

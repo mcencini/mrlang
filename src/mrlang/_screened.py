@@ -251,15 +251,18 @@ def solve(problem, accuracy, iters, check, precond, minimal, cap):
             f"fine residual {residual:g} exceeds requested {accuracy * initial:g}"
         )
     reason = "screened face diffusion with " + (precond or "plain CG")
-    return ScreenedResult(
-        x,
-        "cg",
-        reason,
-        precond,
-        coarse.size if coarse else 0,
-        iterations,
-        products,
-        residual,
-        initial,
-        peak,
-    ), refusals
+    return (
+        ScreenedResult(
+            x,
+            "cg",
+            reason,
+            precond,
+            coarse.size if coarse else 0,
+            iterations,
+            products,
+            residual,
+            initial,
+            peak,
+        ),
+        refusals,
+    )
