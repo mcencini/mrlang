@@ -57,7 +57,10 @@ rotation freshness after tracked edits. `ProfileConversion` bounds the
 clamped CPU knot and signed conversion under its IEEE assumptions.
 The [four-lane pulse loop](formal-verification.md#cpu-epg-pulse-loop-control-flow)
 has checked branch edges and a Lean row invariant under those premises.
-Other workers, host launch correspondence, untracked writes, conflicting
+The [four-lane launch](formal-verification.md#cpu-epg-launch-arguments-and-b1-reads)
+forwards all 84 ABI words and the voxel count under the stated runtime
+assumptions. Concrete tests inspect native and ctypes launch packets.
+Other workers, general host marshalling, untracked writes, conflicting
 accesses, upstream arithmetic and machine code remain open.
 
 From the repository root with `build/compiler/mrlang-opt`, LLVM 18's
@@ -65,7 +68,7 @@ From the repository root with `build/compiler/mrlang-opt`, LLVM 18's
 toolchain and the [pinned Lean environment](formal-verification.md#reproducing-proof-checks), run
 
 ```sh
-python -m pytest -q compiler/test/test_{formal_subspace_gram,parallel_certificate,lowered_certificate,translated_certificate,optimized_certificate,vector_certificate,masked_certificate,indirect_certificate,native_profile_certificate,profile_guard_certificate,profile_flow_certificate,precision_types}.py
+python -m pytest -q compiler/test/test_{formal_subspace_gram,parallel_certificate,lowered_certificate,translated_certificate,optimized_certificate,vector_certificate,masked_certificate,indirect_certificate,native_profile_certificate,profile_guard_certificate,profile_flow_certificate,profile_launch_certificate,precision_types}.py
 python -m pytest -q compiler/test/test_{solver_liveness,scratch_sizes,cpu_reduction_numerics,packed_map_numerics}.py
-(cd verification && lake build MriVerification.LoweredProducts MriVerification.TranslatedProducts MriVerification.OptimizedProducts MriVerification.VectorProducts MriVerification.MaskedProducts MriVerification.IndirectProducts MriVerification.NativeProfileProducts MriVerification.ProfileGuardProducts MriVerification.ProfileConversion MriVerification.ProfileFlowProducts)
+(cd verification && lake build MriVerification.LoweredProducts MriVerification.TranslatedProducts MriVerification.OptimizedProducts MriVerification.VectorProducts MriVerification.MaskedProducts MriVerification.IndirectProducts MriVerification.NativeProfileProducts MriVerification.ProfileGuardProducts MriVerification.ProfileConversion MriVerification.ProfileFlowProducts MriVerification.ProfileLaunchProducts)
 ```

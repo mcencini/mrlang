@@ -17,6 +17,30 @@ No automatic policy changes.
 | Calibrated coil prediction on missing samples | No symmetry guarantee. Explicit restarted GMRES uses only forward products. Compare independent shift matrices, direct solve, SciPy GMRES and native LSQR/LSMR in `square_mri`. |
 | Changing inner accuracy or updated coil scaling within a solve | A flexible right-preconditioned method must retain each actual direction. `test_last_scaling_cannot_recover_a_variable_basis` gives a two-coil counterexample. No admitted variable preconditioner in GMRES. |
 
+### Where a change of solver would change the problem
+
+In `runtime/solvers.h`, CG applies a fixed normal during one solve.
+ADMM can update its penalty **between** solves. The circulant inverse
+includes the shift and the current penalty term and must be rebuilt
+when either changes. An update between solves does not require flexible
+CG inside one solve. FISTA applies a forward gradient step and a prox.
+Acceleration changes the finite trace. Its stationary derivative instead
+uses the linearized fixed point where the prox is differentiable. IRGNM
+relinearizes between steps, with a damped normal or an inner proximal
+solve when a prior is present. A changing Jacobian between outer steps
+does not by itself motivate flexible Arnoldi either.
+
+The [operator tape](solvers.md) in `_tape.py` and `runtime/common/list.h`
+records block arithmetic, operator callbacks and the lifetime of their
+buffers. A recorded ADMM block may contain an implicit linear solve.
+Replacing it by a fixed restart count would change both the stopping
+contract and the derivative. Likewise, eliminating a voxel amplitude by
+variable projection depends on separability and a nonsingular local
+fit. It cannot remove a spatially coupled unknown without a recovery
+rule. See [finite versus stationary fits](gauss-newton-steps.md) and
+[checked field recovery](field-split.md). Keep the new square method
+explicit and outside these derivative and tape contracts.
+
 ## Explicit restarted GMRES
 
 ```python
