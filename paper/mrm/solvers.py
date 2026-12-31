@@ -11,14 +11,17 @@ first acquisition.  Other data are solved then, the ways in shuffled order.
 ``curve``: a solve stopped after so many iterations, timed as a whole.  Problems are
 simulated: Cartesian SENSE with random and with regular samples, with weights, radial
 samples of one coil, and mixtures by a matrix.  A method that says no stays in the file
-with its reason.  On a card ``peak_bytes`` is what one solve holds above the encoding
-and the data.
+with its reason.  ``peak_bytes`` is what one solve holds above the encoding and the
+data.  ``panels`` with ``--card DIR`` draws the results of a card beside them.
 """
 
 import argparse
+import ctypes
+import gc
 import json
 import pathlib
 import random
+import re
 import statistics
 import time
 
@@ -74,10 +77,24 @@ def timed(call, b):
     return out, 1e3 * (time.perf_counter() - start)
 
 
-def peak(call, b) -> int | None:
-    """The bytes that one solve holds above what is there before it, on a card."""
+def held(what: str) -> int:
+    """``VmRSS`` or ``VmHWM`` of this process, in bytes."""
+    said = pathlib.Path("/proc/self/status").read_text()
+    return 1024 * int(re.search(rf"{what}:\s*(\d+)", said)[1])
+
+
+def peak(call, b) -> int:
+    """The bytes that one solve holds above what is there before it.
+
+    On a processor this is the growth of the process, after its freed memory went back
+    to the system."""
     if not b.is_cuda:
-        return None
+        gc.collect()
+        ctypes.CDLL(None).malloc_trim(0)
+        before = held("VmRSS")
+        pathlib.Path("/proc/self/clear_refs").write_text("5")
+        call(b)
+        return held("VmHWM") - before
     torch.cuda.reset_peak_memory_stats()
     before = torch.cuda.memory_allocated()
     call(b)
@@ -181,78 +198,94 @@ def middle(row, way) -> float:
 
 def panels(args) -> None:
     rows = read(args.dir)
-    first = rows[0]
-    where = first.get("processor", "cpu")
+    sets = [("processor", rows)]
+    if args.card:
+        sets.append((args.card_name, read(args.card)))
 
-    def provenance(what):
+    def provenance(what, sets):
+        first = sets[0][1][0]
+        where = "; ".join(rows[0].get("processor", "cpu") for _, rows in sets)
         return {
             "dataset": what,
-            "revision": first["revision"],
+            "revision": ", ".join(dict.fromkeys(r[0]["revision"] for _, r in sets)),
             "configuration": f"{first['size']}^2; tol {TOL}; damp {DAMP}; {where}",
             "source": "paper/mrm/solvers.py, one JSON file per problem",
             "scope": "development",
         }
 
-    def curves(row):
-        return [
-            {
-                "label": SAID[m],
-                "points": [{"x": t, "y": r, "status": "ok"} for _, t, r in points],
-            }
-            for m, points in row["curve"].items()
-        ]
-
     shape = {"kind": "xy", "connect": True, "yScale": "log"}
-    curve = shape | {"xLabel": "Time (ms)", "yLabel": "Relative normal residual"}
-    counts = [1, 2, 5, 10, 20, 50, 100, 200]
-    reuse = []
-    for label, way in (("Rules (auto)", "auto"), ("Timed once", "tuned")):
-        start = first["tuning_ms"] if way == "tuned" else 0
-        points = [(n, (start + n * middle(first, way)) / 1e3) for n in counts]
-        points = [{"x": n, "y": t, "status": "ok"} for n, t in points]
-        reuse.append({"label": label, "points": points})
-    chosen = []
-    for label, way in (("Rules (auto)", "auto"), ("Timed once", "tuned")):
-        points = []
-        for i, r in enumerate(rows):
-            best = min(middle(r, m) for m in r["ms"] if m in METHODS)
-            points.append({"x": i + 1, "y": middle(r, way) / best, "status": "ok"})
-        chosen.append({"label": label, "points": points})
+
+    def curves(where, rows, i):
+        row = rows[i]
+        return shape | {
+            "xLabel": "Time (ms)",
+            "yLabel": "Relative normal residual",
+            "provenance": provenance(f"{row['title']}, {where}", [(where, rows)]),
+            "series": [
+                {
+                    "label": SAID[m],
+                    "points": [{"x": t, "y": r, "status": "ok"} for _, t, r in points],
+                }
+                for m, points in row["curve"].items()
+            ],
+        }
+
+    ways = (("Rules", "auto"), ("Timed", "tuned"))
+    reuse, chosen, name = [], [], "random"
+    for where, some in sets:
+        one = next(r for r in some if r["problem"] == name)
+        for label, way in ways:
+            start = one["tuning_ms"] if way == "tuned" else 0
+            counts = [1, 2, 5, 10, 20, 50, 100, 200, 500]
+            points = [(n, (start + n * middle(one, way)) / 1e3) for n in counts]
+            points = [{"x": n, "y": t, "status": "ok"} for n, t in points]
+            reuse.append({"label": f"{label}, {where}", "points": points})
+            points = []
+            for i, r in enumerate(some):
+                best = min(middle(r, m) for m in r["ms"] if m in METHODS)
+                points.append({"x": i + 1, "y": middle(r, way) / best, "status": "ok"})
+            chosen.append({"label": f"{label}, {where}", "points": points})
+
+    def said(rows, i, m):
+        r = rows[i]
+        return f"{middle(r, m):.3g}" if m in r["ms"] else "no"
+
     body = []
-    for r in rows:
-        times = [
-            f"{middle(r, m):.0f}" if m in r["ms"] else r["methods"][m]["status"]
-            for m in METHODS
-        ]
-        body.append([r["problem"], *times[:3], f"{times[3]}; {SAID[r['tuned']]}"])
+    for i, r in enumerate(rows):
+        times = [" / ".join(said(some, i, m) for _, some in sets) for m in METHODS]
+        times = ["not supported" if set(t) <= set("no /") else t for t in times]
+        body.append([r["problem"], *times])
+    title = rows[0]["title"]
     out = {
-        "4B": curve
-        | {"provenance": provenance(first["title"]), "series": curves(first)},
-        "S6A": curve | {"provenance": provenance(rows[-2]["title"])},
+        "4B": curves(*sets[0], 0),
         "4C": shape
         | {
-            "provenance": provenance(first["title"]),
+            "provenance": provenance(title, sets),
             "xLabel": "Acquisitions solved",
             "xScale": "log",
             "yLabel": "Time with tuning (s)",
             "series": reuse,
         },
+        "S6A": curves(*sets[-1], -2),
         "S6B": {
             "kind": "xy",
             "connect": False,
-            "provenance": provenance(f"{len(rows)} problems"),
+            "provenance": provenance(f"{len(rows)} problems", sets),
             "xLabel": "Problem",
             "yLabel": "Time / fastest method",
             "series": chosen,
         },
         "S6C": {
             "kind": "table",
-            "provenance": provenance(f"{len(rows)} problems, ms"),
-            "columns": ["Problem", "LSQR", "LSMR", "CG", "Direct; tuned"],
+            "provenance": provenance(
+                f"{len(rows)} problems, ms, {' / '.join(w for w, _ in sets)}", sets
+            ),
+            "columns": ["Problem", *(SAID[m] for m in METHODS)],
             "rows": body,
         },
     }
-    out["S6A"]["series"] = curves(rows[-2])
+    if args.card:
+        out["4D"] = curves(*sets[1], 0)
     text = json.dumps({"schemaVersion": 1, "panels": out}, indent=1, allow_nan=False)
     (args.dir / "panels.json").write_text(text + "\n")
     figure(rows, args.dir / "solvers")
@@ -330,6 +363,8 @@ def main() -> None:
     ap.add_argument("--problems", nargs="+", help="some of them, by name")
     ap.add_argument("--rounds", type=int, default=15)
     ap.add_argument("--device", default="cpu")
+    ap.add_argument("--card", type=pathlib.Path, help="panels: results of a card")
+    ap.add_argument("--card-name", default="A40")
     ap.add_argument("--threads", type=int, default=4)
     args = ap.parse_args()
     if args.do == "run" and not args.revision:

@@ -25,7 +25,8 @@ export const FIGURES = [
   { id: "fig04", title: "Automatic reconstruction planning", panels: [
     p("4A", "Explicit and opt-in automatic choices", "schematic", "solver"),
     p("4B", "Convergence at matched accuracy", "xy", "Pinned methods and automatic planner versus elapsed time"),
-    p("4C", "Tuning overhead and break-even", "xy", "Setup-inclusive total time vs number of reuses", 2),
+    p("4C", "Tuning overhead and break-even", "xy", "Setup-inclusive total time vs number of reuses"),
+    p("4D", "Convergence on a graphics card", "xy", "The same problem and tolerance on a second device"),
   ]},
   { id: "fig05", title: "Physics-guided learning and PyTorch", panels: [
     p("5A", "Plug-and-play", "images", "Matched PnP baseline and MRLang reconstruction"),
