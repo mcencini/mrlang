@@ -4,7 +4,7 @@
 
 For planes and volumes with coil maps, with and without a basis, the encoding, its
 adjoint and the two together run by the kernels of their parts and by every way there is
-PLACE
+through the general passes (``_composed.ways``).  Each answer is compared with that
 on the processor at a finer tolerance.  One line of JSON per way: the median time, the
 memory held beside input and output, and which one mrlang takes by itself.
 """
