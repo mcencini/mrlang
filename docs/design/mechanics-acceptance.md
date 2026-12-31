@@ -22,6 +22,8 @@ refer to `src/tests/test_<name>.py` unless qualified.
 - [x] [Mix polynomial degrees and channel counts](local-sparse-contract.md#mixed-degrees-and-independent-factor-channels)
   in one local sum. Check omitted factors, partial derivatives, decimated
   boundaries and bundles (`stencil_mixed`).
+- [x] Generate [bounded derivative bundles](local-sparse-contract.md#bounded-derivative-bundles) for mixed
+  degrees and replay higher derivatives without JIT (`stencil_bundle_masks`).
 - [x] [Apply real and complex smooth penalties and gradients](local-sparse-contract.md#smooth-robust-stencil-responses)
   to stencil sums. Check nested derivatives and JIT-off replay (`stencil_smooth`).
 - [x] [Generate local polynomial terms](local-sparse-contract.md#local-polynomial-expressions)
