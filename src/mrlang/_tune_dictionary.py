@@ -11,7 +11,7 @@ import torch
 
 from ._compact_dictionary import CompactDictionary
 from ._dictionary import Dictionary
-from ._equation import Unreadable
+from ._equation import LONG, ROWS, Unreadable
 from ._runtime import formula_library
 
 
@@ -98,6 +98,84 @@ def _build(name, atoms, values):
     )
 
 
+class _Reference(CompactDictionary):
+    """Reuse the packed exhaustive scorer, decoding original rows directly."""
+
+    def __init__(self, atoms):
+        self._source = atoms
+        self._k = atoms.shape[1]
+        self._complex = atoms.is_complex()
+        self._smallest = math.inf
+
+    def __len__(self):
+        return len(self._source)
+
+    def _decode(self, where):
+        # Match Dictionary's private normalization and the subsequent
+        # conversion to the signal precision in _Directions._best.
+        rows = self._source[where].to(
+            torch.complex128 if self._complex else torch.float64
+        )
+        norm = torch.linalg.vector_norm(rows, dim=1, keepdim=True)
+        self._smallest = min(self._smallest, float(norm.min()))
+        if not self._smallest:
+            raise ValueError(
+                f"atom {where.start + int(norm.argmin())} is zero or not finite"
+            )
+        return rows.div_(norm).to(self._source.dtype)
+
+    def labels(self, x, axis):
+        x, axis = self._taken(x, axis)
+        outer = math.prod(x.shape[:axis])
+        inner = math.prod(x.shape[axis + 1 :])
+        signals = x.resolve_neg().view(outer, self._k, inner)
+        index = x.new_empty((*x.shape[:axis], *x.shape[axis + 1 :]), dtype=torch.int32)
+        # Ordinary calibration also checks its scale and projection for
+        # overflow. Only bypass them when even 4*K component products
+        # times the largest reciprocal norm are safely representable.
+        bound = math.sqrt(torch.finfo(torch.float32).max)
+        for start in range(0, outer * inner, 1024):
+            stop = min(start + 1024, outer * inner)
+            ids = torch.arange(start, stop, device=x.device)
+            s = signals[ids // inner, :, ids % inner]
+            if float(s.abs().max()) > bound / (8 * self._k):
+                return None
+            at = self._nearest(s)
+            if self._smallest < 1 / bound:
+                return None
+            index.view(-1)[start:stop].copy_(at)
+        return index
+
+
+def _reference_labels(atoms, example, axis):
+    # Short tables can lower to scalar arithmetic rather than NEAREST.
+    # Preserve the ordinary path there and on older libraries.
+    if (
+        not LONG <= len(atoms) <= ROWS
+        or not atoms.is_contiguous()
+        or atoms.shape[1] > 64
+    ):
+        return None
+    lib = formula_library("cpu")
+    if not hasattr(lib, "mrlang_cpu_formula_nearest") or not hasattr(
+        lib, "mrlang_cpu_formula_group"
+    ):
+        return None
+    return _Reference(atoms).labels(example, axis)
+
+
+def _finite(t):
+    # Bound validation temporaries too. Do not copy a strided caller
+    # input just to flatten it for this check.
+    tile = 1 << 16
+    if t.numel() <= tile or not t.is_contiguous():
+        return bool(torch.isfinite(t).all())
+    flat = t.view(-1)
+    return all(
+        torch.isfinite(flat[i : i + tile]).all() for i in range(0, t.numel(), tile)
+    )
+
+
 def _trial(name, atoms, values, x, axis, matches, projections, compare):
     # The caller owns x. Restoring a fresh projection input is outside timing.
     y = x.clone() if projections else None
@@ -111,8 +189,8 @@ def _trial(name, atoms, values, x, axis, matches, projections, compare):
     first = perf_counter_ns() - start
     if compare and fit is None:
         fit = d.match(x, axis)
-    if (fit is not None and not torch.isfinite(fit.scale).all()) or (
-        y is not None and not torch.isfinite(y).all()
+    if (fit is not None and not _finite(fit.scale)) or (
+        y is not None and not _finite(y)
     ):
         raise ArithmeticError("nonfinite fit or projection")
     return d, None if fit is None else fit.index, first
@@ -183,8 +261,10 @@ def tune_dictionary(
     Alternatively, max_value_rmse explicitly permits rounding if every
     supplied real parameter map stays within this absolute root mean square
     error versus ordinary matching on the example. Both limits apply when
-    given together. A required comparison builds the ordinary reference
-    during calibration even if the returned dictionary must be smaller.
+    given together. When ordinary storage cannot fit, supported CPU
+    cases compute reference labels from original atom tiles. The rejected
+    ordinary dictionary then has no timing trial. Other cases still
+    prepare ordinary matching to check the example.
 
     Budget is bytes of retained tensor storage of the selected dictionary for
     these operations and this image layout. Calibration, scratch, outputs and
@@ -225,7 +305,7 @@ def tune_dictionary(
             or tensor.dtype not in (torch.float32, torch.complex64)
         ):
             raise TypeError("expected strided float32 or complex64 CPU inputs")
-        if not tensor.numel() or not torch.isfinite(tensor).all():
+        if not tensor.numel() or not _finite(tensor):
             raise ValueError("need nonempty finite inputs")
     if (
         atoms.ndim != 2
@@ -253,15 +333,16 @@ def tune_dictionary(
             or not 0 <= max_value_rmse < math.inf
         ):
             raise ValueError("max_value_rmse must be finite and nonnegative")
-        if (
-            values is None
-            or not values.is_floating_point()
-            or not torch.isfinite(values).all()
-        ):
+        if values is None or not values.is_floating_point() or not _finite(values):
             raise ValueError("need finite real parameter values for RMSE")
     cap = math.inf if budget is None else budget
     # Lower bound before the ordinary formula warms its native tables.
     lower = atoms.untyped_storage().nbytes() + atoms.nbytes * 2 + 8 * len(atoms)
+    if (
+        values is not None
+        and values.untyped_storage().data_ptr() != atoms.untyped_storage().data_ptr()
+    ):
+        lower += values.untyped_storage().nbytes()
     candidates = [("ordinary", lower)]
     if max_label_change is not None or max_value_rmse is not None:
         candidates.extend(_compact_sizes(atoms, values))
@@ -273,9 +354,17 @@ def tune_dictionary(
     trials, rejected = [], {}
     for name, minimum in candidates:
         ordinary = name == "ordinary"
-        if minimum > cap and not (ordinary and compare):
-            rejected[name] = f"needs at least {minimum} retained bytes"
-            continue
+        if minimum > cap:
+            if ordinary and compare and any(size <= cap for _, size in candidates[1:]):
+                reference = _reference_labels(atoms, example, axis)
+                if reference is not None:
+                    rejected[name] = (
+                        f"needs at least {minimum} retained bytes, tiled reference"
+                    )
+                    continue
+            else:
+                rejected[name] = f"needs at least {minimum} retained bytes"
+                continue
         try:
             d, labels, first = _trial(
                 name,
