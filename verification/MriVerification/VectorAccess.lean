@@ -37,24 +37,26 @@ def Part.scalar (a : Layout) : Part → Pointer
   | .realWeight => ⟨a.weights, 2, [(.iv 0, a.weightStride), (.iv 1, 2), (.lit 0, 1)]⟩
   | .imagWeight => ⟨a.weights, 2, [(.iv 0, a.weightStride), (.iv 1, 2), (.lit 1, 1)]⟩
 
-def Layout.matchesLoop (a : Layout) (l : Loop) :=
+def Layout.agreesLoop (a : Layout) (l : Loop) :=
   decide (a.rows ≤ 2^50 ∧ 4 ≤ a.cols ∧ a.cols ≤ 2^10 ∧
-    a.imageStride = a.cols ∧ a.weightStride = a.cols * 2 ∧
-    a.vectorEnd = a.cols / 4 * 4 ∧
-    a.tailStart = (if a.vectorEnd = a.cols then none else some a.vectorEnd)) &&
+    a.imageStride = a.cols ∧ a.weightStride = a.cols * 2) &&
   agrees l [a.rows, a.cols]
     [Part.scalar a .image, Part.scalar a .realWeight, Part.scalar a .imagWeight]
     (Part.scalar a .output)
 
+def Layout.matchesLoop (a : Layout) (l : Loop) :=
+  a.agreesLoop l && decide (a.vectorEnd = a.cols / 4 * 4 ∧
+    a.tailStart = (if a.vectorEnd = a.cols then none else some a.vectorEnd))
+
 /-- Range checks for the flagged row and column address operations.
 The low bit of the first component is clear for the scalar disjoint OR. -/
-theorem indices {l : Loop} {a : Layout} (ok : a.matchesLoop l)
+theorem indices {l : Loop} {a : Layout} (ok : a.agreesLoop l)
     {row col : Nat} (r : row < a.rows) (c : col < a.cols) :
     row * a.imageStride + col < 2^63 ∧ col * 2 < 2^63 ∧
     row * a.weightStride + col * 2 + 1 < 2^63 ∧
     (row * a.weightStride + col * 2) % 2 = 0 := by
-  simp only [Layout.matchesLoop, Bool.and_eq_true, decide_eq_true_eq] at ok
-  obtain ⟨⟨hr, _, hc, hi, hw, _⟩,_⟩ := ok
+  simp only [Layout.agreesLoop, Bool.and_eq_true, decide_eq_true_eq] at ok
+  obtain ⟨⟨hr, _, hc, hi, hw⟩,_⟩ := ok
   have bound := Nat.mul_le_mul_left row hc
   rw [hi, hw, ← Nat.mul_assoc]
   omega
@@ -95,8 +97,8 @@ theorem transition {l : Loop} {a : Layout} (ok : a.matchesLoop l) :
     0 < a.vectorEnd ∧ a.vectorEnd % 4 = 0 ∧ a.vectorEnd ≤ a.cols ∧
     a.tailStart.getD a.cols = a.vectorEnd ∧
     ∀ x, a.tailStart = some x → x < a.cols ∧ a.cols - x < 4 := by
-  simp only [Layout.matchesLoop, Bool.and_eq_true, decide_eq_true_eq] at ok
-  obtain ⟨⟨_, lo, _, _, _, endAt, tail⟩, _⟩ := ok
+  simp only [Layout.matchesLoop, Layout.agreesLoop, Bool.and_eq_true, decide_eq_true_eq] at ok
+  obtain ⟨⟨⟨_, lo, _⟩, _⟩, endAt, tail⟩ := ok
   rw [tail]
   split <;> simp <;> omega
 
@@ -126,6 +128,33 @@ theorem coverage {l : Loop} {a : Layout} (ok : a.matchesLoop l)
       intros
       omega
 
+private theorem span {l : Loop} {a : Layout} (ok : a.matchesLoop l)
+    {vector : Bool} {start lanes : Nat} (packet : Packet a vector start lanes) :
+    start + lanes ≤ a.cols := by
+  obtain ⟨_, aligned, bound, _⟩ := transition ok
+  unfold Packet at packet
+  omega
+
+private theorem certifiedWithin {l : Loop} {a : Layout} (ok : a.agreesLoop l) (p : Part)
+    {row start lanes lane b : Nat} (fits : start + lanes ≤ a.cols)
+    (r : row < a.rows) (i : lane < lanes) (k : b < p.width) :
+    ∃ s ∈ l.store :: l.loads, p.scalar a = expected s ∧
+      Access s.view (s.atIter (point row (start + lane))) b
+        (p.byte a row start lane b) ∧
+      (p.byte a row start lane b).2 < s.capacity ∧
+      (p.byte a row start lane b).2 < 2^63 := by
+  rw [same]
+  simp only [Layout.agreesLoop, Bool.and_eq_true] at ok
+  apply LoweredAccess.certified ok.2
+  · cases p <;> simp
+  · intro j h
+    have hj : j = 0 ∨ j = 1 := by simp at h; omega
+    rcases hj with rfl | rfl
+    · exact r
+    · change start + lane < a.cols
+      omega
+  · cases p <;> exact k
+
 theorem certified {l : Loop} {a : Layout} (ok : a.matchesLoop l) (p : Part)
     {vector : Bool} {row start lanes lane b : Nat} (packet : Packet a vector start lanes)
     (r : row < a.rows) (i : lane < lanes) (k : b < p.width) :
@@ -134,19 +163,7 @@ theorem certified {l : Loop} {a : Layout} (ok : a.matchesLoop l) (p : Part)
         (p.byte a row start lane b) ∧
       (p.byte a row start lane b).2 < s.capacity ∧
       (p.byte a row start lane b).2 < 2^63 := by
-  obtain ⟨_, aligned, bound, _⟩ := transition ok
-  rw [same]
-  simp only [Layout.matchesLoop, Bool.and_eq_true] at ok
-  apply LoweredAccess.certified ok.2
-  · cases p <;> simp
-  · intro j h
-    have hj : j = 0 ∨ j = 1 := by simp at h; omega
-    rcases hj with rfl | rfl
-    · exact r
-    · change start + lane < a.cols
-      unfold Packet at packet
-      omega
-  · cases p <;> exact k
+  exact certifiedWithin (Bool.and_eq_true_iff.mp ok).1 p (span ok packet) r i k
 
 inductive Buffer
   | image | weights | output
@@ -179,6 +196,19 @@ private theorem splitByte (a : Layout) (u : Buffer) (row start : Nat)
     congr 1
     omega
 
+theorem wholeWithin {l : Loop} {a : Layout} (ok : a.agreesLoop l) (u : Buffer)
+    {row start lanes offset : Nat} (bound : start + lanes ≤ a.cols)
+    (r : row < a.rows) (fits : offset < lanes * u.width) :
+    ∃ s ∈ l.store :: l.loads, ∃ i < lanes, ∃ b,
+      Access s.view (s.atIter (point row (start + i))) b
+        (u.byte a row start offset) ∧
+      (u.byte a row start offset).2 < s.capacity ∧
+      (u.byte a row start offset).2 < 2^63 := by
+  obtain ⟨p, i, b, hi, hb, eq⟩ := splitByte a u row start fits
+  obtain ⟨s, hs, _, rest⟩ := certifiedWithin ok p bound r hi hb
+  rw [eq]
+  exact ⟨s, hs, i, hi, b, rest⟩
+
 /-- Every byte of the physical load or store belongs to a valid scalar
 site, including the final byte of a vector that ends at a row boundary. -/
 theorem whole {l : Loop} {a : Layout} (ok : a.matchesLoop l) (u : Buffer)
@@ -189,9 +219,6 @@ theorem whole {l : Loop} {a : Layout} (ok : a.matchesLoop l) (u : Buffer)
         (u.byte a row start offset) ∧
       (u.byte a row start offset).2 < s.capacity ∧
       (u.byte a row start offset).2 < 2^63 := by
-  obtain ⟨p, i, b, hi, hb, eq⟩ := splitByte a u row start fits
-  obtain ⟨s, hs, _, rest⟩ := certified ok p packet r hi hb
-  rw [eq]
-  exact ⟨s, hs, i, hi, b, rest⟩
+  exact wholeWithin (Bool.and_eq_true_iff.mp ok).1 u (span ok packet) r fits
 
 end MriVerification.VectorAccess

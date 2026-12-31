@@ -20,6 +20,7 @@ import MriVerification.LoweredProducts
 import MriVerification.TranslatedProducts
 import MriVerification.OptimizedProducts
 import MriVerification.VectorProducts
+import MriVerification.MaskedProducts
 import MriVerification.PassBindings
 import MriVerification.PassScratch
 import MriVerification.PassBorrow
@@ -519,3 +520,27 @@ import MriVerification.StencilShift
 /-- info: 'MriVerification.VectorAccess.whole' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms MriVerification.VectorAccess.whole
+
+/-- info: 'MriVerification.MaskedAccess.trip' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.MaskedAccess.trip
+
+/-- info: 'MriVerification.MaskedAccess.disjoint' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.MaskedAccess.disjoint
+
+/-- info: 'MriVerification.MaskedAccess.active' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.MaskedAccess.active
+
+/-- info: 'MriVerification.MaskedAccess.coverage' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.MaskedAccess.coverage
+
+/-- info: 'MriVerification.MaskedAccess.whole' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.MaskedAccess.whole
+
+/-- info: 'MriVerification.MaskedAccess.fallback' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.MaskedAccess.fallback
