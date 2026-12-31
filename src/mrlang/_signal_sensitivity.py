@@ -16,6 +16,7 @@ from ._linop import (
     as_given,
     refilled,
 )
+from ._nufft import NUFFT
 from ._solvers import cg
 
 
@@ -57,13 +58,69 @@ class _Acquisition(NamedTuple):
     basis_dtype: torch.dtype | None
 
 
+def _shared_coils(encoding, coils, dmaps):
+    if (
+        len(encoding.ishape) not in (3, 4)
+        or coils._ones != (1,)
+        or coils.pairs
+        or coils._rounded
+        or refilled(coils)
+        or "_written" in vars(coils)
+    ):
+        raise ValueError("need full-precision maps shared over contrasts")
+    maps = coils._live_weights() if "_live" in vars(coils) else as_given(coils)
+    shape = (coils.oshape[0], *encoding.ishape[1:])
+    maps = maps.detach()
+    _check(maps, (shape[0], 1, *shape[1:]), torch.complex64)
+    if dmaps is not None:
+        _check(dmaps, shape, torch.complex64)
+    return (
+        Coils(maps, encoding.ishape, storage=torch.complex64) if live(coils) else coils
+    )
+
+
+def _noncartesian(encoding, transform, coils, dmaps, dtraj):
+    """E = weighted NUFFT @ Coils. Keep the weights and any basis fixed."""
+    if (
+        transform.adjoint
+        or transform.spatial != encoding.ishape[1:]
+        or refilled(transform)
+        or "_written" in vars(transform)
+    ):
+        raise ValueError("need a forward spatial NUFFT shared over contrasts")
+    coils = _shared_coils(encoding, coils, dmaps)
+    given = vars(transform).get("_live")
+    traj = (transform.traj if given is None else given[0]).detach()
+    _check(traj, (*transform.samples, len(transform.spatial)), torch.float32)
+    if dtraj is not None:
+        _check(dtraj, traj.shape, torch.float32)
+    if given is not None:
+        _, weights, basis = given
+        if tracked(weights) or tracked(basis):
+            raise ValueError("need fixed NUFFT weights and basis")
+        transform = NUFFT(
+            traj,
+            transform.ishape,
+            weights=weights,
+            basis=basis,
+            toeplitz=False,
+            tolerance=transform.tolerance,
+            upsampling=transform.upsampling,
+        )
+    if live(encoding):
+        encoding = _Compose([transform, coils], simple=True)
+    return encoding, transform
+
+
 def _cartesian(encoding, dmaps, dmask, vary_mask, dbasis, vary_basis):
     """Split E = sampling @ temporal mix @ FFT @ shared coils."""
     parts = encoding._factors()
     sampling = parts.pop(0) if type(parts[0]) is Sampling else None
     mix = parts.pop(0) if parts and type(parts[0]) is Mix else None
     if tuple(map(type, parts)) != (FFT, Coils):
-        raise ValueError("acquisition sensitivity requires Cartesian SENSE")
+        raise ValueError(
+            "acquisition sensitivity requires Cartesian SENSE or non-Cartesian SENSE"
+        )
     fft, coils = parts
     mask_shape = None
     if vary_mask:
@@ -113,26 +170,12 @@ def _cartesian(encoding, dmaps, dmask, vary_mask, dbasis, vary_basis):
             if not vary_basis:
                 raise ValueError("request a product for the trainable basis")
             mix = Mix(weights, mix.ishape, axis=1)
-    if (
-        len(encoding.ishape) not in (3, 4)
-        or fft.axes != tuple(range(2, len(fft.ishape)))
-        or coils._ones != (1,)
-        or coils.pairs
-        or coils._rounded
-        or refilled(coils)
-        or "_written" in vars(coils)
-    ):
-        raise ValueError("need full-precision maps shared over contrasts")
-    maps = coils._live_weights() if "_live" in vars(coils) else as_given(coils)
-    shape = (coils.oshape[0], *encoding.ishape[1:])
-    maps = maps.detach()
-    _check(maps, (shape[0], 1, *shape[1:]), torch.complex64)
-    if dmaps is not None:
-        _check(dmaps, shape, torch.complex64)
+    if fft.axes != tuple(range(2, len(fft.ishape))):
+        raise ValueError("need a spatial FFT shared over contrasts")
+    coils = _shared_coils(encoding, coils, dmaps)
     # Rebuild from current detached values for all products in this solve.
     prefix = [f for f in (sampling, mix, fft) if f is not None]
     if live(encoding):
-        coils = Coils(maps, encoding.ishape, storage=torch.complex64)
         encoding = _Compose([*prefix, coils], simple=True)
     transform = fft if len(prefix) == 1 else _Compose(prefix, simple=True)
     unmasked = _Compose([*prefix[1:], coils], simple=True) if vary_mask else None
@@ -174,9 +217,11 @@ def response(
     dmaps=None,
     dmask=None,
     dbasis=None,
+    dtraj=None,
     map_cotangent=False,
     mask_cotangent=False,
     basis_cotangent=False,
+    traj_cotangent=False,
     dx0=None,
     dlam=0.0,
 ):
@@ -208,11 +253,20 @@ def response(
         raise TypeError("basis_cotangent must be a bool")
     if dbasis is not None and not isinstance(dbasis, torch.Tensor):
         raise TypeError("dbasis must be a tensor")
+    if not isinstance(traj_cotangent, bool):
+        raise TypeError("traj_cotangent must be a bool")
+    if dtraj is not None and not isinstance(dtraj, torch.Tensor):
+        raise TypeError("dtraj must be a tensor")
+    vary_traj = dtraj is not None or traj_cotangent
     vary_mask = dmask is not None or mask_cotangent
     vary_basis = dbasis is not None or basis_cotangent
-    vary_encoding = dmaps is not None or map_cotangent or vary_mask or vary_basis
+    vary_encoding = (
+        dmaps is not None or map_cotangent or vary_mask or vary_basis or vary_traj
+    )
     if vary_encoding and encoding is None:
-        raise ValueError("acquisition sensitivity requires Cartesian SENSE")
+        raise ValueError(
+            "acquisition sensitivity requires Cartesian SENSE or non-Cartesian SENSE"
+        )
     shape, back, norm = mixed.oshape, None, _voxel_norm
     if encoding is not None:
         if not isinstance(encoding, LinearOperator):
@@ -221,9 +275,19 @@ def response(
         if encoding.ishape != mixed.oshape:
             raise ValueError("encoding input must match signal shape")
         if vary_encoding:
-            acq = _cartesian(encoding, dmaps, dmask, vary_mask, dbasis, vary_basis)
-            encoding, transform = acq.encoding, acq.transform
-            unmasked, mask_shape = acq.unmasked, acq.mask_shape
+            parts = encoding._factors()
+            if tuple(map(type, parts)) == (NUFFT, Coils):
+                if vary_mask or vary_basis:
+                    raise ValueError("need fixed NUFFT weights and basis")
+                encoding, transform = _noncartesian(encoding, *parts, dmaps, dtraj)
+            else:
+                if vary_traj:
+                    raise ValueError(
+                        "trajectory sensitivity requires non-Cartesian SENSE"
+                    )
+                acq = _cartesian(encoding, dmaps, dmask, vary_mask, dbasis, vary_basis)
+                encoding, transform = acq.encoding, acq.transform
+                unmasked, mask_shape = acq.unmasked, acq.mask_shape
         elif live(encoding):
             raise ValueError("stationary sensitivities require a fixed encoding")
         shape, back, norm = encoding.oshape, encoding.H, _global_norm
@@ -314,6 +378,21 @@ def response(
             if not torch.isfinite(basis).all():
                 raise RuntimeError("nonfinite stationary basis cotangent")
             result += (basis,)
+        if traj_cotangent:
+            # One ramp per coordinate. Sum over coils and any independent
+            # contrast batches, preserving every trajectory sample.
+            traj = torch.empty_like(transform.traj)
+            for d in range(len(transform.spatial)):
+                ramp = transform._ramp(d)
+                traj[..., d] = -(
+                    _apply(encoding, ramp * jv).conj() * error
+                ).real.sum_to_size(transform.samples)
+                traj[..., d] -= (
+                    _apply(encoding, ramp * signal).conj() * data
+                ).real.sum_to_size(transform.samples)
+            if not torch.isfinite(traj).all():
+                raise RuntimeError("nonfinite stationary trajectory cotangent")
+            result += (traj,)
         return result
 
     if dmaps is not None:
@@ -328,6 +407,11 @@ def response(
             factors.insert(0, acq.sampling)
         change_basis = _Compose(factors, simple=True)
         direction = direction - _apply(change_basis, signal)
+    if dtraj is not None:
+        for d, delta in enumerate(dtraj.unbind(-1)):
+            direction = direction - delta * _apply(
+                encoding, transform._ramp(d) * signal
+            )
     pulled = _apply(back, direction)
     # Also vary the adjoint acting on the nonzero data residual.
     if dmaps is not None:
@@ -336,6 +420,9 @@ def response(
         pulled = pulled - _apply(unmasked.H, dmask * error)
     if dbasis is not None:
         pulled = pulled - _apply(change_basis.H, error)
+    if dtraj is not None:
+        for d, delta in enumerate(dtraj.unbind(-1)):
+            pulled -= transform._ramp(d).conj() * _apply(back, delta * error)
     if vary_encoding:
         del signal, error
     rhs = formula.adjoint(x, pulled) - dlam * (x - x0)

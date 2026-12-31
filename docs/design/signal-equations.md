@@ -463,3 +463,51 @@ Take the real part for a real basis. `test_basis_response` checks isolated
 and joint changes against independent complex128 refits and each basis
 entry against a dense mixed derivative. One frame has a zero basis column
 and a nonzero residual, isolating the first term.
+
+### Stationary fits with a trainable trajectory
+
+For non-Cartesian SENSE, pass `dtraj` with the shape and grid units of
+the float32 CPU trajectory. Coordinates are ordered `kx, ky[, kz]`.
+The first coordinate corresponds to the last spatial axis. Keep the
+sample weights and any temporal basis fixed. If the measured data also
+change with the trajectory, include their derivative in `dy`.
+
+For example, vary the trajectory with the measured data held fixed.
+Use explicit NUFFT products and tight accuracy when fitting so that
+the stationarity check uses the same acquisition as the fit.
+
+```python
+E = mr.Sense(maps, image_shape=model(x).shape, traj=traj, weights=weights,
+             toeplitz=False, tolerance=1e-6, upsampling=2)
+fit = mr.gauss_newton(model, E, data, x, lam=6.0, damping=0, iters=15)
+options = dict(encoding=E, solution=fit.detach(), lam=6.0)
+dk = torch.randn_like(traj)
+dx = model.stationary_jvp(data, x, torch.zeros_like(data), dtraj=dk, **options)
+gy, gx0, glam, gk = model.stationary_vjp(
+    data, x, torch.ones_like(fit), traj_cotangent=True, **options
+)
+torch.testing.assert_close(dx.sum(), (gk * dk).sum(), rtol=1e-4, atol=5e-6)
+```
+
+Include `dmaps` to vary shared complex64 maps at the same time. With
+both flags enabled, the map cotangent precedes the trajectory
+cotangent. Products read the current maps and trajectory and leave
+their gradients alone. Refit after updating either.
+
+For coordinate d, let `R_d = -2πi r_d / N_d` on the centered image grid.
+The trajectory perturbation and its adjoint on the residual are
+
+```text
+D(s)   = sum_d dk[...,d] * E(R_d * s)
+D.H(e) = sum_d conj(R_d) * E.H(dk[...,d] * e)
+```
+
+The VJP applies E to the ramp times each of `J(v)` and `s`, pairs
+the results with `e` and `E(J(v))`, and takes the negative real sum
+over coils and any independent contrasts. Each coordinate uses two
+additional transforms. No Fourier matrix is materialized in the solve.
+
+`test_trajectory_response` uses independent complex128 Fourier matrices
+for a 2D fit with shared sampling and a 3D fit with a temporal basis.
+It checks trajectory and joint map perturbations against Newton refits
+and every entry of both cotangents against dense mixed derivatives.
