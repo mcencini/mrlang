@@ -22,6 +22,7 @@ import MriVerification.OptimizedProducts
 import MriVerification.VectorProducts
 import MriVerification.MaskedProducts
 import MriVerification.IndirectProducts
+import MriVerification.NativeProfileProducts
 import MriVerification.PassBindings
 import MriVerification.PassScratch
 import MriVerification.PassBorrow
@@ -553,6 +554,10 @@ import MriVerification.StencilShift
 /-- info: 'MriVerification.IndirectAccess.profileByte' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms MriVerification.IndirectAccess.profileByte
+
+/-- info: 'MriVerification.IndirectAccess.nativeProfileByte' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.IndirectAccess.nativeProfileByte
 
 /-- info: 'MriVerification.IndirectAccess.moveBounds' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in

@@ -147,3 +147,136 @@ def test_whole_profile_and_transmit_extent():
         _epg._check_profile(*args, torch.ones(4, 5), pools=True, whole=True)
     with pytest.raises(ValueError, match="profile"):
         _epg._check_profile(*args, None, pools=True)
+
+
+def _repeat_case():
+    t, tissue, out = _case()
+    n = 12
+    t.pulse_ints = t.pulse_ints.repeat(n, 1)
+    t.pulse_ints[:, 2] += torch.arange(n)
+    t.pulse_ints[:, 4] += torch.arange(n)
+    t.pulse_values = t.pulse_values.repeat(n, 1)
+    t.sample_ints = t.sample_ints.repeat(n, 1)
+    t.sample_ints[:, 2] += torch.arange(n)
+    t.sample_times = t.sample_times.repeat(n, 1)
+    t.factors = t.factors.repeat(n)
+    t.profile = t.profile.repeat(2, 1, 1, 1)
+    return t, tissue, out.repeat(n, 1)
+
+
+@pytest.fixture()
+def native(monkeypatch):
+    from mrlang import _repeats
+
+    class Fail:
+        profile_check = None
+
+        def __getattr__(self, name):
+            pytest.fail(f"invalid profile reached {name}")
+
+    monkeypatch.setattr(_repeats, "repeats_library", lambda kind: Fail())
+    monkeypatch.setattr(_adjoint, "adjoint_library", lambda kind: Fail())
+    return _repeats
+
+
+@pytest.mark.parametrize("bad", ["shape", "nan", "knots", "array", "tangent"])
+def test_handwritten_adjoint_rejects_bad_profile(native, bad):
+    t, tissue, out = _case()
+    direction = None
+    if bad == "shape":
+        t.pulse_ints[0, 5] = -1
+    if bad == "nan":
+        tissue["B1"][-1] = torch.nan
+    if bad == "knots":
+        t.profile = t.profile[:, :, :1]
+    if bad == "array":
+        t.pulse_ints[0, 0] |= _epg.ARRAY
+    if bad == "tangent":
+        direction = {"B1": torch.ones(4)}
+    with pytest.raises(ValueError, match="EPG"):
+        _adjoint.adjoint(t, tissue, torch.ones_like(out), direction)
+
+
+@pytest.mark.parametrize("bad", ["shape", "nan", "knots", "period", "rotations"])
+def test_repeat_shortcut_rechecks_profile_cache(native, bad):
+    t, tissue, out = _repeat_case()
+    assert native.period_of(t) is not None
+    native._made(t, out.device, None, None, out.shape[1])
+    if bad == "shape":
+        t.pulse_ints[0, 5] = 2
+    if bad == "nan":
+        tissue["B1"][-1] = torch.nan
+    if bad == "knots":
+        rotation, profile = t._repeats[out.device]
+        t._repeats[out.device] = rotation, profile[:, :, :1].contiguous()
+    if bad == "period":
+        t._repeats["period"] = 0, 1, 13, 1
+    if bad == "rotations":
+        del tissue["B1"]
+        rotation, profile = t._repeats[out.device]
+        t._repeats[out.device] = rotation[:1], profile
+    with pytest.raises(ValueError, match="EPG"):
+        native.simulated(t, tissue, out, None, (), None, None, None)
+
+
+def test_repeat_shortcut_guards_before_interpolation(native, monkeypatch):
+    t, tissue, out = _repeat_case()
+    t.pulse_ints[:, 5] = -1
+    monkeypatch.setattr(native, "_rotations", lambda *args: pytest.fail("unvalidated"))
+    with pytest.raises(ValueError, match="shape index"):
+        native.simulated(t, tissue, out, None, (), None, None, None)
+
+
+@pytest.mark.parametrize("mapped", [True, False])
+def test_repeat_shortcut_matches_generated_cpu(mapped, monkeypatch):
+    from mrlang import _repeats
+
+    if _repeats.repeats_library("cpu") is None:
+        pytest.skip("needs CPU repeats module")
+    t, tissue, out = _repeat_case()
+    if not mapped:
+        del tissue["B1"]
+    assert _repeats.simulated(t, tissue, out, None, (), None, None, None)
+    monkeypatch.setattr(_epg, "simulated", lambda *args: False)
+    monkeypatch.setattr(_epg, "REPEATED", False)
+    ref = torch.empty_like(out)
+    _epg.simulate(t, tissue, ref)
+    torch.testing.assert_close(out, ref, rtol=2e-5, atol=2e-5)
+
+
+def test_handwritten_adjoint_matches_generated_cpu():
+    if _adjoint.adjoint_library("cpu") is None:
+        pytest.skip("needs CPU adjoint module")
+    t, tissue, out = _case()
+    tissue["B1"] = torch.linspace(0.1, 0.9, out.shape[1])
+    cotangent = torch.full_like(out, 1 + 1j)
+    direct = _adjoint.adjoint(t, tissue, cotangent)
+    generated = _adjoint._back(t, tissue, cotangent[:, None])
+    torch.testing.assert_close(direct, generated, rtol=2e-5, atol=2e-5)
+
+
+@pytest.mark.parametrize("bad", ["array", "low", "high", "scale", "nan", "large"])
+def test_repeat_native_and_tensor_preflight_agree(bad):
+    from mrlang import _repeats
+
+    lib = _repeats.repeats_library("cpu")
+    if lib is None or lib.profile_check is None:
+        pytest.skip("needs CPU repeats module with fused checks")
+    t, tissue, out = _repeat_case()
+    b1 = tissue["B1"].contiguous()
+    assert _repeats.period_of(t) is not None
+    if bad == "array":
+        t.pulse_ints[-1, 0] |= _epg.ARRAY
+    if bad == "low":
+        t.pulse_ints[-1, 5] = -1
+    if bad == "high":
+        t.pulse_ints[-1, 5] = 2
+    if bad == "scale":
+        t.pulse_values[-1, 8] = 0
+    if bad == "nan":
+        b1[-1] = torch.nan
+    if bad == "large":
+        t.pulse_values[-1, 1] = 1e38
+    for check in (None, lib.profile_check):
+        with pytest.raises(ValueError, match="EPG"):
+            _repeats._made(t, out.device, None, b1, b1.numel(), check)

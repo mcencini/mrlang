@@ -75,6 +75,44 @@ theorem profileByte {p : Profile} (ok : p.accepts)
   rw [Nat.add_mul shape 1, Nat.one_mul]
   omega
 
+/-- Clang's CPU profile address recurrence. The two inner induction
+variables count four blocks of four components, including the far slope. -/
+structure NativeProfile where
+  topSub : Nat
+  knotShift : Nat
+  partShift : Nat
+  parts : Nat
+  components : Nat
+
+def NativeProfile.accepts (p : NativeProfile) :=
+  decide (p.topSub = 2 ∧ p.knotShift = 3 ∧ p.partShift = 2 ∧
+    p.parts = 4 ∧ p.components = 4)
+
+/-- Input sizes and indices have passed the launch checks. The clipped
+nonnegative place has a defined signed conversion. Both CPU shortcuts
+use the same gather, with one or several contiguous positions. -/
+theorem nativeProfileByte {p : NativeProfile} (ok : p.accepts)
+    {positions position shapes shape bins raw part c b : Nat}
+    (pos : position < positions) (row : shape < shapes)
+    (lo : 2 ≤ bins) (hi : bins ≤ 2^28)
+    (cap : positions * shapes * (bins * 8) * 4 ≤ 2^63)
+    (group : part < p.parts) (component : c < p.components) (byte : b < 4) :
+    let base := (position * shapes + shape) * (bins * 8)
+    let offset := min (bins - p.topSub) raw * 2^p.knotShift + part * 2^p.partShift + c
+    let addr := (base + offset) * 4 + b
+    offset < 2^31 ∧ base * 4 ≤ addr ∧ addr < (base + bins * 8) * 4 ∧
+      addr < positions * shapes * (bins * 8) * 4 ∧ addr < 2^63 := by
+  obtain ⟨top, shift, stride, count, width⟩ := of_decide_eq_true ok
+  have within : position * shapes + shape < positions * shapes := by
+    have limit := Nat.mul_le_mul_right shapes pos
+    rw [Nat.succ_mul] at limit
+    omega
+  have limit := Nat.mul_le_mul_right (bins * 8) within
+  rw [Nat.succ_mul] at limit
+  dsimp
+  rw [top, shift, stride]
+  omega
+
 structure Move where
   limit : Nat
   bases : List Nat
