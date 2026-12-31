@@ -1,5 +1,6 @@
 """Fresh Linux CPU trials on synthetic two-decay dictionary signals."""
 
+import argparse
 import ctypes
 import json
 import multiprocessing
@@ -24,14 +25,7 @@ def measure(pipe, atoms, signals, refined):
     projected = model.project(signals.clone(), axis=1)
     end = perf_counter_ns()
     high = peak()
-    # Account for the borrowed source even with an older retained_bytes
-    # helper that only counts the inherited CompactDictionary entries.
     size = retained_bytes(model)
-    if refined:
-        size = sum(
-            t.untyped_storage().nbytes()
-            for t in (model._atoms, model._codes, model._over)
-        )
     record = dict(
         method=type(model).__name__,
         rows=len(atoms),
@@ -47,9 +41,51 @@ def measure(pipe, atoms, signals, refined):
     pipe.send((record, fit.index.numpy(), fit.scale.numpy(), projected.numpy()))
 
 
+def selection(pipe, atoms, signals):
+    limit = atoms.nbytes + atoms.nbytes // 2 + 4 * len(atoms)
+    before = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024
+    plan = mr.tune_dictionary(
+        atoms,
+        signals,
+        axis=1,
+        matches=1,
+        projections=1,
+        budget=limit,
+        try_refined=True,
+        max_label_change=0,
+    )
+    high = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024
+    assert plan.chosen.method == "refined" and plan.chosen.retained_bytes == limit
+    assert plan.chosen.changed_fraction == 0
+    pipe.send(
+        dict(
+            rows=len(atoms),
+            voxels=len(signals),
+            budget=limit,
+            chosen=plan.chosen.method,
+            rejected=plan.rejected,
+            before_rss=before,
+            peak_rss=high,
+            tuning_ms=plan.tuning_ns * 1e-6,
+            trials=[
+                dict(
+                    method=t.method,
+                    retained=t.retained_bytes,
+                    first_ms=t.first_ns * 1e-6,
+                    changed=t.changed_fraction,
+                )
+                for t in plan.trials
+            ],
+        )
+    )
+
+
 def main():
     from test_dictionary import decays, image
 
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--tune", action="store_true")
+    args = parser.parse_args()
     torch.set_num_threads(1)
     ctx = multiprocessing.get_context("fork")
     atoms = decays(16384, 32, torch.complex64)
@@ -61,6 +97,16 @@ def main():
     trim = getattr(ctypes.CDLL(None), "malloc_trim", None)
     if trim:
         trim(0)
+    if args.tune:
+        read, write = ctx.Pipe(False)
+        child = ctx.Process(target=selection, args=(write, atoms, x))
+        child.start()
+        write.close()
+        child.join()
+        if child.exitcode:
+            raise RuntimeError("failed selection")
+        print(json.dumps(read.recv()), flush=True)
+        return
     # Start both from the same parent footprint, before receiving large
     # result arrays. Each executes with one CPU worker.
     jobs = []

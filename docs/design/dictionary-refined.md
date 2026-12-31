@@ -87,3 +87,38 @@ export OMP_NUM_THREADS=1 PYTHONPATH=src:src/tests
 python -m bench.dictionary_refined
 python -m pytest -q src/tests/test_refined_dictionary.py
 ```
+
+## Accuracy-aware selection
+
+To include refinement in the public CPU tuner, opt into borrowing and
+give an explicit label-change or parameter-RMSE limit. The admissible
+trial with the lowest measured cost for the requested workload wins.
+The default candidate list stays unchanged.
+
+```python
+plan = mr.tune_dictionary(
+    atoms, example, axis=1, matches=1, projections=1,
+    budget=6_356_992, try_refined=True, max_label_change=0,
+)
+fit = plan.dictionary.match(image, axis=1)
+```
+
+With a strict label check and the cap above, the [same synthetic case](data/dictionary-refined-selection.jsonl)
+chose the refined table. Ordinary storage needed at least 12,713,984 bytes,
+so calibration used [tiled reference labels](dictionary-calibration.md).
+The compact trial took 927 ms and changed two labels. The refined trial
+took 7,933 ms and changed none, fitting the cap exactly including the
+source. Total calibration took 9,370 ms. Its process peak was 205.64 MiB.
+These times include one match and one projection. The cap applies to
+retained dictionary storage alone.
+
+A zero label tolerance on the example gives no guarantee on other images
+or on scale and projection. As for other rounded candidates, setting
+`max_label_change=1` alone permits skipping comparison. Supplying
+`max_value_rmse` checks each real parameter map, including with a label
+limit. If the returned dictionary is refined, the source lifetime and
+mutation rules above apply on replay.
+
+```sh
+OMP_NUM_THREADS=1 PYTHONPATH=src:src/tests python -m bench.dictionary_refined --tune
+```

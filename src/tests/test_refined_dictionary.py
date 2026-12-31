@@ -128,3 +128,96 @@ def test_scale_overflow_and_wide_cancellation():
     torch.testing.assert_close(d.project(x.clone()), x)
     with pytest.raises(ArithmeticError, match="unrepresentable"):
         mr.RefinedDictionary(torch.full((1, 4), 1e-20)).match(x)
+
+
+def _calibration(dtype):
+    # A nonzero source offset and unused backing rows count against the cap.
+    atoms = torch.ones(80, 2, dtype=dtype)[1:65]
+    atoms[1, 1] += 1e-4
+    x = torch.tensor([[1.0, 0.0], [0.0, 1.0], [0.0, 0.0]], dtype=dtype)
+    values = torch.arange(64).float()[:, None]
+    cap = (
+        atoms.untyped_storage().nbytes()
+        + atoms.nbytes // 2
+        + 4 * len(atoms)
+        + values.nbytes
+    )
+    return atoms, x, values, cap
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.complex64])
+@pytest.mark.parametrize("matches,projections", [(1, 0), (0, 1), (2, 2)])
+def test_refined_tuning_exact_cap_and_replay(dtype, matches, projections, monkeypatch):
+    from mrlang import _tune_dictionary as tune
+
+    a, x, values, cap = _calibration(dtype)
+    before = x.clone()
+    opts = dict(
+        axis=-1,
+        matches=matches,
+        projections=projections,
+        max_label_change=0,
+        max_value_rmse=0,
+    )
+    # No automatic borrowing merely from supplying an accuracy allowance.
+    with pytest.raises(ValueError, match="no eligible"):
+        mr.tune_dictionary(a, x, values, budget=cap, **opts)
+    attempted = []
+    build = tune._build
+
+    def track(name, *args):
+        attempted.append(name)
+        return build(name, *args)
+
+    monkeypatch.setattr(tune, "_build", track)
+    with pytest.raises(ValueError, match=f"needs at least {cap}"):
+        mr.tune_dictionary(a, x, values, budget=cap - 1, try_refined=True, **opts)
+    assert "refined" not in attempted
+    plan = mr.tune_dictionary(a, x, values, budget=cap, try_refined=True, **opts)
+    assert isinstance(plan.dictionary, mr.RefinedDictionary)
+    assert "tiled" in plan.rejected["ordinary"]
+    assert "parameter RMSE" in plan.rejected["compact"]
+    assert plan.chosen.method == "refined" and plan.chosen.retained_bytes == cap
+    assert plan.chosen.changed_fraction == 0 and plan.chosen.value_rmse == 0
+    assert torch.equal(before, x)
+    fit = plan.dictionary.match(x, -1)
+    assert fit.index.tolist() == [0, 1, 0]
+    assert fit.values.tolist() == [[0, 1, 0]]
+    ref = mr.Dictionary(a, values)
+    torch.testing.assert_close(
+        plan.dictionary.project(x.clone(), -1), ref.project(x.clone(), -1)
+    )
+    a[0].mul_(2)
+    with pytest.raises(RuntimeError, match="borrowed"):
+        plan.dictionary.match(x, -1)
+
+
+def test_refined_tuning_guards(monkeypatch):
+    from mrlang import _tune_dictionary as tune
+
+    a, x, values, cap = _calibration(torch.float32)
+    opts = dict(axis=1, try_refined=True, budget=cap)
+    with pytest.raises(TypeError, match="try_refined"):
+        mr.tune_dictionary(a, x, axis=1, try_refined=1)
+    with pytest.raises(ValueError, match="max_label_change"):
+        mr.tune_dictionary(a, x, **opts)
+    # A different decision by the refined arithmetic must be checked too.
+    original = tune._trial
+
+    def switch(name, *args):
+        d, labels, first = original(name, *args)
+        if name == "refined":
+            labels[0] = 4
+        return d, labels, first
+
+    monkeypatch.setattr(tune, "_trial", switch)
+    with pytest.raises(ValueError, match="refined.*labels"):
+        mr.tune_dictionary(a, x, values, max_label_change=0, **opts)
+    accepted = mr.tune_dictionary(a, x, values, max_value_rmse=1, **opts)
+    assert "parameter RMSE" in accepted.rejected["refined"]
+    assert accepted.chosen.method == "compact"
+    with torch.inference_mode():
+        unversioned = a.clone()
+    for source in (a.requires_grad_(), unversioned):
+        plan = mr.tune_dictionary(source, x, max_label_change=1, **opts)
+        assert "versioned" in plan.rejected["refined"]

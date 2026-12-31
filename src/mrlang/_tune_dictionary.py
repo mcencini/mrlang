@@ -9,9 +9,11 @@ from time import perf_counter_ns
 
 import torch
 
+from ._autograd import tracked
 from ._compact_dictionary import CompactDictionary
 from ._dictionary import Dictionary
 from ._equation import LONG, ROWS, Unreadable
+from ._refined_dictionary import RefinedDictionary
 from ._runtime import formula_library
 
 
@@ -50,6 +52,8 @@ def retained_bytes(d):
     """Unique CPU tensor storage after match and/or in-place projection."""
     if isinstance(d, CompactDictionary):
         tensors = [d._codes, d._over, d.values, d._length, d._reach, d._order]
+        if isinstance(d, RefinedDictionary):
+            tensors.append(d._atoms)
     else:
         tensors = [d.atoms, d._unit, d._over, d.values]
         for along in (d._matched, d._projected_by):
@@ -66,11 +70,13 @@ def retained_bytes(d):
     )
 
 
+def _compact_bytes(atoms, values):
+    return atoms.nbytes // 2 + 4 * len(atoms) + (0 if values is None else values.nbytes)
+
+
 def _compact_sizes(atoms, values):
     n, k = atoms.shape
-    base = n * (k * atoms.element_size() // 2 + 4) + (
-        0 if values is None else values.nbytes
-    )
+    base = _compact_bytes(atoms, values)
     short = k <= CompactDictionary._short
     if (
         short
@@ -89,6 +95,8 @@ def _compact_sizes(atoms, values):
 def _build(name, atoms, values):
     if name == "ordinary":
         return Dictionary(atoms, values)
+    if name == "refined":
+        return RefinedDictionary(atoms, values)
     return CompactDictionary(
         atoms,
         values,
@@ -247,6 +255,7 @@ def tune_dictionary(
     max_label_change: float | None = None,
     max_value_rmse: float | None = None,
     rounds: int = 5,
+    try_refined: bool = False,
 ) -> DictionaryPlan:
     """Select a CPU dictionary for a specified number of matches and projections.
 
@@ -266,6 +275,13 @@ def tune_dictionary(
     ordinary dictionary then has no timing trial. Other cases still
     prepare ordinary matching to check the example.
 
+    With try_refined=True and an explicit accuracy limit, also consider
+    RefinedDictionary. It borrows the entire underlying storage of fixed,
+    versioned atoms and charges it to the retained budget. Keep the source
+    unchanged during use and differentiation. Rebuild after writing. Writes
+    through external aliases may bypass the mutation check. The refined
+    screen has the same example-only quality checks as other compact trials.
+
     Budget is bytes of retained tensor storage of the selected dictionary for
     these operations and this image layout. Calibration, scratch, outputs and
     any additional tables for later uses such as differentiation are outside it.
@@ -275,6 +291,10 @@ def tune_dictionary(
     The search cost itself is reported separately.
     """
     begin = perf_counter_ns()
+    if not isinstance(try_refined, bool):
+        raise TypeError("try_refined must be a bool")
+    if try_refined and max_label_change is None and max_value_rmse is None:
+        raise ValueError("try_refined requires max_label_change or max_value_rmse")
     for key, count in (
         ("matches", matches),
         ("projections", projections),
@@ -343,15 +363,23 @@ def tune_dictionary(
         and values.untyped_storage().data_ptr() != atoms.untyped_storage().data_ptr()
     ):
         lower += values.untyped_storage().nbytes()
+    trials, rejected = [], {}
     candidates = [("ordinary", lower)]
     if max_label_change is not None or max_value_rmse is not None:
         candidates.extend(_compact_sizes(atoms, values))
+    if try_refined:
+        if atoms.is_inference() or tracked(atoms):
+            rejected["refined"] = "needs fixed, versioned atoms"
+        else:
+            # The non-native refined screen has no extra decoder-length
+            # table. Its values are copied even if they alias the atoms.
+            size = atoms.untyped_storage().nbytes() + _compact_bytes(atoms, values)
+            candidates.append(("refined", size))
     compare = max_value_rmse is not None or (
         max_label_change is not None and max_label_change < 1
     )
     reference = None
     best, winner = None, None
-    trials, rejected = [], {}
     for name, minimum in candidates:
         ordinary = name == "ordinary"
         if minimum > cap:
