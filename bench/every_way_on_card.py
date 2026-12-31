@@ -16,8 +16,14 @@ address of an array that is gone stops with an error instead of reading what is 
 there.  Launches that are still under way when an array is freed are not caught by that:
 the driver waits for them.
 
-It prints how often each way ran, what no way was listed for, and the wrong ones.  The
-exit code is 1 if any was wrong or none ran.  ``--device cpu`` tries the script.
+It prints how often each way ran, what no way was listed for, the wrong ones and those
+that stopped with an error, and goes on after one.  The exit code is 1 if there was any
+or none ran.  ``--device cpu`` tries the script.
+
+A way whose launch needs arrays that lie evenly one behind the other (``images``) may be
+refused by its name after it was listed: the numbers of a product, such as a scale, are
+put into new arrays each time it is asked for, and lie elsewhere then.  The one that was
+listed runs instead.
 """
 
 import argparse
@@ -45,6 +51,14 @@ def off_by(taken, x, want, there, size) -> float:
     return worst
 
 
+def room(device: torch.device) -> str:
+    """What memory there is, for a launch that was refused."""
+    if device.type != "cuda":
+        return ""
+    free, held = torch.cuda.mem_get_info(device)[0], torch.cuda.memory_reserved(device)
+    return f"({free >> 20} MiB free, {held >> 20} held by PyTorch)"
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("first", type=int)
@@ -56,6 +70,7 @@ def main() -> int:
     device = torch.empty(0, device=args.device).device
     _composed.WHOLE_MAPS = 0  # kernels stay kernels
     ran, none, wrong = collections.Counter(), collections.Counter(), []
+    moved = 0
     end = time.monotonic() + 60 * args.minutes
     for kind in args.families.split(","):
         for seed in range(args.first, args.last):
@@ -84,9 +99,13 @@ def main() -> int:
             for name in listed:
                 taken = _composed.composed(on, device, name)
                 if isinstance(taken, str):
-                    wrong.append((kind, seed, name, taken))
+                    taken, moved = listed[name], moved + 1
+                try:
+                    off = off_by(taken, given, want, onto, size)
+                except RuntimeError as error:
+                    wrong.append((kind, seed, name, str(error)))
+                    print("ERROR", *wrong[-1], room(device), flush=True)
                     continue
-                off = off_by(taken, given, want, onto, size)
                 way = name.split(" / ")[-1]
                 ran[kind, way] += 1
                 if not off < 3e-5 or not torch.equal(given.cpu(), x):
@@ -95,7 +114,9 @@ def main() -> int:
     for (kind, way), times in sorted(ran.items()):
         print(f"{kind:10} {way:14} {times}")
     print("without a way:", dict(none))
-    print(f"{args.device}: {sum(ran.values())} ways ran, {len(wrong)} wrong")
+    print("refused by their names once listed:", moved)
+    told = f"{len(wrong)} wrong or stopped"
+    print(f"{args.device}: {sum(ran.values())} ways ran, {told}")
     return int(bool(wrong) or not ran)
 
 

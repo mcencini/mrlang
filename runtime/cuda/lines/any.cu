@@ -3289,6 +3289,15 @@ struct Any {
 		return true;
 	}
 
+	/* Whether all weights between the transforms of a plane go in one list, as `plane_of` has them.  The
+	 * three passes have a list each, so a plan may have more. */
+	bool lists_middle(void) const
+	{
+		const std::vector<compose::Pass>& p = plan.parts[0].passes;
+
+		return p[0].store.weights.size() + p[1].load.weights.size() + p[1].middle.size() + p[1].store.weights.size() + p[2].load.weights.size() <= MRLANG_LISTED;
+	}
+
 	/* The planes of an item, or as many of them as go as one (`mrlang::planes::BESIDE`). */
 	size_t slabs(const compose::Planes& planes, const compose::Pass& there) const
 	{
@@ -3302,7 +3311,7 @@ struct Any {
 	/* The planes as plane.cuh has them, with the lengths of their two axes; none: another way. */
 	mrlang::planes::Slices flat(Length* l0, Length* l1) const
 	{
-		if (planes.empty() || (!flatly() && !planes_wanted()) || !launches_together() || (0 != tune().upto))
+		if (planes.empty() || (!flatly() && !planes_wanted()) || !launches_together() || (0 != tune().upto) || !lists_middle())
 			return {};
 
 		const compose::Pass &there = plan.parts[0].passes[0], &row = plan.parts[0].passes[1], &back = plan.parts[0].passes[2];
@@ -3582,6 +3591,9 @@ struct Any {
 
 		if (planes.empty())
 			return "passes that are not three over planes";
+
+		if (!lists_middle())
+			return "more weights between the transforms than one launch over planes lists";
 
 		if ((TURNED == way) && (2 != planes[0].across(plan.parts[0].passes[0].axis)))
 			return "planes that lie together as they are";
