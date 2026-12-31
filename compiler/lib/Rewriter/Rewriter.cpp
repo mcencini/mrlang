@@ -91,6 +91,7 @@
 #include "llvm/ADT/StringSwitch.h"
 
 #include <cstring>
+#include <memory>
 #include <mutex>
 
 using namespace mlir;
@@ -211,6 +212,23 @@ struct Rewriter {
     items = std::move(separate);
     product = std::move(some);
     normal = std::move(all);
+  }
+};
+
+/// Unlike the algebraic rules, slab loops mention concrete sizes. MLIR
+/// interns types and attributes for the lifetime of a context. Retire this
+/// one periodically so a long process need not keep every shape ever seen.
+struct SlabRules {
+  MLIRContext context{MLIRContext::Threading::DISABLED};
+  FrozenRewritePatternSet patterns;
+  unsigned calls = 0;
+
+  SlabRules() {
+    context.allowUnregisteredDialects();
+    context.loadDialect<MRIDialect>();
+    RewritePatternSet loops(&context);
+    populateSlabRules(loops);
+    patterns = std::move(loops);
   }
 };
 
@@ -639,4 +657,82 @@ mrlang_cpu_rewrite(const int64_t *in, int64_t *out) {
   std::copy(words.begin(), words.end(), out);
   module = nullptr; // before the weights it uses
   return 0;
+}
+
+/// Restriction declarations in application order: five capability words,
+/// input and output ranks, then their extents. Return the Walk binding
+/// (cut_places in runtime/python/planner.h), 0 for whole, -1 for bad input.
+extern "C" MRLANG_EXPORT int64_t
+mrlang_cpu_slabs(const int64_t *in, int64_t words, int64_t *out) {
+  struct Cache {
+    std::mutex busy;
+    std::unique_ptr<SlabRules> rules;
+  };
+  static Cache &cache = *new Cache;
+  std::lock_guard<std::mutex> alone(cache.busy);
+  if (!cache.rules || cache.rules->calls == 1024)
+    cache.rules = std::make_unique<SlabRules>();
+  ++cache.rules->calls;
+  auto *context = &cache.rules->context;
+  Location loc = UnknownLoc::get(context);
+  OwningOpRef<ModuleOp> module = ModuleOp::create(loc);
+  OpBuilder b = OpBuilder::atBlockEnd(module->getBody());
+  auto element = ComplexType::get(b.getF32Type());
+  SmallVector<Value> factors;
+  while (words > 0) {
+    if (words < 7 || in[5] < 0 || in[6] < 0 || in[5] > words - 7 ||
+        in[6] > words - 7 - in[5])
+      return -1;
+    auto size = 7 + in[5] + in[6];
+    if (std::any_of(in + 7, in + size, [](int64_t n) { return n < 0; }))
+      return -1;
+    auto domain = RankedTensorType::get(ArrayRef<int64_t>(in + 7, in[5]), element);
+    auto image = RankedTensorType::get(ArrayRef<int64_t>(in + 7 + in[5], in[6]), element);
+    if (!factors.empty() &&
+        cast<LinopType>(factors.back().getType()).getCodomain() != domain)
+      return -1;
+    auto type = LinopType::get(context, domain, image);
+    auto f = b.create<OpaqueOp>(loc, type, factors.size(), false, false, false,
+                                 false, false, DenseI64ArrayAttr());
+    f->setAttr("mri.restrict", b.getDenseI64ArrayAttr(ArrayRef<int64_t>(in, 5)));
+    factors.push_back(f);
+    words -= size;
+    in += size;
+  }
+  if (factors.empty())
+    return -1;
+  std::reverse(factors.begin(), factors.end());
+  OperationState state(loc, "answer.is");
+  state.addOperands(b.create<ComposeOp>(loc, factors).getResult());
+  Operation *answer = b.create(state);
+  if (failed(applyPatternsAndFoldGreedily(*module, cache.rules->patterns)))
+    return -1;
+
+  Value product = answer->getOperand(0);
+  auto each = product.getDefiningOp<EachOp>();
+  int64_t begin = 0;
+  if (!each) {
+    auto composed = product.getDefiningOp<ComposeOp>();
+    if (!composed)
+      return -1;
+    for (Value v : llvm::reverse(composed.getFactors())) {
+      each = v.getDefiningOp<EachOp>();
+      if (each)
+        break;
+      ++begin;
+    }
+  }
+  if (!each)
+    return 0;
+  if (failed(each.verify()))
+    return -1;
+  auto slab = *each.getSlab();
+  out[0] = begin;
+  out[1] = begin + each.getOf().size();
+  out[2] = begin + slab[1];
+  out[3] = begin + slab[2];
+  out[4] = slab[0];
+  out[5] = !each.getRepeat();
+  out[6] = each.getSum();
+  return 1;
 }

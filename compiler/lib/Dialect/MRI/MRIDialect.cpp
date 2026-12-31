@@ -1,5 +1,6 @@
 #include "mrlang/Dialect/MRI/MRIDialect.h"
 #include "mrlang/Dialect/MRI/MRIOps.h"
+#include "mrlang/Dialect/MRI/Slab.h"
 
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/DialectImplementation.h"
@@ -642,6 +643,30 @@ LogicalResult ApplyOp::verify() {
 //===----------------------------------------------------------------------===//
 // mri.compose
 //===----------------------------------------------------------------------===//
+
+LogicalResult EachOp::verify() {
+  auto slab = getSlab();
+  if (!slab)
+    return success(); // the independent batch-term form
+  if (slab->size() != 3 || !getAlong().empty() || getOf().empty())
+    return emitOpError("expected count, first and last with a slab body only");
+  std::vector<mrlang::slabs::Factor> order;
+  auto type = getType().getDomain();
+  for (Value v : llvm::reverse(getOf())) {
+    if (!slabFactor(v, order.emplace_back()))
+      return emitOpError("expected static factors with restriction capabilities");
+    auto f = cast<LinopType>(v.getType());
+    if (type != f.getDomain())
+      return emitOpError("incompatible slab input");
+    type = f.getCodomain();
+  }
+  if (type != getType().getCodomain())
+    return emitOpError("incompatible slab output");
+  if (!mrlang::slabs::admitted(order, 0, order.size(), (*slab)[1], (*slab)[2],
+                               (*slab)[0], !getRepeat(), getSum()))
+    return emitOpError("invalid slab range, extent or axis transition");
+  return success();
+}
 
 LogicalResult ComposeOp::inferReturnTypes(
     MLIRContext *, std::optional<Location> location, ValueRange operands,
