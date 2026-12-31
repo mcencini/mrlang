@@ -738,3 +738,84 @@ done > "$work/solves.jsonl"
 python -m bench.schedule_cpu_reuse --archive "$work/solves.jsonl"
 python -m pytest -q bench/test_schedule_cpu_reuse.py
 ```
+
+## Measuring 1,000 additional solves
+
+The previous projection assumed that the median of solves 2–100 would
+persist. To check this assumption, the [reuse probe](../../bench/schedule_cpu_reuse.py)
+now supports a 1,000-solve capture. It still makes the admission decision
+from the four original solves. The forecast below uses just the first
+100 observations per arm of the **new** capture. The remaining 900
+are measured separately. No forecast drives a scheduling decision.
+
+On the same six development grids, two fresh processes per build gave
+24 observations and 72,096 complete eight-step CG solves. Every result
+was checked against the independent complex128 iterations with maximum
+relative image error below 2.36e-7. The public normal stayed bound
+throughout each arm. The [GCC](data/cpu-horizon-gcc.jsonl) and
+[Clang](data/cpu-horizon-clang.jsonl) captures used the two builds
+above and the Python selection path at `592dc9bd`. Other compilation
+and tests shared the CPU. The first Clang process overlapped heavy
+contention. Do not rank the two compilers from these data.
+
+| Policy | Total seconds at 10 | At 100 | At 1,000 | Forecast at 1,000 | Wins at 1,000 | Changed plan | Wins ≥5% |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Keep rule | 8.05 | 33.35 | 224.65 | 247.89 | 0 | 0 | 0 |
+| Always 1 ms | 9.94 | 27.47 | 191.57 | 154.12 | 14 | 13 | 11 |
+| Admit 1 ms by reuse | 8.05 | 27.53 | 191.57 | 154.12 | 14 | 13 | 11 |
+| Always 5 ms | 12.18 | 30.09 | 194.68 | 167.01 | 12 | 11 | 9 |
+| Admit 5 ms by reuse | 8.05 | 27.40 | 194.67 | 166.97 | 12 | 11 | 9 |
+
+Totals include the four useful solves and all replacement setup. At
+1,000 additional solves, the 1 ms forecast predicted 15 wins. Two of
+those lost and one predicted loss won. At 5 ms the corresponding counts
+were 11, one and two. The shorter horizon at 100 solves also reversed
+the previous aggregate result. Timing and system load matter.
+
+For 1 ms groups, every saving of at least 5% coincided with a different
+selected plan. Ten came from the twelve 2D observations and one from
+the twelve 3D observations. The median ratios of trial cost to rule cost
+were 0.629 and 1.024 respectively. The worst regression was 41% on a
+3D grid. Omitting the first Clang process as a sensitivity check leaves
+98.11 seconds against 105.24 seconds for keeping the rule. The median
+ratio in that subset was 0.995. A few costly observations account for
+much of the total saving. These results warrant a separate controlled
+comparison of the different work distributions. They do not establish
+a production threshold by dimension or reuse count.
+
+### Reproduce the measured comparison
+
+Run the following from the repository root. Archive validation requires
+two complete builds, original case order within each build and exactly
+1,000 subsequent solves per arm. The shorter files from #931 retain
+their explicit projection at this horizon.
+
+```python
+import json
+from statistics import median
+from bench.schedule_cpu_reuse import DATA, LONG, PREFIX, replay, report, source
+
+rows = [json.loads(line) for name in ("gcc", "clang")
+        for line in (DATA / f"cpu-horizon-{name}.jsonl").read_text().splitlines()]
+results = list(report(rows, observed=LONG))
+for n in (10, 100, LONG):
+    runs = [r["stats"] for r in results if r["remaining"] == n]
+    for policy in runs[0]:
+        print(n, policy, {k: (max if k == "worst_vs_rule" else sum)(
+            r[policy][k] for r in runs) for k in runs[0][policy]})
+
+cases = source()
+for dim in (2, 3):
+    ratios = []
+    for i, row in enumerate(rows):
+        base = cases[i % len(cases)]
+        if len(base["shape"]) == dim:
+            _, cost = replay(row, base, row["repeat"], PREFIX + LONG, observed=LONG)
+            ratios.append(cost["1"] / cost["rule"])
+    print(dim, median(ratios), sum(x <= 0.95 for x in ratios))
+```
+
+For a new capture add `--observed 1000` to **both** the collection
+and archive commands in [the previous procedure](#reproduce-the-reuse-comparison).
+The full output can stay in one file. Run
+`python -m pytest -q bench/test_schedule_cpu_{reuse,horizon}.py`.
