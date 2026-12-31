@@ -12,7 +12,7 @@ Test names below refer to `bench/test_schedule_*.py`.
 | Stage | Reproducible evidence | Missing evidence |
 |---|---|---|
 | S0 Loss attribution | `regret` checks losses, exclusions and ties. The producer and independent evaluation are recorded in #431 and #436. | Continue checking actual identity at each call in #618. |
-| S1 Planner trace | `trace` checks wisdom records. [Reference replay](schedule-history.md#enumeration-and-execution-checks) checks #332, #372 and #402 through native enumeration, named restoration and CPU execution. [Draft #737](https://github.com/mcencini/mrlang/pull/737) adds shortlist and per-launch resources. [Cache reconciliation](#which-trial-supplied-a-cache-hit) checks archived measurements offline. | Reconcile identity, transformations, rejection, resources and provenance with actual device launches. Confirm kernel behavior on the device. |
+| S1 Planner trace | `trace` checks wisdom records. [Reference replay](schedule-history.md#enumeration-and-execution-checks) checks #332, #372 and #402 through native enumeration, named restoration and CPU execution. [Draft #737](https://github.com/mcencini/mrlang/pull/737) adds shortlist and per-launch resources. [Cache reconciliation](#which-trial-supplied-a-cache-hit) checks archived measurements offline. [Device replay](#public-launch-resources-on-the-development-archive) matches public plans and observed resources. | Verify the live observer and compiled stack evidence. Integrate provenance with production decisions and audit transformations and refusals. |
 | S2 Target facts | `cpu_target` checks CPU topology and ISA. `resources` distinguishes measured and unknown facts. | Complete target queries, cost integration and cache invalidation across architectures, flags and drivers. See #590 for AMD and Metal. |
 | S3 Compiler diagnostics | `resources` tests CUDA assembler facts and limits. #414 and #417 describe comparisons. | Complete versioned fixtures and launch limits across toolchains. Static spill counts do not measure traffic. |
 | S4 Search | `runtime/common/compose.h` enumerates named ways. `search` checks small offline spaces and retention. | Cover combinations by slab, storage versus recomputation and general legality and coverage of new transformations. |
@@ -188,3 +188,65 @@ reloads all matched their own trials. All eight mismatched joins failed
 when given the other trial's hit or only the other archive. These checks
 exercise provenance under changing timings. They give no speed ranking.
 The draft remains outside the campaign.
+
+## Public launch resources on the development archive
+
+Run the [resource replay](../../bench/schedule_device_trace.py) with
+the same three unpacked development files used above. It verifies
+their combined digest before reading records. It uses no device or
+compiler. To keep the individual observations, supply a new output
+path with `--jsonl`.
+
+```sh
+python -m bench.schedule_device_trace "$dir"
+python -m unittest bench.test_schedule_device_trace
+```
+
+Each output row identifies the start, case, route and ordered plan.
+It preserves the full kernel names, grid and block sizes, registers
+per thread and shared bytes per block in launch order, including
+repeated launches. The archive has one profile per public route.
+The separate peak, warm and timed calls record plan identities only.
+The replay checks those identities against the expected plan, and
+compares each profile with a second copy's kernel names and geometry.
+For motion it checks totals from the shot and between-shot counts
+instead. The maxima below are separate observations across all routes.
+
+| Development evidence | Count |
+|---|---:|
+| Case records across three starts | 744 |
+| Public route profiles | 16,008 |
+| Launches in those profiles | 760,420 |
+| Profiles with a runner pass count to check | 13,559 |
+| Launches of the ordinary route C | 12,517 |
+| Largest reported registers per thread | 219 |
+| Largest reported shared bytes per block | 98,992 |
+
+All supplied pass counts agreed with one of the runner's alternatives.
+The pass count excludes PyTorch and GEMM launches. The replay retains
+them in the public profile. Stack bytes remain unknown throughout.
+Missing compiled frame information cannot be inferred from register use.
+
+**Nominal counts.** In 383 records C selected a pass plan with a nominal
+count. The matching generated route agreed with C on its full launch
+profile in all 383. Twelve nominal counts differed from the profile,
+all for turned planes. Six went from 12 to 28 launches and six from
+24 to 56. The latter profiles had 42 turns and 14 plane kernels.
+The [slab path](../../runtime/cuda/lines/any.cu) chooses its slab size
+at execution. A nominal pass count cannot stand in for the resulting
+launch count. The runner supplied no fixed alternative for these rows.
+
+**Named versus public calls.** The separate-kernel comparator K had
+48 profiles that differed from its named call. In 36 the public call
+used slabs and the launch count doubled. The other 12 had different
+symbols at equal counts. Keep the public profile attached to the
+public call even when the route labels match.
+
+**Repeated observations.** Grouping by case, route and plan gave 5,342
+keys. Only three keys changed across starts, all for `c11-48` on C, H
+and K. Each route had the same 96 launches in the same order. Only
+register counts changed, on 48 launches per route in start 3. For
+example, 24 `strung_kernel` launches reported 40 registers in starts
+1 and 2 and 36 in start 3. The records alone cannot identify the cause.
+Keep the start in the observation key even when the plan agrees.
+These observations do not validate the live observer in draft #737.
