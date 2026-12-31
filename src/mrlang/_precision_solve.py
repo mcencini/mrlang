@@ -65,6 +65,7 @@ class _Policy:
     jacobi: bool = False
     require_jacobi: bool = False
     split: str | None = None
+    circulant: bool = False
 
     @property
     def direct(self):
@@ -159,7 +160,10 @@ def solve(
     an explicit iterative method. For Cartesian samples of a field Mix,
     CG admits precond="field_split" or "schur". With precond="auto",
     eligible CG solves consider Schur scaling when the local blocks
-    have sufficient spread. See .result.reason and .refusals.
+    have sufficient spread. For fixed scalar direct NUFFT or SENSE,
+    auto can select a circulant after one directional probe. Request
+    precond="circulant" with a pinned Krylov method to require it.
+    See .result.reason and .refusals.
 
     With implicit=True differentiate the converged solution in the data
     and supported full-precision inputs (direct NUFFT points and weights,
@@ -276,9 +280,11 @@ def _dispatch(
             "jacobi",
             "field_split",
             "schur",
+            "circulant",
         ):
             raise ValueError(
-                "expected precond=None, 'auto', 'jacobi', 'field_split' or 'schur'"
+                "expected precond=None, 'auto', 'jacobi', 'field_split', "
+                "'schur' or 'circulant'"
             )
         if implicit or method == "direct" or precision != "auto":
             raise ValueError(
@@ -286,8 +292,8 @@ def _dispatch(
             )
         if precond in ("field_split", "schur") and method != "cg":
             raise ValueError("pin CG to require a field split")
-        if precond == "jacobi" and method == "auto":
-            raise ValueError("pin a Krylov method to require Jacobi preconditioning")
+        if precond in ("jacobi", "circulant") and method == "auto":
+            raise ValueError("pin a Krylov method to require preconditioning")
     policy = _Policy(
         damp,
         method,
@@ -300,10 +306,11 @@ def _dispatch(
         jacobi=precond in ("auto", "jacobi"),
         split=precond if precond in ("field_split", "schur") else None,
         require_jacobi=precond == "jacobi",
+        circulant=precond == "circulant",
         implicit=implicit,
     )
-    if policy.split:
-        # Keep a field pin out of the separate Toeplitz route.
+    if policy.split or policy.circulant:
+        # Keep a preconditioner pin out of the separate Toeplitz route.
         return _run(a, b, policy=policy, memory=memory)
     if isinstance(a, LinearOperator) and (
         (implicit and live(a))
@@ -555,10 +562,15 @@ def _iterate(a, b, policy, method, cap, reason):
     if cap is not None and peak > cap:
         raise MemoryError(f"{method} needs {peak} bytes of solver state")
     attempt = None
-    if policy.jacobi or policy.split:
-        from . import _field_split, _jacobi_solve
+    if policy.jacobi or policy.split or policy.circulant:
+        from . import _circulant_solve, _field_split, _jacobi_solve
 
-        if policy.split or (
+        if policy.circulant or (
+            policy.jacobi and not policy.require_jacobi and _circulant_solve.eligible(a)
+        ):
+            scaling = "circulant"
+            attempt = _circulant_solve.attempt(a, b, policy, cap, method)
+        elif policy.split or (
             method == "cg" and not policy.require_jacobi and _field_split.eligible(a)
         ):
             scaling = policy.split or "schur"
@@ -576,7 +588,7 @@ def _iterate(a, b, policy, method, cap, reason):
                 attempt.peak,
                 preconditioner=scaling,
             )
-        if policy.require_jacobi or policy.split:
+        if policy.require_jacobi or policy.split or policy.circulant:
             if attempt.over_budget:
                 raise MemoryError(attempt.refusal)
             raise ValueError(attempt.refusal)
@@ -615,7 +627,10 @@ def _iterate(a, b, policy, method, cap, reason):
     if attempt is not None:
         peak = max(peak, attempt.peak)
         refusals = (attempt.refusal,)
-        result = result._replace(adjoint_calls=result.adjoint_calls + attempt.adjoints)
+        result = result._replace(
+            adjoint_calls=result.adjoint_calls + attempt.adjoints,
+            forward_calls=result.forward_calls + attempt.forwards,
+        )
     return Decision(result._replace(reason=reason), None, 0, refusals, 0, peak)
 
 

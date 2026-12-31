@@ -20,6 +20,7 @@ class Attempt(NamedTuple):
     over_budget: bool = False
     tile: int = 0
     gram: int = 0
+    forwards: int = 0
 
 
 @torch.no_grad()
@@ -59,17 +60,34 @@ def attempt(a, b, policy, cap, method):
         from ._precision_solve import _Proposal
 
         return Attempt(_Proposal(method,plan.reason),"",peak)
+    return scaled(
+        a, b, policy, method, rhs, plan.precond.weights.sqrt(), state, peak, plan.reason
+    )
+
+
+def scaled(
+    a, b, policy, method, rhs, scale, state, peak, reason, *, fourier=None, probes=0
+):
+    """Solve with x = S y or x = F.H S y, preserving both data and ridge."""
+    kind = "Jacobi" if fourier is None else "circulant"
     with _stream.reserve(b, state / b.nbytes):
         initial = float(torch.linalg.vector_norm(rhs, dtype=torch.complex128))
-        scale = plan.precond.weights.sqrt()
-        # x = S y, S = sqrt(M). Both the encoding and the damping
-        # row multiply S. A scalar shift on y would change the objective.
-        ridge = Reshape((1, *a.ishape), a.ishape)
-        augmented = concatenate([a, policy.damp * ridge]) @ Diagonal(scale)
+        if fourier is None:
+            data = a
+            ridge = Reshape((1, *a.ishape), a.ishape)
+        else:
+            # F is unitary, so the ridge row needs only S. Flatten the
+            # two rows independently for arbitrary sample and image ranks.
+            data = Reshape((b.numel(),), a.oshape) @ a @ fourier.H
+            ridge = Reshape((rhs.numel(),), a.ishape)
+            rhs = fourier(rhs)
+        augmented = concatenate([data, policy.damp * ridge]) @ Diagonal(scale)
         rhs = rhs * scale
         size = float(torch.linalg.vector_norm(rhs, dtype=torch.complex128))
         if not 0 < size < math.inf:
-            return Attempt(None, "Jacobi: unsafe scaled right side", peak, 1)
+            return Attempt(
+                None, f"{kind}: unsafe scaled right side", peak, 1, forwards=probes
+            )
         # ||g|| <= ||S g|| / min(S). Keep the original absolute target
         # despite the different norm of the transformed right side.
         tol = policy.tol * initial * float(scale.min()) / size
@@ -80,7 +98,7 @@ def attempt(a, b, policy, cap, method):
             # The ridge is a row of the operator. Using damp again here
             # would add a second, unscaled penalty in y coordinates.
             padded = b.new_zeros(augmented.oshape)
-            padded[:-1].copy_(b)
+            padded.view(-1)[: b.numel()].view_as(b).copy_(b)
             y, steps, stats = ls._run(
                 augmented,
                 padded,
@@ -96,6 +114,8 @@ def attempt(a, b, policy, cap, method):
             forwards, adjoints = int(stats[3]), int(stats[4])
             del padded
         x = y.mul_(scale)
+        if fourier is not None:
+            x = fourier.H(x)
         del rhs
         residual = a(x) - b
         normal = torch.add(a.H(residual), x, alpha=policy.damp**2)
@@ -103,18 +123,18 @@ def attempt(a, b, policy, cap, method):
         g = float(torch.linalg.vector_norm(normal, dtype=torch.complex128))
         if not math.isfinite(r) or not g <= policy.tol * initial:
             raise FloatingPointError(
-                f"Jacobi {method.upper()} failed original normal residual"
+                f"{kind} {method.upper()} failed original normal residual"
             )
     result = ls.LeastSquaresResult(
         x,
         method,
-        plan.reason,
+        reason,
         steps,
         True,
         r,
         g,
         initial,
-        forwards + 1,
+        forwards + 1 + probes,
         adjoints + 2,
         state,
     )
