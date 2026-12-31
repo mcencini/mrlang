@@ -268,3 +268,27 @@ installing to a separate directory and clearing both kernel and compiler
 overrides. The test process checked the installed module and lines
 library paths and recorded zero JIT compilations. This verifies replay
 with the existing native ABI. It does not rebuild those binaries.
+
+## Executable search space
+
+Run `python -m pytest -qs bench/test_schedule_search.py compiler/test/test_product_search.py src/tests/test_sense_slabs.py`
+from a CPU build with LLVM 18. The first suite checks prefix legality,
+equivalent schedules, thresholds and exhaustive search. The second uses
+the same search on a fresh specialized 5 × 67 packed BF16 product.
+It asks LLVM for one, two or four lanes and one, two or four unrolls.
+These are requests. The compiler may ignore them. Deduplication compares
+the entire built binary, so distinct binaries with equivalent behavior
+may survive. Each is launched and compared with complex128 multiplication.
+On Linux x86-64 with Clang 18 we found nine different shared objects.
+The smallest occupied 15,616 bytes. The width-two beam retained two legal
+choices at that cap and none one byte below. This tests a package limit,
+not speed. The test compiles all choices for its oracle.
+
+The third suite exercises the independent slab decisions above with
+named native passes and kernel boundaries. It exhausts the small product
+of choices after selecting one available pass per slab. The CPU owner,
+reduction, FFT batching and tiling comparisons are recorded in
+[scheduling acceptance](scheduling-acceptance.md). The search layers
+operate at different times. An installed application can only select
+compiled implementations. There is no runtime recompilation of the
+nine test binaries or claim of global optimality over arbitrary graphs.

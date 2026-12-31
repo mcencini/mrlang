@@ -34,11 +34,11 @@ and closures into a percentage.
 
 For a requirement that also calls for hardware measurements, check the
 host work independently. Its numbered box still needs all evidence in
-the original scope. Keep the 65 baseline IDs fixed. **23 remain open**
+the original scope. Keep the 65 baseline IDs fixed. **22 remain open**
 after completing 173.01–02, 254.01, 254.03–04, 254.06, 254.09, 254.11–12, 254.15, 254.18–19,
 259.01–10, 287.01, 287.03–04, 287.06–07, 290.01–11,
-294.01, 294.03, 412.03 and 412.05.
-Of these, 14 are in phase 1 and 9 in phase 2. The [CPU delivery review](solver-delivery.md)
+294.01, 294.03, 412.03–05.
+Of these, 13 are in phase 1 and 9 in phase 2. The [CPU delivery review](solver-delivery.md)
 for #290 is complete. Its hardware requirements remain separate.
 
 These checks follow the original requirements. Checked examples apply
@@ -303,7 +303,8 @@ The remaining implementation work can proceed in parallel. The completed A40 com
 - [x] **412.03** S3. Connect versioned resource diagnostics to build feedback across supported toolchains.
   - [x] [Check exact and maximum block dimensions](scheduling-acceptance.md#cuda-126-block-dimensions) with an offline CUDA 12.6 compiler fixture (#903).
   - [x] [Compare CPU stack and offline CUDA resource cliffs](scheduling-acceptance.md#compile-only-build-feedback) with GCC 14.2, Clang 18.1 and CUDA 12.6 for sm_80 and sm_86 (#908). Keep static counters separate from measured traffic.
-- [ ] **412.04** S4. Enumerate legal fusion, ownership, reduction, tiling, storage, recomputation, specialization, vectorization and unrolling alternatives, including mixed slab execution. Deduplicate and test bounded search against exhaustive small spaces and resource cliffs.
+- [x] **412.04** S4. Enumerate legal fusion, ownership, reduction, tiling, storage, recomputation, specialization, vectorization and unrolling alternatives, including mixed slab execution. Deduplicate and test bounded search against exhaustive small spaces and resource cliffs.
+  - [x] [Execute mixed slab schedules and enumerate compiler choices](cpu-serial-admission.md#executable-search-space) with independent storage decisions and package limits.
   - [x] [Check mixed CPU slabs with stored and regenerated maps](cpu-serial-admission.md#mixing-passes-and-kernels-by-slab).
   - [x] [Force and validate all 156 runnable choices](scheduling-acceptance.md#cpu-coverage-at-equal-trial-budgets) in 24 synthetic runs and distinguish screening from final choice loss (#915).
 - [x] **412.05** S5. Compare calibrated, diverse and pruned portfolios at equal build, binary, startup, workspace and trial budgets. Perturb calibration and preserve a legal fallback.
