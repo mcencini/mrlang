@@ -2335,6 +2335,27 @@ inline void transformed(cplx* lines, size_t count, unsigned P, bool fwd)
 	mrlang_cpu_fft_strided_f32(lines, 2, shape, strides, 2, fwd ? 1 : 0, 1.0, 1);
 }
 
+/* An array that a thread works in, from the border of a cache line on.  A register as wide
+ * as a line would else be read from two of them, every time. */
+template <class T>
+struct AtBorder {
+
+	typedef T value_type;
+
+	AtBorder(void) = default;
+	template <class U>
+	AtBorder(const AtBorder<U>&) {}
+
+	T* allocate(size_t n) { return static_cast<T*>(::operator new(n * sizeof(T), std::align_val_t(64))); }
+	void deallocate(T* p, size_t) { ::operator delete(p, std::align_val_t(64)); }
+
+	bool operator==(const AtBorder&) const { return true; }
+	bool operator!=(const AtBorder&) const { return false; }
+};
+
+template <class T>
+using Working = std::vector<T, AtBorder<T>>;
+
 /* The arrays of the run that a thread is in, in place of those that the passes keep: so several
  * threads run the same passes, each on arrays of its own (`mrlang_lines_any_places`). */
 inline const std::vector<const char*>*& arrays_here(void)
@@ -2516,7 +2537,7 @@ bool planes_in_turn(size_t items, size_t coils, size_t count, size_t rows, size_
 
 	over_threads((planes < threads) ? planes : threads, [&](size_t, size_t) {
 
-		std::vector<cplx> first(held);
+		Working<cplx> first(held);
 
 		for (size_t i; !turns.stop && ((i = turns.next++) < planes);) {
 
@@ -2629,7 +2650,7 @@ bool pass(const Geom& m, Length l, Op op, cudaStream_t, size_t rows, bool fwd)
 	over_threads(rows * across, [&](size_t begin, size_t end) {
 
 		const size_t few = 8;
-		std::vector<cplx> buf(T * P), rows8(few * T);
+		Working<cplx> buf(T * P), rows8(few * T);
 
 		for (size_t u = begin; u < end; u++) {
 
@@ -2742,7 +2763,7 @@ bool pass_inner(cplx* B, size_t rows, size_t nx, Length l, const Outer& outer, O
 
 	over_threads((rows + T - 1) / T, [&](size_t begin, size_t end) {
 
-		std::vector<cplx> buf(T * P);
+		Working<cplx> buf(T * P);
 
 		for (size_t u = begin; u < end; u++) {
 
@@ -3041,7 +3062,7 @@ bool pass_row(size_t rows, size_t plane, Length l, Op op, cudaStream_t, bool fwd
 
 	over_threads(panels, [&](size_t begin, size_t end) {
 
-		std::vector<cplx> buf(T * P);
+		Working<cplx> buf(T * P);
 
 		for (size_t u = begin; u < end; u++) {
 
