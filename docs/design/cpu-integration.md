@@ -32,6 +32,8 @@ and is retired.
     in eligible CPU solves with spatially varying derivatives.
   - [x] [Regenerate BF16 matrix tiles](jacobian-precision.md#regenerating-a-compact-matrix-in-tiles)
     under an explicit memory cap and check the actual rounded values.
+  - [x] [Stream tight-cap setup](jacobian-precision.md#setup-and-execution-peaks)
+    and measure the setup peak, execution peak and refill time.
 - [x] [Differentiation](https://github.com/mcencini/mrlang/issues/294).
   Document [supported derivatives and guard coverage](derivative-coverage.md).
   Include the cost of the data pullback in measured CPU solve selection.
@@ -49,6 +51,8 @@ and is retired.
     together and compare with independent 2D and 3D Fourier refits.
   - [x] [Vary non-Cartesian sample weights and bases](signal-equations.md#stationary-fits-with-non-cartesian-weights-and-bases)
     including real, complex, zero and broadcast parameters.
+  - [x] [Differentiate the fitted parameters twice](signal-equations.md#mixed-second-responses-at-a-stationary-fit)
+    with independent refits and swapped directions.
 - [x] [Mechanics](https://github.com/mcencini/mrlang/issues/287).
   Expose shifted StVK and neo-Hookean [equilibria](grid-finite-strain.md)
   and reaction sensitivities through `mr.elastic_equilibrium`.
@@ -72,6 +76,8 @@ and is retired.
     on one and four CPU workers using the draft producer and fresh processes.
   - [x] [Check CUDA 12.6 block dimensions](scheduling-acceptance.md#cuda-126-block-dimensions)
     on an offline fixture for exact, maximum and unreported limits.
+  - [x] [Compare compiler resource diagnostics](scheduling-acceptance.md#compile-only-build-feedback)
+    on two x86 compilers and two offline CUDA targets.
 - [x] Exercise [trainable Cartesian coil maps](adaptive-cg.md#joint-training-policy),
   adaptive arithmetic, precision-aware setup and preconditioning together.
   Record unsupported combinations.
@@ -93,6 +99,8 @@ and is retired.
     for both formats under LLVM 18 masked load and store semantics.
   - [x] [Check EPG profile gathers and a disjoint scatter fixture](formal-verification.md#indirect-gathers-and-scatters)
     through the CPU backend with explicit index and allocation assumptions.
+  - [x] [Guard the profile gathers](formal-verification.md#indirect-gathers-and-scatters)
+    before generated CPU forward and reverse launches.
 
 ## 2. Compare complete programs
 
