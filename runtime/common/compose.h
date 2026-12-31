@@ -37,7 +37,7 @@ using Triple = std::array<int64_t, 3>;
 /// each closed by an END.  They have to be alike but for their weights.
 struct Factor {
   enum Kind : int64_t { WEIGHTS, MATRIX, TRANSFORM, RESIZE, REAL, VIEW, ORDER, SCALE, TERMS, END, ROLL, GATHER, RAMP };
-  enum Flag : int64_t { CENTRED = 1, CORNER = 2, PACKED = 4, BLENDED = 8, CHANGES = 16, GATHERS = 32, EXPANDED = 64 };
+  enum Flag : int64_t { CENTRED = 1, CORNER = 2, PACKED = 4, BLENDED = 8, CHANGES = 16, GATHERS = 32, EXPANDED = 64, FIRST = 128 };
 
   int64_t kind, adjoint, flags;
   int64_t type; ///< `Number` of the weights; how far a roll goes
@@ -45,7 +45,8 @@ struct Factor {
   int64_t in_rank, in[8], out_rank, out[8]; ///< of the factor itself, not of its adjoint
   int64_t strides[10]; ///< of the weights, in entries: along the output's axes; of a
                        ///< matrix along its rows, its columns, then the axes behind it
-  int64_t axis;        ///< of a matrix; how many entries of the first axis become real; of
+  int64_t axis;        ///< of a matrix; how many entries of the first axis become real, or are
+                       ///< the only ones with these weights (FIRST); of
                        ///< terms: that of the input they share out, -1: all read all of it
   int64_t axes[8];     ///< of a transform: 1 for those it has; of an order: the order; of
                        ///< terms: the first one as `axis` for the output, -1: they add up;
@@ -138,6 +139,7 @@ struct Weight {
   Triple s{};
   int64_t step = 0;
   unsigned number = COMPLEX;
+  int64_t first = 0; ///< of a group only so many images, the first ones, have them; 0: all
   Phase phase;   ///< of PHASES, whose steps only say that every place has its own
   Kernel kernel; ///< of MADE, whose steps say the same
   int half = -1; ///< of MADE: the array of the part where it lies made along two axes (`Limits::halves`)
@@ -352,7 +354,7 @@ struct Token {
   std::vector<int64_t> moved; ///< which image of the input an image of the output is
   int axis = 0;
   int64_t length = 0;
-  int64_t reals = 0; ///< the images that become real, the first ones
+  int64_t reals = 0; ///< the images that become real, or have the weights, the first ones
   Table table;
   Phase phase;
   Kernel kernel;
@@ -699,9 +701,11 @@ struct Maker {
   }
   bool apart(Factor *g, const Triple &grid) const {
     switch (g->kind) {
-    case Factor::WEIGHTS:
+    case Factor::WEIGHTS: {
+      const int64_t first = g->in[0];
       return apart(g->out, &g->out_rank, g->strides, grid, -1) &&
-             apart(g->in, &g->in_rank, nullptr, grid, -1);
+             apart(g->in, &g->in_rank, nullptr, grid, -1) && !((g->flags & Factor::FIRST) && g->in[0] != first);
+    }
     case Factor::MATRIX:
       return apart(g->out, &g->out_rank, nullptr, grid, g->axis) &&
              apart(g->in, &g->in_rank, g->strides + 1 - g->axis, grid, g->axis);
@@ -863,6 +867,12 @@ struct Maker {
         for (int d = 0; d < 3; ++d)
           if (go[d] == 1)
             t.s[d] = 0;
+        t.reals = std::max(t.before, t.after);
+        if (g.flags & Factor::FIRST) {
+          if (li < 1 || t.wider || t.narrower)
+            return no("weights of a part of an image");
+          t.reals = g.axis * product(g.in + 1, li - 1);
+        }
         if (g.flags & Factor::EXPANDED) {
           if (!limits.made)
             return no("weights that are made where they are used");
@@ -1541,8 +1551,8 @@ struct Maker {
   Weight weight(size_t k, int64_t image) const {
     const Token &t = tokens[k].term(image, std::max(tokens[k].before, tokens[k].after));
     Weight w;
-    w.number = t.kind != Token::REAL ? t.number : image < t.reals ? REAL_PART : AS_IT_IS;
-    if (t.kind == Token::REAL)
+    w.number = image >= t.reals ? AS_IT_IS : t.kind == Token::REAL ? REAL_PART : t.number;
+    if (w.number == REAL_PART || w.number == AS_IT_IS)
       return w;
     const int64_t at = offset_of(t, image);
     w.data = t.data + at * bytes_of(t.number);
@@ -1586,11 +1596,18 @@ struct Maker {
   }
 
   /// The weights of a group from those of each of its images; false where they do not lie
-  /// one as far from the next as the other.
+  /// one as far from the next as the other.  Some may be of the first images alone.
   static bool grouped(const std::vector<std::vector<Weight>> &each, std::vector<Weight> *out) {
     *out = each[0];
     for (size_t k = 0; k < out->size(); ++k)
       for (size_t c = 1; c < each.size(); ++c) {
+        if (each[c][k].number == AS_IT_IS && each[0][k].number != AS_IT_IS) {
+          if ((*out)[k].first == 0)
+            (*out)[k].first = int64_t(c);
+          continue;
+        }
+        if ((*out)[k].first != 0)
+          return false;
         const int64_t step = each[c][k].data - each[c - 1][k].data;
         if (each[c][k].number != each[0][k].number || !(each[c][k].phase == each[0][k].phase) ||
             told_as(each[c][k].data) != told_as(each[0][k].data))
@@ -1822,7 +1839,7 @@ struct Maker {
         Weight &a = (*all)[k];
         const Weight &b = (*all)[j];
         if ((a.number != REALS && a.number != BF16) || a.number != b.number || a.data != b.data ||
-            a.s != b.s || a.step != b.step)
+            a.s != b.s || a.step != b.step || a.first != b.first)
           continue;
         a.number = a.number == REALS ? SQUARES : BF16_SQUARES;
         all->erase(all->begin() + std::ptrdiff_t(j));
@@ -2274,7 +2291,7 @@ namespace detail {
 /// Whether two passes do the same, wherever they read and write.
 inline bool like(const std::vector<Weight> &a, const std::vector<Weight> &c) {
   return std::equal(a.begin(), a.end(), c.begin(), c.end(), [](const Weight &u, const Weight &w) {
-    return u.s == w.s && u.step == w.step && u.number == w.number && u.phase == w.phase && u.kernel == w.kernel && u.half == w.half;
+    return u.s == w.s && u.step == w.step && u.number == w.number && u.first == w.first && u.phase == w.phase && u.kernel == w.kernel && u.half == w.half;
   });
 }
 

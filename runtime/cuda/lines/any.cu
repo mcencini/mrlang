@@ -224,10 +224,12 @@ static void move(const Moving& m, unsigned a, unsigned b, unsigned c, const cplx
 template <bool ADDS>
 static void put_on(const Listed& f, unsigned image, unsigned a, unsigned b, unsigned c, const cplx* v, cplx* to, size_t n, float h = 1.f)
 {
-	if (compose::PHASES == f.kind)
+	const unsigned kind = kind_of(f.kind, image);
+
+	if (compose::PHASES == kind)
 		move<ADDS>(Moving(f), a, b, c, v, to, n, h);
 	else
-		times<ADDS>(v, f.w + (ptrdiff_t)image * f.step + (size_t)compose::bytes_of(f.kind) * f.at(a, b, c), f.s2, f.kind, to, n, h);
+		times<ADDS>(v, f.w + (ptrdiff_t)image * f.step + (size_t)compose::bytes_of(kind) * f.at(a, b, c), f.s2, kind, to, n, h);
 }
 
 /* The weights of a list and a number `h` over a run of a row, on the way from `v` to `to`,
@@ -240,7 +242,7 @@ static void weigh(const List& l, unsigned image, unsigned a, unsigned b, unsigne
 
 		const Listed& f = *all[k];
 
-		if (compose::AS_IT_IS == f.kind)
+		if (compose::AS_IT_IS == kind_of(f.kind, image))
 			continue;
 
 		put_on<false>(f, image, a, b, c, v, to, n, h);
@@ -1499,7 +1501,7 @@ static bool listed(const std::vector<compose::Weight>& w, const compose::Triple&
 			if (!told(given, &data))
 				return false;
 
-			*all[l->n++] = Listed{ data, (ptrdiff_t)one.step, (unsigned)one.s[0], (unsigned)one.s[1], (unsigned)one.s[2], one.number };
+			*all[l->n++] = Listed{ data, (ptrdiff_t)one.step, (unsigned)one.s[0], (unsigned)one.s[1], (unsigned)one.s[2], kind_first(one.number, (unsigned)one.first) };
 			continue;
 		}
 

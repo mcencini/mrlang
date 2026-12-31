@@ -471,7 +471,11 @@ def drawn(seed: int, longest: int, odd: bool = False):
             grid = to
         elif kind == "real":
             some = r.random() < 0.3 and len(lead) > 0
-            f = RealPart(shape, r.randint(0, shape[0]) if some else shape[0])
+            count = r.randint(0, shape[0]) if some else shape[0]
+            scaled = r.random() < 0.5 and len(shape) > 1
+            behind = shape[r.randrange(1, len(shape)) :] if scaled else ()
+            w = torch.randn(tuple(behind), dtype=torch.complex64, generator=g)
+            f = RealPart(shape, count, w if scaled else None)
         elif kind == "view" and len(lead) > 1:
             lead = [math.prod(lead)]
             f = Reshape((*lead, *grid), shape)
@@ -1201,6 +1205,39 @@ def test_a_basis_between_transforms_of_planes(some, library, monkeypatch):
             M = mr.Mix(r.choice([w, w.real.contiguous()]), lead, 1)
             factors = [*A, M, mr.Diagonal(cplx(*image), M.oshape), M.H, *back]
         assert _checked(seed, lib, monkeypatch, factors=factors) is None
+
+
+@pytest.mark.parametrize("some", range(4))
+def test_a_signal_model_inside_an_encoding(some, library, monkeypatch):
+    """A matrix for every voxel from tissue parameters, of which the first ones alone
+    are real and have the amplitude: alone, before the coils and transforms, behind them, and
+    there and back, in every way there is."""
+    lib, many, _ = library
+    monkeypatch.setattr(_composed, "_library", lambda device: _composed._entries(lib))
+    for seed in range(100 * some, 100 * some + many // 10):
+        r, g = random.Random(seed), torch.Generator().manual_seed(seed)
+        cplx = functools.partial(torch.randn, dtype=torch.complex64, generator=g)
+        n = [r.choice([2, 3, 4, 5, 6, 8]) for _ in range(r.choice([2, 3]))]
+        unknowns, echoes, coils = r.randint(1, 5), r.randint(1, 5), r.randint(1, 4)
+        w = cplx(echoes, unknowns, *n)
+        w = r.choice([w, w.real.contiguous(), w.real.to(torch.bfloat16)])
+        amplitude = r.choice([None, cplx(*n), cplx(n[-1])])
+        R = RealPart((unknowns, *n), r.randint(0, unknowns), amplitude)
+        J = [R, mr.Mix(w, (unknowns, *n), 0)]
+        full, axes = (coils, echoes, *n), tuple(range(2, 2 + len(n)))
+        E = [mr.Coils(cplx(coils, 1, *n), (echoes, *n))]
+        E.append(FFT(full, axes, centered=r.random() < 0.5))
+        if r.random() < 0.6:
+            E.append(mr.Diagonal(torch.rand(*n, generator=g), full))
+        there = r.choice([J, [*J, *E], [*J, *E]])
+        back = [f.H for f in reversed(there)]
+        factors = r.choice([there, back, [*there, *back]])
+        op = _Compose(list(reversed(factors)), simple=True)
+        ways = _composed.ways(op, torch.device("cpu"))
+        assert ways, seed
+        for way in [None, *r.sample(sorted(ways), min(3, len(ways)))]:
+            why = _checked(seed, lib, monkeypatch, factors=factors, way=way)
+            assert way is not None or why is None, (seed, why)
 
 
 @pytest.mark.parametrize("some", range(4))

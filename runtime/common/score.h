@@ -181,7 +181,7 @@ inline Side side(const compose::Place &at, const compose::Place *next, const Rea
       return o && o->weights[k].data == w.data && (w.half < 0 || part);
     };
     const double places = w.half < 0 ? n.of(w.s) : entries(compose::half_of(w.kernel, n.box, axis)),
-                 bytes = double(compose::bytes_of(w.number)) * double(w.step ? images : 1) * places;
+                 bytes = double(compose::bytes_of(w.number)) * double(!w.step ? 1 : w.first ? double(w.first) : images) * places;
     take(fresh(seen, w.data, bytes), all, shares(next, inside) ? 1 : all, shares(far, within)); // there and back by the same numbers: once
   }
   return found;
@@ -246,7 +246,7 @@ inline counts::Pass launch(const compose::Pass &p, const compose::Pass *next, in
   for (size_t j = 0; j < p.middle.size(); ++j) {
     Side s;
     const compose::Weight &w = p.middle[j];
-    const double bytes = double(compose::bytes_of(w.number)) * at.middle.of(w.s) * double(w.step ? between : 1);
+    const double bytes = double(compose::bytes_of(w.number)) * at.middle.of(w.s) * double(!w.step ? 1 : w.first ? double(w.first) : between);
     s.take(fresh(seen, w.data, bytes), items * more,
            (next && next->middle[j].data == w.data ? 1 : items) * (far && far->middle[j].data == w.data ? 1 : more));
     add(s);

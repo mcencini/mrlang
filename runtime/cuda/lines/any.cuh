@@ -111,12 +111,20 @@ struct Divisor {
 	}
 };
 
+/* Weights that only the first images of a group have say in their kind how many those are, so
+ * that nothing takes them for weights of all.  `kind_of`: the kind for image `image`. */
+inline MRLANG_BOTH_MEMBER unsigned kind_first(unsigned kind, unsigned images) { return kind | (images << 8); }
+inline MRLANG_BOTH_MEMBER unsigned kind_of(unsigned kind, unsigned image)
+{
+	return (kind < 256u) ? kind : (image < (kind >> 8)) ? (kind & 255u) : (unsigned)compose::AS_IT_IS;
+}
+
 struct Listed {
 
 	const char* w;
 	ptrdiff_t step;		/* bytes to those of the next image of a group */
 	unsigned s0, s1, s2;	/* entries for a step along each axis */
-	unsigned kind;
+	unsigned kind;		/* and of how many images (`kind_of`) */
 #ifdef MRLANG_LINES_LIBRARY
 	const unsigned* only[2] = { nullptr, nullptr };	/* of weights for some places alone: which one a place is */
 
@@ -254,15 +262,15 @@ struct List {
 		if (0 == many)
 			return v;
 
-		v = weighed(v, l0.w + (ptrdiff_t)image * l0.step, l0.at(a, b, c), l0.kind);
+		v = weighed(v, l0.w + (ptrdiff_t)image * l0.step, l0.at(a, b, c), kind_of(l0.kind, image));
 
 		if (1 == many)
 			return v;
 
-		v = weighed(v, l1.w + (ptrdiff_t)image * l1.step, l1.at(a, b, c), l1.kind);
+		v = weighed(v, l1.w + (ptrdiff_t)image * l1.step, l1.at(a, b, c), kind_of(l1.kind, image));
 
-		if (many > 2) v = weighed(v, l2.w + (ptrdiff_t)image * l2.step, l2.at(a, b, c), l2.kind);
-		if (many > 3) v = weighed(v, l3.w + (ptrdiff_t)image * l3.step, l3.at(a, b, c), l3.kind);
+		if (many > 2) v = weighed(v, l2.w + (ptrdiff_t)image * l2.step, l2.at(a, b, c), kind_of(l2.kind, image));
+		if (many > 3) v = weighed(v, l3.w + (ptrdiff_t)image * l3.step, l3.at(a, b, c), kind_of(l3.kind, image));
 		return v;
 	}
 
@@ -276,6 +284,11 @@ struct List {
 		l.f1.w += i * f1.step;
 		l.f2.w += i * f2.step;
 		l.f3.w += i * f3.step;
+
+		for (Listed* const f : { &l.f0, &l.f1, &l.f2, &l.f3 })
+			if (f->kind > 255u)
+				f->kind = ((f->kind >> 8) > i) ? f->kind - (i << 8) : (unsigned)compose::AS_IT_IS;
+
 		return l;
 	}
 	void beside(const List& b)
