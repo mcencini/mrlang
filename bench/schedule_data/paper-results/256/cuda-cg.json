@@ -1,0 +1,86 @@
+{
+ "rows": {
+  "MRLang": {
+   "short": [
+    {
+     "s": 5.990614074020414,
+     "peak MiB": 1896.265625,
+     "card MiB": 12305.0
+    }
+   ],
+   "full": [
+    {
+     "s": 18.413312571996357,
+     "peak MiB": 1896.44921875,
+     "card MiB": 12305.0
+    }
+   ],
+   "total s": 18.413312571996357,
+   "iteration s": 0.4283689137233084,
+   "set-up s": 5.562245160297106,
+   "peak MiB": 1896.44921875,
+   "card MiB": 12305.0
+  },
+  "MRLang, kernels": {
+   "short": [
+    {
+     "s": 3.6308792080089916,
+     "peak MiB": 1714.859375,
+     "card MiB": 10281.0
+    }
+   ],
+   "full": [
+    {
+     "s": 17.79323078802554,
+     "peak MiB": 1719.06640625,
+     "card MiB": 10281.0
+    }
+   ],
+   "total s": 17.79323078802554,
+   "iteration s": 0.4883569510350534,
+   "set-up s": 3.142522256973937,
+   "peak MiB": 1719.06640625,
+   "card MiB": 10281.0
+  },
+  "bartorch": {
+   "short": [
+    {
+     "s": 13.701514034008142,
+     "peak MiB": 5963.5859375,
+     "card MiB": 9701.0
+    }
+   ],
+   "full": [
+    {
+     "s": 35.17590259201825,
+     "peak MiB": 5963.71484375,
+     "card MiB": 9701.0
+    }
+   ],
+   "total s": 35.17590259201825,
+   "iteration s": 0.7404961571727623,
+   "set-up s": 12.961017876835378,
+   "peak MiB": 5963.71484375,
+   "card MiB": 9701.0
+  }
+ },
+ "case": {
+  "matrix": 256,
+  "field of view": "that of the scan",
+  "samples": 1678,
+  "coils": 10,
+  "rank": 5,
+  "frames": 500,
+  "readouts": 16,
+  "minutes": 2,
+  "maps s": 1.980702436005231,
+  "eigenvalue": 0.007307458234537816,
+  "weight": 0.008624928765614204,
+  "lam on data of unit norm": 0.0001
+ },
+ "iters": 30,
+ "solver": "cg",
+ "l2": 0.001,
+ "threads": 0,
+ "machine": "NVIDIA A40"
+}

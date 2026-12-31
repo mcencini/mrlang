@@ -1,0 +1,110 @@
+{
+ "rows": {
+  "MRLang": {
+   "short": [
+    {
+     "s": 5.752461449010298,
+     "peak MiB": 1897.09765625,
+     "card MiB": 11665.0
+    }
+   ],
+   "full": [
+    {
+     "s": 22.88089358000434,
+     "peak MiB": 1896.5859375,
+     "card MiB": 11665.0
+    }
+   ],
+   "total s": 22.88089358000434,
+   "iteration s": 0.4391905674613857,
+   "set-up s": 5.313270881548913,
+   "peak MiB": 1896.5859375,
+   "card MiB": 11665.0
+  },
+  "MRLang, kernels": {
+   "short": [
+    {
+     "s": 2.371337885997491,
+     "peak MiB": 1773.9765625,
+     "card MiB": 7965.0
+    }
+   ],
+   "full": [
+    {
+     "s": 22.202988753997488,
+     "peak MiB": 1770.21484375,
+     "card MiB": 9641.0
+    }
+   ],
+   "total s": 22.202988753997488,
+   "iteration s": 0.5085038684102563,
+   "set-up s": 1.862834017587236,
+   "peak MiB": 1770.21484375,
+   "card MiB": 9641.0
+  },
+  "bartorch": {
+   "short": [
+    {
+     "s": 14.180309752002358,
+     "peak MiB": 5963.91796875,
+     "card MiB": 11089.0
+    }
+   ],
+   "full": [
+    {
+     "s": 77.2548532030196,
+     "peak MiB": 5964.58984375,
+     "card MiB": 11729.0
+    }
+   ],
+   "total s": 77.2548532030196,
+   "iteration s": 1.6172959859235188,
+   "set-up s": 12.56301376607884,
+   "peak MiB": 5964.58984375,
+   "card MiB": 11729.0
+  },
+  "BART, -U": {
+   "short": [
+    {
+     "s": 911.2429289270076,
+     "peak MiB": 60506.4140625,
+     "card MiB": 44965.0,
+     "failed": "status 256: \u001b[0m"
+    }
+   ],
+   "full": [],
+   "failed": "status 256: \u001b[0m"
+  },
+  "BART": {
+   "short": [
+    {
+     "s": 791.2793322519865,
+     "peak MiB": 237733.8984375,
+     "card MiB": 421.0,
+     "failed": "status 15: FISTA"
+    }
+   ],
+   "full": [],
+   "failed": "status 15: FISTA"
+  }
+ },
+ "case": {
+  "matrix": 256,
+  "field of view": "that of the scan",
+  "samples": 1678,
+  "coils": 10,
+  "rank": 5,
+  "frames": 500,
+  "readouts": 16,
+  "minutes": 2,
+  "maps s": 1.980702436005231,
+  "eigenvalue": 0.007307458234537816,
+  "weight": 0.008624928765614204,
+  "lam on data of unit norm": 0.0001
+ },
+ "iters": 40,
+ "solver": "fista",
+ "l2": 0.001,
+ "threads": 0,
+ "machine": "NVIDIA A40"
+}

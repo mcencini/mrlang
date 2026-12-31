@@ -1,0 +1,14 @@
+{
+ "matrix": 256,
+ "field of view": "that of the scan",
+ "samples": 1678,
+ "coils": 10,
+ "rank": 5,
+ "frames": 500,
+ "readouts": 16,
+ "minutes": 2,
+ "maps s": 1.980702436005231,
+ "eigenvalue": 0.007307458234537816,
+ "weight": 0.008624928765614204,
+ "lam on data of unit norm": 0.0001
+}
