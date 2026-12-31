@@ -12,10 +12,12 @@ struct Candidate {
 } // namespace
 
 // Fixture inputs are finite and nonzero. A negative index requests full fallback.
-extern "C" int adaptive(const void *table, const double *norm,
+static int adaptive_in(const void *table, const double *norm,
                         const float *original, const float *x,
                         int count, int voxels, int K, int paired, int format, int cap, int fixed, int refine,
-                        double chord, double slack, int *index, int *width, int64_t *audit) {
+                        double chord, double slack, int *index, int *width, int64_t *audit,
+                        Candidate *top, float *signals, float *data, double *norms,
+                        float *out) {
   if ((fixed ? (cap < 1 || cap > 63) : (cap != 0 && cap != 16 && cap != 63)) ||
       (refine && (fixed || !cap)) || count < GROUP || count % GROUP || K != 32 ||
       voxels <= 0 || voxels > 256)
@@ -23,10 +25,7 @@ extern "C" int adaptive(const void *table, const double *norm,
   const int components = K * (1 + paired);
   const double cosine = 1 - chord * chord / 2, sine = std::sqrt(1 - cosine * cosine);
   const int keep = cap + 1;
-  std::vector<Candidate> top(voxels * keep, {-1.f, -1});
-  std::vector<float> signals(voxels * components), data(components * GROUP);
-  std::vector<double> norms(voxels);
-  float out[GROUP];
+  std::fill_n(top, voxels * keep, Candidate{-1.f, -1});
   for (int i = 0; i < voxels; ++i) {
     const float *v = x + i * components;
     float peak = 0;
@@ -42,13 +41,19 @@ extern "C" int adaptive(const void *table, const double *norm,
     norms[i] = std::sqrt(sum);
   }
   auto unpack = [&](int base) {
-    if (format == 2) {
+    if (format == 3) {
+      // One symmetric INT8 scale per row. It cancels during normalization.
+      const auto *packed = static_cast<const int8_t *>(table) + base * components;
+      for (int j = 0; j < components; ++j)
+        for (int k = 0; k < GROUP; ++k)
+          data[j * GROUP + k] = float(packed[j * GROUP + k] / norm[base + k]);
+    } else if (format == 2) {
       const auto *packed = static_cast<const uint8_t *>(table) + 3LL * base * components;
-      decode24(packed, norm + base, data.data(), components);
+      decode24(packed, norm + base, data, components);
     } else {
       const auto *packed = static_cast<const uint16_t *>(table);
       (format ? decode<true> : decode<false>)(packed + base * components, norm + base,
-                                             data.data(), components);
+                                             data, components);
     }
   };
   for (int base = 0; base < count; base += GROUP) {
@@ -56,7 +61,7 @@ extern "C" int adaptive(const void *table, const double *norm,
       // Same traversal and FP32 score, no compressed storage or shortlist.
       const float *rows = static_cast<const float *>(table) + base * components;
       for (int i = 0; i < voxels; ++i) {
-        evaluate(rows, signals.data() + i * components, K, paired, out);
+        evaluate(rows, signals + i * components, K, paired, out);
         const float peak = across<float>(largest(out, GROUP));
         if (peak > top[i].score)
           top[i] = {peak, base + int(find(out, peak))};
@@ -65,8 +70,8 @@ extern "C" int adaptive(const void *table, const double *norm,
     }
     unpack(base);
     for (int i = 0; i < voxels; ++i) {
-      evaluate(data.data(), signals.data() + i * components, K, paired, out);
-      Candidate *best = top.data() + i * keep;
+      evaluate(data, signals + i * components, K, paired, out);
+      Candidate *best = top + i * keep;
       for (int k = 0; k < GROUP; ++k) {
         if (out[k] <= best[cap].score)
           continue;
@@ -86,7 +91,7 @@ extern "C" int adaptive(const void *table, const double *norm,
       width[i] = 0;
       continue;
     }
-    const Candidate *best = top.data() + i * keep;
+    const Candidate *best = top + i * keep;
     if (best[cap].row < 0)
       return 0;
     index[i] = -1;
@@ -113,7 +118,7 @@ extern "C" int adaptive(const void *table, const double *norm,
       for (int k = seen; k < end; ++k)
         for (int j = 0; j < components; ++j)
           data[j * GROUP + k] = original[best[k].row * components + j];
-      evaluate(data.data(), signals.data() + i * components, K, paired, out);
+      evaluate(data, signals + i * components, K, paired, out);
       for (int k = seen; k < end; ++k)
         consider(out[k], best[k].row);
       seen = end;
@@ -131,10 +136,10 @@ extern "C" int adaptive(const void *table, const double *norm,
     static_assert(GROUP <= 64);
     if (audit)
       ++audit[0]; // repeated scans
-    const float *signal = signals.data() + i * components;
+    const float *signal = signals + i * components;
     for (int base = 0; base < count; base += GROUP) {
       unpack(base);
-      evaluate(data.data(), signal, K, paired, out);
+      evaluate(data, signal, K, paired, out);
       if (excluded(across<float>(largest(out, GROUP))))
         continue;
       uint64_t survivors = 0;
@@ -156,7 +161,7 @@ extern "C" int adaptive(const void *table, const double *norm,
         }
       if (audit)
         ++audit[1]; // groups with original survivors
-      evaluate(data.data(), signal, K, paired, out);
+      evaluate(data, signal, K, paired, out);
       for (int k = 0; k < GROUP; ++k)
         if ((survivors >> k) & 1)
           consider(out[k], base + k);
@@ -165,4 +170,21 @@ extern "C" int adaptive(const void *table, const double *norm,
     width[i] = seen;
   }
   return 1;
+}
+
+extern "C" int adaptive(const void *table, const double *norm,
+                        const float *original, const float *x,
+                        int count, int voxels, int K, int paired, int format, int cap, int fixed, int refine,
+                        double chord, double slack, int *index, int *width, int64_t *audit) {
+  if (voxels <= 0 || voxels > 256 || K != 32 || cap < 0 || cap > 63 ||
+      (paired != 0 && paired != 1))
+    return 0;
+  const int components = K * (1 + paired);
+  std::vector<Candidate> top(voxels * (cap + 1));
+  std::vector<float> signals(voxels * components), data(components * GROUP);
+  std::vector<double> norms(voxels);
+  float out[GROUP];
+  return adaptive_in(table, norm, original, x, count, voxels, K, paired, format,
+                     cap, fixed, refine, chord, slack, index, width, audit,
+                     top.data(), signals.data(), data.data(), norms.data(), out);
 }
