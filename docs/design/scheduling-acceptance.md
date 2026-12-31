@@ -22,7 +22,7 @@ Test names below refer to `bench/test_schedule_*.py`.
 | S4 Search | `runtime/common/compose.h` enumerates named ways. `search` checks small offline spaces and retention. [CPU coverage](#cpu-coverage-at-equal-trial-budgets) checks all runnable names on six grids. | [Mixed CPU slabs and compiler search](cpu-serial-admission.md#executable-search-space) cover storage and recomputation. New transformations require their own legality checks. |
 | S5 Portfolio | `portfolio` and `budget_replay` exercise synthetic pruning, calibration and budgets. [Matched shortlists](#cpu-coverage-at-equal-trial-budgets) compare three policies in one installed CPU build. | [Matched CPU trials](cpu-serial-admission.md) cover build, initialization, workspace and trial cost across two compilers. A simulated choice gives no speed guarantee. |
 | S6 Integration | CPU public normal checks below exercise reused operators. The three device archives record one target and toolchain. | Complete backend-specific lowering, numerical and performance checks. CPU emulation cannot validate device synchronization. |
-| S7 Experiments | The replay below tests manifest order and per-start coverage. | Complete independent evaluation, end-to-end solves, peak memory, exhaustive subset and timing distribution, build and startup costs. No transfer to a second card established. |
+| S7 Experiments | The replay below tests manifest order and per-start coverage. [Independent CPU solves](host-solve-audit.md) cover the small exhaustive subset, peaks, timing distribution, packaging and first use. | Keep device evaluation separate and preserve the campaign result. No transfer to a second card established. |
 
 ## CPU checks
 
