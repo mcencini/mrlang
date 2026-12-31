@@ -41,7 +41,7 @@ def test_explicit_arrays_and_equivalence(lib, fmt, dtype):
     table = n * c * dm.FORMATS[fmt] + 4 * n
     candidate = 8 * tile
     if fmt != "fp32":
-        table += n * (8 + c * 4)
+        table += n * 8
         candidate *= 17
     scratch = 4 * 64 * (1 + c) + 8 * tile * (c + 1) + candidate
     outputs = v * (8 + x.element_size()) + x.nbytes
@@ -58,6 +58,12 @@ def test_explicit_arrays_and_equivalence(lib, fmt, dtype):
     with mr.memory(budget=cap, device="cpu"), patch.object(torch, "empty", track):
         result, report = dm.run(lib, atoms, x, fmt)
     assert report["tile"] == tile
+    if fmt == "fp32":
+        assert report["regenerated"] == 0
+    else:
+        assert report["regenerated"] == int(result["widths"].sum()) + len(x)
+        assert "original" not in report["ledger"]
+        assert result["widths"][0] >= 64
     assert sum(sizes) == added
     assert report["storage_bytes"] == cap
     assert report["rescans"] >= int(fmt != "fp32")
@@ -131,3 +137,53 @@ def test_archive():
         assert d["storage_bytes"] < d["rows"] * d["voxels"] * 4
         if d["format"] != "fp32":
             assert d["ledger"]["original"] == d["rows"] * 64 * 4
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.complex64])
+def test_borrowed_winners_match_grouped_fp32(lib, dtype):
+    # Nonzero storage offsets, an ambiguous cluster, and different row scales.
+    source, x = inputs(dtype)
+    atoms = torch.cat([source[:1], source])[1:]
+    atoms.mul_(torch.linspace(0.125, 8, len(atoms))[:, None])
+    before = atoms.clone()
+    reference, _ = dm.run(lib, atoms, x, "fp32")
+    for fmt in ("fp16", "bf16", "three", "int8"):
+        cap = sum(dm.layout(atoms, x, fmt, 3).values())
+        with mr.memory(budget=cap):
+            got, report = dm.run(lib, atoms, x, fmt)
+        assert report["tile"] == 3
+        assert torch.equal(before, atoms)
+        assert torch.equal(got["ids"], reference["ids"])
+        assert torch.equal(got["scales"], reference["scales"])
+        torch.testing.assert_close(
+            got["projection"], reference["projection"], rtol=1e-6, atol=1e-7
+        )
+
+
+def test_archive_borrowed():
+    folder = Path(__file__).resolve().parents[1] / "docs/design/data"
+
+    def results(name):
+        return {
+            (r["format"], r["tile"]): r
+            for r in map(json.loads, (folder / name).read_text().splitlines())
+            if r["format"] != "tuner"
+        }
+
+    previous = results("dictionary-memory.jsonl")
+    current = results("dictionary-borrowed.jsonl")
+    assert current.keys() == previous.keys()
+    for key, record in current.items():
+        old = previous[key]
+        for field in ("result_digest", "rescans", "groups", "voxels", "rows"):
+            assert record[field] == old[field]
+        assert record["storage_bytes"] == sum(record["ledger"].values())
+        assert (
+            record["storage_bytes"] + old["ledger"]["original"] == old["storage_bytes"]
+        )
+        assert record["ledger"]["inputs"] == old["ledger"]["inputs"]
+        assert record["budget"] in (None, record["storage_bytes"])
+        assert record["peak_rss_bytes"] >= record["before_rss_bytes"] > 0
+        if key[0] != "fp32":
+            assert record["regenerated"] >= 2 * record["voxels"]
+            assert record["storage_bytes"] < current["fp32", key[1]]["storage_bytes"]

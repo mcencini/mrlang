@@ -13,7 +13,9 @@ for fit in fits:
 ```
 
 Supply one leading acquisition axis. Automatic and direct solves require
-a fixed dense Mix or its adjoint. Explicit CG, LSQR and LSMR also accept
+a fixed dense Mix, its adjoint or [local packed blocks](packed-solve.md).
+A single global triangle stays matrix-free even with several right sides.
+Explicit CG, LSQR and LSMR also accept
 other paired CPU encodings, including Cartesian SENSE.
 Each acquisition minimizes its own squared residual plus the common
 squared damping times image power. No operator acts along the new axis.

@@ -88,7 +88,9 @@ def solve_many(
         and method not in ("cg", "lsqr", "lsmr")
         and type(matrix) is not Mix
     ):
-        raise TypeError("solve_many requires a fixed dense Mix or its adjoint")
+        raise TypeError(
+            "solve_many requires a fixed dense Mix or its adjoint, or local packed Mix"
+        )
     if (
         not isinstance(b, torch.Tensor)
         or b.layout != torch.strided
@@ -121,13 +123,25 @@ def solve_many(
         and count > 1
         and optimize == "latency"
         and method in ("auto", "direct")
-        and (pinned or min(as_given(matrix).shape[:2]) <= iters)
     )
+    if grouped:
+        if matrix.packed:
+            # Extra right sides cannot make a single global triangle local.
+            order = matrix.ishape[matrix.axis]
+            grouped = math.prod(matrix.ishape) > order
+        else:
+            order = min(as_given(matrix).shape[:2])
+        grouped = grouped and (pinned or order <= iters)
     refusal = ()
     with _stream.memory(budget=_budget(memory), device="cpu"):
         if grouped:
             # Add an independent leading axis without duplicating weights.
-            joint = Mix(as_given(matrix), (count, *matrix.ishape), axis=matrix.axis + 1)
+            joint = Mix(
+                as_given(matrix),
+                (count, *matrix.ishape),
+                axis=matrix.axis + 1,
+                packed=matrix.packed,
+            )
             if type(a) is _Adjoint:
                 joint = joint.H
             try:

@@ -32,22 +32,30 @@ float pack(int format, void *table, int i, float value, double largest) {
 
 // Interleaved caller tensors, split complex components for the CPU scorer.
 int interleaved(int j, int paired) { return paired ? (j % K) * 2 + j / K : j; }
+
+// Keep the reduction order and the FP64 division used to prepare the original
+// FP32 directions. Multiplying by the rounded amplitude reciprocal changes ties.
+double length(const float *row, int c) {
+  double sum = 0;
+  for (int j = 0; j < c; ++j)
+    sum += double(row[j]) * row[j];
+  return std::sqrt(sum);
+}
 } // namespace
 
 // Calibrate one row at a time. Reuse group scratch for the rounded components.
 extern "C" int calibrate(int format, int n, int paired, const float *atoms,
-                         void *table, double *norm, float *original, float *over,
+                         void *table, double *norm, float *over,
                          double *limits, float *tmp) {
   const int c = K * (1 + paired);
   double chord = 0;
   for (int row = 0; row < n; ++row) {
     const auto a = atoms + row * c;
-    double sum = 0, largest = 0;
-    for (int j = 0; j < c; ++j) {
-      sum += double(a[j]) * a[j];
-      largest = std::max(largest, std::abs(double(a[j])));
-    }
-    const double size = std::sqrt(sum);
+    const double size = length(a, c);
+    double largest = 0;
+    if (format == Byte)
+      for (int j = 0; j < c; ++j)
+        largest = std::max(largest, std::abs(double(a[j])));
     over[row] = float(1 / size);
     if (!std::isfinite(over[row]) || over[row] <= 0)
       return 0;
@@ -58,7 +66,6 @@ extern "C" int calibrate(int format, int n, int paired, const float *atoms,
       if (format == Full) {
         static_cast<float *>(table)[i] = float(v / size);
       } else {
-        original[row * c + j] = float(v / size);
         tmp[j] = pack(format, table, i, v, largest);
         rounded += double(tmp[j]) * tmp[j];
       }
@@ -70,7 +77,8 @@ extern "C" int calibrate(int format, int n, int paired, const float *atoms,
       return 0;
     double distance = 0;
     for (int j = 0; j < c; ++j) {
-      const double d = double(original[row*c+j]) - float(tmp[j] / norm[row]);
+      const float direction = float(a[interleaved(j, paired)] / size);
+      const double d = double(direction) - float(tmp[j] / norm[row]);
       distance += d * d;
     }
     chord = std::max(chord, std::sqrt(distance));
@@ -83,7 +91,7 @@ extern "C" int calibrate(int format, int n, int paired, const float *atoms,
 
 // All arrays, including shortlist and group decode, belong to the caller.
 extern "C" int search(int format, int n, int paired, int batch, const float *x,
-                      const void *table, const double *norm, const float *original,
+                      const void *table, const double *norm, const float *atoms,
                       const float *over, const double *limits, float *split,
                       Candidate *top, float *signals, float *data, double *norms,
                       float *scores, int *index, int *width, int64_t *audit,
@@ -103,7 +111,16 @@ extern "C" int search(int format, int n, int paired, int batch, const float *x,
       return 0;
   }
   const int cap = format == Full ? 0 : 16;
-  if (!adaptive_in(table, norm, original, split, n, batch, K, paired, format,
+  // The synchronous caller keeps the source tensor live through this batch.
+  // Place just the requested direction in its lane of the reused group.
+  auto direction = [&](int row, float *to, int stride) {
+    const auto a = atoms + row * c;
+    const double size = length(a, c);
+    for (int j = 0; j < c; ++j)
+      to[j * stride] = float(a[interleaved(j, paired)] / size);
+  };
+  auto gather = [&](int row, float *to) { direction(row, to, GROUP); };
+  if (!adaptive_in(table, norm, gather, split, n, batch, K, paired, format,
                    cap, false, cap != 0, limits[0], limits[1], index, width, audit,
                    top, signals, data, norms, scores))
     return 0;
@@ -111,9 +128,11 @@ extern "C" int search(int format, int n, int paired, int batch, const float *x,
     const int row = index[i];
     if (row < 0 || row >= n)
       return 0;
+    if (cap)
+      direction(row, data, 1);
     auto u = [&](int j) {
       if (cap)
-        return original[row*c+j];
+        return data[j];
       return static_cast<const float *>(table)[(row/GROUP*c+j)*GROUP+row%GROUP];
     };
     float real = 0, imag = 0;

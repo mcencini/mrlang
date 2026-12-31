@@ -8,7 +8,7 @@ or to the compiler reference suites listed below.
 
 The [solver decisions](solver-decisions.md) settle 259.03, 290.02,
 290.03, 290.05 and 290.11. See [elimination](elimination-decisions.md)
-for 259.04 and the [CPU review](#cpu-review) for the numerical-method
+for 259.04, [packed blocks](packed-solve.md) for 259.05 and the [CPU review](#cpu-review) for the numerical-method
 decisions and outstanding delivery evidence.
 
 ## #259 — Who chooses the algorithm?
@@ -21,7 +21,7 @@ decisions and outstanding delivery evidence.
 | M0.4 Locks | `_precision_solve.py` accepts method, precision, preconditioner, accuracy and memory controls. `problem_jacobi` and `solve_policy` exercise refusal and replay. | No unified lock for every partition, lowering and approximation. |
 | M1.1 Direct blocks | `_least_squares.py` checks regular alias groups, pointwise normals and local Mix. Compare `least_squares_aliases`, `problem_pointwise`, `problem_mix` and [Cartesian timings](cpu-integration.md#cartesian-reconstruction). | Independent solves require actual separation. Coupled regularization is outside this problem class. |
 | M1.2 Elimination | [Variable projection and Schur elimination](elimination-decisions.md) check recovered variables, constrained solves, damping, derivatives and rejection of a spatial shortcut. | Keep unverified reductions out of selection. |
-| M1.3 Structure | [Shifted reductions](shifted-choice.md), `shifted` and `shifted_fft` check axes, unitary factors and compact weights against the original system. | No general packed-IR reformulation pass. Dense local factors do not authorize a global dense normal. |
+| M1.3 Structure | [Shifted reductions](shifted-choice.md), `shifted` and `shifted_fft` check axes, unitary factors and compact weights against the original system. | [Packed Hermitian blocks](packed-solve.md) now support the same unitary reductions on verified local axes. Trainable or indexed triangles and global expansion are excluded. |
 | M2.1 Preconditioning | [Jacobi](jacobi-budget.md) competes with no scaling in `tune_solve`. [Field splits](field-split.md) add two CG preconditioners for sampled Cartesian mixtures. [ScreenedPoisson](screened-poisson.md) compares plain CG, Jacobi and a two-level correction for fixed masked diffusion. The private shifted path screens circulant setup. | No joint public search over circulant, coarse and low-rank alternatives. |
 | M2.2 Methods | `_tune_solve.py` compares eligible direct, CG, LSQR and LSMR solves. `tune_toeplitz` checks optional convolution with direct residuals. [PeriodicPoisson](periodic-poisson.md) restricts automatic selection to eligible direct Fourier solves with a supplied gauge. | No automatic swap of proximal algorithms, nonlinear fits or unrolled steps. |
 | M2.3 Cost | `tune_solve` checks sample coverage, refusal and estimated payback. `problem_grad` checks adjoint budgets. | Empirical CPU trials include setup, optionally a data gradient. They do not predict convergence on new data or account for total device memory. |
@@ -84,15 +84,15 @@ python src/tests/bench_least_squares.py
   compares counted products, solver bytes and complex128 errors at equal
   tolerances. Extend external-solver comparisons, new random whole programs,
   derivative checks, custom prior, RNG and override regressions.
-- **Delivery.** Native recurrences coexist with Python selection. General
-  AOT planning and matched unrestricted and tight-budget measurements of
-  total peak memory, setup and communications on CPU, A40 and multiple
-  devices are outstanding. Solver-array budgets exclude operator scratch.
+- **Delivery.** [Installed CPU execution](solver-delivery.md) and
+  [matched peak comparisons](solver-peaks.md) cover the admitted CPU
+  paths. A40 and multi-device measurements remain open. Solver-array
+  budgets exclude operator scratch.
 
 ## CPU review
 
 All eleven original numerical-method rows have evidence for their
-admitted scope. The cross-cutting delivery checks are still open.
+admitted scope. The CPU review accepts these paths within the limits below.
 
 - [x] 290.01–05 and 290.11. [Compare equations and methods](solver-decisions.md)
   including rank loss, hard constraints, negative results, library
@@ -112,11 +112,14 @@ MRLANG_JIT=0 MRLANG_OPT=/missing/opt python -m pytest -q \
   src/tests/test_{recycled_cg,gmres,least_squares,gmres_parameters,field_split,screened_poisson,solver_execution,elimination_decisions,periodic_poisson}.py
 ```
 
-- [ ] Verify the installed AOT package on a compiler-free host. JIT-off
-  tests here use a local native build. Projection and policy still use
-  Python orchestration. Verify native planning and guard correspondence
-  before declaring the general deployment requirement complete.
-- [ ] Extend the isolated default and tight-cap peak measurements from
-  recycled solves to the square, rectangular, coupled and coarse paths.
-  Compare against each strongest alternative including setup, operator
-  scratch and returned results. Keep device measurements separate.
+- [x] [Exercise an installed CPU wheel](solver-delivery.md) with
+  native admission and matrix-free programs, no compiler on PATH,
+  no JIT and independent solution checks.
+- [x] [Compare default and tight-cap peaks](solver-peaks.md) across
+  square, rectangular, coupled and coarse problems. Include planning,
+  repeated solves and independent original residuals.
+- [ ] Complete the device review. [#854](https://github.com/mcencini/mrlang/pull/854)
+  reports CPU testing and CUDA compilation. The parent still calls for
+  actual synchronized A40 checks with memory and work, plus multi-device
+  evidence where available. Scheduling measurements cannot substitute
+  for solver results.

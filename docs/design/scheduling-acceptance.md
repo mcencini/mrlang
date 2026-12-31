@@ -1183,3 +1183,32 @@ cat "$work"/*.jsonl > "$work/archive"
 python -m bench.schedule_cpu_batch --archive "$work/archive"
 python -m pytest -q bench/test_schedule_cpu_{batch,waits,distribution,coverage}.py
 ```
+
+## Repaired choice on one development start
+
+[Claude's A40 development archive](https://github.com/mcencini/mrlang/commit/0912a19caf)
+contains one nine-round start of commit f7cb4664. Independently replaying
+the raw public records with the same scorer a738c358 gave **248/248**
+primary hits, 184 with zero allowance and 246 at 1% sensitivity.
+The largest primary time ratio was 1.043885. Dropping any one of the
+nine rounds changed the fastest eligible comparator for 73 cases, but
+never changed a primary hit. The previous miss c11-16 measured 1.002032
+in this run. One start cannot establish repeatability or replace the
+independent evaluation.
+
+The archive contains exactly the first A40 block in manifest order.
+The uncompressed SHA256 is
+`851577ff5bd4b7a17ec5c34909336f08c78a7a4de174fe61eea8f4466d6715f1`.
+With the development manifest and the scorer from the reproduction
+above and archive commit 0912a19caf available, run
+
+```bash
+git show 0912a19caf:bench/schedule_data/after_final/choice-development.jsonl.xz | xz -dc > "$dir/one.jsonl"
+python bench/schedule_v2_score.py "$dir/dev.json" "$dir/one.jsonl" --device A40 > "$dir/one.json"
+```
+
+Read each row's `starts[0]` and count `hit` under `strict`,
+`zero_allowance` and `sensitivity`. The unmodified scorer reports
+the overall membership mismatch and 496 missing rows for starts two
+and three. Its nonzero exit is expected. No records are duplicated to
+complete the aggregate.

@@ -8,7 +8,7 @@ import pytest
 import torch
 
 
-def acquisition():
+def _sample():
     n = 16
     i, j = torch.meshgrid(
         *[torch.arange(n, dtype=torch.float64) / n - 0.5] * 2, indexing="ij"
@@ -39,6 +39,12 @@ def acquisition():
         maps.shape, generator=torch.Generator().manual_seed(949), dtype=torch.complex128
     )
     data = (encode(image) + mask * (1e-5 * noise)).cfloat()
+    return op, data, encode
+
+
+def acquisition():
+    op, data, encode = _sample()
+    n = data.size(-1)
     eye = torch.eye(n * n, dtype=torch.complex128)
     matrix = encode(eye.view(n * n, 1, n, n)).flatten(1).T
     return op, data, matrix, eye
