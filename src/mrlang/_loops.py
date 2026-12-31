@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ctypes
 import math
+from typing import NamedTuple
 
 import torch
 
@@ -136,6 +137,7 @@ def cg(
     noise=0.0,
     *,
     consume=False,
+    placed=None,
 ) -> torch.Tensor:
     """See ``_solvers.cg``.  Holds x, r, p and q; a preconditioner writes
     into q, which nobody reads between two products.
@@ -163,16 +165,9 @@ def cg(
         system.z = _native.CG_Q
         system.inverse = ctypes.pointer(inverse.struct())
 
-    shape = tuple(b.shape)
-    step = _call.extension().Step()
-    given = [(1.0, -1, step.array(shape)) for _ in range(1 + started)]
-    step.system(0, 1, (), 0.0, 0.0, iters, False)
-    made = step.add(SOLVE, (given[-1],), 0, (1.0, 0), 0, shape, False)
-    if started:
-        step.start(given[0][-1])
-    inputs = step.finish((made,), (), -1, False)
+    step = _linear(tuple(b.shape), started, iters) if placed is None else placed.step
     run = step.forward(
-        None, (True,) * len(inputs), (True,)
+        None, (True,) * (1 + started), (True,)
     )  # b and x0 are r and x already
     run.linear_solve(lam, max(check, 1), started, bool(apart))
     loop = Loop(pool, run, program.struct(), system=system)
@@ -185,6 +180,27 @@ def cg(
     return x
 
 
+def _linear(shape, started, iters, coupled=None):
+    step = _call.extension().Step()
+    given = [(1.0, -1, step.array(shape)) for _ in range(1 + started)]
+    step.system(0, 1, (), 0.0, 0.0, iters, False)
+    made = step.add(SOLVE, (given[-1],), 0, (1.0, 0), 0, shape, False)
+    if started:
+        step.start(given[0][-1])
+    if coupled is not None:
+        step.mixes(0, coupled)
+    step.finish((made,), (), -1, False)
+    return step
+
+
+def place_linear(started, iters, flat, size):
+    """The existing independent CG runs, each with its own reductions."""
+    if not _can_place(flat):
+        return None
+    step = _linear(tuple(flat.shape), started, iters, _coupled(flat))
+    return _place(step, flat, size)
+
+
 def gradient_steps(
     pool: Pool,
     program: _Program,
@@ -195,15 +211,35 @@ def gradient_steps(
     started,
     pqr,
     restart,
+    placed=None,
 ) -> Loop:
     """FISTA, or POGM with "optimized" as ``pqr``, on the arrays of ``pool``.  An
     iteration takes the momentum first, whose weights the last one has settled.
     ``room``: whether the prior has an array to work in."""
-    shape = tuple(pool.buffers[X].shape)
+    if placed is None:
+        shape = tuple(pool.buffers[X].shape)
+        scratch = tuple(pool.buffers[ROOM].shape) if room else ()
+        step = _gradient(shape, scratch, check, started, pqr, restart)
+    else:
+        step = placed.step
+    run = step.repeated((X, Z), False, (), False, False)
+    lengths, shrinks = (tuple(float(s[k]) for s in steps) for k in (0, 1))
+    momentum = () if pqr == "optimized" else tuple(map(float, pqr))
+    how = max(check, 1), started, momentum, restart
+    run.gradient_steps(lengths, shrinks, *how)
+    pool.moves = 2
+    return Loop(pool, run, program, prox)
+
+
+def _gradient(shape, room, check, started, pqr, restart, dependencies=None):
+    """One list for whole images and for independent places, before layout."""
     step = _call.extension().Step()
     x, z, b = (step.array(shape) for _ in range(3))
     length, shrink, first = range(3)  # the scalars
-    step.proximal(0, tuple(pool.buffers[ROOM].shape) if room else (), ())
+    step.proximal(0, room, ())
+    if dependencies is not None:
+        for what, axes in enumerate(dependencies):
+            step.mixes(what, axes)
 
     def add(kind, terms, what=-1, t=(1.0, -1), dual=False) -> int:
         return step.add(kind, terms, what, t, 0, shape, dual)
@@ -230,17 +266,61 @@ def gradient_steps(
         if restart:
             step.square(((1.0, -1, made[0]), (-1.0, -1, x)), 2, LATER)
     step.finish(made, (), -1, False)
-    run = step.repeated((x, z), False, (), False, False)
-    lengths, shrinks = (tuple(float(s[k]) for s in steps) for k in (0, 1))
-    momentum = () if leaps else tuple(map(float, pqr))
-    how = max(check, 1), started, momentum, restart
-    run.gradient_steps(lengths, shrinks, *how)
-    pool.moves = 2
-    return Loop(pool, run, program, prox)
+    return step
+
+
+def place_gradient(prior, started, pqr, flat, size):
+    """Apply the product's permutation to an iteration before binding any buffers."""
+    from . import _layout, priors
+
+    if type(prior) not in (priors.L1, priors.L2, priors.NonNegative):
+        return None
+    rank = len(flat.shape)
+    axes, whole = _layout.looks(prior, rank)
+    if whole or not _can_place(flat):
+        return None
+    step = _gradient(tuple(flat.shape), (), 0, started, pqr, 0, (axes, _coupled(flat)))
+    return _place(step, flat, size)
+
+
+def _can_place(flat):
+    return len(flat.shape) <= 4 and hasattr(_call.extension().Step, "by_places")
+
+
+def _coupled(flat):
+    # The normal may mix every axis except the one certified independent by Flat.
+    return ((1 << len(flat.shape)) - 1) ^ (1 << flat.order[0])
+
+
+def _place(step, flat, size):
+    tile = step.by_places(tuple(flat.order), size)
+    if tile is None:
+        return None
+    return Placed(step, *tile)
+
+
+class Placed(NamedTuple):
+    step: object
+    image: tuple[int, ...]
+    shape: tuple[int, ...]
+    stride: tuple[int, ...]
+    near: tuple[int, ...]
 
 
 def fista(
-    normal, b, prior, x0, steps, tol, check, pqr, monitor, launch=launched, restart=0
+    normal,
+    b,
+    prior,
+    x0,
+    steps,
+    tol,
+    check,
+    pqr,
+    monitor,
+    launch=launched,
+    restart=0,
+    *,
+    placed=None,
 ) -> tuple[torch.Tensor, int]:
     """See ``_solvers.fista``.  Holds x, z, and one block for the gradient or, in turn,
     what the prior works in.  A prior that is called back has that block's memory
@@ -257,7 +337,9 @@ def fista(
     program = _native._program(normal, pool)
     g = ProxStep(prior, b.shape, pool, len(steps) + 1, not started, room)
     how = max(check, 1) if tol > 0 else 0, started, pqr, restart
-    loop = gradient_steps(pool, program.struct(), g, room >= 0, steps, *how)
+    loop = gradient_steps(
+        pool, program.struct(), g, room >= 0, steps, *how, placed=placed
+    )
     if monitor:
         loop.watch(monitor)
     loop.list.begin(tol)

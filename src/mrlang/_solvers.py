@@ -452,11 +452,24 @@ def _cg(
             return x
     if precond is None:
         at = _where(b) if device == b.device else device
-        parts = _places.plan(normal, [], one, at, iters * count, 4)
+        iteration = functools.partial(_loops.place_linear, x0 is not None, iters)
+        parts = _places.plan(normal, [], one, at, iters * count, 4, iteration=iteration)
         if parts is not None:
 
             def run(N, b, _, x0, launch):
-                _loops.cg(N, b, lam, x0, iters, tol, check, launch=launch, noise=noise)
+                placed = parts.placed if type(parts) is _places.Places else None
+                _loops.cg(
+                    N,
+                    b,
+                    lam,
+                    x0,
+                    iters,
+                    tol,
+                    check,
+                    launch=launch,
+                    noise=noise,
+                    placed=placed,
+                )
 
             def part(N, b, _, x0, tol):
                 return _cg(N, b, lam, x0, iters, tol, check, noise=noise)
@@ -931,7 +944,14 @@ def fista(
     one, count, start = _places.first(stack, b, x0)
     times, parts = iters * count + (0 if step is not None else EIG_ITERS), None
     if monitor is None:
-        parts = _places.plan(normal, [prior], one, _where(b), times, 4, turns=True)
+        iteration = None
+        if not tol and one.device.type == "cpu":
+            iteration = functools.partial(
+                _loops.place_gradient, prior, start is not None, pqr
+            )
+        parts = _places.plan(
+            normal, [prior], one, _where(b), times, 4, turns=True, iteration=iteration
+        )
     # x, z, the gradient and the prox's temporary
     like = parts.like if parts else one
     vectors = 4 + _stream.to_come(like, normal)
@@ -973,7 +993,10 @@ def fista(
 
             def made(N, b, priors, x0, launch):
                 p = _counted(priors[0])
-                _loops.fista(N, b, p, x0, steps, tol, check, pqr, None, launch)
+                placed = parts.placed if type(parts) is _places.Places else None
+                _loops.fista(
+                    N, b, p, x0, steps, tol, check, pqr, None, launch, placed=placed
+                )
 
             x = _each.over(parts, "fista", made, run, b, stack, start, tol)
         else:

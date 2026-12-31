@@ -1317,17 +1317,21 @@ def parts_of(places, pool: Pool, turn: Callable | None = None) -> Parts:
     else to do when the places from ``first`` on have their turn."""
     flat, room, c = places.flat, places.maps, Parts()
     c.count, c.size = places.count, places.size
-    ones = 4 - len(flat.image)
-    size = (places.size, *flat.image[1:])
-    # The places first, then ones, then what is left of the image.
-    c.shape[:] = (size[0], *(1,) * ones, *size[1:])
-    far = getattr(flat, "far", None)
-    if far is None:
-        stride = torch.empty(flat.shape, device="meta").stride()
-        far = [stride[a] for a in flat.order]
-    c.stride[:] = (far[0], *(0,) * ones, *far[1:])
-    near = getattr(flat, "near", None) or torch.empty(size, device="meta").stride()
-    c.near[:] = (near[0], *(0,) * ones, *near[1:])
+    placed = getattr(places, "placed", None)
+    if placed is not None:
+        c.shape[:], c.stride[:], c.near[:] = placed.shape, placed.stride, placed.near
+    else:
+        ones = 4 - len(flat.image)
+        size = (places.size, *flat.image[1:])
+        # The places first, then ones, then what is left of the image.
+        c.shape[:] = (size[0], *(1,) * ones, *size[1:])
+        far = getattr(flat, "far", None)
+        if far is None:
+            stride = torch.empty(flat.shape, device="meta").stride()
+            far = [stride[a] for a in flat.order]
+        c.stride[:] = (far[0], *(0,) * ones, *far[1:])
+        near = getattr(flat, "near", None) or torch.empty(size, device="meta").stride()
+        c.near[:] = (near[0], *(0,) * ones, *near[1:])
     plain = room is not None and places.phase is None and flat.kernels is None
     # C++ copies single precision, and leaves maps in another to PyTorch.
     single = plain and not flat.pairs and flat.maps.dtype == torch.complex64

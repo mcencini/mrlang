@@ -1726,6 +1726,82 @@ public:
         inputs.push_back(v);
   }
 
+  /// Apply a permutation and a split to a freshly finished image-only list before
+  /// repeated() assigns storage.  The caller binds the operator and proximal handles
+  /// on the returned tile.  As in Parts, the place comes first, before any padding.
+  /// No change on refusal.  Unknown dependencies and global reductions stay whole.
+  struct Tile {
+    Shape image, shape, stride, near;
+  };
+  Tile by_places(const std::vector<int> &order, int64_t size) {
+    if (shapes.empty() || outputs.empty() || card || measured || count || !kept.empty())
+      return {};
+    const Shape &whole = shapes.front();
+    const int rank = int(order.size());
+    if (!rank || rank > 4 || order.size() != whole.size() || size <= 0 || !entries(whole))
+      return {};
+    uint32_t seen = 0;
+    for (int a : order) {
+      if (a < 0 || a >= rank || (seen & (1u << a)))
+        return {};
+      seen |= 1u << a;
+    }
+    const int along = order.front();
+    if (size > whole[along])
+      return {};
+    for (const Shape &s : shapes)
+      if (s != whole)
+        return {};
+    for (const Node &n : nodes) {
+      // Only a standalone solve already selected to run independently by places.
+      // Its CG scalars belong to that part. Never split a solve inside another step.
+      if (n.kind != RUN && n.kind != SUM && n.kind != LEAP && n.kind != STEP &&
+          !(n.kind == SOLVE && nodes.size() == 1 && n.known == Known::Nothing))
+        return {};
+      if (n.kind == RUN || n.kind == STEP || n.kind == SOLVE) {
+        if (n.what < 0 || n.what >= int(whats.size()) || whats[n.what].across != n.across)
+          return {};
+      }
+      if ((n.across & ~seen) || ((n.across >> along) & 1))
+        return {};
+    }
+    for (const What &w : whats)
+      if (!w.room.empty() || !w.behind.empty() || !w.image.empty() || !w.result.empty() ||
+          w.apart || !w.terms.empty() || w.real != NONE)
+        return {};
+
+    // Both products fit because array() checked the full shape and the tile is smaller.
+    Tile t{Shape(rank), Shape(4, 1), Shape(4), Shape(4)};
+    Shape contiguous(rank);
+    int64_t far = 1, near = 1;
+    for (int i = rank - 1; i >= 0; --i) {
+      contiguous[i] = far;
+      far *= whole[i];
+    }
+    for (int i = rank - 1; i >= 0; --i) {
+      const int j = i ? i + 4 - rank : 0;
+      t.image[i] = t.shape[j] = i ? whole[order[i]] : size;
+      t.stride[j] = contiguous[order[i]];
+      t.near[j] = near;
+      near *= t.image[i];
+    }
+    auto moved = [&](uint32_t mask) {
+      uint32_t result = 0;
+      for (int i = 0; i < rank; ++i)
+        if ((mask >> order[i]) & 1)
+          result |= 1u << i;
+      return result;
+    };
+    for (Node &n : nodes)
+      n.across = moved(n.across);
+    for (What &w : whats)
+      if (w.across != EVERY)
+        w.across = moved(w.across);
+    for (Shape &s : shapes)
+      s = t.image;
+    return t;
+  }
+
   /// The shrinkage whose result is kept in the place of the input v that it reads, or null.
   /// An input is there anyway and nothing has to be made for it, but in halves its result
   /// is far closer to the derivative: rounding v moves entries over the threshold, and the

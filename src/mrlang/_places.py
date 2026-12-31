@@ -153,6 +153,7 @@ def plan(
     terms: Sequence[Gradient] = (),
     items: bool = True,
     turns: bool = False,
+    iteration: Callable | None = None,
 ) -> Places | _items.Items | None:
     """How to solve for a few places at a time on ``device``, with ``vectors``
     arrays like the image held by the solver; None to solve for all at once.
@@ -202,7 +203,10 @@ def plan(
         return None
     priors = [_weighed(p, flat.image) for p in found]
     terms = [_turned(g, flat.order, b.shape) for g in terms]
-    few = Places(flat, priors, b, device, size, real, weight)
+    placed = None
+    if iteration is not None and type(flat) is _layout.Flat and device.type == "cpu":
+        placed = iteration(flat, size)
+    few = Places(flat, priors, b, device, size, real, weight, placed=placed)
     few.held = vectors
     few.terms = [Gradient(few.like.shape, g.axes, g.scales) for g in terms]
     return few
@@ -463,7 +467,7 @@ class Places(_Solve):
     at hand."""
 
     def __init__(
-        self, flat, priors, b, device, size: int, real=None, weight=None
+        self, flat, priors, b, device, size: int, real=None, weight=None, *, placed=None
     ) -> None:
         self.flat, self.priors, self.b, self.device = flat, priors, b, device
         self.size, self.count = size, flat.image[0]
@@ -476,7 +480,9 @@ class Places(_Solve):
         if real is not None:
             self.normal = _layout.real_around(self.normal, device)
         #: Stands for one array of the solver.
-        self.like = b.new_empty(1, device=device).expand(size, *flat.image[1:])
+        self.placed = placed
+        image = placed.image if placed is not None else (size, *flat.image[1:])
+        self.like = b.new_empty(1, device=device).expand(image)
         self._at = -1
         self._replay = replay(priors)
         self.lock = threading.Lock()  # one solve at a time has the maps
