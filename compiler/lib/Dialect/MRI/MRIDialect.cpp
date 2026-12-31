@@ -366,8 +366,7 @@ LogicalResult StencilOp::verify() {
       grid.getRank() <= leading || grid.getRank() != field.getRank() ||
       grid.getElementType() != field.getElementType() ||
       llvm::is_contained(grid.getShape(), 0) ||
-      llvm::is_contained(field.getShape(), 0) ||
-      grid.getShape().drop_front(leading) != field.getShape().drop_front(leading))
+      llvm::is_contained(field.getShape(), 0))
     return emitOpError("needs matching nonempty static grids");
   Type elem = grid.getElementType();
   auto complex = dyn_cast<ComplexType>(elem);
@@ -377,6 +376,17 @@ LogicalResult StencilOp::verify() {
   if (weights.getElementType() != elem && weights.getElementType() != real)
     return emitOpError("weights must match the field or its real component");
   size_t rank = grid.getRank() - leading;
+  auto strides = getStrides();
+  if (strides && strides->size() != rank)
+    return emitOpError("needs one stride per spatial axis");
+  for (size_t a = 0; a < rank; ++a) {
+    int64_t s = strides ? (*strides)[a] : 1;
+    if (s <= 0)
+      return emitOpError("needs positive strides");
+    if (grid.getDimSize(a + leading) !=
+        1 + (field.getDimSize(a + leading) - 1) / s)
+      return emitOpError("output must match the decimated input grid");
+  }
   if (getPeriodic().size() != rank)
     return emitOpError("needs one periodic flag per grid axis");
   if (auto clamp = getClamp()) {

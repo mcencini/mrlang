@@ -1150,11 +1150,43 @@ stencil::Term stencilTerm(StencilOp op, size_t t) {
   return term;
 }
 
+/// The field always lives on the fine grid, including by_weights.
+int64_t stencilExtent(StencilOp op, unsigned axis) {
+  auto field = op.getByWeights() ? cast<RankedTensorType>(op.getGiven().getType())
+                                 : op.getType().getDomain();
+  return field.getDimSize(axis + op.getRoutes().has_value());
+}
+
+int64_t stencilStride(StencilOp op, unsigned axis) {
+  auto strides = op.getStrides();
+  return strides ? (*strides)[axis] : 1;
+}
+
+Value stencilAnchor(OpBuilder &b, Location l, StencilOp op, unsigned a,
+                    Value point) {
+  int64_t s = stencilStride(op, a);
+  if (s == 1)
+    return point;
+  return b.create<arith::MulIOp>(l, point,
+                                b.create<arith::ConstantIndexOp>(l, s));
+}
+
+/// Project each half-open clamped preimage onto the retained subgrid.
+/// Fine endpoints and strides are positive signed extents or zero,
+/// so the sum with s - 1 fits an unsigned 64-bit index.
+Value stencilCeiling(OpBuilder &b, Location l, Value endpoint, int64_t s) {
+  if (s == 1)
+    return endpoint;
+  Value tail = b.create<arith::ConstantIndexOp>(l, s - 1);
+  Value step = b.create<arith::ConstantIndexOp>(l, s);
+  return b.create<arith::DivUIOp>(
+      l, b.create<arith::AddIOp>(l, endpoint, tail), step);
+}
+
 /// Keep periodic steps in [0,n) and zero-exterior steps in [-n,n].
 int64_t stencilStep(StencilOp op, int64_t delta, unsigned axis,
                     stencil::Direction direction) {
-  auto grid = op.getType().getCodomain();
-  int64_t n = grid.getDimSize(axis + op.getRoutes().has_value());
+  int64_t n = stencilExtent(op, axis);
   auto mode = stencilBoundary(op, axis);
   if (mode == stencil::Boundary::Clamp && n == 1)
     return 0;
@@ -1291,7 +1323,6 @@ Data emitStencilWeights(OpBuilder &b, Location loc, StencilOp op, Data y) {
 /// suppress the whole term at a zero boundary.
 Value stencilFactor(OpBuilder &b, Location l, StencilOp op, size_t t,
                     int64_t channel, ValueRange point, Value &valid) {
-  auto grid = op.getType().getCodomain();
   bool routed = op.getRoutes().has_value();
   auto offset = op.getFactorOffsets()->slice(t * point.size(), point.size());
   SmallVector<Value> from;
@@ -1300,8 +1331,9 @@ Value stencilFactor(OpBuilder &b, Location l, StencilOp op, size_t t,
   for (unsigned a = 0; a < point.size(); ++a) {
     auto d = stencilStep(op, offset[a], a, stencil::Direction::Forward);
     Value step = b.create<arith::ConstantIndexOp>(l, d);
-    from.push_back(offsetIndex(b, l, point[a], grid.getDimSize(a + routed),
-                               step, stencilBoundary(op, a), valid));
+    Value anchor = stencilAnchor(b, l, op, a, point[a]);
+    from.push_back(offsetIndex(b, l, anchor, stencilExtent(op, a), step,
+                               stencilBoundary(op, a), valid));
   }
   return b.create<tensor::ExtractOp>(l, op.getFactor(), from);
 }
@@ -1356,8 +1388,9 @@ Data emitTermWeights(OpBuilder &b, Location loc, StencilOp op, Data y) {
               int64_t d = stencilStep(op, route.offset[a], a,
                                       stencil::Direction::Forward);
               Value step = body.create<arith::ConstantIndexOp>(where, d);
-              from.push_back(offsetIndex(body, where, at[a],
-                                         grid.getDimSize(a + routed), step,
+              Value anchor = stencilAnchor(body, where, op, a, at[a]);
+              from.push_back(offsetIndex(body, where, anchor,
+                                         stencilExtent(op, a), step,
                                          stencilBoundary(op, a), valid));
             }
             Value x = body.create<tensor::ExtractOp>(where, op.getGiven(), from);
@@ -1393,8 +1426,9 @@ Data emitStencil(OpBuilder &b, Location loc, StencilOp op, Data x, bool adjoint)
   x = settle(b, loc, x);
   bool routed = op.getRoutes().has_value();
   if (op.getByWeights() && adjoint)
-    return (routed || op.getFactor()) ? emitTermWeights(b, loc, op, x)
-                                      : emitStencilWeights(b, loc, op, x);
+    return (routed || op.getFactor() || op.getStrides())
+               ? emitTermWeights(b, loc, op, x)
+               : emitStencilWeights(b, loc, op, x);
   auto grid = op.getType().getCodomain();
   Value field = op.getByWeights() ? op.getGiven() : x.value;
   Value weights = op.getByWeights() ? x.value : op.getGiven();
@@ -1428,24 +1462,39 @@ Data emitStencil(OpBuilder &b, Location loc, StencilOp op, Data x, bool adjoint)
           Value valid;
           bool empty = false;
           for (unsigned a = 0; a < rank; ++a) {
-            int64_t n = grid.getDimSize(a + routed);
+            int64_t n = stencilExtent(op, a);
+            int64_t s = stencilStride(op, a);
             int64_t d = stencilStep(op, route.offset[a], a, direction);
-            if (!d)
+            if (!d && s == 1)
               continue;
             auto mode = stencilBoundary(op, a);
             if (mode == stencil::Boundary::Zero && (d == n || d == -n)) {
               empty = true;
               break;
             }
-            if (adjoint && mode == stencil::Boundary::Clamp) {
+            if (adjoint && d && mode == stencil::Boundary::Clamp) {
               auto bounds = clampPreimage(nb, l, point[a], n, d);
               axes.push_back(a);
-              lower.push_back(bounds.first);
-              upper.push_back(bounds.second);
+              lower.push_back(stencilCeiling(nb, l, bounds.first, s));
+              upper.push_back(stencilCeiling(nb, l, bounds.second, s));
               steps.push_back(nb.create<arith::ConstantIndexOp>(l, 1));
             } else {
               Value step = nb.create<arith::ConstantIndexOp>(l, d);
-              from[a] = offsetIndex(nb, l, point[a], n, step, mode, valid);
+              Value p = adjoint ? point[a]
+                                : stencilAnchor(nb, l, op, a, point[a]);
+              from[a] = offsetIndex(nb, l, p, n, step, mode, valid);
+              if (adjoint && s > 1) {
+                // Invert the fine-grid boundary map before selecting
+                // multiples of s. A periodic wrap can change the residue.
+                Value stride = nb.create<arith::ConstantIndexOp>(l, s);
+                Value residue = nb.create<arith::RemUIOp>(l, from[a], stride);
+                Value zero = nb.create<arith::ConstantIndexOp>(l, 0);
+                Value hit = nb.create<arith::CmpIOp>(
+                    l, arith::CmpIPredicate::eq, residue, zero);
+                valid = valid ? nb.create<arith::AndIOp>(l, valid, hit).getResult()
+                              : hit;
+                from[a] = nb.create<arith::DivUIOp>(l, from[a], stride);
+              }
             }
           }
           if (empty)

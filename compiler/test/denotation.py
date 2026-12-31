@@ -954,11 +954,13 @@ class Meaning:
 
         routes = step.attrs.get("routes")
         domain, codomain = ends(step.types[0])
+        strides = step.attrs.get("strides", [1] * rank)
+        grid = (given.shape if step.attrs.get("by_weights") else domain)[-rank:]
 
         def index(grid, p, source, shifts, t):
             q = []
             for a, n in enumerate(grid):
-                i = p[a] + shifts[t * rank + a]
+                i = p[a] * strides[a] + shifts[t * rank + a]
                 if clamp[a]:
                     i = max(0, min(i, n - 1))
                 if not periodic[a] and not 0 <= i < n:
@@ -968,8 +970,7 @@ class Meaning:
 
         def apply(x, weights, adjoint):
             out = np.zeros(domain if adjoint else codomain, dtype=x.dtype)
-            grid = x.shape[-rank:]
-            for p in np.ndindex(grid):
+            for p in np.ndindex(*codomain[-rank:]):
                 for t in range(len(offsets) // rank):
                     if routes is None:
                         target, source, slot = p, (), t
