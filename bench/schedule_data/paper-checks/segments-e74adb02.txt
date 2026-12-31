@@ -1,0 +1,108 @@
+(256, 256) 8 4 4 6.25 | score, chains 9.0 ms, one 2.4 ms
+    free on the card 43.98 GiB
+  chains     16.38 ms      78.0 MiB  far 0.0e+00
+    (Diagonal.H @ Coils.H @ NUFFT.H @ Diagonal.H + Diagonal.H @ Coils.H @ NUFFT.H @ Diagonal.H + Diagonal.H @ Coils.H @ NUFFT.H @ Diagonal.H + Diagonal.H @ Coils.H @ NUFFT.H @ Diagonal.H) @ (Diagonal @ NUFFT @ Coils @ Diagonal + Diagonal @ NUFFT @ Coils @ Diagonal + Diagonal @ NUFFT @ Coils @ Diagonal + Diagonal @ NUFFT @ Coils @ Diagonal): (4, 256, 256) -> (4, 256, 256) on cuda: 24 kernels in sequence
+      1. Diagonal @ NUFFT @ Coils @ Diagonal + Diagonal @ NUFFT @ Coils @ Diagonal + Diagonal @ NUFFT @ Coils @ Diagonal + Diagonal @ NUFFT @ Coils @ Diagonal: (4, 256, 256) -> (8, 800, 512)  [sum of 4 terms]
+         - Diagonal @ NUFFT @ Coils @ Diagonal: (4, 256, 256) -> (8, 800, 512) on cuda: 3 kernels in sequence
+             1. Diagonal((4, 256, 256) -> (4, 256, 256))
+             2. NUFFT @ Coils: (4, 256, 256) -> (8, 800, 512)  [cuFINUFFT, coil maps and weights fused]
+             3. Di
+    free on the card 43.86 GiB
+  basis      14.23 ms       2.0 MiB  far 4.9e-04
+    Terms.H @ Reshape @ Coils.H @ Resize.H @ FFT.H @ Mix @ FFT @ Resize @ Coils @ Reshape @ Terms: (4, 256, 256) -> (4, 256, 256) on cuda: 1 fused kernel
+      1. Terms.H @ Reshape @ Coils.H @ Resize.H @ FFT.H @ Mix @ FFT @ Resize @ Coils @ Reshape @ Terms: (4, 256, 256) -> (4, 256, 256)  [520 passes put together for it, 64.0 MiB between them]
+      memory: 8 slab(s) of 1 along the leading axis of 8 (a smaller working set is as fast as the whole operator), 1 stream(s); about 96.0 MiB of working memory, budget 35.11 GiB (43.92 GiB free, a headroom of 20% is left)
+    free on the card 43.90 GiB
+  auto       16.37 ms      75.0 MiB  far 1.6e-07
+    (Diagonal.H @ Coils.H @ NUFFT.H @ Diagonal.H + Diagonal.H @ Coils.H @ NUFFT.H @ Diagonal.H + Diagonal.H @ Coils.H @ NUFFT.H @ Diagonal.H + Diagonal.H @ Coils.H @ NUFFT.H @ Diagonal.H) @ (Diagonal @ NUFFT @ Coils @ Diagonal + Diagonal @ NUFFT @ Coils @ Diagonal + Diagonal @ NUFFT @ Coils @ Diagonal + Diagonal @ NUFFT @ Coils @ Diagonal): (4, 256, 256) -> (4, 256, 256) on cuda: 24 kernels in sequence
+      1. Diagonal @ NUFFT @ Coils @ Diagonal + Diagonal @ NUFFT @ Coils @ Diagonal + Diagonal @ NUFFT @ Coils @ Diagonal + Diagonal @ NUFFT @ Coils @ Diagonal: (4, 256, 256) -> (8, 800, 512)  [sum of 4 terms]
+         - Diagonal @ NUFFT @ Coils @ Diagonal: (4, 256, 256) -> (8, 800, 512) on cuda: 3 kernels in sequence
+             1. Diagonal((4, 256, 256) -> (4, 256, 256))
+             2. NUFFT @ Coils: (4, 256, 256) -> (8, 800, 512)  [cuFINUFFT, coil maps and weights fused]
+             3. Di
+(256, 256) 8 1 6 3.0 | score, chains 2.3 ms, one 0.8 ms
+    free on the card 43.90 GiB
+  chains      3.99 ms      36.0 MiB  far 0.0e+00
+    (Diagonal.H @ Coils.H @ NUFFT.H @ Diagonal.H + Diagonal.H @ Coils.H @ NUFFT.H @ Diagonal.H + Diagonal.H @ Coils.H @ NUFFT.H @ Diagonal.H + Diagonal.H @ Coils.H @ NUFFT.H @ Diagonal.H + Diagonal.H @ Coils.H @ NUFFT.H @ Diagonal.H + Diagonal.H @ Coils.H @ NUFFT.H @ Diagonal.H) @ (Diagonal @ NUFFT @ Coils @ Diagonal + Diagonal @ NUFFT @ Coils @ Diagonal + Diagonal @ NUFFT @ Coils @ Diagonal + Diagonal @ NUFFT @ Coils @ Diagonal + Diagonal @ NUFFT @ Coils @ Diagonal + Diagonal @ NUFFT @ Coils @ Diagonal): (256, 256) -> (256, 256) on cuda: 36 kernels in sequence
+      1. Diagonal @ NUFFT @ Coils @ Diagonal + Diagonal @ NUFFT @ Coils @ Diagonal + Diagonal @ NUFFT @ Coils @ Diagonal + Diagonal @ NUFFT @ Coils @ Diagonal + Diagonal @ NUFFT @ Coils @ Diagonal + Diagonal @ NUFFT @ Coils @ Diagonal: (256, 256) -> (8, 384, 512)  [sum of 6 terms]
+         - Diagonal @ NUFFT @ Coils @ Diagonal: (256, 
+    free on the card 43.98 GiB
+  basis       0.93 ms       6.0 MiB  far 5.1e-04
+    Multiply.H @ Coils.H @ ZeroFill.H @ FFT.H @ Mix @ FFT @ ZeroFill @ Coils @ Multiply: (256, 256) -> (256, 256) on cuda: 3 kernels in sequence
+      1. Multiply((256, 256) -> (6, 256, 256))
+      2. Coils.H @ ZeroFill.H @ FFT.H @ Mix @ FFT @ ZeroFill @ Coils: (6, 256, 256) -> (6, 256, 256)
+      3. Multiply.H((6, 256, 256) -> (256, 256))
+      note: this composition is not in the kernel catalog as a whole, so it runs as the largest fused pieces the catalog holds
+      normal: one convolution on the grid zero-filled to (512, 512): the passes along all axes but one are shared
+      memory: runs whole (one line kernel walks the entries itself): about 6.0 MiB of working memory, budget 35.20 GiB (44.00 GiB free, a headroom of 20% is left)
+    free on the card 43.96 GiB
+  auto        3.99 ms      36.0 MiB  far 1.2e-07
+    (Diagonal.H @ Coils.H @ NUFFT.H @ Diagonal.H + Diagonal.H @ Coils.H @ NUFFT.H @ Diagonal.H + Diagonal.H @ Coils.H @ NUFFT.H @ Diagonal.H + Diagonal.H @ Coils.H @ NUFFT.H @ Diagonal.H + Diagonal.H @ Coils.H @ NUFFT.H @ Diagonal.H + Diagonal.H @ Coils.H @ NUFFT.H @ Diagonal.H) @ (Diagonal @ NUFFT @ Coils @ Diagonal + Diagonal @ NUFFT @ Coils @ Diagonal + Diagonal @ NUFFT @ Coils @ Diagonal + Diagonal @ NUFFT @ Coils @ Diagonal + Diagonal @ NUFFT @ Coils @ Diagonal + Diagonal @ NUFFT @ Coils @ Diagonal): (256, 256) -> (256, 256) on cuda: 36 kernels in sequence
+      1. Diagonal @ NUFFT @ Coils @ Diagonal + Diagonal @ NUFFT @ Coils @ Diagonal + Diagonal @ NUFFT @ Coils @ Diagonal + Diagonal @ NUFFT @ Coils @ Diagonal + Diagonal @ NUFFT @ Coils @ Diagonal + Diagonal @ NUFFT @ Coils @ Diagonal: (256, 256) -> (8, 384, 512)  [sum of 6 terms]
+         - Diagonal @ NUFFT @ Coils @ Diagonal: (256, 
+(192, 192) 8 5 6 4.0 | score, chains 9.8 ms, one 3.7 ms
+    free on the card 43.96 GiB
+  chains     11.10 ms      27.0 MiB  far 0.0e+00
+    (Diagonal.H @ Coils.H @ NUFFT.H @ Diagonal.H + Diagonal.H @ Coils.H @ NUFFT.H @ Diagonal.H + Diagonal.H @ Coils.H @ NUFFT.H @ Diagonal.H + Diagonal.H @ Coils.H @ NUFFT.H @ Diagonal.H + Diagonal.H @ Coils.H @ NUFFT.H @ Diagonal.H + Diagonal.H @ Coils.H @ NUFFT.H @ Diagonal.H) @ (Diagonal @ NUFFT @ Coils @ Diagonal + Diagonal @ NUFFT @ Coils @ Diagonal + Diagonal @ NUFFT @ Coils @ Diagonal + Diagonal @ NUFFT @ Coils @ Diagonal + Diagonal @ NUFFT @ Coils @ Diagonal + Diagonal @ NUFFT @ Coils @ Diagonal): (5, 192, 192) -> (5, 192, 192) on cuda: 36 kernels in sequence
+      1. Diagonal @ NUFFT @ Coils @ Diagonal + Diagonal @ NUFFT @ Coils @ Diagonal + Diagonal @ NUFFT @ Coils @ Diagonal + Diagonal @ NUFFT @ Coils @ Diagonal + Diagonal @ NUFFT @ Coils @ Diagonal + Diagonal @ NUFFT @ Coils @ Diagonal: (5, 192, 192) -> (8, 384, 384)  [sum of 6 terms]
+         - Diagonal @ NUFFT @ Coils @ Diagona
+    free on the card 43.75 GiB
+  basis      14.30 ms       1.6 MiB  far 5.3e-04
+    Terms.H @ Reshape @ Coils.H @ Resize.H @ FFT.H @ Mix @ FFT @ Resize @ Coils @ Reshape @ Terms: (5, 192, 192) -> (5, 192, 192) on cuda: 1 fused kernel
+      1. Terms.H @ Reshape @ Coils.H @ Resize.H @ FFT.H @ Mix @ FFT @ Resize @ Coils @ Reshape @ Terms: (5, 192, 192) -> (5, 192, 192)  [968 passes put together for it, 33.8 MiB between them]
+      memory: 8 slab(s) of 1 along the leading axis of 8 (a smaller working set is as fast as the whole operator), 1 stream(s); about 101.2 MiB of working memory, budget 34.99 GiB (43.80 GiB free, a headroom of 20% is left)
+    free on the card 43.78 GiB
+  auto       11.06 ms      27.0 MiB  far 1.4e-07
+    (Diagonal.H @ Coils.H @ NUFFT.H @ Diagonal.H + Diagonal.H @ Coils.H @ NUFFT.H @ Diagonal.H + Diagonal.H @ Coils.H @ NUFFT.H @ Diagonal.H + Diagonal.H @ Coils.H @ NUFFT.H @ Diagonal.H + Diagonal.H @ Coils.H @ NUFFT.H @ Diagonal.H + Diagonal.H @ Coils.H @ NUFFT.H @ Diagonal.H) @ (Diagonal @ NUFFT @ Coils @ Diagonal + Diagonal @ NUFFT @ Coils @ Diagonal + Diagonal @ NUFFT @ Coils @ Diagonal + Diagonal @ NUFFT @ Coils @ Diagonal + Diagonal @ NUFFT @ Coils @ Diagonal + Diagonal @ NUFFT @ Coils @ Diagonal): (5, 192, 192) -> (5, 192, 192) on cuda: 36 kernels in sequence
+      1. Diagonal @ NUFFT @ Coils @ Diagonal + Diagonal @ NUFFT @ Coils @ Diagonal + Diagonal @ NUFFT @ Coils @ Diagonal + Diagonal @ NUFFT @ Coils @ Diagonal + Diagonal @ NUFFT @ Coils @ Diagonal + Diagonal @ NUFFT @ Coils @ Diagonal: (5, 192, 192) -> (8, 384, 384)  [sum of 6 terms]
+         - Diagonal @ NUFFT @ Coils @ Diagona
+(256, 256) 8 4 2 1.0 | score, chains 2.3 ms, one 1.0 ms
+    free on the card 43.78 GiB
+  chains      2.99 ms      14.1 MiB  far 0.0e+00
+    (Diagonal.H @ Coils.H @ NUFFT.H @ Diagonal.H + Diagonal.H @ Coils.H @ NUFFT.H @ Diagonal.H) @ (Diagonal @ NUFFT @ Coils @ Diagonal + Diagonal @ NUFFT @ Coils @ Diagonal): (4, 256, 256) -> (4, 256, 256) on cuda: 12 kernels in sequence
+      1. Diagonal @ NUFFT @ Coils @ Diagonal + Diagonal @ NUFFT @ Coils @ Diagonal: (4, 256, 256) -> (8, 128, 512)  [sum of 2 terms]
+         - Diagonal @ NUFFT @ Coils @ Diagonal: (4, 256, 256) -> (8, 128, 512) on cuda: 3 kernels in sequence
+             1. Diagonal((4, 256, 256) -> (4, 256, 256))
+             2. NUFFT @ Coils: (4, 256, 256) -> (8, 128, 512)  [cuFINUFFT, coil maps and weights fused]
+             3. Diagonal((8, 128, 512) -> (8, 128, 512))
+         - Diagonal @ NUFFT @ Coils @ Diagonal: (4, 256, 256) -> (8, 128, 512) on cuda: 3 kernels in sequence
+             1. Diagonal((4, 256, 256) -> (4, 256, 256))
+             2. NUFFT @ Coils: (4, 256
+    free on the card 43.72 GiB
+  basis       1.20 ms       8.0 MiB  far 1.2e-03
+    Terms.H @ Reshape @ Coils.H @ ZeroFill.H @ FFT.H @ Mix @ FFT @ ZeroFill @ Coils @ Reshape @ Terms: (4, 256, 256) -> (4, 256, 256) on cuda: 3 kernels in sequence
+      1. Terms((4, 256, 256) -> (2, 4, 256, 256))
+      2. Reshape((2, 4, 256, 256) -> (8, 256, 256))  [the same memory]
+      3. Coils.H @ ZeroFill.H @ FFT.H @ Mix @ FFT @ ZeroFill @ Coils: (8, 256, 256) -> (8, 256, 256)
+      4. Reshape((8, 256, 256) -> (2, 4, 256, 256))  [the same memory]
+      5. Terms.H((2, 4, 256, 256) -> (4, 256, 256))
+      normal: one convolution on the grid zero-filled to (512, 512): the passes along all axes but one are shared
+      memory: runs whole (one line kernel walks the entries itself): about 8.0 MiB of working memory, budget 35.18 GiB (43.98 GiB free, a headroom of 20% is left)
+    free on the card 43.71 GiB
+  auto        2.98 ms      14.1 MiB  far 1.1e-07
+    (Diagonal.H @ Coils.H @ NUFFT.H @ Diagonal.H + Diagonal.H @ Coils.H @ NUFFT.H @ Diagonal.H) @ (Diagonal @ NUFFT @ Coils @ Diagonal + Diagonal @ NUFFT @ Coils @ Diagonal): (4, 256, 256) -> (4, 256, 256) on cuda: 12 kernels in sequence
+      1. Diagonal @ NUFFT @ Coils @ Diagonal + Diagonal @ NUFFT @ Coils @ Diagonal: (4, 256, 256) -> (8, 128, 512)  [sum of 2 terms]
+         - Diagonal @ NUFFT @ Coils @ Diagonal: (4, 256, 256) -> (8, 128, 512) on cuda: 3 kernels in sequence
+             1. Diagonal((4, 256, 256) -> (4, 256, 256))
+             2. NUFFT @ Coils: (4, 256, 256) -> (8, 128, 512)  [cuFINUFFT, coil maps and weights fused]
+             3. Diagonal((8, 128, 512) -> (8, 128, 512))
+         - Diagonal @ NUFFT @ Coils @ Diagonal: (4, 256, 256) -> (8, 128, 512) on cuda: 3 kernels in sequence
+             1. Diagonal((4, 256, 256) -> (4, 256, 256))
+             2. NUFFT @ Coils: (4, 256
+(128, 128, 128) 4 1 6 1.0 | score, chains 46.0 ms, one 38.6 ms
+    free on the card 43.65 GiB
+  chains     61.29 ms     111.2 MiB  far 0.0e+00
+    (Diagonal.H @ Coils.H @ NUFFT.H @ Diagonal.H + Diagonal.H @ Coils.H @ NUFFT.H @ Diagonal.H + Diagonal.H @ Coils.H @ NUFFT.H @ Diagonal.H + Diagonal.H @ Coils.H @ NUFFT.H @ Diagonal.H + Diagonal.H @ Coils.H @ NUFFT.H @ Diagonal.H + Diagonal.H @ Coils.H @ NUFFT.H @ Diagonal.H) @ (Diagonal @ NUFFT @ Coils @ Diagonal + Diagonal @ NUFFT @ Coils @ Diagonal + Diagonal @ NUFFT @ Coils @ Diagonal + Diagonal @ NUFFT @ Coils @ Diagonal + Diagonal @ NUFFT @ Coils @ Diagonal + Diagonal @ NUFFT @ Coils @ Diagonal): (128, 128, 128) -> (128, 128, 128) on cuda: 36 kernels in sequence
+      1. Diagonal @ NUFFT @ Coils @ Diagonal + Diagonal @ NUFFT @ Coils @ Diagonal + Diagonal @ NUFFT @ Coils @ Diagonal + Diagonal @ NUFFT @ Coils @ Diagonal + Diagonal @ NUFFT @ Coils @ Diagonal + Diagonal @ NUFFT @ Coils @ Diagonal: (128, 128, 128) -> (4, 8192, 256)  [sum of 6 terms]
+         - Diagonal @ NUFFT @ Coils @ 
+    free on the card 42.73 GiB
+  basis      27.27 ms      16.0 MiB  far 7.6e-04
+    Multiply.H @ Coils.H @ ZeroFill.H @ FFT.H @ Mix @ FFT @ ZeroFill @ Coils @ Multiply: (128, 128, 128) -> (128, 128, 128) on cuda: 1 fused kernel
+      1. Multiply.H @ Coils.H @ ZeroFill.H @ FFT.H @ Mix @ FFT @ ZeroFill @ Coils @ Multiply: (128, 128, 128) -> (128, 128, 128)  [100 passes put together for it, 384.0 MiB between them]
+      normal: one convolution on the grid zero-filled to (256, 256, 256): the passes along all axes but one are shared
+      memory: runs whole (one line kernel walks the entries itself): about 288.0 MiB of working memory, budget 34.07 GiB (42.81 GiB free, a headroom of 20% is left)
+    free on the card 42.73 GiB
+  auto       61.11 ms     111.2 MiB  far 3.7e-07
+    (Diagonal.H @ Coils.H @ NUFFT.H @ Diagonal.H + Diagonal.H @ Coils.H @ NUFFT.H @ Diagonal.H + Diagonal.H @ Coils.H @ NUFFT.H @ Diagonal.H + Diagonal.H @ Coils.H @ NUFFT.H @ Diagonal.H + Diagonal.H @ Coils.H @ NUFFT.H @ Diagonal.H + Diagonal.H @ Coils.H @ NUFFT.H @ Diagonal.H) @ (Diagonal @ NUFFT @ Coils @ Diagonal + Diagonal @ NUFFT @ Coils @ Diagonal + Diagonal @ NUFFT @ Coils @ Diagonal + Diagonal @ NUFFT @ Coils @ Diagonal + Diagonal @ NUFFT @ Coils @ Diagonal + Diagonal @ NUFFT @ Coils @ Diagonal): (128, 128, 128) -> (128, 128, 128) on cuda: 36 kernels in sequence
+      1. Diagonal @ NUFFT @ Coils @ Diagonal + Diagonal @ NUFFT @ Coils @ Diagonal + Diagonal @ NUFFT @ Coils @ Diagonal + Diagonal @ NUFFT @ Coils @ Diagonal + Diagonal @ NUFFT @ Coils @ Diagonal + Diagonal @ NUFFT @ Coils @ Diagonal: (128, 128, 128) -> (4, 8192, 256)  [sum of 6 terms]
+         - Diagonal @ NUFFT @ Coils @ 
