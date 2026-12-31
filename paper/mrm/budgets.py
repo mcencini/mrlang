@@ -1,4 +1,4 @@
-"""One ``A^H A x`` in less and less memory (S5B and S5C, on a processor).
+"""One ``A^H A x`` in less and less memory (S5A or S5B, and S5C).
 
     python paper/mrm/budgets.py run OUT --revision SHA --base RESULTS/ablation
     python paper/mrm/budgets.py panels OUT
@@ -118,8 +118,10 @@ def panels(args) -> None:
     def slower(r, s):
         return r["median_ms"] / s["rows"][0]["median_ms"]
 
+    # The renderer has a panel for a card's memory and one for a processor's.
+    card = "S5A" if where.startswith(("NVIDIA", "AMD Radeon")) else "S5B"
     out = {
-        "S5B": panel("Held beside the result (MiB)", held),
+        card: panel("Held beside the result (MiB)", held),
         "S5C": panel("Time / time without a budget", slower),
     }
     text = json.dumps({"schemaVersion": 1, "panels": out}, indent=1, allow_nan=False)

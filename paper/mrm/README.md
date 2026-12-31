@@ -124,7 +124,7 @@ Each writes its rows, `panels.json` and a finished figure (PDF, PNG) into its ow
 | `classical.py` | 3A, 3B, 3D | One simulated 3-D radial subspace scan by BART, bartorch and MRLang (`src/tests/bench_against_bart.py`), with the exact iterate as the reference. |
 | `learning.py` | 5C, 5D | An image as a small network, and a training step of an unrolled network, against PyTorch. |
 | `solvers.py` | 4B, 4C, S6A to S6C | Five regularized problems by LSQR, LSMR, CG and the direct solver; the choice by rules and by timing, and what the timing costs. |
-| `budgets.py` | S5B, S5C | One `A^H A x` under memory budgets of 1 to 1/16 of its own working memory; the memory really held is reported, not the budget. |
+| `budgets.py` | S5A (card) or S5B (processor), S5C | One `A^H A x` under memory budgets of 1 to 1/16 of its own working memory; the memory really held is reported, not the budget. |
 | `delics_performance.py` | 6D, S8C | Time and peak memory of every step of the Deli-CS reconstruction, from raw samples to T1 and T2. |
 | `delics_against.py` | 3, 6D, S8C | The Deli-CS scan as one exported problem (same data, coil maps, rank, prior, step, iterations) for BART, bartorch and MRLang: FISTA with the locally low rank prior, or conjugate gradients with an l2 penalty. |
 | `tables.py` | S1, S2, S4 | The tables as CSV, from the results and the theorems that exist. |
