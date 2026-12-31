@@ -46,6 +46,7 @@ from ._distributed import distribute
 from ._echoes import InversionMultiEcho, MultiEcho, fat_signal
 from ._encodings import DynamicNUFFT, FieldCorrected, Segmented, Sense
 from ._epg import Train
+from ._field_split import field_split
 from ._files import series
 from ._fixed_point import FixedPoint
 from ._gauss_newton_steps import gauss_newton_steps
@@ -182,6 +183,7 @@ __all__ = [
     "cg",
     "adaptive_cg",
     "cg_plan",
+    "field_split",
     "cg_steps",
     "elastic_equilibrium",
     "build_stencils",

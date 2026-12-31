@@ -54,6 +54,7 @@ class _Policy:
     trainable: bool = False
     jacobi: bool = False
     require_jacobi: bool = False
+    split: str | None = None
 
     @property
     def direct(self):
@@ -139,7 +140,10 @@ def solve(
     With precond="auto", consider Jacobi for fixed Cartesian SENSE
     without derivatives when CG, LSQR or LSMR is selected. None keeps
     the iteration unscaled. Require scaling with precond="jacobi" and
-    an explicit iterative method. See .result.reason and .refusals.
+    an explicit iterative method. For Cartesian samples of a field Mix,
+    CG admits precond="field_split" or "schur". With precond="auto",
+    eligible CG solves consider Schur scaling when the local blocks
+    have sufficient spread. See .result.reason and .refusals.
 
     With implicit=True differentiate the converged solution in the data
     and supported full-precision inputs (direct NUFFT points and weights,
@@ -186,12 +190,21 @@ def solve(
     if implicit and precision == "single":
         raise ValueError("the direct adjoint requires double factor precision")
     if precond is not None:
-        if not isinstance(precond, str) or precond not in ("auto", "jacobi"):
-            raise ValueError("expected precond=None, 'auto' or 'jacobi'")
+        if not isinstance(precond, str) or precond not in (
+            "auto",
+            "jacobi",
+            "field_split",
+            "schur",
+        ):
+            raise ValueError(
+                "expected precond=None, 'auto', 'jacobi', 'field_split' or 'schur'"
+            )
         if implicit or method == "direct" or precision != "auto":
             raise ValueError(
                 "preconditioning requires nonimplicit iteration without factor pins"
             )
+        if precond in ("field_split", "schur") and method != "cg":
+            raise ValueError("pin CG to require a field split")
         if precond == "jacobi" and method == "auto":
             raise ValueError("pin a Krylov method to require Jacobi preconditioning")
     policy = _Policy(
@@ -202,10 +215,14 @@ def solve(
         iters,
         check,
         minimal=optimize == "memory",
-        jacobi=precond is not None,
+        jacobi=precond in ("auto", "jacobi"),
+        split=precond if precond in ("field_split", "schur") else None,
         require_jacobi=precond == "jacobi",
         implicit=implicit,
     )
+    if policy.split:
+        # Keep a field pin out of the separate Toeplitz route.
+        return _run(a, b, policy=policy, memory=memory)
     if isinstance(a, LinearOperator) and (
         (implicit and live(a))
         or any(type(f) is ls.NUFFT and f.asked is True for f in a._factors())
@@ -444,13 +461,20 @@ def _iterate(a, b, policy, method, cap, reason):
     if cap is not None and peak > cap:
         raise MemoryError(f"{method} needs {peak} bytes of solver state")
     attempt = None
-    if policy.jacobi:
-        from . import _jacobi_solve
+    if policy.jacobi or policy.split:
+        from . import _field_split, _jacobi_solve
 
-        attempt = _jacobi_solve.attempt(a, b, policy, cap, method)
+        if policy.split or (
+            method == "cg" and not policy.require_jacobi and _field_split.eligible(a)
+        ):
+            attempt = _field_split.attempt(a, b, policy, cap)
+        else:
+            attempt = _jacobi_solve.attempt(a, b, policy, cap, method)
         if attempt.result is not None:
-            return Decision(attempt.result, None, 0, (), 0, attempt.peak)
-        if policy.require_jacobi:
+            return Decision(
+                attempt.result, None, attempt.gram, (), attempt.tile, attempt.peak
+            )
+        if policy.require_jacobi or policy.split:
             if attempt.over_budget:
                 raise MemoryError(attempt.refusal)
             raise ValueError(attempt.refusal)
