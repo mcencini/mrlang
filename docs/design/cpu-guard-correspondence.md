@@ -32,7 +32,7 @@ use seeds 173073–173077.
   guard against inferring image accuracy solely from a normal residual.
 * **Block recovery.** Build a centered 15 × 15 complex128 DFT explicitly
   and form all 60 × 30 encoding entries with correlated fields, complex
-  sampling and a missing band. Compare both field-split and Schur CG
+  sampling and missing frequencies. Compare both field-split and Schur CG
   solutions to a dense damped solve. Require relative original normal
   residual below 1e−5 and relative solution error below 1e−4.
   [Local references](../../src/tests/test_field_split.py) separately
@@ -43,7 +43,10 @@ use seeds 173073–173077.
   bound both give 0.0038472311574278377. Inspect every choice before
   binding kernels. One binary64 step below the reported bound requires
   full storage. With space for only half the bytes, the exact bound admits
-  BF16 and the tighter bound admits no choices. [Shared normal tests](../../src/tests/test_operator_precision.py)
+  BF16 and the tighter bound admits no choices. Bind both feasible
+  policies with `plan_precision` and compare the public operators on
+  complex ones to the independently rounded and full diagonals at
+  1e−6 relative and 1e−7 absolute. [Shared normal tests](../../src/tests/test_operator_precision.py)
   compare composition bounds to dense singular values. These bounds cover
   coefficient storage. Arithmetic and solver error need separate tests.
 * **Candidate exclusion.** Capture indices reaching original-row scoring
@@ -64,7 +67,17 @@ use seeds 173073–173077.
 
 Run in Bash with the CPU native extensions, x86-64-v4 kernels, LLVM
 tools and mrlang-opt available. The first two commands passed 192 and
-113 tests respectively at `8bc3a39c`, with no skips.
+113 tests respectively at `8bc3a39c`, with no skips. The last command
+passed all nine new witnesses and 51 operator precision tests on
+`6a439810` plus this change, using Python 3.12 and Torch 2.16.0+cpu.
+
+For the replay, [the host builder](../../tools/build_lines.py) linked
+`support.cu`, `any.cu` and one emitted CPU unit,
+`mrlang_k_0045c82a10c31fc3152a.cu`. The v4 build used G++ 14.2 with
+`-O3 -std=c++17 -DMRLANG_LINES_LIBRARY -ffp-contract=fast -fno-math-errno
+-Wno-psabi -fopenmp-simd -march=x86-64-v4 -fPIC` and the lines include
+directory. This checks generic CPU execution. It does not certify the
+complete set of 941 emitted host specializations.
 
 ```bash
 export CUDA_VISIBLE_DEVICES='' OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
@@ -72,5 +85,5 @@ export MRLANG_JIT=1 MRLANG_HALVES=0 MRLANG_WISDOM=0
 python -m pytest -q src/tests/test_{stencil_plan,stencil_steps,stencil_stages,field_split,periodic_poisson,least_squares_choice,solve_policy,solve_accuracy,precision_policy,refined_dictionary,operator_precision}.py \
   compiler/test/test_{stencil_access_certificate,stencil_certificate}.py
 python -m pytest -q src/tests/test_{compact_dictionary,dictionary_storage,tune_dictionary}.py
-python -m pytest -q src/tests/test_guard_correspondence.py
+python -m pytest -q src/tests/test_guard_correspondence.py src/tests/test_operator_precision.py
 ```

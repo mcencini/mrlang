@@ -8,6 +8,7 @@ import torch
 from test_stencil import compiler  # noqa: F401
 
 import mrlang as mr
+from mrlang._operator_precision import _choices, _stage
 
 
 @pytest.mark.usefixtures("compiler")
@@ -154,7 +155,6 @@ def test_tight_complex_storage_bound():
     gen = torch.Generator().manual_seed(173075)
     d = torch.randn(7, 5, generator=gen, dtype=torch.cfloat).T
     op = mr.Diagonal(d)
-    from mrlang._operator_precision import _choices, _stage
 
     # Inspect the complete candidate set before kernel binding. In particular
     # a tight storage cap must never reintroduce a numerically illegal choice.
@@ -169,3 +169,13 @@ def test_tight_complex_storage_bound():
     assert list(_choices(groups, tight, d.nbytes, None)) == [full]
     assert list(_choices(groups, tight, d.nbytes // 2, None)) == []
     assert list(_choices(groups, bound, d.nbytes // 2, None)) == [narrow]
+
+    # Public replay includes backend binding and generated CPU execution.
+    compact = mr.plan_precision(op, max_error=bound, max_bytes=d.nbytes // 2)
+    wide = mr.plan_precision(op, max_error=tight)
+    assert compact.weights[0].storage == torch.bfloat16
+    assert compact.error_bound == bound and compact.retained_bytes == d.nbytes // 2
+    assert wide.weights[0].storage == torch.complex64 and wide.error_bound == 0
+    x = torch.ones_like(d)
+    for plan, expected in [(compact, rounded), (wide, d)]:
+        torch.testing.assert_close(plan.operator(x), expected, rtol=1e-6, atol=1e-7)
