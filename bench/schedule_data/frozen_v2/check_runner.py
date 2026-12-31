@@ -13,6 +13,7 @@ image or time of a campaign comes from here.
 
 import ctypes
 import json
+import math
 import sys
 import tempfile
 import time
@@ -387,36 +388,34 @@ def mean(row, dev) -> dict:
     x, turn = cplx(32, 32, 32, dev=dev), iter(range(runner.HANDS))
     off = cplx(32, 32, 32, dev=dev, seed=7)
     off *= 1e-3 * x.norm() / off.norm()
-    made = runner.MeanOfHands(lambda v: v + (1 if next(turn) % 2 else -1) * off, x)
-    same = runner.MeanOfHands(lambda v: v.clone(), x)
     with tempfile.TemporaryDirectory() as d:
-        made.write(f"{d}/mean")
-        read = runner.MeanOfHands.read(f"{d}/mean")
-    row.mean, row.later = made, []
+        scatter = lambda v: v + (1 if next(turn) % 2 else -1) * off  # noqa: E731
+        made = runner.MeanOfHands.make(scatter, x, f"{d}/scatter")
+        same = runner.MeanOfHands.make(lambda v: v.clone(), x, f"{d}/same")
+        row.mean, watched = (runner.MeanOfHands(f"{d}/scatter") for _ in range(2))
     row.wants["m"], row.routes["m"] = x, dict(errors=[], max_abs=0.0, worst=[])
     try:
-        row.note("m", x + off), row.note("m", x)
-        row.to_mean()
-        told = row.routes["m"]
+        for image in (x + off, x, x + math.nan):
+            row.note("m", image)
+        told, read = row.routes["m"], row.mean
     finally:
         row.mean = None
         row.wants.pop("m"), row.routes.pop("m")
-    near = lambda a, b, by: abs(a - b) < by  # noqa: E731
+    near = lambda a, b: abs(a - b) < 1e-5  # noqa: E731
+    first, second, third = told["errors_to_mean"]
     return {
-        "each call as far from the mean as it was moved": all(
-            near(e, 1e-3, 1e-5) for e in made.told["each"]
-        ),
-        "equal calls lie on their mean": max(same.told["each"]) == 0,
-        "an image that was moved, then one that was not": near(
-            told["errors_to_mean"][0], 1e-3, 1e-5
-        )
-        and told["errors_to_mean"][1] < 1e-5,
-        "errors to one call stay as they were": near(told["errors"][0], 1e-3, 1e-5)
+        "each call as far from the mean as it was moved": all(near(e, 1e-3) for e in made["each"]),
+        "equal calls lie on their mean": max(same["each"]) == 0,
+        "an image that was moved, then one that was not": near(first, 1e-3) and second < 1e-5,
+        "a number that is none stays none": runner.finite(third) is None,
+        "errors to one call stay as they were": near(told["errors"][0], 1e-3)
         and told["errors"][1] == 0,
-        "as many calls as were said": next(turn, None) is None and made.told["calls"] == 16,
-        "the watched process reads the same mean": read.distance(x + off)
-        == told["errors_to_mean"][0],
-        "nothing of it stays on the card": made.mean.device.type == "cpu",
+        "as many calls as were said": next(turn, None) is None and made["calls"] == 16,
+        "a row and its watched process read what was made": made["sha256"]
+        == read.sha256
+        == watched.sha256
+        and watched.distance(x + off) == first,
+        "nothing of it stays on the card": read.mean.device.type == read.host.device.type == "cpu",
     }
 
 

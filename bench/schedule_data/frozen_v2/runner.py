@@ -894,57 +894,56 @@ PAGE = 2 << 20
 class MeanOfHands:
     """The mean of ``HANDS`` calls by hand in double precision, on the host.  Off the grid
     two equal calls differ, as threads add to one place in any order, so one call is a
-    reference with an error of its own.  The mean is fixed before any image is held against
-    anything, of calls that serve for nothing else, none left out or repeated.  It is made
-    and read where no memory is measured and no clock of a call runs.  The distances stand
-    beside the errors to one call, which they replace nowhere.  ``spent`` is what it cost."""
+    reference with an error of its own.  It is made once for a case, before the first row,
+    in a process of its own (``Row.hands``), of calls that serve for nothing else, none left
+    out or repeated.  Every row of the case and its watched call read that one file, behind
+    their first and warm calls and the peaks of these, and hold each image against it at
+    once, where no clock of a call runs.  The distances stand beside the errors to one call,
+    which they replace nowhere.  ``spent`` is what reading and comparing cost."""
 
-    def __init__(self, by_hand, x) -> None:
-        a, images = time.perf_counter(), [by_hand(x).cpu() for _ in range(HANDS)]
-        self.mean = sum(v.cdouble() for v in images[1:]) if HANDS > 1 else 0
-        self.mean = (self.mean + images[0].cdouble()) / HANDS
+    def __init__(self, file) -> None:
+        import torch
+
+        a = time.perf_counter()
+        self.mean = torch.load(file)
+        self.sha256 = digest(self.mean)  # of what was read
         self.norm = float(self.mean.norm())
-        self.spent = dict(made_s=0.0, copied_s=0.0, compared_s=0.0)
-        self.told = dict(calls=HANDS, precision="complex128", norm=self.norm)
-        self.told |= dict(each=[self.distance(v) for v in images], spent=self.spent)
-        self.told |= dict(of="by hand on the second encoding", shape=list(self.mean.shape))
-        self.told |= dict(sha256=digest(self.mean), images=[digest(v) for v in images])
-        self.told["s"] = self.spent["made_s"] = time.perf_counter() - a
-        self.spent["compared_s"] = 0.0
+        self.host, self.off = None, torch.empty_like(self.mean)
+        self.spent = dict(read_s=time.perf_counter() - a, copied_s=0.0, compared_s=0.0)
+
+    def seconds(self) -> float:
+        return sum(self.spent.values())
 
     @staticmethod
     def asked(row: dict) -> bool:
         return row["suite"] == "core" and int(row["id"].split("-")[1]) in OFF_THE_GRID
 
-    def write(self, file) -> None:
-        """For the watched process, whose image is held against the same mean."""
+    @staticmethod
+    def make(by_hand, x, file) -> dict:
+        """Writes the mean, and tells of what it was made."""
         import torch
 
-        a = time.perf_counter()
-        torch.save(self.mean, file)
-        self.spent["written_s"] = time.perf_counter() - a
-
-    @classmethod
-    def read(cls, file):
-        import torch
-
-        self = cls.__new__(cls)
-        self.mean = torch.load(file)
-        self.norm, self.spent = float(self.mean.norm()), dict(compared_s=0.0)
-        self.told = dict(sha256=digest(self.mean))  # of what was read
-        return self
-
-    def copy(self, got):
-        a = time.perf_counter()
-        got = got.cpu()
-        self.spent["copied_s"] += time.perf_counter() - a
-        return got
+        a, images = time.perf_counter(), [by_hand(x).cpu() for _ in range(HANDS)]
+        mean = sum((v.cdouble() for v in images[1:]), images[0].cdouble()) / HANDS
+        torch.save(mean, file)
+        kept = MeanOfHands(file)
+        told = dict(calls=HANDS, precision="complex128", norm=kept.norm, isolated=True)
+        told |= dict(each=[kept.distance(v) for v in images], shape=list(mean.shape))
+        told |= dict(sha256=digest(mean), images=[digest(v) for v in images])
+        return told | dict(s=time.perf_counter() - a)
 
     def distance(self, got) -> float:
-        a = time.perf_counter()
-        off = got.cpu().reshape(self.mean.shape).cdouble() - self.mean
-        apart = float(off.norm())
-        self.spent["compared_s"] += time.perf_counter() - a
+        """Relative, in the 2-norm.  One image at a time lies on the host, in one place."""
+        torch, a = sys.modules["torch"], time.perf_counter()
+        got = got.detach().reshape(self.mean.shape)
+        if self.host is None:
+            self.host = torch.empty_like(got, device="cpu")
+        self.host.copy_(got)
+        b = time.perf_counter()
+        torch.sub(self.host, self.mean, out=self.off)
+        apart = float(self.off.norm())
+        self.spent["copied_s"] += b - a
+        self.spent["compared_s"] += time.perf_counter() - b
         return apart / self.norm if self.norm else (0.0 if apart == 0 else math.inf)
 
 
@@ -992,7 +991,7 @@ class Row:
         self.torch, self.runtime, self.wisdom = torch, _runtime, _wisdom
         self.routes, self.runs, self.wants, self.refused = {}, {}, {}, {}
         self.calls, self.resident = {}, {}  # what each route calls, what it keeps
-        self.mean, self.later = None, []  # see ``MeanOfHands``
+        self.mean = None  # see ``MeanOfHands``
         self.witness = Witness(self.dev)
         self.row = dict(given["about"], status="ok", step="made", phases={})
 
@@ -1019,15 +1018,9 @@ class Row:
         r["errors"].append(off)
         if not most <= r["max_abs"]:
             r["max_abs"], r["worst"] = most, place
-        if self.mean is not None:  # its copy is held against the mean behind the rounds
-            self.later.append((r.setdefault("errors_to_mean", []), self.mean.copy(got)))
+        if self.mean is not None:
+            r.setdefault("errors_to_mean", []).append(self.mean.distance(got))
         return off
-
-    def to_mean(self) -> None:
-        """What was noted, against the mean by hand, in the order of ``errors``."""
-        for told, image in self.later:
-            told.append(self.mean.distance(image))
-        self.later.clear()
 
     def _library_work(self) -> int:
         """Gives back the work space of PyTorch's own transforms and matrix products,
@@ -1283,10 +1276,12 @@ class Row:
         image = self.route("H", by_hand, x)
         self.step("reference")
         told_first = ours.told() if ours is not None else None  # before a runs by hand
-        if MeanOfHands.asked(row):  # before any image is held against another
-            self.mean = MeanOfHands(by_hand, x)
-            row["mean_by_hand"] = self.mean.told
-            self.mean.write(self.given["mean"])
+        if MeanOfHands.asked(row):  # made before the first row, for all of this case
+            self.mean = MeanOfHands(self.given["mean"])
+            row["mean_by_hand"] = self.given["mean_by_hand"]
+            row["mean_sha256"], row["mean_spent"] = self.mean.sha256, self.mean.spent
+            if row["mean_by_hand"]["hashes"] != row["hashes"]:
+                raise ValueError("a mean by hand of other tensors")
         if a["reference"] is not None:
             self.wants["C"] = want = a["reference"](x)
         else:
@@ -1377,8 +1372,10 @@ class Row:
         named -= time.perf_counter()
         rng, names = random.Random(self.given["order_seed"]), sorted(self.runs)
         row["order"] = [rng.sample(names, len(names)) for _ in range(ROUNDS)]
+        spent = self.mean.seconds() if self.mean is not None else 0.0
         self.rounds(names, x, row["order"])
-        self.to_mean()
+        if self.mean is not None:  # what the mean costs stays in the scored time
+            named -= self.mean.seconds() - spent
         row["elapsed_s"] = time.perf_counter() - began
         faulthandler.cancel_dump_traceback_later()
 
@@ -1465,6 +1462,21 @@ class Row:
         Asked before the case is made, as an operator may choose while it is made."""
         return not self.wisdom.path().exists() and not self.wisdom._known()["winners"]
 
+    def hands(self) -> dict:
+        """The mean by hand of a case, in a process that does nothing else."""
+        torch, once = self.torch, Once(self.dev)
+        out, threads = dict(wisdom_was_empty=self.no_wisdom()), torch.get_num_threads()
+        torch.set_num_threads(1)
+        try:
+            a = cases_module().make(self.given["manifest"], self.given["about"]["id"], once)
+            a = as_shots_are(a)
+        finally:
+            torch.set_num_threads(threads)
+        faulthandler.dump_traceback_later(WATCHDOG, exit=True)
+        out |= dict(MeanOfHands.make(a["by_hand"], a["x"], self.given["mean"]))
+        faulthandler.cancel_dump_traceback_later()
+        return out | dict(hashes=a["hashes"], by_hand_is=a["by_hand_is"])
+
     def watched(self) -> dict:
         """The first call over again in a process of its own, for its peak alone: the same
         case, empty wisdom, and the driver asked each ms."""
@@ -1495,8 +1507,9 @@ class Row:
             want = a["by_hand"](x)
         out["error"], out["max_abs"], out["worst"] = self.distance(y, want)
         if MeanOfHands.asked(self.row):
-            mean = MeanOfHands.read(self.given["mean"])
-            out |= dict(error_to_mean=mean.distance(y), mean_sha256=mean.told["sha256"])
+            mean = MeanOfHands(self.given["mean"])
+            out |= dict(error_to_mean=mean.distance(y), mean_sha256=mean.sha256)
+            out["mean_spent"] = mean.spent
         out["libraries_mapped"] = mapped_libraries()
         out["libraries_loaded"] = loaded_libraries(out["libraries_mapped"])
         faulthandler.cancel_dump_traceback_later()
@@ -1671,7 +1684,6 @@ class Row:
             self.rounds(names, x, order, plans)
             found = self.routes
             took = time.perf_counter() - began
-            self.to_mean()
             # What a route keeps lay there before its peaks were read: once in each.  Of
             # what is not PyTorch's, code and tables that one process loads once are
             # nobody's own: only what a second copy of the route takes from the driver.
@@ -1944,7 +1956,6 @@ class Row:
                 rng = random.Random(self.given["order_seed"] ^ 1)
                 order = [rng.sample("HR", 2) for _ in range(ROUNDS)]
                 self.rounds("HR", x, order)
-                self.to_mean()
                 found = self.routes
             finally:
                 self.routes = outer
@@ -2178,8 +2189,8 @@ def one(args, given: dict, card: Card | None) -> dict:
     """A row in a process of its own."""
     asked = time.time()
     with held(args.lock, card), tempfile.TemporaryDirectory() as d:
-        files = {k: f"{d}/{k}" for k in ("given", "row", "begun", "wisdom", "mean")}
-        given = given | dict(row=files["row"], begun=files["begun"], mean=files["mean"])
+        files = {k: f"{d}/{k}" for k in ("given", "row", "begun", "wisdom")}
+        given = given | dict(row=files["row"], begun=files["begun"])
         Path(files["given"]).write_text(json.dumps(given))
         env = os.environ | dict(MRLANG_WISDOM=files["wisdom"])
         ask = [sys.executable, "-u", str(HERE), files["given"], "--row"]
@@ -2239,6 +2250,25 @@ def one(args, given: dict, card: Card | None) -> dict:
         return row | dict(contaminated=bool(others))
 
 
+def mean_of(args, given: dict, card: Card | None) -> dict:
+    """What there is to say of the mean by hand of a case, made if it is not there: once for
+    all starts, in a process of its own with an empty wisdom."""
+    folder = Path(f"{args.out}.means")
+    folder.mkdir(exist_ok=True)
+    name = given["about"]["id"]
+    told, mean = folder / f"{name}.json", folder / f"{name}.mean"
+    if not told.exists():
+        with held(args.lock, card), tempfile.TemporaryDirectory() as d:
+            ask = dict(manifest=given["manifest"], about=given["about"], order_seed=0)
+            ask |= dict(row=str(told), mean=str(mean))
+            Path(f"{d}/given").write_text(json.dumps(ask))
+            run = [sys.executable, "-u", str(HERE), f"{d}/given", "--row", "--hands"]
+            env = os.environ | dict(MRLANG_WISDOM=f"{d}/wisdom")
+            run += ["--device", args.device]
+            subprocess.run(run, check=True, env=env, timeout=MAKING + WATCHDOG)
+    return dict(mean=str(mean), mean_by_hand=json.loads(told.read_text()))
+
+
 def said(row: dict) -> str:
     text = f"{row['block']} {row['place']:3} {row['id']} {row['size']}x{row['coils']} "
     text += f"{row['name']} {row['way']}: "
@@ -2274,6 +2304,7 @@ def main() -> None:
     p.add_argument("out", type=Path)
     p.add_argument("--row", action="store_true", help="of this program's own processes")
     p.add_argument("--watched", action="store_true", help="the same, its cold memory")
+    p.add_argument("--hands", action="store_true", help="the same, the mean by hand")
     p.add_argument("--about", type=Path, help="the same")
     p.add_argument("--manifest", type=Path)
     p.add_argument("--frozen", type=Path, help="commit and hashes, or nothing is run")
@@ -2289,7 +2320,8 @@ def main() -> None:
     if args.row:
         given = json.loads(args.out.read_text())
         it = Row(given, args.device)
-        row = finite(it.watched() if args.watched else it.run())
+        run = it.hands if args.hands else it.watched if args.watched else it.run
+        row = finite(run())
         beside = Path(given["row"] + ".new")
         beside.write_text(json.dumps(row, allow_nan=False))
         beside.rename(given["row"])
@@ -2324,17 +2356,25 @@ def main() -> None:
         done = {(r["block"], r["id"]) for r in map(json.loads, args.out.open())}
     card = Card() if args.device == "cuda" else None
     whole, limit = time.time(), json.loads(beside.read_text()).get("card_bytes", 2**62)
+    asked = lambda n: not args.only or n.startswith(tuple(args.only.split(",")))  # noqa: E731
+    means = {}
+    for name in sorted(cases):  # all before the first row
+        if asked(name) and MeanOfHands.asked(cases[name]):
+            about_it = dict(id=name, suite=cases[name]["suite"])
+            means[name] = mean_of(args, dict(manifest=manifest, about=about_it), card)
+            print(f"mean by hand of {name}: {means[name]['mean_by_hand']['s']:.1f} s", flush=True)
     for block in range(1, args.starts + 1):
         for place, name in enumerate(manifest["devices"][args.of][block - 1], 1):
             if (block, name) in done:
                 continue
-            if args.only and not name.startswith(tuple(args.only.split(","))):
+            if not asked(name):
                 continue
             told = {k: v for k, v in cases[name].items() if k != "index"}
             told |= dict(env, device=args.of, block=block, place=place)
             given = dict(manifest=manifest, about=told | dict(device_limit_bytes=limit))
             given["retirement"] = not args.no_retirement
             given["public"] = args.public
+            given |= means.get(name, {})
             given["order_seed"] = manifest["order_seeds"][args.of][block - 1][name]
             row = one(args, given, card)
             with args.out.open("a") as f:
