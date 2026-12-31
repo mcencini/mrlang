@@ -150,6 +150,8 @@ class Pool:
         self.device = self.buffers[0].device if device is None else device
         self.free: list[int] = []
         self.between: set[int] = set()  # what holds nothing once a program has run
+        #: What lies within another array: which one, and at which of its entries.
+        self.within: dict[int, tuple[int, int]] = {}
         self.error: BaseException | None = None
         self._pointers = None
         #: Memory nobody needs while a prior runs, lent to it (``lend``).
@@ -199,6 +201,14 @@ class Pool:
     def add(self, t: torch.Tensor) -> int:
         self.buffers.append(t)
         return len(self.buffers) - 1
+
+    def parts(self, i: int) -> list[int]:
+        """The array that is number ``i`` along its first axis, each a number."""
+        found = []
+        for j, one in enumerate(self.at(i)):
+            found.append(self.add(one))
+            self.within[found[-1]] = i, j * one.numel()
+        return found
 
     def new(self, shape) -> int:
         shape = tuple(shape)
