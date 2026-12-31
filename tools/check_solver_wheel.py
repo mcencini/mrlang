@@ -36,6 +36,7 @@ SUITES = (
 
 
 PRECISION = (
+    "subspace_precision",
     "precision_policy",
     "compiled_compact",
     "precision_program",
