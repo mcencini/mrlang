@@ -4738,8 +4738,10 @@ def test_units_add_into_one_answer_on_a_card(splits):
         assert (got - want).norm() <= 5e-3 * want.norm()
     assert _runtime.LINE_CALLS["plain"] == was["plain"]
     if splits:
-        # Every coil in one call, so that a unit is one kernel and adds.
-        assert all(E.N._known()[1])
+        # Every coil in one call, so that a unit is one kernel and adds.  What ran is a
+        # copy of the walk with the maps around it, which shares its state.
+        walks = E.N.state["terms"][1].values()
+        assert any(all(launches) for _, launches, *_ in walks)
 
 
 @pytest.mark.parametrize("spatial", [(12, 16), (8, 10, 12)])
