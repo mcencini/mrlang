@@ -53,9 +53,8 @@ def test_volume_projection(method, monkeypatch):
     if (
         _runtime.solver_library("cpu") is None
         or _runtime.formula_library("cpu") is None
-        or _runtime.cpu_lines() is None
     ):
-        pytest.skip("needs CPU solvers, formula and lines")
+        pytest.skip("needs CPU solvers and formula")
     actual = mr.fista
     calls = []
 
@@ -77,8 +76,8 @@ def test_volume_projection(method, monkeypatch):
 
 
 def test_cartesian():
-    if _runtime.solver_library("cpu") is None:
-        pytest.skip("needs CPU solvers")
+    if _runtime.solver_library("cpu") is None or _runtime.cpu_lines() is None:
+        pytest.skip("needs CPU solvers and lines")
     full = measure("ff", False, n=32)
     mixed = measure("fb", False, n=32)
     assert full["bound"] == 0
