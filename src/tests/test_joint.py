@@ -1126,7 +1126,7 @@ def test_the_next_derivative_goes_into_the_arrays_of_the_last(model):
     y, J = M._approximate(a, None)
     program = J.H @ J
     d = torch.randn(M.ishape, dtype=torch.complex64, generator=g)
-    program(d)  # planned
+    before = program(d).clone()  # retain the old result, even if output is reused
     arrays = [f.weights.data_ptr() for f in J._factors() if hasattr(f, "weights")]
     y, again = M._approximate(b, J)
     want, new = M._approximate(b, None)
@@ -1136,6 +1136,11 @@ def test_the_next_derivative_goes_into_the_arrays_of_the_last(model):
     ]
     assert torch.equal(y, want) and torch.equal(J(d), new(d))
     assert torch.equal(J.H(y), new.H(y))
+    # Exercise the already planned composite, not just its individual factors.
+    # A stale output must be distinguishable from the fresh derivative.
+    expected = (new.H @ new)(d)
+    assert rel(before, expected) > 2e-6
+    assert rel(program(d), expected) < 2e-6
     # One of another shape or kind is left alone.
     other = mr.LookLocker(times[:2], shape)._approximate(
         torch.ones(3, *shape) + 0j, None
