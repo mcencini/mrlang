@@ -12,9 +12,11 @@ struct Product {
     matmul op;
     memory scratch;
 
-    Product(int m, int k, int n, bool bf16) {
+    Product(int m, int k, int n, int format) {
         using type = memory::data_type;
-        const auto input = bf16 ? type::bf16 : type::f32;
+        const type inputs[] = {type::f32, type::bf16, type::f16, type::s8};
+        const auto input = inputs[format];
+        const auto output = input == type::s8 ? type::s32 : type::f32;
         constexpr auto layout = memory::format_tag::ab;
         primitive_attr attr;
         attr.set_scratchpad_mode(scratchpad_mode::user);
@@ -23,16 +25,18 @@ struct Product {
         desc = matmul::primitive_desc(cpu,
             memory::desc({m, k}, input, layout),
             memory::desc({k, n}, input, layout),
-            memory::desc({m, n}, type::f32, layout), attr);
+            memory::desc({m, n}, output, layout), attr);
         op = matmul(desc);
         scratch = memory(desc.scratchpad_desc(), cpu);
     }
 };
 }
 
-extern "C" Product *prepare(int m, int k, int n, int bf16, const char **name, size_t *scratch) {
+extern "C" Product *prepare(int m, int k, int n, int format, const char **name, size_t *scratch) {
     try {
-        auto p = std::make_unique<Product>(m, k, n, bf16);
+        if (format < 0 || format > 3)
+            return nullptr;
+        auto p = std::make_unique<Product>(m, k, n, format);
         *name = p->desc.impl_info_str();
         *scratch = p->desc.scratchpad_desc().get_size();
         return p.release();
