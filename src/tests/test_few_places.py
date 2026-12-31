@@ -26,6 +26,11 @@ def _swapped(seed: int):
     F = FFT(full, axes=axes, centred=bool(some(0, 2)))
     pattern = [1 if a == axis and some(0, 2) else n for a, n in enumerate(shape)]
     M = Diagonal(torch.rand(pattern, generator=g), full)
+    # There and back again is nothing.  A centred transform with an odd length has
+    # phases on both sides that vary along all axes: refused.
+    phases = F.centered and any(n % 2 for n in shape)
+    if pattern[axis] == 1 and not phases and some(0, 2):
+        F = FFT(full, axes=(-3, -2, -1), centred=F.centered)
     right = F @ C
     if some(0, 2):
         right = right @ Diagonal(_complex(shape, g), shape)
@@ -51,8 +56,9 @@ def test_a_few_places_alone_are_the_product_there(seed):
     want = passes._apply_native(x)
     for first in {0, (count - size) // 2, count - size}:
         given = x.narrow(axis, first, size).contiguous()
-        got = few.at(first)._apply_native(given)
-        there = want.narrow(axis, first, size).reshape(got.shape)
+        got = few.at(first)._apply_native(given.movedim(axis, few.axis))
+        there = want.narrow(axis, first, size).movedim(axis, few.axis)
+        there = there.reshape(got.shape)
         assert (got - there).norm() <= 2e-6 * there.norm() + 1e-30
 
 
@@ -93,8 +99,10 @@ def test_a_solve_takes_a_few_places_after_others(size, monkeypatch):
 def test_a_prior_along_the_places_keeps_them_together(monkeypatch):
     monkeypatch.setenv("MRLANG_PLACES", "2")
     N, b = _phased()
-    prior = mr.priors.TotalVariation((0, 1, 2), 0.1)
-    assert _places.plan(N, [prior], b, CPU, 12, 4) is None
+    assert (
+        _places.plan(N, [mr.priors.TotalVariation((0, 1, 2), 0.1)], b, CPU, 12, 4)
+        is None
+    )
     assert _places.plan(N, [], b, CPU, 12, 4, [Gradient(b.shape, (2,))]) is None
     assert _places.plan(N, [], b, CPU, 12, 4, [Gradient(b.shape, (0, 1))]) is not None
 

@@ -79,19 +79,19 @@ def _laid(w: torch.Tensor, shape, pairs: bool = False) -> tuple[int, int, list[i
     return w.data_ptr(), NUMBERS[w.dtype], strides
 
 
-def _alike(f: LinearOperator, w: torch.Tensor) -> torch.Tensor:
-    """A pattern or another real function with one entry along every axis where all are
-    the same: the transforms there and back along it undo each other.  Not one that is
-    written into between runs."""
-    if w.is_complex() or w.requires_grad or refilled(f):
+def _alike(f: LinearOperator, w: torch.Tensor, first: int = 0) -> torch.Tensor:
+    """A pattern, another real function or a matrix, whose own axes are the ``first``
+    ones, with one entry along every axis where all are the same: the transforms there
+    and back along it undo each other.  Not one that is written into between runs."""
+    if (w.is_complex() and not first) or w.requires_grad or refilled(f):
         return w
     from ._choices import _level
 
-    for axis, n in enumerate(w.shape):
-        first = w.narrow(axis, 0, 1)
-        if n > 1 and torch.equal(w.narrow(axis, n - 1, 1), first):
+    for axis in range(first, w.dim()):
+        n, one = w.shape[axis], w.narrow(axis, 0, 1)
+        if n > 1 and torch.equal(w.narrow(axis, n - 1, 1), one):
             lines = w.movedim(axis, -1)
-            w = first if _level(lines if w.dim() > 1 else lines[None]) else w
+            w = one if _level(lines if w.dim() > 1 else lines[None]) else w
     return w
 
 
@@ -197,6 +197,7 @@ def _records(f: LinearOperator, device, held: list) -> list[list[int]] | None:
         full = w.reshape(
             *lead, *[1] * (len(behind) + first - w.dim()), *w.shape[first:]
         )
+        full = _alike(f, full, first)
         held.append(full)
         address, number, strides = _laid(full, (*lead, *behind))
         # An entry of a triangle is found from its number alone.
@@ -800,23 +801,38 @@ class Composed(LinearOperator):
 
 class Few(Composed):
     """The passes for ``size`` neighbours along ``axis`` of the image, where no factor
-    of ``whole`` looks from one to another: those from ``at(first)`` on, of which the
-    weights are read where they lie.  One of them goes without its axis."""
+    of ``whole`` looks from one to another: those from ``at(first)`` on.  On a card the
+    axes stay as they are; a processor has the places in front, and goes through one
+    after the other.  One of them goes without its axis."""
 
     def __init__(self, whole: Composed, axis: int, size: int, passes) -> None:
-        some = (size,) if size > 1 else ()
-        shape = *whole.ishape[:axis], *some, *whole.ishape[axis + 1 :]
+        rest, some = list(whole.ishape), (size,) if size > 1 else ()
+        del rest[axis]
+        #: Where the places are in its images.
+        self.axis = 0 if hasattr(whole._lib, "mrlang_lines_any_row") else axis
+        shape = *rest[: self.axis], *some, *rest[self.axis :]
         self.op, self.ishape, self.oshape = whole.op, shape, shape
         self._passes, self._lib = _Passes(whole._lib, passes[0]), whole._lib
-        self._held = [whole]
+        self._held, self._size = [whole], size
         self.parts, self.passes, self.work, self.launches, self.moved = passes[1:]
 
     def at(self, first: int) -> Few:
         self._lib.mrlang_lines_any_at(self._passes.at, first)
         return self
 
+    @property
+    def called(self):
+        call = getattr(self._lib, "mrlang_lines_any_row", None)
+        words = [0, 0, 0, 0, self._size, self._passes.at, 0]
+        return None if call is None else (call, words, 2)
+
     def by_places(self):
-        return None  # its arrays are told already
+        from ._native import MAX_RANK, PLACES
+
+        if self._size < 2 or not self.called or len(self.ishape) > MAX_RANK:
+            return None
+        each = 8 * math.prod(self.ishape[1:])
+        return *self.called, [*[each] * 4, PLACES, 0, 1], None, None
 
 
 def few(passes: Composed, axis: int, size: int) -> Few | None:
