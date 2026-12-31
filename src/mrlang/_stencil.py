@@ -38,7 +38,7 @@ class _Spec(NamedTuple):
     clamp: tuple[bool, ...]
     output_shape: tuple[int, ...]
     routes: tuple[tuple[int, int, int], ...]
-    factor_offsets: tuple[tuple[int, ...], ...]
+    factor_offsets: tuple[tuple[tuple[int, ...], ...], ...]
     strides: tuple[int, ...]
 
 
@@ -62,6 +62,7 @@ def stencil(
     routes: Sequence[tuple[int, int, int]] | None = None,
     factor: torch.Tensor | None = None,
     factor_offsets: Sequence[Sequence[int]] | None = None,
+    factors: Sequence[tuple[torch.Tensor, Sequence[Sequence[int]]]] = (),
     strides: Sequence[int] | None = None,
     input_spatial: Sequence[int] | None = None,
     adjoint: bool = False,
@@ -76,8 +77,10 @@ def stencil(
     the same forward routes and channel counts.
     Optional factor and factor_offsets multiply each term by a second
     sample on the same input channel. Pass field as factor to express
-    a quadratic rule. adjoint transposes only the first field with
-    factor fixed. Autograd differentiates all supplied tensors.
+    a quadratic rule. Each (tensor, offsets) in factors multiplies
+    every term by another shifted sample, supporting higher powers
+    and cross terms. adjoint transposes only the first field with
+    the factors fixed. Autograd differentiates all supplied tensors.
     With positive spatial strides, sample at strides*p + offset.
     Sitewise weights use the decimated grid. The decimated adjoint
     needs the original input_spatial extents without channels.
@@ -140,20 +143,25 @@ def stencil(
         raise ValueError("an axis cannot be both periodic and clamped")
     if weights.shape not in ((nslots,), (nslots, *coarse)):
         raise ValueError("weights must have shape (slots,) or (slots, *output_spatial)")
-    extra = ()
     if factor is not None or factor_offsets is not None:
         if factor is None or factor_offsets is None:
             raise ValueError("supply factor and factor_offsets together")
+        factors = ((factor, factor_offsets), *factors)
+    fields, blocks = [], []
+    for z, displacements in factors:
         if (
-            factor.device.type != "cpu"
-            or factor.layout != torch.strided
-            or factor.dtype != field.dtype
-            or factor.shape != shape
+            not isinstance(z, torch.Tensor)
+            or z.device.type != "cpu"
+            or z.layout != torch.strided
+            or z.dtype != field.dtype
+            or z.shape != shape
         ):
             raise ValueError("factor must match the forward input field")
-        extra = tuple(tuple(_offset(d) for d in row) for row in factor_offsets)
-        if len(extra) != len(shifts) or any(len(row) != len(spatial) for row in extra):
+        extra = tuple(tuple(_offset(d) for d in row) for row in displacements)
+        if len(extra) != len(shifts) or any(len(row) != rank for row in extra):
             raise ValueError("give one spatial factor offset per term")
+        fields.append(z)
+        blocks.append(extra)
     spec = _Spec(
         shape,
         field.dtype,
@@ -164,12 +172,11 @@ def stencil(
         edges,
         output_shape,
         mapping,
-        extra,
+        tuple(blocks),
         steps if any(s != 1 for s in steps) else (),
     )
     slots = (None, weights, field) if adjoint else (field, weights, None)
-    if factor is not None:
-        slots = (*slots, factor)
+    slots = (*slots, *fields)
     if fw._current_level >= 0:
         ft = torch._C._functorch
         transforms = [t.key() for t in ft.get_interpreter_stack() or ()]
@@ -223,11 +230,11 @@ def _form(spec, missing):
     weights = _type(spec.weight_shape, spec.weight_dtype)
     domain, fixed = (weights, field) if missing == 1 else (field, weights)
     by = "by_weights, " if missing == 1 else ""
-    # The second field adjoint is the first with the two sets of
-    # displacements exchanged. Both fields share channels and boundaries.
-    offsets, extra = spec.offsets, spec.factor_offsets
-    if missing == 3:
-        offsets, extra = extra, offsets
+    # Transpose any factor by swapping its offsets and buffer with the
+    # primary field. All other factors retain their original positions.
+    offsets, extra = spec.offsets, list(spec.factor_offsets)
+    if missing >= 3:
+        offsets, extra[missing - 3] = extra[missing - 3], offsets
     shifts = ", ".join(str(d) for row in offsets for d in row)
     flags = ", ".join(str(p).lower() for p in spec.periodic)
     clamp = ""
@@ -248,9 +255,13 @@ def _form(spec, missing):
     operand = factor = attr = ""
     if extra:
         memref = field.replace("tensor", "memref")
-        operand = f", %c: {memref}"
-        factor = f" factor %z : {field}"
-        entries = ", ".join(str(d) for row in extra for d in row)
+        # Keep the original symbol for a single factor.
+        suffixes = [""] + [str(i) for i in range(1, len(extra))]
+        operand = "".join(f", %c{i}: {memref}" for i in suffixes)
+        tensors = ", ".join(f"%z{i}" for i in suffixes)
+        types = ", ".join(field for _ in extra)
+        factor = f" factor {tensors} : {types}"
+        entries = ", ".join(str(d) for block in extra for row in block for d in row)
         attr = f", factor_offsets = array<i64: {entries}>"
     lines = [
         f"func.func @mrlang_kernel(%a: {tin}, %b: {given}{operand}, %out: {out}) {{",
@@ -258,7 +269,8 @@ def _form(spec, missing):
         f"  %v = bufferization.to_tensor %b restrict : {given}",
     ]
     if extra:
-        lines.append(f"  %z = bufferization.to_tensor %c restrict : {memref}")
+        for i in suffixes:
+            lines.append(f"  %z{i} = bufferization.to_tensor %c{i} restrict : {memref}")
     lines += [
         f"  %s = mri.stencil %v{factor} {{{by}offsets = array<i64: {shifts}>, "
         f"periodic = array<i1: {flags}>{clamp}{routes}{attr}{strides}}} "
@@ -314,7 +326,7 @@ def build_stencils(directory):
         {
             (_form(spec, slot), False)
             for spec in specs
-            for slot in range(4 if spec.factor_offsets else 3)
+            for slot in range(3 + len(spec.factor_offsets))
         }
     )
     path.parent.mkdir(parents=True, exist_ok=False)
@@ -375,8 +387,9 @@ class _Apply(torch.autograd.Function):
         if torch._C._overlaps(source, fixed):
             fixed = fixed.clone()
         args = [source, fixed]
-        if factor:
-            z = x if missing == 3 else factor[0]
+        for z in factor:
+            if z is None:
+                z = x
             z = z.resolve_conj().resolve_neg().contiguous()
             if any(torch._C._overlaps(z, v) for v in args):
                 z = z.clone()

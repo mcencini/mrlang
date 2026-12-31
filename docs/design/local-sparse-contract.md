@@ -401,10 +401,8 @@ flag transposes only the first field with the second fixed.
 The internal frontend copies overlapping input buffers to respect
 restricted reads. This can require a field-sized copy when the two
 inputs coincide. Bundles include all three adjoints, sharing identical
-forms for equal displacements. The current representation covers one
-product of two field samples per term. General expression graphs and
-different channel indices for the two samples remain open. Any future
-tiling rule must cover both sets of offsets.
+forms for equal displacements. Any future tiling rule must cover
+both sets of offsets.
 
 Run `python -m pytest -q src/tests/test_stencil_products.py` with the
 CPU compiler. The checks include tied inputs, independent 2D and 3D
@@ -414,12 +412,68 @@ zero exterior with a nonfinite dummy read and JIT-disabled replay.
 a linear map in the first field and in the weights against NumPy sums,
 scatters and coefficient basis probes with AddressSanitizer.
 
+## Local polynomial expressions
+
+A single CPU `mri.stencil` gather can evaluate a sum of products of
+three or more samples, including repeated uses of one field. The
+internal frontend accepts a sequence of `(tensor, offsets)` pairs in
+`factors`. The original `factor` and `factor_offsets` arguments, if
+present, precede this sequence. A term with route `(o, i, s)` and
+anchor `a` contributes the following value to output `(o, p)`.
+
+```text
+w[s,p] * x[i, boundary(a + d[t])]
+       * product_j z[j][i, boundary(a + e[j,t])]
+```
+
+All fields use the same grid, input channel, element type and boundary
+extension. An absent sample on any zero-exterior axis suppresses the
+entire term. The IR stores factor offsets in factor, term, axis order.
+The verifier checks every operand and the total displacement count.
+
+For example, the following trainable cubic starts as the cube of a
+forward difference. Clamping makes its last difference zero.
+
+```python
+import torch
+from mrlang._stencil import stencil
+
+x = torch.linspace(-1., 2., 5, dtype=torch.float64, requires_grad=True)
+w = x.new_tensor([1., -3., 3., -1.], requires_grad=True)
+y = stencil(
+    x, w, [(1,), (1,), (1,), (0,)], [False], clamp=[True],
+    factors=[(x, [(1,), (1,), (0,), (0,)]),
+             (x, [(1,), (0,), (0,), (0,)])],
+)
+torch.testing.assert_close(y, torch.diff(x, append=x[-1:]).pow(3))
+dx, dw = torch.autograd.grad(y.sum(), (x, w))
+```
+
+The partial derivative in any factor exchanges that operand and its
+offset block with the primary field. Its adjoint gathers each preimage
+with the remaining factors conjugated, just as for two samples. Tied
+inputs sum their partial derivatives. A JVP evaluates the contributions
+from each changing slot separately. The compiler multiplies samples
+inside the gather. The frontend still copies overlapping buffers for
+restricted reads and builds an adjoint form for each distinct slot.
+The native argument limit applies to all field descriptors together.
+
+Each term in a call has the same number of samples. Mixed degrees
+require separate calls or explicit constant fields. General expression
+graphs and independent input channels per factor remain open.
+
+Run `python -m pytest -q src/tests/test_stencil_polynomials.py` for direct
+2D and 3D comparisons, four-field gradients and tangents, and JIT-off
+cubic bundle replay with first and second derivatives.
+`compiler/test/test_stencil_lowering.py` checks decimated routed cubic
+maps against independent NumPy sums, scatters and coefficient probes.
+
 ## Decimated CPU stencils
 
 The optional `strides` attribute on `mri.stencil` gives one positive
 integer per spatial axis. With stride `s` and input length `n`, the
 output has length `ceil(n/s)`. Output coordinate `p` uses the anchor
-`s*p` on the input grid. Both offsets of a product are relative to
+`s*p` on the input grid. All offsets of a product are relative to
 that anchor, with the usual boundary rule on the input grid. Spatially
 varying weights use the output grid. The CPU loop visits only retained
 anchors and needs no full-resolution intermediate.
@@ -534,8 +588,8 @@ with mr.build_stencils("bar"):
 
 This executes the example and then builds one shared library for the
 selected CPU instruction level. Each distinct stencil contributes the
-forward, field adjoint and weight adjoint forms, plus the optional
-second field adjoint. It reuses the ordinary
+forward, field adjoint and weight adjoint forms, plus the adjoint
+for each additional factor. It reuses the ordinary
 MLIR lowering, symbol naming and CPU calling convention. Example field
 and weight values are absent from the library.
 
