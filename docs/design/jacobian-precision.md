@@ -283,3 +283,25 @@ reference still uses 2,640 bytes for coefficients. The mixed solve uses
 The reference path previously used 8,400 bytes. A cap below 7,560 bytes
 raises `MemoryError` on this fixture. The mixed path still spends more
 memory than reference execution. No speedup is assumed.
+
+## Four-coil memory check
+
+Run `PYTHONPATH=src MRLANG_WISDOM=0 python -m bench.jacobian_memory`
+with the native CPU libraries. The [development check](../../bench/jacobian_memory.py)
+uses eight echoes, normalized coil maps and a random binary mask. It
+recomputes the original relative residual with analytic water derivatives,
+complex128 centered FFTs and real projection for the rate and field.
+The independent check runs after the solve and its tensors are excluded
+from the execution budget.
+
+| Grid | Coefficient error limit | Bytes at a9688ff2 | Bytes at 89218913 | Independent residual |
+|---|---:|---:|---:|---:|
+| 64 × 64 | 0 | 3,407,872 | 2,916,352 | 3.34e-7 |
+| 64 × 64 | 0.04 | 4,128,768 | 3,571,712 | 2.63e-6 |
+| 128 × 128 | 0 | 13,631,488 | 11,665,408 | 3.72e-7 |
+| 128 × 128 | 0.04 | 16,515,072 | 14,286,848 | 2.56e-6 |
+
+The mixed path passed the original-equation check on its second compact
+update in both sizes. All four independent residuals matched across
+revisions. Mixed execution saved 13.5% relative to its previous budget.
+It still used 2.5 MiB more than the reference at 128 × 128.
