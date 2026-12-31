@@ -1057,3 +1057,129 @@ done
 cat "$work"/profile-*.jsonl > "$work/cpu-waits.jsonl"
 python -m bench.schedule_cpu_waits --archive "$work/cpu-waits.jsonl"
 ```
+
+## FFT batching and ordered CPU writes
+
+Keep the multidimensional FFT. Consider serial coil traversal in the
+small-problem trial set. Retain the current production rule pending
+independent CPU shapes, setup and selection costs. The
+[experiment](../../bench/schedule_cpu_batch.py) runs on synthetic data.
+It applies [three controls](../../bench/schedule_cpu_batch.patch) to
+temporary CPU builds only. The shipped planner, shortlist and runtime
+are unchanged.
+
+- `axiswise` calls the same strided FFT for each active axis, innermost
+  first, under the usual parallel coil ownership and ordered writes.
+- `parked` keeps those workers and the multidimensional FFT. If a
+  preceding coil has yet to publish its row group, a worker waits on a
+  condition variable. Publication and cancellation take the same lock
+  and notify all groups. The acquire check still avoids the lock for
+  ready reads. Notification costs and the lock on publication are part
+  of this comparison.
+- `serial` sends the coil loop to one worker. It keeps the FFT, row
+  checks and addition order. This removes team work and simultaneous
+  producers together. It cannot isolate the cost of the atomic checks.
+- The controls use the same graph as the formula's `coils` plan and
+  the earlier `passes` comparison. Only whole parts without preceding
+  passes qualify. No new FFT kernel or solver is involved.
+
+The [160 observations](data/cpu-batch.jsonl) cover four shapes, four
+and eight coils, both process orders and two clean compiler builds.
+Every forced handle stayed bound. Each normal block's last output
+agreed with a complex128 reference within 3.0e-7 relative infinity
+error. The serial and parked outputs also matched the ordinary coil
+output exactly. On the instrumented build the three multidimensional
+paths made two FFT calls per coil. Splitting raised that to four in
+2D and six in 3D, doubling or tripling the 32 logical bytes per
+coil-voxel. Scratch requests and row checks stayed equal. These counts
+measure ABI visits, not physical memory traffic or peak use.
+
+Times below are medians of paired block-median ratios to `coils`.
+Lower is faster. Each cell covers eight pairs across two shapes, two
+coil counts and two orders. Each pair uses one warm block and three
+timed blocks per method in shuffled order. Four workers were attached
+even with affinity restricted to two CPUs. The probe did not vote.
+
+| CPUs | Build | Calls per block | Rank | Serial | Parked | Axiswise | Passes |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| 2 | GCC | 6 | 2 | 0.804 | 1.135 | 1.171 | 1.425 |
+| 2 | GCC | 6 | 3 | 0.756 | 1.041 | 1.299 | 3.387 |
+| 2 | Clang | 6 | 2 | 1.035 | 1.220 | 1.211 | 1.558 |
+| 2 | Clang | 6 | 3 | 0.877 | 1.142 | 1.601 | 3.464 |
+| 4 | GCC | 6 | 2 | 0.650 | 1.255 | 1.194 | 1.808 |
+| 4 | GCC | 6 | 3 | 0.949 | 1.114 | 1.291 | 5.669 |
+| 4 | Clang | 6 | 2 | 0.810 | 1.241 | 1.106 | 1.258 |
+| 4 | Clang | 6 | 3 | 1.022 | 1.226 | 1.493 | 5.042 |
+| 4 | GCC | 48 | 2 | 0.743 | 1.197 | 1.152 | 1.732 |
+| 4 | GCC | 48 | 3 | 1.101 | 1.202 | 1.348 | 6.111 |
+| 4 | Clang | 48 | 2 | 0.875 | 1.195 | 1.154 | 1.596 |
+| 4 | Clang | 48 | 3 | 1.101 | 1.184 | 1.411 | 5.296 |
+
+For six calls serial won 46/64 pairs, parked 19/64 and axiswise
+9/64. At four CPUs the instrumented median fraction of summed callback
+time waiting in 3D fell from 43.2% to 26.6% with parking. In 2D it
+rose from 31.5% to 32.6%. Serial had no stalls. Shared host load,
+preemption and instrumentation affect these observations. The parked
+wait fraction excludes the publisher lock. Lower waiting alone did
+not make parking faster.
+
+### Retained CG comparison
+
+Repeat the four-CPU comparison with two alternating right-hand sides,
+eight CG steps and the same public normal retained across 36 solves.
+The first four include binding and warmup. Compare sums over the
+following 32. All 2,304 solves across the two paths agreed with
+independent complex128 iterates within 1.92e-7 relative L2 error.
+
+| Rank | Serial wins, 48 normal calls | Serial wins, CG | Median serial / parallel CG |
+|---|---:|---:|---:|
+| 2D | 12/16 | 13/16 | 0.869 |
+| 3D | 6/16 | 9/16 | 0.970 |
+
+The split by volume is sharper. Serial won all 16 CG comparisons on
+64 × 64 and 16³. It won five of eight on 96 × 128 and one of eight
+on 12 × 32 × 32. The serial plan reported one quarter of parallel
+workspace here. This is a retrospective observation on eight synthetic
+problems. Recheck it on new CPU shapes and include trial costs before
+using it to choose a schedule.
+
+### Reproduce the batching controls
+
+Use the environment of the [worker comparison](#reproduce-the-worker-comparison)
+and a new temporary directory. The private builder checks the source
+digest before applying the zero-context patch. Use the revision of
+this report if the runtime has since changed. GCC and Clang clean
+libraries were 1,236,424 and 700,632 bytes. Concurrent builds took
+109 and 50 seconds respectively. All compared ways share one build
+per compiler. These are whole-library costs, not incremental costs of
+an individual way.
+
+```bash
+set -e
+work=$(mktemp -d)
+export CUDA_VISIBLE_DEVICES='' MRLANG_WISDOM=0 OMP_WAIT_POLICY=PASSIVE
+export OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 OPENBLAS_NUM_THREADS=1
+for cxx in g++ clang++; do
+  python -m bench.schedule_cpu_waits_build "$work/$cxx" --batch --clean --compiler "$cxx"
+done
+python -m bench.schedule_cpu_waits_build "$work/probe" --batch --compiler clang++
+for build in probe clang++ g++; do
+  cxx=$build
+  if [[ $build == probe ]]; then cxx=clang++; fi
+  for rep in 0 1; do
+    for last in 1 3; do
+      MRLANG_KERNELS="$work/$build" taskset -c "0-$last" python -m bench.schedule_cpu_batch \
+        --compiler "$cxx" --repeat "$rep" > "$work/$build-$rep-$last.jsonl"
+    done
+    if [[ $build != probe ]]; then
+      for mode in long cg; do
+        MRLANG_KERNELS="$work/$build" taskset -c 0-3 python -m bench.schedule_cpu_batch \
+          --compiler "$cxx" --repeat "$rep" "--$mode" > "$work/$build-$rep-$mode.jsonl"
+      done
+    fi
+  done
+done
+cat "$work"/*.jsonl > "$work/archive"
+python -m bench.schedule_cpu_batch --archive "$work/archive"
+python -m pytest -q bench/test_schedule_cpu_{batch,waits,distribution,coverage}.py
+```

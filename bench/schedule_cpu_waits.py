@@ -51,7 +51,7 @@ def counters(lib):
     return take
 
 
-def capture(shape, coils, seed, repeat, take):
+def capture(shape, coils, seed, repeat, take, selector=pair, batch=BATCH):
     import mrlang as mr
     import torch
     from mrlang import _composed
@@ -67,11 +67,13 @@ def capture(shape, coils, seed, repeat, take):
     def normal():
         return mr.Sense(maps, mask=mask).N
 
-    ways = pair(_composed.told(normal(), device))
+    ways = selector(_composed.told(normal(), device))
     if ways is None:
         raise ValueError("unmatched work distributions")
     ops, handles, errors = {}, {}, {}
-    for owner in OWNERS:
+    if selector is pair:
+        ways = {k: ways[k] for k in OWNERS}
+    for owner in ways:
         op = ops[owner] = normal()
         _composed.force(op, device, ways[owner]["name"])
         handles[owner] = op._kept["composed", device]
@@ -90,21 +92,27 @@ def capture(shape, coils, seed, repeat, take):
             raise ArithmeticError(err)
         errors[owner] = max(errors.get(owner, 0), err)
 
-    runs = {k: [] for k in OWNERS}
+    baseline = None
+    runs = {k: [] for k in ways}
     rng = random.Random(seed + 100 * repeat)
     for i in range(BLOCKS + 1):
-        for owner in rng.sample(OWNERS, 2):
+        for owner in rng.sample(list(ways), len(ways)):
             op = ops[owner]
             if take:
                 take()
             start = perf_counter_ns()
-            for _ in range(BATCH):
+            for _ in range(batch):
                 y = op(x)
             elapsed = perf_counter_ns() - start
             block = dict(ns=elapsed)
             if take:
                 block.update(take())
             check(owner, y)
+            if owner in ("serial", "parked", "coils") and "serial" in ways:
+                if baseline is None:
+                    baseline = y.clone()
+                elif not torch.equal(y, baseline):
+                    raise ArithmeticError("ordered coil output changed")
             if i:
                 runs[owner].append(block)
     if any(not torch.equal(a, b) for a, b in zip(keep, (maps, mask, x), strict=True)):
@@ -120,7 +128,7 @@ def capture(shape, coils, seed, repeat, take):
     )
 
 
-def collect(repeat, compiler):
+def environment(compiler):
     import torch
     from mrlang import _composed, _packed, _runtime, _wisdom
 
@@ -138,29 +146,36 @@ def collect(repeat, compiler):
         library=_packed.content(Path(lib._name)),
         runtime=_packed.content(Path(_runtime.runtime("cpu")._name)),
         compiler=compiler,
-        probe=bool(take),
         torch=str(torch.__version__),
         fft=_runtime.fft_library(),
         wait=os.environ.get("OMP_WAIT_POLICY"),
-        batch=BATCH,
     )
+    return meta, take
+
+
+def collect(repeat, compiler, selector=pair, batch=BATCH):
+    import torch
+
+    meta, take = environment(compiler)
+    meta.update(batch=batch, probe=bool(take))
     with torch.no_grad():
         for case in cases(repeat):
             print(
                 json.dumps(
-                    dict(**meta, **capture(*case, repeat, take)), allow_nan=False
+                    dict(**meta, **capture(*case, repeat, take, selector, batch)),
+                    allow_nan=False,
                 ),
                 flush=True,
             )
 
 
-def validate(row):
+def validate(row, owners=OWNERS, selector=pair, batch=BATCH):
     """Reject partial runs and impossible timing or accounting data."""
     probe = row["probe"]
     plans = row["plans"]
     if (
-        set(plans) != set(OWNERS)
-        or pair(
+        set(plans) != set(owners)
+        or selector(
             dict(
                 selected=plans["coils"]["name"],
                 decision="formula",
@@ -171,12 +186,12 @@ def validate(row):
     ):
         raise ValueError("unmatched plans")
     if (
-        set(row["runs"]) != set(OWNERS)
-        or set(row["errors"]) != set(OWNERS)
-        or row["batch"] != BATCH
+        set(row["runs"]) != set(owners)
+        or set(row["errors"]) != set(owners)
+        or row["batch"] != batch
     ):
         raise ValueError("missing owner or different batch")
-    for owner in OWNERS:
+    for owner in owners:
         err = row["errors"][owner]
         if type(err) not in (int, float) or not 0 <= err < 2e-5:
             raise ValueError("invalid result")
@@ -202,10 +217,10 @@ def validate(row):
                 0 < b["regions"] <= b["callbacks"]
                 and b["stalls"] <= b["checks"]
                 and bool(b["stalls"]) == bool(b["wait_ns"])
-                and bool(b["checks"]) == (owner == "coils")
+                and bool(b["checks"]) == (owner != "passes")
             ):
                 raise ValueError("inconsistent worker accounting")
-            volume = math.prod(row["shape"]) * row["coils"] * BATCH
+            volume = math.prod(row["shape"]) * row["coils"] * batch
             if (
                 b["fft_bytes"] < 32 * volume
                 or not b["transforms"]
