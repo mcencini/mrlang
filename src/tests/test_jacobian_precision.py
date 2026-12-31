@@ -648,3 +648,84 @@ def test_correction_refuses_borrowed_or_incompatible_buffers():
     with pytest.raises(ValueError, match="private contiguous"):
         _loops.cg(None, y, 1, None, 2, 1e-4, 1, apart=1, consume=True)
     assert torch.equal(y, torch.ones_like(y))
+
+
+@pytest.mark.parametrize("samples", [1, 5, 15])
+@pytest.mark.parametrize("limit", [0.0, 0.1])
+def test_broadcast_matching_jacobian_blocks(samples, limit):
+    _, _, x, dx, dy = fixture("echo")
+    g = torch.Generator().manual_seed(893)
+    matrix = torch.randn(4, 4, samples, generator=g, dtype=x.dtype)
+    w = matrix.repeat(1, 1, 15 // samples).reshape(4, 4, 3, 5)
+
+    class Model(mr.NonlinearOperator):
+        ishape = oshape = tuple(x.shape)
+
+        def linearize(self, x):
+            return mr.Mix(w, x.shape) @ mr.RealPart(x.shape, 2)
+
+    model = Model()
+    plan = mr.plan_jacobian(model, x, max_error=limit)
+    assert plan.retained_bytes == samples * 16 * (4 if limit else 8)
+    assert plan.error_bound <= limit
+    cap = plan.retained_bytes + plan.workspace_bytes
+    with pytest.raises(MemoryError):
+        mr.plan_jacobian(model, x, max_error=limit, max_bytes=cap - 1)
+    exact = w.cdouble()
+    w.zero_()
+    direction = dx.cdouble()
+    direction[:2].imag.zero_()
+    f = torch.einsum("ij...,j...->i...", exact, direction)
+    b = torch.einsum("ij...,i...->j...", exact.conj(), dy.cdouble())
+    b[:2].imag.zero_()
+    for got, want, arg in [(plan.jvp(dx), f, dx), (plan.vjp(dy), b, dy)]:
+        assert (got.cdouble() - want).norm() <= (plan.error_bound + 2e-6) * arg.norm()
+
+
+def test_broadcast_checks_bits_of_actual_derivative():
+    class Model(mr.NonlinearOperator):
+        ishape = oshape = (2, 3, 5)
+
+        def linearize(self, x):
+            w = torch.ones(2, 2, 3, 5, dtype=x.dtype)
+            w[-1, -1, -1, -1].imag.fill_(-0.0)
+            return mr.Mix(w, x.shape) @ mr.RealPart(x.shape, 1)
+
+    model = Model()
+    plan = mr.plan_jacobian(model, torch.ones(model.ishape, dtype=torch.complex64))
+    assert plan.retained_bytes == 2 * 2 * 3 * 5 * 4  # Exact BF16, dense samples.
+
+
+def test_shared_step_budget_and_missing_broadcast_pass(monkeypatch):
+    from mrlang import _composed
+
+    model, _, x, _, dy = fixture("echo")
+    x.copy_(x[:, :1, :1].clone())
+    opts = dict(lam=1.0, max_error=0.1, tol=2e-5)
+    reference = mr.jacobian_step(model, x, dy, lam=1.0)
+    assert reference.reference_bytes == 16 * 8
+    cap = reference.total_bytes + 16 * 4
+    tight = mr.jacobian_step(model, x, dy, max_bytes=cap, **opts)
+    assert tight.compact_bytes == 16 * 4
+    assert tight.total_bytes == cap
+    assert tight.compact_residuals[-1] == tight.relative_residual <= opts["tol"]
+    assert not mr.jacobian_step(model, x, dy, max_bytes=cap - 1, **opts).compact_bytes
+
+    compose, linearize = _composed.composed, model.linearize
+    calls = []
+
+    def dense_only(op, device):
+        if type(op) is mr.Mix and op.weights.ndim == 2:
+            return "no broadcast kernel"
+        return compose(op, device)
+
+    def counted(point):
+        calls.append(point)
+        return linearize(point)
+
+    monkeypatch.setattr(_composed, "composed", dense_only)
+    monkeypatch.setattr(model, "linearize", counted)
+    dense = mr.jacobian_step(model, x, dy, **opts)
+    assert len(calls) == 1
+    assert dense.reference_bytes == 15 * reference.reference_bytes
+    torch.testing.assert_close(dense.step, tight.step)

@@ -48,6 +48,17 @@ pass applies its transpose to the stack of dy and −i dy, then projects
 with P. This is the adjoint under Re ⟨x, y⟩. Projection and stacking use
 PyTorch. `plan.matrix.mlir()` describes the inner matrix product only.
 
+Both `plan_jacobian` and `jacobian_step` check the stacked FP32
+coefficients before rounding. When every slice along a leading sample
+axis matches bit for bit, the generated `Mix` broadcasts a single slice
+across that axis. This repeats until the first differing axis. A uniform
+eight-echo water fit stores one 8 × 3 complex matrix. If rows agree but
+columns vary, it stores one matrix per column. A difference as small as
+the sign of zero prevents sharing. This check uses the derivative itself
+because a uniform input can still give a spatially varying derivative.
+If the shared layout fails to bind, planning retries the original
+layout from the same linearization.
+
 At each voxel, the squared Frobenius norm of the complex matrix equals
 the sum of the squared Frobenius norms of its two parts. The same holds
 for coefficient differences. Since P is a contraction, the planner's
@@ -159,9 +170,10 @@ its stacked copy, using 3y bytes plus generated scratch. External input
 and output, setup including the original linearization, allocator costs
 and library overhead are separate.
 
-On the example CPU run, BF16 reduced retained coefficient bytes from
-786,432 to 393,216. Both plans reported 786,432 bytes of workspace.
-The first-order bound was 0.002656 rounded up, and the normal bound
+The opening example stores 192 bytes in FP32 or 96 in BF16. Before
+sharing repeated samples, the same choices used 786,432 and 393,216
+bytes respectively. The workspace remains 786,432 bytes. In that run,
+the first-order bound was 0.002656 rounded up, and the normal bound
 was 0.009350 rounded up. Against the zero-budget plan, measured output
 differences divided by input norm were 0.001525 for JVP, 0.000929 for
 VJP and 0.000551 for the normal. The extra staging can dominate small
@@ -170,21 +182,21 @@ problems. This example measures storage and accuracy only.
 
 ## CPU setup measurements
 
-A development comparison used the opening eight-echo model at 128² and
-one CPU thread. The table gives median milliseconds for setup and for
+Before sharing repeated matrices, a development comparison used the
+opening eight-echo model at 128² and one CPU thread. The table gives median milliseconds for setup and for
 setup plus the indicated calls. Each row used three warmup rounds and
 12 timed rounds with rotating and reversed policy order. The baseline
 used the Jacobian planner at 93c51f49. All runs used `max_error=0.01`.
 The reuse-aware calls also requested `max_normal_error=0.01` and
 `expected_products=(1, 0, 0)` or `(0, 0, 7)`.
 
-| Calls | Previous setup / total | Current default | Reuse-aware |
+| Calls | Previous setup / total | Dense default | Reuse-aware |
 |---|---:|---:|---:|
 | One JVP | 28.30 / 30.91 | 16.13 / 17.82 | 10.51 / 12.49 |
 | Seven normals | 32.80 / 58.33 | 20.01 / 41.20 | 19.90 / 43.43 |
 
-The one-call choice kept 3,145,728 bytes in FP32 and beat the current
-default in 11 pairs. The repeat choice and the current default both
+The one-call choice kept 3,145,728 bytes in FP32 and beat the dense
+default in 11 pairs. The repeat choice and the dense default both
 kept 1,572,864 bytes in BF16. Their timing difference illustrates noise.
 Workspace was 3,145,728 bytes in all cases. Independent complex128
 matrix products gave errors divided by input norm below 3.71e-8 for
@@ -312,20 +324,26 @@ complex128 centered FFTs and real projection for the rate and field.
 The independent check runs after the solve and its tensors are excluded
 from the execution budget.
 
-| Grid | Coefficient error limit | Bytes at b2e688ec | Default bytes | Six-vector bytes | Independent residual |
-|---|---:|---:|---:|---:|---:|
-| 64 × 64 | 0 | 2,916,352 | 2,916,352 | 2,916,352 | 3.34e-7 |
-| 64 × 64 | 0.04 | 3,571,712 | 3,473,408 | 3,375,104 | 2.63e-6 |
-| 128 × 128 | 0 | 11,665,408 | 11,665,408 | 11,665,408 | 3.72e-7 |
-| 128 × 128 | 0.04 | 14,286,848 | 13,893,632 | 13,500,416 | 2.56e-6 |
+The benchmark covers a uniform starting point and a spatially varying
+rate from 20 to 30. The matrix and coil maps both use BF16 for the
+mixed runs (`max_error=0.04`). The six-vector layout uses a byte cap
+one parameter vector below the default budget. For every row, the
+two layouts returned bitwise identical steps and passed the original
+equation check after two compact updates.
 
-The benchmark repeats the mixed solve with one fewer vector by
-reducing `max_bytes` by `x.nbytes`. Both mixed solves passed the
-original-equation check on their second compact update. The two
-layouts returned bitwise identical steps at both sizes. At 128 × 128,
-keeping both compact coefficients now costs 2.125 MiB above reference
-by default or 1.75 MiB above reference with recomputation.
-The last run at each size allows only the reference budget plus
-four bytes per complex coil coefficient. At 64 × 64 and 128 × 128,
-respectively, this selects compact maps alone at 2,981,888 and
-11,927,552 bytes with independent residuals of 2.47e-6 and 2.41e-6.
+| Grid | Rate | Reference bytes | Mixed bytes | Six-vector mixed bytes | Independent mixed residual |
+|---|---|---:|---:|---:|---:|
+| 64 × 64 | Uniform | 2,130,112 | 2,294,048 | 2,195,744 | 2.63e-6 |
+| 64 × 64 | Varying | 2,916,352 | 3,473,408 | 3,375,104 | 3.56e-6 |
+| 128 × 128 | Uniform | 8,519,872 | 9,175,328 | 8,782,112 | 2.56e-6 |
+| 128 × 128 | Varying | 11,665,408 | 13,893,632 | 13,500,416 | 3.52e-6 |
+
+At revision f8dc3e1c, both 128 × 128 layouts at the uniform point
+used the byte counts shown for the varying rate. Sharing eliminates
+16,383 duplicate blocks of 192 bytes each for the reference and 96
+bytes each for the compact matrix. The six-vector premium falls from
+1,835,008 to 262,240 bytes. All but 96 bytes pay for compact coil maps.
+At a cap of 8,519,968 bytes, only the matrix uses lossy storage and the
+independent residual is 1.88e-7. The varying rate still needs dense
+matrices. At a cap of 11,927,552 bytes it keeps just the coil maps in
+lossy storage, with a residual of 2.45e-6.
