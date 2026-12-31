@@ -53,6 +53,9 @@ SMALLER = 1 / 8  # than the noise: the step that tells a derivative from a bend
 #: with the smaller step from which on the derivative counts as another program's.
 NEAR, WRONG = 0.05, 0.1
 ROUNDING = 1e-5  # of an output: less is no change of one that has no derivative
+DRAWS = (
+    1 << 44
+)  # of a source: runtime/moments.h keeps 20 bits of the counter for places
 REPLICAS = 1 << 32  # added to a source's number, so that replicas are other draws
 
 
@@ -178,6 +181,8 @@ class Noisy:
         self, into: torch.Tensor, seed: int, source: int, number: int, back: bool, at=0
     ):
         """``into``: all, or the entries from ``at`` on of the first axis."""
+        if not 0 <= number < DRAWS:  # it would repeat the noise of another draw
+            raise ValueError(f"number: from 0 to {DRAWS - 1}")
         outer, C, inner = self._lay
         first, channels, place = 0, C, 0
         whole = into.shape == self.data.shape
