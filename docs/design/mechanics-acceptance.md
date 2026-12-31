@@ -17,6 +17,8 @@ refer to `src/tests/test_<name>.py` unless qualified.
 - [x] Carry [channel routes and shared coefficient slots](local-sparse-contract.md#channel-routes-and-shared-coefficients)
   from the local term representation into `mri.stencil`, its CPU
   lowering and both generated adjoints (`stencil_routes`).
+- [x] [Multiply two shifted field samples](local-sparse-contract.md#products-of-two-local-samples)
+  and support quadratic expressions with tied fields (`stencil_products`).
 - [ ] Audit existing operations and define a common IR for the
   remaining local expressions.
 - [x] Separate the discrete operator from the continuous equation.
@@ -42,6 +44,8 @@ fields, static shape, shared or sitewise weights and per-axis zero,
 clamp or periodic extension. `_differences.py` expands schemes with constant spacing per
 axis. `_vector_differences.py` stacks channels. Masks, pointwise nonlinear
 laws and learnable materials compose in Python around generated stencils.
+Products with a second shifted sample lower directly for the same
+input channel. Tied fields currently require a private alias copy.
 General nonlinear expressions, wavelet decimation and automatic
 lowering of existing filter banks remain open.
 
@@ -80,7 +84,7 @@ restriction and transposes. Variable coefficients generally break invariance.
   `finite_strain` and `anisotropic_stvk`.
 - [ ] General CPU/GPU AOT lowering. CPU JIT supports explicit offsets
   in 2D and 3D compositions. [CPU bundles](local-sparse-contract.md#prebuilt-cpu-stencil-bundles)
-  deploy observed forms and both adjoints without a local compiler
+  deploy observed forms and their adjoints without a local compiler
   (`stencil_bundle`). Device deployment and measured choice among direct,
   separable and transform methods remain open.
 - [ ] Generated adjoints and nonlinear derivatives without avoidable
