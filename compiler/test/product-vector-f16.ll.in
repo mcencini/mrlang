@@ -1,0 +1,62 @@
+vector.body.preheader:
+%invariant.gep = getelementptr half, ptr $WEIGHTS, i64 %15
+br label %vector.body
+vector.body:
+%index = phi i64 [ %index.next, %vector.body ], [ 0, %vector.body.preheader ]
+%22 = add nuw nsw i64 %index, %14
+%23 = getelementptr { float, float }, ptr $IMAGE, i64 %22
+%wide.vec = load <8 x float>, ptr %23, align 4
+%strided.vec = shufflevector <8 x float> %wide.vec, <8 x float> poison, <4 x i32> <i32 0, i32 2, i32 4, i32 6>
+%strided.vec68 = shufflevector <8 x float> %wide.vec, <8 x float> poison, <4 x i32> <i32 1, i32 3, i32 5, i32 7>
+%24 = shl nuw nsw i64 %index, 1
+%gep = getelementptr half, ptr %invariant.gep, i64 %24
+%wide.vec69 = load <8 x half>, ptr %gep, align 2
+%strided.vec70 = shufflevector <8 x half> %wide.vec69, <8 x half> poison, <4 x i32> <i32 0, i32 2, i32 4, i32 6>
+%strided.vec71 = shufflevector <8 x half> %wide.vec69, <8 x half> poison, <4 x i32> <i32 1, i32 3, i32 5, i32 7>
+%25 = fpext <4 x half> %strided.vec70 to <4 x float>
+%26 = fpext <4 x half> %strided.vec71 to <4 x float>
+%27 = fmul <4 x float> %strided.vec, %25
+%28 = fmul <4 x float> %strided.vec68, %26
+%29 = fsub <4 x float> %27, %28
+%30 = fmul <4 x float> %strided.vec68, %25
+%31 = fmul <4 x float> %strided.vec, %26
+%32 = fadd <4 x float> %30, %31
+%33 = getelementptr { float, float }, ptr $OUTPUT, i64 %22
+%interleaved.vec = shufflevector <4 x float> %29, <4 x float> %32, <8 x i32> <i32 0, i32 4, i32 1, i32 5, i32 2, i32 6, i32 3, i32 7>
+store <8 x float> %interleaved.vec, ptr %33, align 4
+%index.next = add nuw i64 %index, 4
+%34 = icmp eq i64 %index.next, 32
+br i1 %34, label %omp_loop.inc, label %vector.body, !llvm.loop !1
+omp_loop.inc:
+%omp_loop.next = add nuw i64 %omp_loop.iv54, 1
+%omp_loop.cmp = icmp ult i64 %omp_loop.next, %3
+br i1 %omp_loop.cmp, label %omp_loop.body, label %omp_loop.exit
+omp.wsloop.region4:
+%35 = phi i64 [ %54, %omp.wsloop.region4 ], [ 0, %omp_loop.body ]
+%36 = add nuw nsw i64 %35, %14
+%37 = getelementptr { float, float }, ptr $IMAGE, i64 %36
+%.unpack = load float, ptr %37, align 4
+%.elt49 = getelementptr { float, float }, ptr $IMAGE, i64 %36, i32 1
+%.unpack50 = load float, ptr %.elt49, align 4
+%38 = shl nuw nsw i64 %35, 1
+%39 = add nuw nsw i64 %38, %15
+%40 = getelementptr half, ptr $WEIGHTS, i64 %39
+%41 = load half, ptr %40, align 2
+%42 = or disjoint i64 %39, 1
+%43 = getelementptr half, ptr $WEIGHTS, i64 %42
+%44 = load half, ptr %43, align 2
+%45 = fpext half %41 to float
+%46 = fpext half %44 to float
+%47 = fmul float %.unpack, %45
+%48 = fmul float %.unpack50, %46
+%49 = fsub float %47, %48
+%50 = fmul float %.unpack50, %45
+%51 = fmul float %.unpack, %46
+%52 = fadd float %50, %51
+%53 = getelementptr { float, float }, ptr $OUTPUT, i64 %36
+store float %49, ptr %53, align 4
+%.repack51 = getelementptr { float, float }, ptr $OUTPUT, i64 %36, i32 1
+store float %52, ptr %.repack51, align 4
+%54 = add nuw nsw i64 %35, 1
+%55 = icmp ult i64 %35, 31
+br i1 %55, label %omp.wsloop.region4, label %omp_loop.inc, !llvm.loop !4

@@ -19,6 +19,7 @@ import MriVerification.ParallelProducts
 import MriVerification.LoweredProducts
 import MriVerification.TranslatedProducts
 import MriVerification.OptimizedProducts
+import MriVerification.VectorProducts
 import MriVerification.PassBindings
 import MriVerification.PassScratch
 import MriVerification.PassBorrow
@@ -498,3 +499,19 @@ import MriVerification.StencilShift
 /-- info: 'MriVerification.LoweredAccess.optimized' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms MriVerification.LoweredAccess.optimized
+
+/-- info: 'MriVerification.VectorAccess.indices' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.VectorAccess.indices
+
+/-- info: 'MriVerification.VectorAccess.coverage' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.VectorAccess.coverage
+
+/-- info: 'MriVerification.VectorAccess.certified' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.VectorAccess.certified
+
+/-- info: 'MriVerification.VectorAccess.whole' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.VectorAccess.whole

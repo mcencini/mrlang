@@ -1221,3 +1221,39 @@ ABI assumptions of the translation check above. The theorem applies
 to the extracted access records. It does not verify LLVM's passes in
 general or cover the full production optimization pipeline, vectorized
 loops, machine code, numerical results or device kernels.
+
+## Vectorized pair products
+
+[The vector test](../../compiler/test/test_vector_certificate.py)
+lowers two CPU products with interleaved complex weights, BF16
+`3×32×2` and FP16 `7×32×2`. To exercise a reproducible vector path
+it runs LLVM 18 `opt -passes=default<O2> -verify-each -disable-loop-unrolling
+-force-vector-width=4 -force-vector-interleave=1 -enable-interleaved-mem-accesses`
+on the translation. These flags apply only to this test.
+
+Each vector iteration loads eight floats and eight halfwords and
+stores eight floats, processing four complex numbers. A scalar fallback
+handles one complex number per iteration. The extractor checks the
+[wrapper and worker](../../compiler/test/product-vector.ll.in) and the
+format-specific instructions in both branches. It recovers the buffer
+identities, row strides and inclusive row bound from the optimized IR.
+
+[VectorAccess](../../verification/MriVerification/VectorAccess.lean)
+proves that each column has a unique group and lane in either branch.
+It checks index ranges and maps every byte of a contiguous load or store
+to a bounded access in the original parallel loop, including the last
+byte of the final vector in each row. For each format, the
+[Lean examples](../../verification/MriVerification/VectorProducts.lean)
+reject a changed weight stride, a larger upper bound and a store redirected
+to the input. Thirteen further mutations per format fail extraction.
+
+```sh
+python -m pytest -q compiler/test/test_vector_certificate.py
+(cd verification && lake build MriVerification.VectorProducts)
+```
+
+This check assumes valid LLVM IR, the translation ABI, appropriate buffer
+allocation and separation, correct extraction and OpenMP worksharing.
+It covers contiguous full rows of 32 complex numbers. Masked accesses,
+partial vectors, numerical equivalence, the production optimization
+pipeline, machine code and device execution remain outside the proof.
