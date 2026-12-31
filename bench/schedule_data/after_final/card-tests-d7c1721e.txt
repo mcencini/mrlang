@@ -1,0 +1,49 @@
+package, libraries and test files of main d7c1721edd3925efde851ea5cba5a56bd80fa759; on the card and the processor; every file with a new, empty wisdom file; trials on (MRLANG_TEST_WISDOM)
+package from the frozen copy: True
+
+== test_choices.py 59e85c89c905ccca exit 1, 25 s
+FAILED src/tests/test_choices.py::test_pass_trial_origin_survives_reload - Fa...
+======================== 1 failed, 94 passed in 23.84s =========================
+
+== test_call.py 8de8ae4b2899b4dd exit 0, 10 s
+SKIPPED [1] src/tests/test_call.py:636: needs the sources and the library for Linux
+================== 74 passed, 1 skipped, 2 warnings in 8.94s ===================
+
+== test_least_squares_aliases.py 084dec49d660cb64 exit 0, 11 s
+============================= 89 passed in 10.27s ==============================
+
+== test_least_squares_choice.py f99ab5793210b8bb exit 0, 5 s
+============================== 37 passed in 4.33s ==============================
+
+== test_least_squares_grad.py 65b26ff9fed0e1e5 exit 0, 5 s
+======================== 46 passed, 1 warning in 4.34s =========================
+
+== test_least_squares_policy.py 640f78ab78aec0d8 exit 0, 4 s
+============================== 4 passed in 3.24s ===============================
+
+== test_least_squares.py 735e8041776f002e exit 0, 4 s
+============================== 18 passed in 3.60s ==============================
+
+== test_least_squares_tune.py 6af801a1fff9a194 exit 0, 5 s
+============================== 21 passed in 3.87s ==============================
+
+== test_problem_grad.py f8e5da2a20a35737 exit 0, 6 s
+======================== 18 passed, 1 warning in 5.07s =========================
+
+== test_problem_jacobi.py 361b631d8c49dda1 exit 0, 4 s
+============================== 17 passed in 3.91s ==============================
+
+== test_problem_mix.py f9d9c8844076af06 exit 0, 5 s
+======================== 16 passed, 1 warning in 4.29s =========================
+
+== test_problem_pointwise.py 84ac1fc70334f0e9 exit 0, 5 s
+========================= 8 passed, 1 warning in 4.27s =========================
+
+== test_problem_solve.py 61a8a604cc9feba1 exit 0, 4 s
+============================== 7 passed in 3.37s ===============================
+
+== test_mix_solve.py befa793fb3f3da6e exit 0, 3 s
+============================== 16 passed in 3.17s ==============================
+
+== test_native_solvers.py 72e8a48d32ca2bf3 exit 0, 100 s
+================== 498 passed, 3 warnings in 98.71s (0:01:38) ==================

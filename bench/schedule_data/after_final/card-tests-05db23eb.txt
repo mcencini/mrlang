@@ -1,0 +1,110 @@
+package, libraries and test files of branch 05db23eb8ea922a9d987fb9449d37913c1c1c226; on the card and the processor; every file with a new, empty wisdom file; trials on (MRLANG_TEST_WISDOM)
+package from the frozen copy: True
+
+== test_frontend.py 564048e312098931 exit 1, 1005 s
+SKIPPED [1] src/tests/test_frontend.py:219: needs the compiler (LLVM 18), which an installation does not have
+SKIPPED [1] src/tests/test_frontend.py:235: needs the compiler (LLVM 18), which an installation does not have
+SKIPPED [1] src/tests/test_frontend.py:665: needs the compiler (LLVM 18), which an installation does not have
+SKIPPED [1] src/tests/test_frontend.py:846: blochsim's multi-echo model is not where this test looks: No module named 'blochsim.models'
+SKIPPED [4] src/tests/test_frontend.py:4000: a basis comes with the pattern of its frames
+SKIPPED [2] src/tests/test_frontend.py:4129: a centred transform is taken at even lengths
+FAILED src/tests/test_frontend.py::test_toeplitz_normal_equals_the_explicit_nonuniform_transform[shape0-cuda]
+FAILED src/tests/test_frontend.py::test_toeplitz_normal_equals_the_explicit_nonuniform_transform[shape1-cuda]
+FAILED src/tests/test_frontend.py::test_toeplitz_normal_equals_the_explicit_nonuniform_transform[shape2-cuda]
+FAILED src/tests/test_frontend.py::test_multicoil_toeplitz_normal_is_fused[cuda]
+FAILED src/tests/test_frontend.py::test_nufft_normal_is_the_fused_toeplitz_kernel[cuda]
+FAILED src/tests/test_frontend.py::test_bfloat16_storage_of_maps_and_mask_is_fused_and_close[cuda]
+FAILED src/tests/test_frontend.py::test_a_torch_function_composes_with_compiled_operators[cuda]
+FAILED src/tests/test_frontend.py::test_parameter_fit_through_compiled_encoding_with_a_torch_model[cuda]
+FAILED src/tests/test_frontend.py::test_subspace_normal_never_forms_the_frames[cuda]
+FAILED src/tests/test_frontend.py::test_card_kernels_store_their_text_deflated
+FAILED src/tests/test_frontend.py::test_segments_along_the_readout[spatial0-cuda]
+FAILED src/tests/test_frontend.py::test_segments_along_the_readout[spatial1-cuda]
+FAILED src/tests/test_frontend.py::test_the_line_libraries_are_here - Asserti...
+FAILED src/tests/test_frontend.py::test_coil_transform_with_a_basis_on_a_card[1]
+FAILED src/tests/test_frontend.py::test_coil_transform_with_a_basis_on_a_card[3]
+FAILED src/tests/test_frontend.py::test_units_add_into_one_answer_on_a_card[1]
+FAILED src/tests/test_frontend.py::test_units_add_into_one_answer_on_a_card[2]
+FAILED src/tests/test_frontend.py::test_units_add_into_one_answer_on_a_card[3]
+===== 18 failed, 869 passed, 10 skipped, 2 warnings in 1003.93s (0:16:43) ======
+
+== test_native_solvers.py 72e8a48d32ca2bf3 exit 0, 107 s
+================== 498 passed, 3 warnings in 97.52s (0:01:37) ==================
+
+== test_least_squares.py 735e8041776f002e exit 0, 13 s
+============================== 18 passed in 3.68s ==============================
+
+== test_least_squares_aliases.py 084dec49d660cb64 exit 0, 11 s
+============================= 89 passed in 10.18s ==============================
+
+== test_least_squares_choice.py f99ab5793210b8bb exit 0, 5 s
+============================== 37 passed in 4.37s ==============================
+
+== test_least_squares_grad.py 65b26ff9fed0e1e5 exit 0, 5 s
+======================== 46 passed, 1 warning in 4.36s =========================
+
+== test_least_squares_policy.py 640f78ab78aec0d8 exit 0, 4 s
+============================== 4 passed in 3.23s ===============================
+
+== test_least_squares_tune.py 6af801a1fff9a194 exit 0, 5 s
+============================== 21 passed in 3.87s ==============================
+
+== test_problem_grad.py f8e5da2a20a35737 exit 0, 16 s
+======================== 18 passed, 1 warning in 5.01s =========================
+
+== test_problem_jacobi.py 361b631d8c49dda1 exit 0, 15 s
+============================== 17 passed in 3.87s ==============================
+
+== test_problem_mix.py f9d9c8844076af06 exit 0, 6 s
+======================== 16 passed, 1 warning in 4.23s =========================
+
+== test_problem_pointwise.py 84ac1fc70334f0e9 exit 0, 5 s
+========================= 8 passed, 1 warning in 4.31s =========================
+
+== test_problem_solve.py 61a8a604cc9feba1 exit 0, 4 s
+============================== 7 passed in 3.38s ===============================
+
+== test_mix_solve.py befa793fb3f3da6e exit 0, 4 s
+============================== 16 passed in 3.14s ==============================
+
+== test_many_solve.py ac87943a707dfe05 exit 0, 3 s
+========================= 7 passed, 1 warning in 2.43s =========================
+
+== test_precision_solve.py b51aac67d6a86328 exit 0, 4 s
+============================== 16 passed in 3.72s ==============================
+
+== test_encoding_solve.py 0638bae26994d118 exit 0, 7 s
+======================== 17 passed, 1 warning in 5.86s =========================
+
+== test_temporal_solve.py 144d92faa0a5bbd9 exit 0, 6 s
+======================== 13 passed, 1 warning in 5.70s =========================
+
+== test_trainable_nufft_solve.py f064cf74baec43ea exit 0, 5 s
+======================== 11 passed, 1 warning in 3.48s =========================
+
+== test_tune_solve.py d76bada66ed16337 exit 0, 4 s
+============================== 6 passed in 3.64s ===============================
+
+== test_solve_policy.py d79fca3fa5933af3 exit 0, 5 s
+============================== 9 passed in 4.01s ===============================
+
+== test_random_solves.py a11a31a1b10bf56f exit 0, 80 s
+======================== 28 passed in 79.35s (0:01:19) =========================
+
+== test_cg_plan.py fd7267d404a954c1 exit 0, 4 s
+============================== 9 passed in 3.62s ===============================
+
+== test_budget_guard.py e1e3b516f32c3dd2 exit 0, 3 s
+============================== 1 passed in 1.77s ===============================
+
+== test_implicit_sense.py fab5560797541677 exit 0, 21 s
+======================== 30 passed, 1 warning in 20.27s ========================
+
+== test_retained_normal.py 51151a45464c6d76 exit 0, 5 s
+============================== 18 passed in 4.84s ==============================
+
+== test_slab_tolerance.py 366695f5d79dc4eb exit 0, 8 s
+============================== 5 passed in 7.05s ===============================
+
+== test_choices.py as repaired in 37084687 (PR 945), on the package of 05db23eb, exit 0
+============================= 95 passed in 24.17s ==============================
