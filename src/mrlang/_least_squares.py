@@ -701,7 +701,7 @@ def _cg_on_card(a, rhs, lam, tol, iters, check):
     samples, and which plans storage and memory for the whole solve."""
     _native.solves(rhs)  # from here on
     x = _solvers.cg(a.N, rhs, lam=lam, tol=_recursive(tol), iters=iters, check=check)
-    return x, _native.solves(rhs)[0].steps
+    return x, _native.solves(rhs)[0].most
 
 
 def _expand_packed(matrix):
