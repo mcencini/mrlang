@@ -53,9 +53,7 @@ SMALLER = 1 / 8  # than the noise: the step that tells a derivative from a bend
 #: with the smaller step from which on the derivative counts as another program's.
 NEAR, WRONG = 0.05, 0.1
 ROUNDING = 1e-5  # of an output: less is no change of one that has no derivative
-DRAWS = (
-    1 << 44
-)  # of a source: runtime/moments.h keeps 20 bits of the counter for places
+DRAWS = 1 << 44  # of a source: runtime/moments.h has 20 bits of the counter for places
 REPLICAS = 1 << 32  # added to a source's number, so that replicas are other draws
 
 
@@ -517,10 +515,19 @@ class _Sensitivity:
     once for each, from what its solution was."""
 
     def __init__(self, program: Callable, sources: Sequence[Noisy]) -> None:
-        self.at = [s.data.view_as(s.data).requires_grad_() for s in sources]
+        self.at = [s.data.detach().requires_grad_() for s in sources]
         with torch.enable_grad():
-            # The program may work in place, which a leaf does not allow.
-            self.made = _tuple(program(*(t.view_as(t) for t in self.at)))
+            try:
+                self.made = _tuple(program(*(t.view_as(t) for t in self.at)))
+            except RuntimeError as e:
+                # PyTorch stops it, and has to: these are the data that were given.
+                if "view of a leaf Variable" not in str(e):
+                    raise
+                raise RuntimeError(
+                    "the program writes into its data, which a derivative by them does "
+                    "not allow: y = y * w in place of y *= w, or y = y.clone() before. "
+                    "uncertainty.replicas gives it a copy to write into"
+                ) from e
         if not any(t.requires_grad for t in self.made):
             raise ValueError("no output of the program depends on its data")
         self._moves = [k for k, t in enumerate(self.made) if t.requires_grad]
