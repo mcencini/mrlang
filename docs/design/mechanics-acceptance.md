@@ -1,10 +1,31 @@
 # Structured-grid operators and mechanics acceptance
 
-Review of [#287](https://github.com/mcencini/mrlang/issues/287) at
-`b8147966` plus the paired application test below. **Open overall.**
-Building CPU examples requires the compiler. Device-aware deployment and measured
-benefit on realistic MRI workloads remain unestablished. Test names below
-refer to `src/tests/test_<name>.py` unless qualified.
+## CPU review
+
+Accept the documented host paths for [#287](https://github.com/mcencini/mrlang/issues/287).
+Keep the parent open for device lowering, tiling costs and measured
+benefit. Test names below refer to `src/tests/test_<name>.py`.
+
+| Rows | CPU decision and limits |
+|---|---|
+| 287.01–03 | [Static local terms and bundles](local-sparse-contract.md) cover explicit offsets, field and coefficient gathers, shared routes and decimation. Clamped boundaries require all preimages. Deployment covers the emitted forms. Arbitrary user code has no such guarantee. |
+| 287.04 | [TV, TGV, wavelet and learned-filter checks](stencil-adapters.md) support composition. Retain optimized defaults. |
+| 287.05–07 | [Periodic fusion](stencil-stages.md) and [time blocking](stencil-halos.md) require the stated reach and ordering. Two Gloo ranks check blocking exchanges and their adjoints on loopback. Keep coupled solves global. |
+| 287.08 | [Masked MRI](stencil-mri.md) and the manufactured refinement below establish separate discrete and continuum results. The fastest warm method was convolution on the smallest grid and FFT on the other two. Tiling reduced visible local storage on all three grids but increased runtime and process peaks. |
+
+The [dense guard checks](cpu-guard-correspondence.md) and
+[fresh compositions](fresh-cpu-regressions.md) exercise refusal, gradients
+and layout. Recomputing all 21 warm medians from the linked MRI archive
+gave the same winners and a maximum relative discrepancy of 1.94e-7 or
+less against the reference. The archive used separate JIT-disabled
+execution children. No physical peer transfers or scanner were tested.
+
+At `a96d4b87` the following passed 40 tests on Linux x86-64-v4 with
+PyTorch 2.16 CPU, Python 3.12 and LLVM 18. Use the environment below.
+
+```bash
+MRLANG_JIT=1 python -m pytest -q -rs src/tests/test_stencil_{mri,plan,stages,steps,bundle,products}.py
+```
 
 ## M0 — Mathematical representation and reuse
 
@@ -95,8 +116,7 @@ restriction and transposes. Variable coefficients generally break invariance.
 - [ ] General CPU/GPU AOT lowering. CPU JIT supports explicit offsets
   in 2D and 3D compositions. [CPU bundles](local-sparse-contract.md#prebuilt-cpu-stencil-bundles)
   deploy observed forms and their adjoints without a local compiler
-  (`stencil_bundle`). Device deployment and measured choice among direct,
-  separable and transform methods remain open.
+  (`stencil_bundle`). Device deployment remains open. See the measured CPU choices above.
 - [x] [Generated routed adjoints](stencil-stages.md) and nonlinear derivatives without avoidable
   intermediates. Field gathers and `by_weights` reductions handle
   multiplicities. Nonlinear JVPs and VJPs compose around them. Gradient
@@ -138,11 +158,10 @@ restriction and transposes. Variable coefficients generally break invariance.
   diffusion of `sin(y)+sin(x)` with midpoint conductivity `2+cos(t)`
   in direction t checks second-order refinement on 8², 16² and 32²
   grids. The manufactured solution tests discretization accuracy.
-- [ ] Evaluate performance and programmability. The [load sequence](mechanics-integration.md)
-  records setup, warm latency, iterations, tensor storage and RSS for
-  one CPU size. Missing are radius, coefficient, mask and size sweeps,
-  strong optimized baselines, tight and unrestricted budgets, halo and
-  intermediate measurements, A40 and peer or host-staged device runs.
+- [x] Evaluate CPU performance and programmability with the [load sequence](mechanics-integration.md)
+  and [three MRI grids and radii](stencil-mri.md). Compare equivalent
+  library and generated routes under both budgets. Device measurements
+  remain separate.
 
 ## Reproduce and qualify the evidence
 
