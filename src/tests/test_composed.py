@@ -1212,9 +1212,10 @@ def test_transforms_with_nothing_between_them(some, library, monkeypatch):
     for seed in range(100 * some, 100 * some + many // 10):
         r, g = random.Random(seed), torch.Generator().manual_seed(seed)
         cplx = functools.partial(torch.randn, dtype=torch.complex64, generator=g)
-        coils, n = r.randint(1, 9), [
-            r.choice([1, 2, 4, 6, 8, 9, 12, 16]) for _ in "zyx"
-        ]
+        coils, n = (
+            r.randint(1, 9),
+            [r.choice([1, 2, 4, 6, 8, 9, 12, 16]) for _ in "zyx"],
+        )
         grid = [m + r.choice([0, 0, 0, 2, m]) if m > 1 else m for m in n]
         lead, full = (coils, *n), (coils, *grid)
         axes = r.choice([(1, 2, 3), (1, 2, 3), (1, 2), (2, 3), (1, 3)])
@@ -1849,6 +1850,35 @@ def test_planes_are_refused_with_their_reason(library, monkeypatch):
     _card_is(lib, 1000)
     # Four planes beside each other go as one: a block has a multiple of four columns.
     assert "share evenly" in refused(_along_the_readout(0)[0])["planes 6"]
+
+
+@pytest.mark.parametrize("rows, middle", [(1, 3), (2, 2), (1, 4), (2, 3), (3, 1)])
+def test_planes_have_one_list_of_weights_between_transforms(
+    rows, middle, library, monkeypatch
+):
+    """The three passes have a list each, one launch over planes has one for all: with
+    more than it holds that way is not there, where a launch was refused before."""
+    lib, many, _ = library
+    if many != 40:
+        pytest.skip("a processor has strips")
+    monkeypatch.setattr(_composed, "_library", lambda device: _composed._entries(lib))
+    g, shape = torch.Generator().manual_seed(7), (4, 12, 10)
+    cplx = lambda *n: torch.randn(n, dtype=torch.complex64, generator=g)  # noqa: E731
+    F0, F1 = FFT(shape, (1,)), FFT(shape, (2,))
+    A = [F0, *[mr.Diagonal(cplx(12, 1), shape) for _ in range(rows)], F1]
+    A += [mr.Diagonal(cplx(12, 10), shape) for _ in range(middle)] + [F1.H, F0.H]
+    op, host = _Compose(list(reversed(A)), simple=True), torch.device("cpu")
+    _card_is(lib, 100)
+    found = {n: w for n, w in _composed.ways(op, host).items() if "/ planes" in n}
+    names = [n for n, w in found.items() if not isinstance(w, str)]
+    if rows + middle > 4:
+        why = "more weights between the transforms than one launch over planes lists"
+        assert not names and why in found.values()
+    else:
+        assert names
+    for way in (*names, None):
+        assert _checked(7, lib, monkeypatch, factors=A, way=way) is None
+    _card_is(lib, 2)
     _card_is(lib, 2)
 
 
