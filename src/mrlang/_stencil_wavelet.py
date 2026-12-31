@@ -95,7 +95,7 @@ def _bank(x, axis, n, m, high, taps, origin, periodic, back, inverse):
         left = width - 2
         origin += left
         fine[axis] = 2 * m + left
-        p = torch.arange(-left, 2 * m, device="cpu")
+        p = torch.arange(-left, 2 * m, device=x.device)
         index = torch.where(p < 0, -1 - p, torch.where(p >= n, 2 * n - 1 - p, p))
     offsets = tuple(
         _shift(x.ndim, axis, r if origin is None else origin - r) for r in range(width)

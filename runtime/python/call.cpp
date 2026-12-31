@@ -931,6 +931,11 @@ PyMethodDef functions[] = {
     python<choice_pick>("solver_pick", "solver_pick(times, baseline): index, reason"),
     python<choice_tune>("solver_tune", "solver_tune(problem, check, adaptive, rounds, samples, "
                                        "solve, memory, clock): see runtime/common/choice.h"),
+    // several stencils in one launch (runtime/common/walks.h)
+    python<stencil_alone>("stencil_alone", "stencil_alone(grid, step, bytes, machine): seconds"),
+    python<stencil_walk>("stencil_walk", "stencil_walk(grid, steps, bytes, machine, tile): seconds, "
+                                         "threads, shared bytes, places worked out and tile of "
+                                         "the best launch, or None"),
     // the planner's arithmetic (runtime/common/cost.h)
     answers<mrlang::cost::between>("between", "between(spatial, lengths, host): bytes"),
     answers<mrlang::cost::shared>("shared", "shared(spatial, rank, real, storage, host, lengths): "

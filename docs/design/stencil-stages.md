@@ -96,8 +96,9 @@ Pointwise fusion is inside a generated stage. Stages in a tile execute
 as separate calls with local intermediates. The chain uses direct gathers
 on unit-stride grids. For equivalent separable or FFT alternatives on
 repeated linear scalar operators see [scalar planning](stencil-planning.md).
-Arbitrary graphs, decimated stage chains, multi-axis tiling, native
-cross-stage fusion and GPU resource modeling are outside this planner.
+On a card stages can [share a launch](stencil-planning.md#several-steps-in-one-launch-on-a-card).
+Arbitrary graphs, decimated stage chains, multi-axis tiling and
+cross-stage fusion on a processor are outside this planner.
 
 ## CPU development evidence
 

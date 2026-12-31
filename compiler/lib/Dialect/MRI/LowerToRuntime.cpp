@@ -113,4 +113,5 @@ void mrlang::mri::registerPasses() {
   registerTrainsPasses();
   registerShareReadsPasses();
   registerWaveletPasses();
+  registerStencilPasses();
 }

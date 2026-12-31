@@ -127,6 +127,7 @@ _CUDA = [
         "--convert-complex-to-llvm",
         "--expand-strided-metadata",
         "--lower-affine",
+        "--mri-card-functions",
         "--convert-scf-to-cf",
         "--convert-gpu-to-nvvm",
         "--convert-math-to-llvm",
@@ -316,6 +317,8 @@ def _ir(
     model = "mri.epg" in text
     cpu, cuda = (_EPG_CPU, _EPG_CUDA) if model else (_CPU, _CUDA)
     how = ["assume-even-fft-sizes"] if even else []
+    if kind == "cuda" and "mri.stencil" in text:
+        how.append("split-sums")
     if kind == "cpu" and "mri.dwt" in text:
         cpu = _DWT_CPU
         how.append("wavelets-in-place")
@@ -325,6 +328,10 @@ def _ir(
     lower = "--mri-lower-to-linalg" + ("=" + " ".join(how) if how else "")
     places = "--mri-share-places" + (f"=lanes={_LANES[level]}" if level else "")
     front = ["--canonicalize", lower, places, *_FRONT]
+    if kind == "cuda":
+        front.insert(2, "--mri-split-reductions")
+        if "mri.tile" in text:  # one launch, and no array of its own
+            front = ["--canonicalize", "--mri-walk-stencils", "--cse", "--canonicalize"]
     if text == WAVELET_LINES:  # functions and nothing around them
         front = ["--mri-lower-wavelet=library"]
         cpu = _DWT_CPU[_DWT_CPU.index("--convert-scf-to-openmp") :]
