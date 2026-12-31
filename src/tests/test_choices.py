@@ -679,7 +679,14 @@ def test_pass_trial_origin_survives_reload(tmp_path, monkeypatch):
     assert cold["finalists"] == cold["shortlist"]
     assert cold["preliminary_ms"] == {}
     monkeypatch.setattr(_wisdom, "_KNOWN", None)
-    monkeypatch.setattr(_choices, "pick", lambda *a, **k: pytest.fail("retried"))
+    pick = _choices.pick
+
+    def others(name, *args, **kwargs):
+        # The one kernel beside the passes has a choice of its own.
+        assert name != "passes", "retried"
+        return pick(name, *args, **kwargs)
+
+    monkeypatch.setattr(_choices, "pick", others)
     warm = report()
     assert warm["decision"] == "wisdom" and warm["trial_ms"] == {}
     assert warm["origin"] == cold["origin"]
