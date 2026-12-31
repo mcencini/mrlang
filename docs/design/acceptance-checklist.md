@@ -34,10 +34,11 @@ and closures into a percentage.
 
 For a requirement that also calls for hardware measurements, check the
 host work independently. Its numbered box still needs all evidence in
-the original scope. Keep the 65 baseline IDs fixed. **29 remain open**
-after completing 173.02, 254.01, 254.03–04, 254.06, 254.09, 254.11–12, 254.15, 259.01–10, 287.04, 287.06–07, 290.01–11,
+the original scope. Keep the 65 baseline IDs fixed. **25 remain open**
+after completing 173.02, 254.01, 254.03–04, 254.06, 254.09, 254.11–12, 254.15, 254.18–19,
+259.01–10, 287.01, 287.03–04, 287.06–07, 290.01–11,
 294.01, 294.03 and 412.03.
-Of these, 20 are in phase 1 and 9 in phase 2. The [CPU delivery review](solver-delivery.md)
+Of these, 16 are in phase 1 and 9 in phase 2. The [CPU delivery review](solver-delivery.md)
 for #290 is complete. Its hardware requirements remain separate.
 
 These checks follow the original requirements. Checked examples apply
@@ -127,8 +128,7 @@ only to the paths named. The open steps below can proceed on CPU.
   through the CPU IR, generated adjoints and prebuilt bundles.
 - [x] (287.01 → 287.02) Generate [bounded derivative bundles](local-sparse-contract.md#bounded-derivative-bundles)
   for independently omitted terms. Measure library size and mixed derivative cost.
-- [ ] (287.01 → 287.02) Support general nonlinear compositions and check
-  their generated derivatives and deployment costs.
+- [x] (287.01 → 287.02) [Check nonlinear stages, generated derivatives and deployment costs](stencil-stages.md).
 
 The live observer merged in #737 after the first campaign judgment.
 Actual GPU execution, device memory peaks and asynchronous behavior need
@@ -192,8 +192,10 @@ The remaining implementation work can proceed in parallel. The completed A40 com
 - [x] **254.15** Use conditioning, residuals and cost to adapt precision in eligible ADMM, FISTA and nonlinear steps. Preserve or explicitly renegotiate numerical and derivative contracts.
   - [x] [Check adaptive proximal steps and Look-Locker fits](adaptive-stages.md), keeping stationary derivatives on the original equation.
 - [ ] **254.17** M4. Select storage, arithmetic and accumulation jointly with fusion, layout and scheduling under whole-program accuracy, memory and device constraints.
-- [ ] **254.18** Propagate error through supported compositions to requested outputs. Distinguish certified, empirical and unsupported estimates, including nonlinear bias and #230 sensitivities.
-- [ ] **254.19** Expose one accuracy policy and a report of legality, budget use, estimated errors, refusals and actual recovery for the complete program.
+- [x] **254.18** Propagate error through supported compositions to requested outputs. Distinguish certified, empirical and unsupported estimates, including nonlinear bias and #230 sensitivities.
+  - [x] [Propagate fixed-map error to data, loss and correlated noise](precision-propagation.md).
+- [x] **254.19** Expose one accuracy policy and a report of legality, budget use, estimated errors, refusals and actual recovery for the complete program.
+  - [x] [Check measured recovery through the tuned plan](precision-propagation.md).
 
 ### Solver selection · [#259](https://github.com/mcencini/mrlang/issues/259) · [evidence](solver-acceptance.md)
 
@@ -244,20 +246,22 @@ The remaining implementation work can proceed in parallel. The completed A40 com
 
 ### Stencils and mechanics · [#287](https://github.com/mcencini/mrlang/issues/287) · [evidence](mechanics-acceptance.md)
 
-- [ ] **287.01** M0. Complete the common local IR across differences, convolution, wavelets and learned priors. Encode offsets, channels, varying coefficients, boundaries, masks, spacing, nonlinear expressions and reach.
+- [x] **287.01** M0. Complete the common local IR across differences, convolution, wavelets and learned priors. Encode offsets, channels, varying coefficients, boundaries, masks, spacing, nonlinear expressions and reach.
   - [x] [Represent omitted factors and independent channels](local-sparse-contract.md#mixed-degrees-and-independent-factor-channels) in CPU stencil terms, including derivative masks and malformed IR refusal.
   - [x] [Route channels and share coefficient slots](local-sparse-contract.md#channel-routes-and-shared-coefficients) in static local terms (#919).
 - [ ] **287.02** M1. Generate CPU and GPU AOT passes for general 2D and 3D stencils, arbitrary offsets, derivatives and Laplacians. Reuse compatible libraries.
   - [x] [Generate strided CPU gathers](local-sparse-contract.md#decimated-cpu-stencils) on 2D and 3D grids and replay odd Haar bands with JIT disabled (#929).
   - [x] Generate CPU gathers for routed field and coefficient adjoints, including prebuilt bundle replay with JIT disabled (#919).
   - [x] [Generate products of two samples](local-sparse-contract.md#products-of-two-local-samples) and all three CPU adjoints. Compare quadratic fields, mixed derivatives and prebuilt forms (#924).
-- [ ] **287.03** Generate race-free adjoints with boundary multiplicities, nonlinear and coefficient derivatives, weighted normals and linearizations without avoidable intermediates.
+- [x] **287.03** Generate race-free adjoints with boundary multiplicities, nonlinear and coefficient derivatives, weighted normals and linearizations without avoidable intermediates.
+  - [x] [Check generated real and complex responses and adjoints](stencil-stages.md).
   - [x] [Check real and complex pseudo-Huber derivatives](local-sparse-contract.md#smooth-robust-stencil-responses), including prebuilt CPU bundles with JIT disabled.
   - [x] [Check four-field polynomials](local-sparse-contract.md#local-polynomial-expressions), tied cubic higher derivatives and JIT-off bundle replay (#936).
   - [x] Verify the decimated transpose with clamped and periodic preimages, routed products and coarse coefficients (#929).
 - [x] **287.04** Integrate TV, TGV and other eligible priors and solver steps. Retain independent comparisons with existing implementations.
   - [x] [Compare TV, packed TGV, wavelets and learned filters](stencil-adapters.md) and retain optimized defaults.
 - [ ] **287.05** M2. Propagate reach, fuse and tile with halos. Price overlap, layout, traffic, cache, shared memory and registers. Compare direct, separable and transform routes only for equivalent operators.
+  - [x] [Fuse periodic taps, plan routed tiles and reduce energy](stencil-stages.md#composing-periodic-taps). Device shared memory remains open.
   - [x] [Plan repeated scalar CPU stencils and tiled energy](stencil-planning.md). Compare direct, separable and FFT routes. Broader native fusion remains open.
 - [x] **287.06** Validate #258 halo exchange, ownership, synchronization and time blocking without changing the update order or treating coupled tiles as independent solves.
   - [x] [Exchange owned rows and transpose their communication](stencil-halos.md) for finite CPU Jacobi updates. Check blocking and preserve ordering.

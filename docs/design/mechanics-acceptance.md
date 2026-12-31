@@ -28,8 +28,7 @@ refer to `src/tests/test_<name>.py` unless qualified.
   to stencil sums. Check nested derivatives and JIT-off replay (`stencil_smooth`).
 - [x] [Generate local polynomial terms](local-sparse-contract.md#local-polynomial-expressions)
   with decimation and a pullback for every input (`stencil_polynomials`).
-- [ ] Audit existing operations and define a common IR for the
-  remaining local expressions.
+- [x] Audit existing operations and [lower nonlinear local expressions](stencil-stages.md).
 - [x] Separate the discrete operator from the continuous equation.
   [Face flux](face-flux.md) distinguishes closed or periodic interfaces,
   prescribed values and outward Neumann or Robin data. `_face_flux.py`
@@ -98,7 +97,7 @@ restriction and transposes. Variable coefficients generally break invariance.
   deploy observed forms and their adjoints without a local compiler
   (`stencil_bundle`). Device deployment and measured choice among direct,
   separable and transform methods remain open.
-- [ ] Generated adjoints and nonlinear derivatives without avoidable
+- [x] [Generated routed adjoints](stencil-stages.md) and nonlinear derivatives without avoidable
   intermediates. Field gathers and `by_weights` reductions handle
   multiplicities. Nonlinear JVPs and VJPs compose around them. Gradient
   stacks and flux arrays remain materialized. General parallel reductions
@@ -115,7 +114,7 @@ restriction and transposes. Variable coefficients generally break invariance.
   [Finite strain](grid-finite-strain.md) adds `mr.elastic_equilibrium`
   with supports and reactions (`elastic_equilibrium_api`).
 - [ ] Propagate reach, fuse and tile. [Scalar CPU plans](stencil-planning.md)
-  price repeated stencil halos and tiled energy. General mixed fusion remains open.
+  price repeated stencil halos and tiled energy. [Periodic fusion](stencil-stages.md#composing-periodic-taps) eliminates a constant-coefficient intermediate. Device costs remain open.
 - [x] Coordinate partitioning with #258. [Synchronous CPU halos](stencil-halos.md)
   use balanced ownership, blocking Gloo exchanges and a shrinking valid
   region for each Jacobi block. Check remote adjoints and one-sided sends.
