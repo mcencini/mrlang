@@ -86,9 +86,13 @@ def test_wavelets_along_the_last_axis(family, last):
 
 AFTER_A_SOLVE = """
 import numpy as np, torch, mrlang as mr
-b = torch.randn(6, 9, 8, dtype=torch.complex64)
+from mrlang import _tape
+
+_tape._HALVED = 0  # what a gradient keeps is in halves for a small image too
+b = torch.randn(6, 9, 8, dtype=torch.complex64, requires_grad=True)
 prior = mr.priors.TotalVariation((0, 1, 2), 0.05)
-mr.pridu(mr.Diagonal(torch.full(b.shape, 0.8)), b, prior, step=0.9, iters=5)
+N = mr.Diagonal(torch.full(b.shape, 0.8))
+mr.pridu(N, b, prior, step=0.9, iters=5)
 assert np.isfinite(np.longdouble(1) / np.longdouble(3))
 """
 
@@ -97,8 +101,8 @@ assert np.isfinite(np.longdouble(1) / np.longdouble(3))
     platform.machine().lower() not in ("x86_64", "amd64"), reason="MMX is Intel's"
 )
 def test_a_solve_leaves_the_long_doubles_of_the_process_alone():
-    """GCC moved a number through an MMX register, on processors without AVX2: the tables
-    of the next transform, made in ``long double``, were NaN."""
+    """GCC moved a number through an MMX register for processors without AVX2: the
+    tables of the next transform, made in ``long double``, were NaN."""
     if solver_library("cpu", False) is None:
         pytest.skip("the solver module is not built")
     env = dict(os.environ, MRLANG_CPU_LEVEL="x86-64")
