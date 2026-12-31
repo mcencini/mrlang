@@ -11,9 +11,11 @@ structure Route where
   captures : List Nat
   reloads : List Nat
 
-def Route.accepts (r : Route) :=
-  decide (r.width = 81 ∧ r.shift = 1 ∧ r.captures.length = 85 ∧
-    r.reloads.map (fun k => r.captures[k]?.getD 85) = List.range 85)
+def Route.matchesPacket (r : Route) (n : Nat) :=
+  decide (r.width = 81 ∧ r.shift = 1 ∧ r.captures.length = n ∧
+    r.reloads.map (fun k => r.captures[k]?.getD n) = List.range n)
+
+def Route.accepts (r : Route) := r.matchesPacket 85
 
 /-- Materialize the capture record, then read the slots in the order
 used by the worker call. A missing slot gives none. -/
@@ -23,8 +25,8 @@ def Route.forward (r : Route) (source : Nat → Nat) :=
 
 /-- Correctness is independent of the word values. Checking the composed
 indices also excludes any out-of-range record read. -/
-theorem forwarded {r : Route} (ok : r.accepts) (source : Nat → Nat)
-    {i : Nat} (valid : i < 85) : (r.forward source)[i]? = some (some (source i)) := by
+theorem forwarded {r : Route} {n : Nat} (ok : r.matchesPacket n) (source : Nat → Nat)
+    {i : Nat} (valid : i < n) : (r.forward source)[i]? = some (some (source i)) := by
   obtain ⟨_, _, _, route⟩ := of_decide_eq_true ok
   have found := congrArg (fun a : List Nat => a[i]?) route
   simp only [List.getElem?_map, List.getElem?_range, valid, if_true] at found
@@ -46,17 +48,24 @@ def Route.inputs (r : Route) (host : Nat → Nat) : Nat → Nat
   | k + 1 => host k
 
 /-- After the separately supplied starting voxel, the worker receives
-the voxel count and all 84 ABI words in order. The interleaved complex
+the voxel count and all n ABI words in order. The interleaved complex
 signal carries two real numbers per voxel. -/
+theorem sizedWorker {r : Route} {n : Nat} (ok : r.matchesPacket (n+1)) (host : Nat → Nat)
+    {voxels : Nat} (signal : host 81 = 2 * voxels) :
+    let args := r.forward (r.inputs host)
+    args[0]? = some (some voxels) ∧
+    ∀ i, i < n → args[i + 1]? = some (some (host i)) := by
+  obtain ⟨width, shift, _, _⟩ := of_decide_eq_true ok
+  refine ⟨?_, fun i hi => forwarded ok _ (by omega : i + 1 < n+1)⟩
+  rw [forwarded ok _ (by omega : 0 < n+1)]
+  simp [Route.inputs, width, shift, signal, Nat.shiftRight_eq_div_pow]
+
 theorem worker {r : Route} (ok : r.accepts) (host : Nat → Nat)
     {voxels : Nat} (signal : host 81 = 2 * voxels) :
     let args := r.forward (r.inputs host)
     args[0]? = some (some voxels) ∧
-    ∀ i, i < 84 → args[i + 1]? = some (some (host i)) := by
-  obtain ⟨width, shift, _, _⟩ := of_decide_eq_true ok
-  refine ⟨?_, fun i hi => forwarded ok _ (by omega : i + 1 < 85)⟩
-  rw [forwarded ok _ (by decide : 0 < 85)]
-  simp [Route.inputs, width, shift, signal, Nat.shiftRight_eq_div_pow]
+    ∀ i, i < 84 → args[i + 1]? = some (some (host i)) :=
+  sizedWorker (n := 84) ok host signal
 
 /-- For nonempty interleaved signals LLVM constructs an inclusive group
 limit, replacing the first four cases by zero. -/

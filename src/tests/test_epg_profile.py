@@ -34,9 +34,13 @@ def test_cpu_profile_clamps_at_both_ends():
 
 
 @pytest.mark.parametrize("native", [False, True])
-@pytest.mark.parametrize("back", [False, True])
+@pytest.mark.parametrize(
+    "back, derivative", [(False, False), (True, False), (False, True)]
+)
 @pytest.mark.parametrize("shims", [False, True])
-def test_checked_tensors_reach_generated_entry(monkeypatch, native, back, shims):
+def test_checked_tensors_reach_generated_entry(
+    monkeypatch, native, back, derivative, shims
+):
     """Observe the actual launch packet with a recording kernel."""
     import ctypes
 
@@ -63,6 +67,12 @@ def test_checked_tensors_reach_generated_entry(monkeypatch, native, back, shims)
     checked = {}
     received = []
     check = module._check_profile
+    extra = {}
+    if derivative:
+        amp = out.new_ones(10)[1::2]
+        chain = torch.ones(2, 10)[:, 1::2]
+        jac = out.new_empty((1, 3, 8))[:, 1:, 1:6]
+        extra = dict(wrt=("T1", "T2"), amplitude=amp, chain=chain, jacobian=jac)
 
     def observe(fixed, profile, b1, voxels, driven, *args, **kwargs):
         check(fixed, profile, b1, voxels, driven, *args, **kwargs)
@@ -70,18 +80,29 @@ def test_checked_tensors_reach_generated_entry(monkeypatch, native, back, shims)
         inputs = {0: fixed[0], 7: fixed[1], 47: b1, 67 + 10 * shims: profile}
         if shims:
             inputs[86] = driven
+        if derivative:
+            ar, ai = torch.view_as_real(amp).unbind(-1)
+            inputs.update(
+                {
+                    84 + 17 * shims: ar,
+                    89 + 17 * shims: ai,
+                    94 + 17 * shims: chain,
+                    101 + 17 * shims: torch.view_as_real(jac).flatten(-2),
+                }
+            )
         for start, tensor in inputs.items():
             ptr = tensor.data_ptr()
             checked[start] = (ptr, ptr, 0, *tensor.shape, *tensor.stride())
 
-    words = 84 + 17 * shims + (22 + 7 * shims) * back
+    words = 84 + 17 * shims + (22 + 7 * shims) * back + 26 * derivative
 
     @ctypes.CFUNCTYPE(None, *([ctypes.c_int64] * words))
     def record(*packet):
         received.append(packet)
 
     def kernel(form, *args):
-        assert form == _epg.epg_form((), True, True, False, 0, kind, back=back)
+        wrt = (0, 1) if derivative else ()
+        assert form == _epg.epg_form(wrt, True, True, False, 0, kind, back=back)
         return record
 
     class Recorded(Exception):
@@ -104,7 +125,7 @@ def test_checked_tensors_reach_generated_entry(monkeypatch, native, back, shims)
         if back:
             _adjoint._generated(t, tissue, out[:, None], kind)
         else:
-            _epg.simulate(t, tissue, out)
+            _epg.simulate(t, tissue, out, **extra)
     (packet,) = received
     assert packet[81 + 17 * shims] == 2 * out.shape[-1]
     for start, descriptor in checked.items():
@@ -564,3 +585,94 @@ def test_empty_sequence_projection(no_launch, repetitions, dtype):
     updated, again = model._approximate(x, derivative)
     torch.testing.assert_close(updated, expected)
     torch.testing.assert_close(again.H(expected), torch.zeros_like(x))
+
+
+@pytest.mark.parametrize(
+    "bad",
+    ["rows", "columns", "chain", "amplitude", "width", "stride", "overlap", "storage"],
+)
+def test_profile_derivative_rejects_bad_descriptor_before_dispatch(
+    no_launch, monkeypatch, bad
+):
+    t, tissue, out = _repeat_case()
+    monkeypatch.setattr(_epg, "REPEATED", False)
+    monkeypatch.setattr(_epg, "simulated", lambda *args: pytest.fail("shortcut called"))
+    jac = out.new_empty((12, 2, 5))
+    chain = torch.ones(2, 5)
+    amplitude = out.new_ones(5)
+    if bad == "rows":
+        out = out[:1]
+    elif bad == "columns":
+        jac = jac[:, :1]
+    elif bad == "chain":
+        chain = chain[:, :4]
+    elif bad == "amplitude":
+        amplitude = amplitude[:1]
+    elif bad == "storage":
+        chain.untyped_storage().resize_(4)
+    elif bad == "width":
+        jac = jac.to(torch.complex128)
+    elif bad == "stride":
+        jac = out.new_empty((12, 2, 10))[..., ::2]
+    else:
+        jac = jac[:, :1].expand_as(jac)
+    with pytest.raises(ValueError, match="EPG"):
+        _epg.simulate(
+            t,
+            tissue,
+            out,
+            wrt=("T1", "T2"),
+            chain=chain,
+            amplitude=amplitude,
+            jacobian=jac,
+        )
+
+
+@pytest.mark.parametrize("voxels", [1, 7, 17, 33])
+@pytest.mark.parametrize("projected", [False, True])
+def test_generated_profile_jacobian_padded_and_strided(monkeypatch, voxels, projected):
+    monkeypatch.setattr(_epg, "REPEATED", False)
+    monkeypatch.setattr(_epg, "simulated", lambda *args: False)
+    t, _, _ = _repeat_case()
+    t.profile = t.profile[:1]
+    t.pulse_values[1:, 0] = 0.02
+    b1 = torch.linspace(0.5, 1, voxels)
+    tissue = dict(T1=torch.full_like(b1, 900.0), T2=torch.full_like(b1, 80.0), B1=b1)
+    shape = (t.samples, voxels)
+    base = torch.empty(shape, dtype=torch.complex64)
+    unit = base.new_empty((t.samples, 2, voxels))
+    args = dict(wrt=("T1", "T2"))
+    _epg.simulate(
+        t, tissue, base, chain=torch.ones(1).expand(2, voxels), jacobian=unit, **args
+    )
+    assert (unit.abs().amax((0, 2)) > 0).all()
+    if projected:
+        t.parts = 3
+        z = torch.arange(8).view(4, 2).float()
+        basis = torch.complex(z.sin(), z.cos())
+        args["basis"] = basis
+        base = torch.einsum(
+            "sc,psv->cpv", basis.conj(), base.view(3, 4, voxels)
+        ).flatten(0, 1)
+        unit = torch.einsum(
+            "sc,pskv->cpkv", basis.conj(), unit.view(3, 4, 2, voxels)
+        ).flatten(0, 1)
+    # The caller often uses three disjoint columns of a shared allocation.
+    pad = torch.full((len(base) + 2, 4, voxels + 3), -333 + 42j)
+    window = pad[1:-1, :3, 1:-2]
+    x = torch.arange(4 * voxels).float().view(2, -1)
+    chain = (x + 1.0)[:, 1::2]
+    amplitude = torch.complex(x[0].cos(), x[0].sin())[1::2]
+    expected = pad.clone()
+    expected[1:-1, 2, 1:-2] = base
+    expected[1:-1, :2, 1:-2] = unit * amplitude * chain
+    _epg.simulate(
+        t,
+        tissue,
+        window[:, 2],
+        chain=chain,
+        amplitude=amplitude,
+        jacobian=window[:, :2],
+        **args,
+    )
+    torch.testing.assert_close(pad, expected, rtol=2e-5, atol=1e-8)
