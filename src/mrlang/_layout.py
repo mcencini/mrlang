@@ -56,6 +56,7 @@ from ._linop import (
     weighed,
 )
 from ._rewrite import _plain, planes
+from ._rounding import halves
 from ._shape import Permute, Reshape
 
 
@@ -755,7 +756,7 @@ def rounded(normal, priors, device):
     from . import priors as P  # made on top of the solvers
 
     device = torch.device(device)
-    if device.type != "cuda" or not isinstance(normal, LinearOperator):
+    if not halves() or device.type != "cuda" or not isinstance(normal, LinearOperator):
         return normal
     if not any(_settles(p, P) for p in priors):
         return normal

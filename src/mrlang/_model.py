@@ -790,7 +790,7 @@ class _Problem:
     def at(self, x: torch.Tensor):
         """The signal (or its images), what the encoding's normal operator
         makes of it, and the derivative."""
-        s, J = self.inner._approximate(x, None)
+        s, J = self.inner._solver_linearization(x, None)
         return s, self.E.N(s) if self.E is not None else s, J
 
     def partly(self, x: torch.Tensor) -> _formula.Normal | None:

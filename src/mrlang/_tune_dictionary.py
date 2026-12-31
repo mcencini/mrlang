@@ -10,7 +10,7 @@ from time import perf_counter_ns
 import torch
 
 from ._autograd import tracked
-from ._compact_dictionary import CompactDictionary
+from ._compact_dictionary import CompactDictionary, _CompiledDictionary
 from ._dictionary import Dictionary
 from ._equation import LONG, ROWS, Unreadable
 from ._refined_dictionary import RefinedDictionary
@@ -41,7 +41,7 @@ class DictionaryTrial:
 class DictionaryPlan:
     """A prepared dictionary, its winning trial and the evidence for the choice."""
 
-    dictionary: Dictionary | CompactDictionary = field(repr=False)
+    dictionary: Dictionary | CompactDictionary | _CompiledDictionary = field(repr=False)
     chosen: DictionaryTrial
     trials: tuple[DictionaryTrial, ...]
     rejected: dict[str, str]
@@ -55,7 +55,7 @@ def retained_bytes(d):
         if isinstance(d, RefinedDictionary):
             tensors.append(d._atoms)
     else:
-        tensors = [d.atoms, d._unit, d._over, d.values]
+        tensors = [getattr(d, "atoms", None), d._unit, d._over, d.values]
         for along in (d._matched, d._projected_by):
             for table in along._tables:
                 tensors.extend(table.of())
@@ -86,6 +86,10 @@ def _compact_sizes(atoms, values):
     ):
         base += 4 * n
     yield "compact", base
+    if not short and n <= ROWS:
+        # Long signals have no direct short-vector scorer. Consider the
+        # shared formula program when the decoded directions can fit.
+        yield "compiled", base + atoms.nbytes // 2
     if short and n > CompactDictionary._rows:
         groups = (n + 63) // 64
         yield "ordered", base + 4 * n + 8 * groups
@@ -95,6 +99,8 @@ def _compact_sizes(atoms, values):
 def _build(name, atoms, values):
     if name == "ordinary":
         return Dictionary(atoms, values)
+    if name == "compiled":
+        return CompactDictionary(atoms, values).compile()
     if name == "refined":
         return RefinedDictionary(atoms, values)
     return CompactDictionary(
@@ -266,6 +272,10 @@ def tune_dictionary(
     labels changed on this image versus ordinary matching. A value of 1 allows
     skipping that comparison when ordinary storage is unavailable. Even zero
     allows scale and projection differences and gives no future accuracy bound.
+
+    For long signals an accuracy limit also admits compiled FP16 rows
+    decoded to FP32 once and prepared as ordinary formula tables. The
+    trial charges these extra layouts to the same retained budget.
 
     Alternatively, max_value_rmse explicitly permits rounding if every
     supplied real parameter map stays within this absolute root mean square

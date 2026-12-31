@@ -24,6 +24,7 @@ from . import design, nets, priors, trains, uncertainty
 from ._across import joint_series
 from ._adam import adam
 from ._adaptive_cg import adaptive_cg
+from ._adaptive_stages import adaptive_echo_fit, adaptive_proximal
 from ._algebra import (
     Identity,
     Zero,
@@ -38,6 +39,7 @@ from ._batch import Batch
 from ._blocks import ADMMBlock, FISTABlock, ISTBlock, LinearSolve, ProximalBlock
 from ._cg_steps import cg_steps
 from ._coils import CoilKernels, coil_kernels, kernels_to_maps
+from ._compact_dictionary import CompactDictionary
 from ._compass import compass
 from ._compile import CompileError
 from ._denoiser import Denoiser
@@ -82,6 +84,8 @@ from ._operator_precision import plan_precision
 from ._partial_fourier import RealImage
 from ._pocs import POCSBlock, pocs
 from ._poisson import PeriodicPoisson
+from ._precision_policy import PrecisionPolicy
+from ._precision_program import tune_precision
 from ._precision_solve import LeastSquares, solve
 from ._precond import Circulant, Voxelwise, cg_plan
 from ._pridu import PRIDUBlock, pridu
@@ -109,9 +113,13 @@ from ._solve_cost import SolveCosts
 from ._solve_plan import plan_solve
 from ._solvers import admm, cg, fista, max_eig, soft_threshold, solver_plan
 from ._stencil import build_stencils, use_stencils
+from ._stencil_operators import as_stencil
 from ._stencil_plan import plan_stencil_steps
+from ._stencil_stages import StencilStage, plan_stencil_stages
 from ._stencil_steps import stencil_steps
 from ._stream import memory, pin, release, reserve
+from ._subspace_precision import tune_subspace
+from ._tiled_mix import plan_tiled_mix
 from ._torchop import TorchOp
 from ._transition import PulseShape
 from ._tune_adaptive import tune_adaptive_cg
@@ -149,6 +157,7 @@ __all__ = [
     "nets",
     "Denoiser",
     "Dictionary",
+    "CompactDictionary",
     "RefinedDictionary",
     "tune_dictionary",
     "Unrolled",
@@ -193,6 +202,8 @@ __all__ = [
     "cg",
     "gmres",
     "adaptive_cg",
+    "adaptive_echo_fit",
+    "adaptive_proximal",
     "cg_plan",
     "field_split",
     "cg_steps",
@@ -200,7 +211,10 @@ __all__ = [
     "build_stencils",
     "use_stencils",
     "stencil_steps",
+    "as_stencil",
     "plan_stencil_steps",
+    "StencilStage",
+    "plan_stencil_stages",
     "LeastSquares",
     "PeriodicPoisson",
     "ScreenedPoisson",
@@ -217,6 +231,10 @@ __all__ = [
     "tune_solve",
     "tune_sense_storage",
     "plan_precision",
+    "tune_precision",
+    "PrecisionPolicy",
+    "plan_tiled_mix",
+    "tune_subspace",
     "plan_jacobian",
     "jacobian_step",
     "load_least_squares_plan",

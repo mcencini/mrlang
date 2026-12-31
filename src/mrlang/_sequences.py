@@ -1010,6 +1010,23 @@ class SequenceModel(NonlinearOperator):
         real = RealPart(self.ishape, len(self.unknown), amplitude)
         return Halves(w, rest.view(self.oshape), amplitude), real
 
+    def _framed_linearization(self, x):
+        from ._rounding import halves
+
+        if halves() or not self._stored(x.device) or not self._fits(x.device)[0]:
+            return super()._framed_linearization(x)
+        # WithinVoxels needs derivatives at unit amplitude, even where
+        # amplitude is zero. Keep both components of the unrounded model.
+        unit = x.detach().to(torch.complex64).clone()
+        amplitude = unit[-1].clone()
+        unit[-1] = 1
+        w = self._simulate(unit, True).reshape(self.rows, *self.ishape)
+        size = w.real.abs().amax((0, 1))
+        if bool((w.imag.abs().amax((0, 1)) > 2**-20 * size).any()):
+            return self._evaluate_and_linearize(x)
+        real = RealPart(self.ishape, len(self.unknown), amplitude)
+        return w[:, -1] * amplitude, Mix(w, self.ishape, axis=0) @ real
+
     def _approximate(self, x: torch.Tensor, J: LinearOperator | None):
         self._check(x)
         x = x.detach().to(torch.complex64)

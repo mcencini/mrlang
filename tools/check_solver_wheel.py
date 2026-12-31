@@ -1,4 +1,4 @@
-"""Check CPU solvers or precision in an installed wheel with no compiler on PATH.
+"""Check installed CPU solvers, precision or access guards without a compiler.
 
 Run with python -I tools/check_solver_wheel.py from a matching source tree.
 The test files come from that tree. Only wheel code and its own native
@@ -36,6 +36,12 @@ SUITES = (
 
 
 PRECISION = (
+    "subspace_precision",
+    "precision_policy",
+    "compiled_compact",
+    "precision_program",
+    "precision_defaults",
+    "tiled_mix",
     "operator_precision",
     "jacobian_precision",
     "precision_solve",
@@ -50,10 +56,11 @@ PRECISION = (
 
 
 def check():
-    if sys.argv[1:] not in ([], ["--precision"]):
-        sys.exit("Use --precision for the CPU precision tests")
-    precision = bool(sys.argv[1:])
-    suites = PRECISION if precision else SUITES
+    if sys.argv[1:] not in ([], ["--precision"], ["--access"]):
+        sys.exit("Use --precision, --access or no flag for solvers")
+    precision = "--precision" in sys.argv
+    access = "--access" in sys.argv
+    suites = ("epg_profile",) if access else PRECISION if precision else SUITES
     if not sys.flags.isolated or not __debug__:
         sys.exit("Run python -I without -O")
     for key in list(os.environ):
@@ -112,6 +119,18 @@ def check():
             str(tests),
         ]
 
+        if access:
+            # Exercise the installed native packer, alias checks and CPU
+            # profile guards without requiring every simulation variant.
+            args.extend(
+                [
+                    "-k",
+                    "checked_tensors_reach_generated_entry or "
+                    "profile_derivative_rejects or profile_averaging_rejects or "
+                    "repeat_buffers_refused or reverse_profile or "
+                    "concurrent_profile_calls",
+                ]
+            )
         if precision:
             # Developer-only compiler lowering tests run outside the wheel.
             args.extend(
@@ -142,7 +161,7 @@ def check():
             sys.exit("Unexpected dynamic compilation")
         print(
             "Installed CPU",
-            "precision" if precision else "solvers",
+            "access" if access else "precision" if precision else "solvers",
             "passed with zero JIT compilations",
         )
 

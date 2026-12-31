@@ -22,6 +22,7 @@ from ._autograd import (
     remember,
     remember_adjoint,
 )
+from ._rounding import halves
 from ._traced import Handle, part
 
 _ELEM = {
@@ -278,9 +279,13 @@ class LinearOperator:
         """How this operator runs on a device: the kernels, and whether the
         whole operator is one fused kernel or a sequence of smaller ones."""
         from ._apply import describe
+        from ._stream import _device
 
-        text = describe(self, torch.device(device))
-        if torch.device(device).type == "cpu" and "FFT" in text:
+        place = torch.device(device)
+        if torch.cuda.is_available():  # a trial on the way starts kernels on one card
+            place = _device(place)
+        text = describe(self, place)
+        if place.type == "cpu" and "FFT" in text:
             from . import _fft
 
             head, *rest = text.split("\n")
@@ -704,7 +709,7 @@ class Multiply(_Weighted):
     weights then carry about three significant digits, so check the image
     error for the use at hand.  Real ``bfloat16`` weights are stored as given.
 
-    Weights stored as given are read as they are, with one exception: inside
+    Unless ``MRLANG_HALVES=0``, one exception permits rounding inside
     ``mr.fista`` and ``mr.admm`` on a card, for a Cartesian volume and where no
     gradient is recorded, complex maps are rounded to 32 bits a number for the
     few slices at hand.  The image changes by 1e-4 to 4e-4, and the solve takes
@@ -1618,8 +1623,9 @@ class Joint(LinearOperator):
 
         y[c, t] = maps[c] * sum_p jac[t, p] * x[p] + images[t] * x[P + c]
 
-    ``jac`` is ``(images, parameters, *grid)``, kept in half precision
-    (bfloat16) where it is real; ``images`` ``(images, *grid)`` and ``maps``
+    ``jac`` is ``(images, parameters, *grid)``, kept in complex64
+    unless real or supplied as bfloat16 (``MRLANG_HALVES=0``: the latter only).
+    ``images`` ``(images, *grid)`` and ``maps``
     ``(coils, *grid)`` are complex.  In front of an encoding for
     every image and its adjoint it is part of the generated kernel, which
     then holds the volumes of one image and one coil.
@@ -1641,7 +1647,8 @@ class Joint(LinearOperator):
                 f"a derivative {tuple(jac.shape)}, images {tuple(images.shape)} and "
                 f"coil maps {tuple(maps.shape)} do not belong together"
             )
-        kept = torch.complex64 if jac.is_complex() else torch.bfloat16
+        compact = jac.dtype == torch.bfloat16 or (not jac.is_complex() and halves())
+        kept = torch.bfloat16 if compact else torch.complex64
         self.jac = jac.resolve_conj().resolve_neg().to(kept).contiguous()
         self.images, self.maps = (
             t.resolve_conj().resolve_neg().to(torch.complex64).contiguous()

@@ -16,7 +16,6 @@ import dataclasses
 import functools
 import itertools
 import math
-import os
 from collections.abc import Callable, Sequence
 from typing import NamedTuple
 
@@ -39,6 +38,7 @@ from ._linop import (
     same,
 )
 from ._precond import around, bind
+from ._rounding import halves
 from ._runtime import (
     block_transform_library,
     host_settings,
@@ -1618,11 +1618,6 @@ def in_pairs(prior, g, balance, like: torch.Tensor) -> bool:
 ROUGH = 200
 
 
-def halves() -> bool:
-    """MRLANG_HALVES=0: nothing in half precision, to compare."""
-    return os.environ.get("MRLANG_HALVES", "") != "0"
-
-
 class Rough(NamedTuple):
     """An array of this shape in halves of one unit (``Halved`` in halves.h)."""
 
@@ -1878,7 +1873,7 @@ def gauss_newton(
             if not derivative:
                 s.copy_(problem.inner._evaluate(v))
                 return
-            y, J = problem.inner._approximate(v, k.get("J"))
+            y, J = problem.inner._solver_linearization(v, k.get("J"))
             s.copy_(y)
             if J is k.get("J"):
                 return  # the same arrays with other numbers in them

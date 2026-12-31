@@ -161,6 +161,13 @@ def _check_steps(iters, checkpoint_every):
             raise NotImplementedError("CG checkpointing supports reverse mode only")
 
 
+def _step_ratio(numerator, denominator):
+    # A finite ratio of tiny residual products can have an intermediate
+    # reciprocal square outside float32 in reverse-over-reverse AD.
+    # Widen only this scalar operation, preserving the recurrence dtype.
+    return (numerator.double() / denominator.double()).to(numerator.dtype)
+
+
 def _cg_solver(apply, residual, iters, checkpoint_every):
     """Bind a fixed action for a single real or complex CG recurrence."""
 
@@ -174,12 +181,12 @@ def _cg_solver(apply, residual, iters, checkpoint_every):
             curvature = _dot(p, q)
             if not 0 < float(curvature.detach()) < math.inf:
                 raise ArithmeticError(f"invalid CG curvature at step {i + 1}")
-            alpha = rr / curvature
+            alpha = _step_ratio(rr, curvature)
             x = x + alpha * p
             if i + 1 < iters:
                 r = r - alpha * q
                 z, size = residual(r)
-                p = z + (size / rr) * p
+                p = z + _step_ratio(size, rr) * p
                 rr = size
         return x, r, p, rr
 

@@ -293,6 +293,10 @@ class Noisy:
 
 def _factor(coils: torch.Tensor, C: int, data: torch.Tensor) -> torch.Tensor:
     """L of ``coils = L L^H`` as pairs."""
+    # The common factor reader addresses float pairs by 2*(row*C+col)
+    # in signed 32-bit arithmetic. Check before constructing the factor.
+    if C < 1 or 2 * C * C > 2**31:
+        raise ValueError("coils: factor needs from 1 to 32768 channels")
     psi = torch.as_tensor(coils).detach().to(torch.complex128)
     if tuple(psi.shape) != (C, C):
         raise ValueError(f"coils: ({C}, {C}), not {tuple(psi.shape)}")
@@ -581,6 +585,8 @@ class _Sensitivity:
 def _sources(given) -> tuple[Noisy, ...]:
     if not given or not all(isinstance(s, Noisy) for s in given):
         raise TypeError("the data of the program, each as uncertainty.Noisy")
+    if len(given) > REPLICAS:
+        raise ValueError("too many uncertainty sources for independent positions")
     return given
 
 
@@ -956,6 +962,8 @@ def covariance(
         probes = math.ceil(1 / (2 * error**2))
     if probes < 1:
         raise ValueError("probes: at least 1")
+    if (method != "gradients" or check) and probes + int(check) > DRAWS:
+        raise ValueError("probes: no room for all requested source numbers")
     J = _Sensitivity(program, sources)
     outputs = _Outputs(J.made, space, joint)
     if method != "probes" and (method == "gradients" or len(outputs.names) <= probes):
@@ -1041,6 +1049,8 @@ def replicas(
     sources = _sources(data)
     if count < 2:
         raise ValueError("count: at least 2")
+    if count > DRAWS:
+        raise ValueError("count: more than the supported samples per source")
     sums = outputs = None
     into = _places(sources)
     for k in range(count):

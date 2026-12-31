@@ -17,6 +17,7 @@ import torch.autograd.forward_ad as fw
 
 from . import _compile, _runtime
 from ._call import call
+from ._stencil_response import Pointwise
 
 _ELEMENT = {
     torch.float32: "f32",
@@ -41,7 +42,7 @@ class _Spec(NamedTuple):
     routes: tuple[tuple[int, int, int], ...]
     factor_offsets: tuple[tuple[tuple[int, ...], ...], ...]
     strides: tuple[int, ...]
-    response: str | None = None
+    response: str | Pointwise | None = None
     factor_shapes: tuple[tuple[int, ...], ...] = ()
     factor_channels: tuple[tuple[int, ...], ...] = ()
     active_terms: tuple[bool, ...] = ()
@@ -72,7 +73,7 @@ def stencil(
     strides: Sequence[int] | None = None,
     input_spatial: Sequence[int] | None = None,
     adjoint: bool = False,
-    response: str | None = None,
+    response: str | Pointwise | None = None,
 ) -> torch.Tensor:
     """Sum weights[t,p] * field[p + offsets[t]], or apply the field adjoint.
 
@@ -111,7 +112,10 @@ def stencil(
     ):
         raise TypeError("use real or complex f32/f64 and matching or real weights")
     if response is not None:
-        if response not in ("pseudo_huber", "influence"):
+        if isinstance(response, Pointwise):
+            if response.dtype != field.dtype:
+                raise ValueError("response dtype must match the field")
+        elif response not in ("pseudo_huber", "influence"):
             raise ValueError("use pseudo_huber or influence for a stencil response")
         if adjoint:
             raise ValueError(
@@ -257,6 +261,20 @@ def _nested(spec, slots):
 def _response_action(spec, slots, d, *, transpose):
     # Recompute the sum inside the slope kernel to avoid saving an extra
     # grid in the forward pass. Complex pullbacks use the real pairing.
+    if isinstance(spec.response, Pointwise):
+
+        def column(i):
+            return _Apply.apply(
+                spec._replace(response=spec.response.partial(i)), *slots
+            )
+
+        a = column(0)
+        if not d.is_complex():
+            return d * a
+        b = column(1)
+        if transpose:
+            return torch.complex((a.conj() * d).real, (b.conj() * d).real)
+        return d.real * a + d.imag * b
     if spec.response == "pseudo_huber":
         slope = _Apply.apply(spec._replace(response="influence"), *slots)
         if slope.is_complex() and not transpose:
@@ -336,6 +354,9 @@ def _response(spec, grid, output):
         f"  ^bb0(%u: {kind}, %unused: {result}):",
         f"    %one = arith.constant 1.0 : {elem}",
     ]
+    if isinstance(spec.response, Pointwise):
+        value = spec.response.emit(lines, elem, kind)
+        return [*lines, f"    linalg.yield {value} : {result}", f"  }} -> {output}"]
     parts = ("re", "im") if spec.dtype in _REAL else ("u",)
     scale = "%one"
     for p in parts:
@@ -585,7 +606,10 @@ def _bundle_forms(specs, limit):
                 if _partial(variant, slot) is variant:
                     add(variant, slot)
     for spec in specs:
-        if spec.response is not None:
+        if isinstance(spec.response, Pointwise):
+            for response in spec.response.variants():
+                add(spec._replace(response=response), 2)
+        elif spec.response is not None:
             responses = {spec.response, "influence"}
             if spec.dtype not in _REAL:
                 responses.add("curvature")

@@ -62,7 +62,22 @@ def batch_controls(tmp, probe):
         any_cu.write_text(source)
 
 
-def build(dest, compiler, batch=False, clean=False):
+def admission_controls(tmp):
+    """Cross 1/2/all coil owners with multidimensional or axiswise FFT."""
+    batch_controls(tmp, False)
+    patch = ROOT / "bench/schedule_cpu_admission.patch"
+    source = Path(tmp) / "runtime/cuda/lines/any.cu"
+    if (
+        hashlib.sha256(source.read_bytes()).hexdigest()
+        != "51fd695977e47cff2bfe9ca36a7bc477226183e3607c91c3ea8635eaa5f9aa51"
+    ):
+        raise ValueError("review changed batch controls before testing admission")
+    subprocess.run(["git", "apply", "--unidiff-zero", patch], cwd=tmp, check=True)
+
+
+def build(dest, compiler, batch=False, clean=False, admission=False):
+    if admission and (batch or not clean):
+        raise ValueError("use a separate clean admission build")
     base = Path(os.environ["MRLANG_KERNELS"]).resolve(strict=True)
     (name,) = base.glob("lines_cpu_x86-64-v4.so")
     dest.mkdir()
@@ -70,7 +85,9 @@ def build(dest, compiler, batch=False, clean=False):
         lines = Path(tmp) / "runtime/cuda/lines"
         shutil.copytree(ROOT / "runtime", Path(tmp) / "runtime")
         header = lines / "lines.cuh"
-        if batch:
+        if admission:
+            admission_controls(tmp)
+        elif batch:
             batch_controls(tmp, not clean)
         if not clean:
             header.write_text(instrument(header.read_text()))

@@ -48,6 +48,7 @@ from ._linop import (
     keep_runs,
     run_places,
 )
+from ._rounding import halves
 from ._runtime import gridded_takes, nufft_library
 
 TOLERANCE = 1e-3  # bartorch's default
@@ -1068,7 +1069,7 @@ class NUFFT(LinearOperator):
         CUDA only: the Toeplitz function in 16 bits and only where samples
         reach.
     storage : ``torch.float32`` or ``torch.bfloat16``, optional
-        How the Toeplitz function is kept.  Left out, a real one above 16 MiB is
+        Unless ``MRLANG_HALVES=0``, a real function above 16 MiB is
         rounded to bfloat16: on a card always, on a processor with a basis.  That
         halves its memory, and an iteration takes about a tenth less.  ``A.N``
         stays symmetric, but long solves amplify the rounding.  On an A40, radial,
@@ -1127,7 +1128,9 @@ class NUFFT(LinearOperator):
                 "the Toeplitz function is kept in torch.float32 or torch.bfloat16"
             )
         #: float32 was asked for, so the function is not rounded, whatever its size.
-        self._unrounded = storage == torch.float32
+        self._unrounded = storage == torch.float32 or (
+            storage is None and not low_memory and not halves()
+        )
         if storage is None and low_memory:
             storage = torch.bfloat16
         self.storage = None if self._unrounded else storage

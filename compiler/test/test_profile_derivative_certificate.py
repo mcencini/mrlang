@@ -1,12 +1,14 @@
 """Check CPU T1/T2 profile signal and Jacobian writes, including tails."""
 
 import functools
+from collections import deque
 from re import findall
 
 import pytest
 import test_indirect_certificate as indirect
 import test_profile_launch_certificate as launch
 from test_indirect_certificate import change
+from test_profile_store_certificate import projected_reads
 
 pytestmark = indirect.pytestmark
 CHECKED = launch.CHECKED.with_name("ProfileDerivativeProducts.lean")
@@ -25,13 +27,13 @@ class Slice:
 
     def __init__(self, worker, base, lanes):
         self.start = worker.index(f"%{base} = shl i64 %0, 1")
-        self.lines = iter(worker[self.start :])
+        self.lines = deque(worker[self.start :])
         self.n = base
         self.lanes = lanes
         self.vec = f"<{lanes} x float>"
 
     def check(self, expected):
-        got = next(self.lines, None)
+        got = self.lines.popleft() if self.lines else None
         if expected != got:
             raise ValueError(f"expected {expected}, found {got}")
 
@@ -140,6 +142,10 @@ def extract(text, lanes, projected):
         x = k - 1 if i else 0
         required.append(f"%{k} = call i64 @llvm.smin.i64(i64 %{x}, i64 %113)")
     if projected:
+        scratch, imag_signal = projected_reads(
+            worker, s.start, base, lanes, 272 + delta
+        )
+        real_signal = scratch + 1
         required += [
             f"%{271+delta} = mul i64 %34, 6",
             f"%{272+delta} = alloca {s.vec}, i64 %{271+delta}, align {4*lanes}",
@@ -149,9 +155,9 @@ def extract(text, lanes, projected):
             f"%{row-1} = mul i64 %{2625+delta}, %{280+delta}",
             f"%{row} = add i64 %{row-1}, %{282+delta}",
             f"%{base-6} = mul i64 %{2625+delta}, 6",
-            f"%{base-5} = getelementptr {s.vec}, ptr %{272+delta}, i64 %{base-6}",
         ]
     else:
+        real_signal, imag_signal = base - 16, base - 13
         required += [
             f"%{2338+delta} = mul i64 %{2335+delta}, %21",
             f"%{2339+delta} = getelementptr i32, ptr %17, i64 %{2338+delta}",
@@ -164,9 +170,7 @@ def extract(text, lanes, projected):
             raise ValueError(f"missing {line}")
 
     start = s.value("shl i64 %0, 1")
-    signal = s.pair(
-        f"%{base-(4 if projected else 16)}", f"%{base-(1 if projected else 13)}"
-    )
+    signal = s.pair(f"%{real_signal}", f"%{imag_signal}")
     left = s.value("sub i64 %1, %0")
     full = s.value(f"icmp sgt i64 {left}, {lanes-1}")
     s.write(signal, row, start, left, full, "")
@@ -178,6 +182,19 @@ def extract(text, lanes, projected):
     def mul(x, y):
         return s.value(f"fmul contract {v} {x}, {y}")
 
+    # GCC and Clang evaluate independent builder arguments in different
+    # orders. Preserve exact SSA dependence and the order of subtraction.
+    def real_part(x, y, re, im):
+        if s.lines[0] == f"%{s.n} = fmul contract {v} {y}, {im}":
+            ii, rr = mul(y, im), mul(x, re)
+        else:
+            rr, ii = mul(x, re), mul(y, im)
+        return s.value(f"fsub contract {v} {rr}, {ii}")
+
+    def imag_part(x, y, re, im):
+        ir, ri = mul(y, re), mul(x, im)
+        return s.value(f"fadd contract {v} {ri}, {ir}")
+
     for col in range(2):
         if col:
             if not projected:
@@ -186,7 +203,7 @@ def extract(text, lanes, projected):
         if projected:
             scaled = []
             for field in [2 + 2 * col, 3 + 2 * col]:
-                ptr = s.value(f"getelementptr {v}, ptr %{base-5}, i64 {field}")
+                ptr = s.value(f"getelementptr {v}, ptr %{scratch}, i64 {field}")
                 num = s.value(f"load {v}, ptr {ptr}, align {4*lanes}")
                 scaled.append(mul(num, slope))
             re, im = scaled
@@ -194,10 +211,11 @@ def extract(text, lanes, projected):
         else:
             x, y = mul(ar, slope), mul(ai, slope)
             re, im = f"%{base-10+6*col}", f"%{base-7+6*col}"
-        rr, ii = mul(x, re), mul(y, im)
-        a = s.value(f"fsub contract {v} {rr}, {ii}")
-        ir, ri = mul(y, re), mul(x, im)
-        b = s.value(f"fadd contract {v} {ri}, {ir}")
+
+        if projected and imag_signal < real_signal:
+            b, a = imag_part(x, y, re, im), real_part(x, y, re, im)
+        else:
+            a, b = real_part(x, y, re, im), imag_part(x, y, re, im)
         s.write(
             s.pair(a, b), row, start, left, full, (1 if projected else 14) + col, col
         )
@@ -285,10 +303,25 @@ def test_refuse_mutated_derivative(lanes, projected):
     if projected:
         with pytest.raises(ValueError):
             extract(change(text, "mul i64 %34, 6", "mul i64 %34, 4"), lanes, projected)
+        scratch = (
+            base - 2
+            if f"%{base-5} = or disjoint i64 %{base-6}, 1" in text
+            else base - 5
+        )
+        with pytest.raises(ValueError):
+            extract(
+                change(
+                    text,
+                    f"or disjoint i64 %{base-6}, 1",
+                    f"or disjoint i64 %{base-6}, 2",
+                ),
+                lanes,
+                projected,
+            )
         for k in (2, 3, 4, 5):
-            slot = f"ptr %{base-5}, i64 {k}"
+            slot = f"ptr %{scratch}, i64 {k}"
             with pytest.raises(ValueError):
-                extract(change(text, slot, f"ptr %{base-5}, i64 6"), lanes, projected)
+                extract(change(text, slot, f"ptr %{scratch}, i64 6"), lanes, projected)
     for old, new in (
         ("%114 = call i64 @llvm.smin.i64", "%114 = call i64 @llvm.smax.i64"),
         ("mul i64 %114, %90", "mul i64 %114, %95"),

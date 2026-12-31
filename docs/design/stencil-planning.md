@@ -102,9 +102,10 @@ traffic. `traffic_bytes` includes logical reads and writes, including for
 site coefficients. These estimates are independent of measured RSS.
 
 The planner covers repeated scalar rules and one terminal reduction.
-Arbitrary mixed operator graphs, native cross-kernel fusion, routed
-nonlinear expressions, multidimensional partition search and distributed
-schedule selection remain outside this CPU scope.
+Use [stencil chains](stencil-stages.md) for routed nonlinear stages.
+Arbitrary mixed operator graphs, native cross-kernel fusion,
+multidimensional partition search and distributed schedule selection
+remain outside this CPU scope.
 
 ## Development measurements
 

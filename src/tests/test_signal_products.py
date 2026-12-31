@@ -214,9 +214,235 @@ def test_expanded_input_binding_and_refusals():
     with pytest.raises(ValueError, match="contrasts"):
         mr.signal_derivatives(model, x, d, contrasts=False)
     plan = mr.signal_derivatives(model, x, d)
-    with pytest.raises(ValueError, match="independent"):
-        plan.variance(
-            mr.uncertainty.Noisy(x, coils=torch.eye(2), axis=1), plan.signal()
-        )
+    with pytest.raises(ValueError, match="bound point"):
+        plan.variance(mr.uncertainty.Noisy(x + 1), plan.signal())
     with pytest.raises(ValueError, match="finite detached"):
         plan.mixed_vjp(torch.full((2, 4), float("nan"), dtype=torch.complex64))
+
+
+def test_readout_rules_and_sharing():
+    rng = torch.Generator().manual_seed(295)
+    x, d, v = 0.3 * torch.randn(3, 4, 3, generator=rng)
+    weights, dw, scale, probe = torch.randn(
+        4, 3, 4, generator=rng, dtype=torch.complex64
+    )
+    shape = probe.shape
+    calls = []
+
+    def opaque(z):
+        calls.append(None)
+        return z.detach().square()
+
+    manual = mr.TorchFunction(
+        opaque,
+        shape,
+        shape,
+        jvp=lambda z, v: 2 * z * v,
+        vjp=lambda z, y: 2 * z.conj() * y,
+    )
+    manual_pair = (lambda z, d, v: 2 * d * v, lambda z, d, y: 2 * d.conj() * y)
+
+    def smooth(z):
+        # Mix voxels and contrasts, with real-linear complex derivatives.
+        return z + 0.1j * z.roll(1, 1).conj() * z.roll(1, 0)
+
+    auto = mr.TorchFunction(smooth, shape, shape)
+    readout = auto @ mr.Diagonal(scale) @ manual + (0.25 + 0.5j) * manual
+    model = mr.SignalModel(lambda p: p.exp())
+    plan = mr.signal_derivatives(
+        model,
+        x,
+        d,
+        encoding=mr.Diagonal(weights),
+        dencoding=mr.Diagonal(dw),
+        readout=readout,
+        mixed_rules={manual: manual_pair},
+        contrasts=1,
+    )
+    assert len(calls) == 1
+    assert [kind for _, kind in plan.plan.readout] == [
+        "explicit",
+        "generated",
+        "torch.func",
+        "exact",
+    ]
+    assert plan.plan.readout_retained_bytes >= scale.nbytes
+    assert plan.plan.readout_weights[0][0].rounding_norm == 0
+    assert plan.plan.readout_workspace_bytes >= 0
+    ref_scale = scale.cdouble()
+    scale.zero_()
+    psi = torch.tensor([[2.0, 0.3, -0.1], [0.3, 1.0, 0.25], [-0.1, 0.25, 1.3]])
+    std = 1 + x.square()
+    noise = mr.uncertainty.Noisy(x, std, coils=psi, axis=1)
+    b = v.double()
+
+    def reference(t):
+        p = x.double() + t * d.double()
+
+        def out(z):
+            q = (z.exp().T * (weights.cdouble() + t * dw.cdouble())).square()
+            return smooth(ref_scale * q) + (0.25 + 0.5j) * q
+
+        def dense(z):
+            return torch.view_as_real(out(z)).flatten()
+
+        jac = torch.autograd.functional.jacobian(dense, p).flatten(1)
+        fit = torch.linalg.solve(
+            jac.T @ jac + 3 * torch.eye(p.numel()), b.flatten()
+        ).view_as(p)
+        y = out(p)
+        jv = torch.view_as_complex((jac @ b.flatten()).reshape(*shape, 2))
+        jt = (jac.T @ torch.view_as_real(probe.cdouble()).flatten()).view_as(p)
+        g = (jac.T @ torch.view_as_real(y - probe).flatten()).view_as(p)
+        scaled = jt * (std.double() + t * d.double())
+        var = ((scaled @ psi.double()) * scaled).sum()
+        return y, jv, jt, g, var, fit
+
+    h = 1e-5
+    value = reference(0)
+    change = [
+        (u - w) / (2 * h) for u, w in zip(reference(h), reference(-h), strict=True)
+    ]
+    _, g, hvp = plan.loss(probe)
+    var, dvar = plan.variance(noise, probe, dstd=d)
+    z, dz = plan.normal_response(v, lam=3.0, tol=3e-5)
+    plan.signal().zero_()
+    plan.directional().zero_()
+    got = plan.signal(), plan.jvp(v), plan.vjp(probe), g, var, z
+    delta = plan.directional(), plan.mixed(v), plan.mixed_vjp(probe), hvp, dvar, dz
+    for actual, expected in zip((*got, *delta), (*value, *change), strict=True):
+        torch.testing.assert_close(actual, expected.to(actual), rtol=3e-4, atol=5e-5)
+    assert len(calls) == 1
+
+
+def test_readout_refusals():
+    x = torch.ones(3, 2)
+    model = mr.SignalModel(lambda p: p.square())
+    shape = (2, 3)
+
+    def bind(op, **kwargs):
+        return mr.signal_derivatives(model, x, x, readout=op, **kwargs)
+
+    opaque = mr.TorchFunction(
+        lambda y: y.detach(), shape, shape, lambda y, v: v, lambda y, q: q
+    )
+    with pytest.raises(NotImplementedError, match="rule pair"):
+        bind(opaque)
+    with pytest.raises(NotImplementedError, match="rule pair"):
+        bind(opaque, mixed_rules={opaque: (lambda x, d, v: v, None)})
+    auto = mr.TorchFunction(lambda y: y.square(), shape, shape)
+    with pytest.raises(ValueError, match="unused"):
+        bind(auto, mixed_rules={opaque: ()})
+    with pytest.raises(ValueError, match="shape"):
+        bind(mr.TorchFunction(lambda y: y.real, shape, shape))
+    with pytest.raises(ValueError, match="shape"):
+        bind(mr.TorchFunction(lambda y: y, x.shape, x.shape))
+    with pytest.raises(RuntimeError, match="independent"):
+        bind(mr.TorchFunction(lambda y: y.detach(), shape, shape))
+    with pytest.raises(NotImplementedError, match="no mixed"):
+        bind(model)
+    with torch.inference_mode(), pytest.raises(ValueError, match="inference mode"):
+        bind(auto)
+
+
+@pytest.mark.parametrize("midpoint", [False, True])
+def test_moving_event_with_fixed_topology(midpoint):
+    # The number of steps and the order of the pre/post observations stay
+    # fixed. The event, all step lengths and each stage time move with tau.
+    def train(p):
+        z, r, a, b, tau, gain = (p[..., i : i + 1] for i in range(6))
+
+        def segment(z, t, h, u, n):
+            for _ in range(n):
+                slope = u + t - r * z
+                if midpoint:
+                    slope = u + (t + h / 2) - r * (z + h * slope / 2)
+                z = z + h * slope
+                t = t + h
+            return z
+
+        before = segment(z, tau * 0, tau / 2, a, 2)
+        after = (gain * before).sin() + gain * tau
+        end = segment(after, tau, (1 - tau) / 3, b, 3)
+        return torch.cat((before, after, end), -1)
+
+    x = torch.tensor([[0.3, 1.7, -0.3, 0.5, 0.4, 0.7], [0.6, 2.0, 0.4, -0.7, 0.3, 1.2]])
+    d = torch.zeros_like(x)
+    d[:, 4] = 1
+    v = torch.tensor([0.1, 0.4, 0.3, -0.2, 0.0, 0.5]).expand_as(x)
+    plan = mr.signal_derivatives(mr.SignalModel(train), x, d, contrasts=2)
+
+    # Equivalent affine ODE in augmented coordinates (z, t, 1). The
+    # discrete propagator is a polynomial in its generator, per segment.
+    def reference(p, method=midpoint):
+        z, r, a, b, tau, gain = p.T
+
+        def segment(z, t, length, u, n):
+            m = p.new_zeros(len(p), 3, 3)
+            m[:, 0, 0], m[:, 0, 1], m[:, 0, 2], m[:, 1, 2] = -r, 1.0, u, 1.0
+            h = m * length[:, None, None] / n
+            step = torch.eye(3) + h
+            if method:
+                step = step + (h @ h) / 2
+            start = torch.stack([z, t, torch.ones_like(t)], -1)
+            return (torch.linalg.matrix_power(step, n) @ start[..., None])[:, 0, 0]
+
+        before = segment(z, torch.zeros_like(tau), tau, a, 2)
+        after = (gain * before).sin() + gain * tau
+        end = segment(after, tau, 1 - tau, b, 3)
+        return torch.stack([before, after, end])
+
+    point = x.double()
+    h = 2.0e-4
+
+    def products(sign):
+        p = (point + sign * h * d.double()).requires_grad_()
+        y, jv = torch.autograd.functional.jvp(reference, p, v.double())
+        g = torch.autograd.grad(reference(p).sum(), p)[0]
+        return y, jv, g
+
+    values, tangent, cotangent = products(0)
+    actual = plan.signal(), plan.jvp(v), plan.vjp(torch.ones_like(plan.signal()))
+    for got, want in zip(actual, (values, tangent, cotangent), strict=True):
+        torch.testing.assert_close(got, want.to(got), atol=2e-6, rtol=3e-5)
+    delta = (
+        plan.directional(),
+        plan.mixed(v),
+        plan.mixed_vjp(torch.ones_like(plan.signal())),
+    )
+    for got, plus, minus in zip(delta, products(1), products(-1), strict=True):
+        torch.testing.assert_close(
+            got, ((plus - minus) / (2 * h)).to(got), atol=2e-6, rtol=3e-5
+        )
+    assert (plan.signal().real - reference(point, not midpoint)).norm() > 0.02
+
+
+def test_training_predictor():
+    gen = torch.Generator().manual_seed(283)
+    a, da = torch.randn(2, 3, 2, generator=gen)
+    b, db = torch.randn(2, 2, generator=gen)
+    features = torch.randn(4, 3, generator=gen)
+    target = torch.randn(2, 4, generator=gen, dtype=torch.complex64)
+
+    def predict(w, bias):
+        return torch.sigmoid(features @ w + bias)
+
+    x, d = torch.func.jvp(predict, (a, b), (da, db))
+    model = mr.SignalModel(lambda p: (-p).exp())
+    op = mr.TorchFunction(lambda y: y * y.conj(), target.shape, target.shape)
+    plan = mr.signal_derivatives(model, x, d, readout=op)
+    loss, grad, delta = plan.training_loss(target, predict, (a, b), (da, db))
+
+    w, bias = a.double().requires_grad_(), b.double().requires_grad_()
+    signal = (-2 * torch.sigmoid(features.double() @ w + bias)).exp().T
+    want = (signal - target).abs().square().sum() / 2
+    g = torch.autograd.grad(want, (w, bias), create_graph=True)
+    dg = torch.autograd.grad(pair(g[0], da) + pair(g[1], db), (w, bias))
+    for got, expect in zip((loss, *grad, *delta), (want, *g, *dg), strict=True):
+        torch.testing.assert_close(got, expect.to(got), rtol=1e-5, atol=2e-6)
+    with pytest.raises(ValueError, match="bound point and direction"):
+        plan.training_loss(target, predict, (a, b), (da, -db))
+    with pytest.raises(ValueError, match="matching"):
+        plan.training_loss(target, predict, (a, b), (da,))
+    with torch.inference_mode(), pytest.raises(ValueError, match="inference mode"):
+        plan.vjp(target)

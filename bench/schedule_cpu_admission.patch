@@ -1,0 +1,29 @@
+--- a/runtime/cuda/lines/any.cu
++++ b/runtime/cuda/lines/any.cu
+@@ -2030 +2030 @@
+-		SERIAL, PARKED, AXISWISE,
++		SERIAL, PARKED, AXISWISE, TWO, TWO_AXIS, SERIAL_AXIS,
+@@ -4564 +4564 @@
+-			if (AXISWISE == way) {
++			if ((AXISWISE == way) || (TWO_AXIS == way) || (SERIAL_AXIS == way)) {
+@@ -5040 +5040 @@
+-		if (!apart && !in_turn.empty() && ((COILS == way) || (SERIAL == way) || (PARKED == way) || (AXISWISE == way) || side_by_side(parts, before_turns(), 1, true))) {
++		if (!apart && !in_turn.empty() && ((COILS == way) || (SERIAL == way) || (PARKED == way) || (AXISWISE == way) || (TWO == way) || (TWO_AXIS == way) || (SERIAL_AXIS == way) || side_by_side(parts, before_turns(), 1, true))) {
+@@ -5049 +5049,5 @@
+-			over_threads((SERIAL == way) ? 1 : std::min(parts, (size_t)threads_of()), [&](size_t, size_t) {
++			const size_t workers = std::min(parts, (size_t)threads_of());
++			const size_t count = ((SERIAL == way) || (SERIAL_AXIS == way)) ? 1
++				: ((TWO == way) || (TWO_AXIS == way)) ? std::min(workers, (size_t)2) : workers;
++
++			over_threads(count, [&](size_t, size_t) {
+@@ -5183 +5187 @@
+-		if (may(COILS) || (SERIAL == way) || (PARKED == way) || (AXISWISE == way))
++		if (may(COILS) || (SERIAL == way) || (PARKED == way) || (AXISWISE == way) || (TWO == way) || (TWO_AXIS == way) || (SERIAL_AXIS == way))
+@@ -5201 +5205 @@
+-		case SERIAL: case PARKED: case AXISWISE:
++		case SERIAL: case PARKED: case AXISWISE: case TWO: case TWO_AXIS: case SERIAL_AXIS:
+@@ -5323,0 +5328 @@
++		case TWO: case TWO_AXIS: return held() * std::min(threads, (int64_t)2);
+@@ -5337 +5342 @@
+-	"serial", "parked", "axiswise",
++	"serial", "parked", "axiswise", "two", "two axis", "serial axis",
