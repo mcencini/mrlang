@@ -161,7 +161,9 @@ the same operator libraries.
 | 1 | Python GMRES(8) | 18 | 169,024 | 1.24e-6 | 1.25e-6 | 3.33 |
 | 1 | Native GMRES(8) | 18 | 169,024 | 1.24e-6 | 1.25e-6 | 1.46 |
 
-Native GMRES was faster on both examples and used more workspace than
+In the [earlier comparison with the Python loop](https://github.com/mcencini/mrlang/blob/cb67d976/docs/design/square-mri-solvers.md#nonsymmetric-coil-consistency),
+least squares won the best elapsed comparison on each example.
+Native GMRES was faster on both examples in this run and used more workspace than
 LSQR or LSMR. At ridge 0.01 the native and Python GMRES process medians
 ranged from 2.19 to 3.76 ms and from 10.14 to 12.02 ms respectively.
 The host was shared. Other cgroup work averaged 0.06 to 0.67 CPUs

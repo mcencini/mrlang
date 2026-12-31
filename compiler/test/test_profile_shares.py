@@ -18,6 +18,7 @@ def test_profile_shares(tmp_path):
         [
             CXX,
             "-std=c++17",
+            "-pthread",
             "-I",
             RUNTIME,
             HERE / "profile-shares.cpp",

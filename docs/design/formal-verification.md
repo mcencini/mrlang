@@ -1652,7 +1652,18 @@ It compares contiguous shares, round-robin requests and a single
 participant draining all shares for 4,128 combinations of team size
 and group count, including 2⁶⁰. The [source checks](../../compiler/test/test_profile_shares.py)
 pin zero initialization, the eight-piece step, relaxed load and atomic
-reservation. The probe does not exercise simultaneous threads.
+reservation.
+
+A second part calls the runtime fork through a C++ thread backend.
+It starts two, four or seven participants together and records group
+visits with atomic counters. For each of six counts, including empty
+shares and a 4,099-group loop, test both a matching team and one fewer
+thread than requested. The latter must use contiguous ownership. Check
+that every group is visited once and that the previous thread-local
+cursor is restored on return. All 36 launches passed five runs each
+with GCC and Clang at `-O3`. These checks exercise simultaneous
+reservations and real microtask dispatch. They do not prove liveness
+or verify OpenMP implementations.
 
 ```sh
 python -m pytest -q compiler/test/test_profile_shares.py compiler/test/test_profile_store_certificate.py

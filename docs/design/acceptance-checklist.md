@@ -59,6 +59,8 @@ only to the paths named. The open steps below can proceed on CPU.
   through the OpenMP capture and reload under stated premises (#936).
 - [x] (173.03 → 173.02) [Check exclusive full and masked signal writes](formal-verification.md#cpu-epg-signal-writes-across-vector-widths)
   for CPU EPG launches with four, eight and sixteen lanes.
+- [x] (173.03 → 173.02) [Check static and stolen group assignments](formal-verification.md#cpu-epg-group-assignment-and-atomic-tickets)
+  with Lean ticket bounds and a concurrent CPU runtime probe.
 - [ ] (173.03 → 173.02) Verify projected and derivative outputs, general launch marshalling,
   concurrent writes and the upstream arithmetic.
 - [x] (412.04 → 412.05) [Compare the full reported set, executable ways and shortlists](scheduling-acceptance.md#cpu-coverage-at-equal-trial-budgets)
@@ -209,6 +211,7 @@ The remaining implementation work can proceed in parallel. The completed A40 com
 - [ ] **173.01** Extend exact rewrite correspondence outside the normal rules to remaining gather, scatter, basis, map, sparse and local passes with checked premises.
 - [ ] **173.02** Attach theorem identifiers and guard certificates to MLIR rewrites. Evaluate MLIR hooks, SMT for shape, alias and index checks and Alive2 for supported LLVM fragments. Document trust boundaries.
 - [ ] **173.03** Establish memory and concurrency correspondence for emitted programs and schedules.
+  - [x] [Prove disjoint atomic tickets](formal-verification.md#cpu-epg-group-assignment-and-atomic-tickets) under explicit team and counter assumptions. Check actual fork and dispatch with simultaneous workers.
   - [x] [Prove coverage and exclusive signal writes](formal-verification.md#cpu-epg-signal-writes-across-vector-widths) for three CPU vector widths and test 59 tail and full lengths with Clang.
   - [x] [Verify routing of 84 ABI words and the voxel count](formal-verification.md#cpu-epg-launch-arguments-and-b1-reads) and inspect concrete native and ctypes launch packets (#936).
   - [x] [Prove pulse row and profile bounds](formal-verification.md#cpu-epg-pulse-loop-control-flow) for the four-lane CPU worker under the stated descriptor and conversion assumptions (#928).
@@ -277,6 +280,7 @@ negative results. Each item below links back by issue number to phase 1.
 - [x] (259.10, 290.11) [Check coupled field recovery against a small complex128 DFT](field-split.md#development-evidence) and compare with ordinary CG at three grid sizes. Include the two smaller plain-CG wins (#925).
 - [x] (259.10, 290.11) [Compare two shifts on a noisy masked image](screened-poisson.md#cpu-development-comparison) including setup, fine products, planned bytes and the plain CG win (#930).
 - [x] (290.03, 290.11) [Compare fixed-point coil completion and hard Fourier constraints](square-mri-solvers.md) with complex128 and SciPy references. Report the LSQR time and memory win despite more products (#936).
+- [x] (290.11) [Compare native and prior GMRES, LSQR and LSMR](square-mri-solvers.md#nonsymmetric-coil-consistency) on the same two calibrated equations. Include GMRES's larger workspace.
 - [ ] (259.10, 290.03, 290.11) Complete CPU solver comparisons and record which methods earned inclusion.
 - [ ] (287.08) Measure CPU halo, intermediate storage and realistic application costs.
 - [ ] (173.04–05) Check CPU numerical and uncertainty bounds against the implementation.
