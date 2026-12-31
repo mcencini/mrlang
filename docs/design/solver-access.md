@@ -40,3 +40,111 @@ These are finite checks of the named native paths. The caller must
 still provide valid descriptors and successful storage for the promised
 capacity. Tensor allocation, compiler correctness, cache contention,
 all code generation targets and device arithmetic remain separate obligations.
+
+## Solver lifetimes and machine accesses
+
+[The native harness](../../verification/diagnostics/check_solver_access.cpp)
+builds a one-turn list using `Compiled`, supplies storage according to the
+actual cell and overlay decisions and runs `mrlang_cpu_layer`. The inputs
+are synthetic complex64 vectors. One CG iteration with normal operator
+2I and optional inverse ½I must return half the right side. The final
+sum adds a bias which remains live across the entire solve. The operator
+uses the library SCALE step bracketed by HOST callbacks that only record
+the slots, mark the trace and optionally fail.
+
+[The trace checker](../../verification/diagnostics/check_solver_access.py)
+compares three descriptions of the same execution.
+
+1. For the lowered SUM, SOLVE and RUN subset, the C++ driver reconstructs
+   logical uses from named operands plus implicit CG cells and checks
+   native first/last positions, retained inputs, outputs, ownership and
+   the values of borrowed inputs. The event list for Lean comes directly
+   from `Node::reads` and `Node::writes`. A SOLVE internally **reads**
+   X/R/P/Q even though these cells appear in its write list. The union
+   suffices for retirement here. Treating the read list alone as an
+   execution trace would miss accesses.
+2. Lean checks the observed retirement values against
+   [scan and retire](../../verification/MriVerification/SolverLastUse.lean),
+   shifting native times by one so that NONE is zero. It applies the
+   spent-input or ordinary endpoint theorem to each simultaneous handoff.
+   For a rank-changing RUN overlay after the solve it checks the actual
+   [time mask and exclusion](../../verification/MriVerification/SolverOverlay.lean)
+   and [physical byte capacity](../../verification/MriVerification/OverlayCapacity.lean).
+   For APART it proves the four observed views have pairwise disjoint
+   bytes and stay inside their 64-bit address space using
+   [ViewBounds](../../verification/MriVerification/ViewBounds.lean).
+   Equal obligations across configurations share one proof. A failed
+   callback still has a complete *planned* lifetime record.
+3. Valgrind Lackey observes loads, stores and modifications inside the
+   instrumented image arena. Twelve complete launches and their twelve
+   stepwise counterparts must agree on accessed slots and byte coverage
+   for each direction. Stepwise markers localize each access and nested
+   callbacks bound the actual operator calls. Every touched slot must
+   cover exactly the expected bytes, including the tail. Each P/Q byte
+   is initialized before its first read. A donated identity sum does no
+   work. An in-place bias sum reads each old byte before overwriting it.
+   The final values, input values and guard regions are checked in C++.
+
+The six configurations cover a zero start, a warm start, a staged
+warm start, staged preconditioning, a failing staged normal and staged
+execution followed by two rank-changing RUNs sharing Q after retirement.
+Each runs with retained 17-entry inputs and donated 257-entry inputs.
+In APART, only the vector pass can read X to stage it in P before the
+first normal. The normal reads P and writes Q. With preconditioning,
+R must be available to the inverse, which reads R and writes Q. The
+failed normal stops the execution before any further image access.
+The checker rejects seven injected trace faults covering an early P
+read, a one-byte overrun, a spurious identity write, a premature bias
+overwrite, an extra R staging read, a direct normal read of staged X
+and a write after failure. The invalid traces never execute.
+
+### Reproduce on Linux x86-64-v3
+
+Use Lean 4.19.0, GCC 14.2 and Valgrind 3.24.0. The solver translation
+unit can take several minutes to compile. The separate Lean imports need
+only the pinned standard library. The axiom guards on the last-use proofs
+remain unchanged. Run from the repository root in Bash.
+
+```bash
+set -e
+work=$(mktemp -d)
+export LEAN_PATH="$work"
+mkdir "$work/MriVerification"
+(
+  cd verification
+  for module in SolverLastUse SolverOverlay OverlayCapacity PlanOwnership ViewBounds
+  do
+    lean -o "$work/MriVerification/$module.olean" "MriVerification/$module.lean"
+  done
+)
+flags=(-O3 -std=c++17 -fPIC -fvisibility=hidden -fopenmp -ffp-contract=fast
+       -fno-math-errno -Wno-psabi -march=x86-64-v3)
+g++ "${flags[@]}" -I. compiler/test/solver_liveness.cpp -o "$work/liveness"
+"$work/liveness" 173 5000
+g++ "${flags[@]}" -I runtime -c verification/diagnostics/check_solver_access.cpp -o "$work/driver.o"
+g++ "${flags[@]}" -c runtime/cpu/solvers.cpp -o "$work/solver.o"
+g++ -fopenmp "$work/driver.o" "$work/solver.o" -o "$work/trace"
+export OMP_NUM_THREADS=1
+"$work/trace" > "$work/metadata"
+python3 verification/diagnostics/check_solver_access.py "$work/trace"
+```
+
+The independent optimized planner test covered 5,000 lists, 9,619
+same-operation handoffs and 128 overlay plans including one- and two-cell
+loans. It does not execute solver kernels. The trace diagnostic covers
+196 retirement comparisons, 24 ordinary and 22 spent-input handoffs,
+four Q overlays and 16 APART configurations. An additional diagnostic
+build with an optimized planner and `-O0` solver observed 67,348 image
+accesses. Instruction counts depend on optimization.
+
+### Limits
+
+The trace covers the dynamic image arena and the shown single-worker
+paths. It assumes correct marker placement and interpretation by Lackey.
+It does not prove that the extraction is complete for other kernels,
+bytes outside the arena, library-owned state, concurrent execution,
+multi-turn solves or all possible inputs. The split launch checks
+chronology within each step. Comparison to the whole launch checks
+the aggregate sets and the nested operator accesses. APART exercises
+the actual CPU branch with CPU storage. Device transfers, page locking,
+visibility and asynchronous retirement require separate evidence.
