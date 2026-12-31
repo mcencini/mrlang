@@ -57,6 +57,7 @@ import MriVerification.StencilClamp
 import MriVerification.StencilShift
 import MriVerification.StencilProducts
 import MriVerification.StencilAccessProducts
+import MriVerification.Slabs
 
 -- Review trusted axioms explicitly in CI. The guarded commands also reject
 -- a changed assumption set (e.g. sorryAx); do not just grep for "sorry".
@@ -840,3 +841,39 @@ import MriVerification.StencilAccessProducts
 /-- info: 'MriVerification.SourcePartition.factor' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in
 #print axioms MriVerification.SourcePartition.factor
+
+/-- info: 'MriVerification.Slabs.into_slabs' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.Slabs.into_slabs
+
+/-- info: 'MriVerification.Slabs.sliced_joined' depends on axioms: [Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.Slabs.sliced_joined
+
+/-- info: 'MriVerification.Slabs.repeated_joined' depends on axioms: [Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.Slabs.repeated_joined
+
+/-- info: 'MriVerification.Slabs.sliced_summed' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.Slabs.sliced_summed
+
+/-- info: 'MriVerification.Slabs.any_order' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.Slabs.any_order
+
+/-- info: 'MriVerification.Slabs.keeps_each' does not depend on any axioms -/
+#guard_msgs in
+#print axioms MriVerification.Slabs.keeps_each
+
+/-- info: 'MriVerification.Slabs.makes_each' does not depend on any axioms -/
+#guard_msgs in
+#print axioms MriVerification.Slabs.makes_each
+
+/-- info: 'MriVerification.Slabs.drops_each' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.Slabs.drops_each
+
+/-- info: 'MriVerification.Slabs.mixes_is_not_restricted' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.Slabs.mixes_is_not_restricted
