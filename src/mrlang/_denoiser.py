@@ -185,7 +185,8 @@ class Denoiser(nn.Module):
     device : optional
         Where the network runs; a card if there is one.
     dtype : torch.dtype, "auto" or None
-        Of the convolutions.  ``"auto"``: bfloat16 on a card that has it, float16
+        Of the convolutions. None keeps the original dtype.
+        ``"auto"``: bfloat16 on a card that has it, float16
         on one that does not; on the CPU bfloat16 where it has matrix units for it
         (Intel's AMX), else float32.  Norms are always in float32.
     batch : int or "auto"
@@ -232,7 +233,7 @@ class Denoiser(nn.Module):
         frames: bool = False,
         scale: str | float | None = "peak",
         device: str | torch.device | None = None,
-        dtype: torch.dtype | str | None = "auto",
+        dtype: torch.dtype | str | None = None,
         batch: int | str = "auto",
         randshift: bool = True,
         seed: int = 0,

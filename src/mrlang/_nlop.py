@@ -24,6 +24,7 @@ import torch
 
 from ._autograd import Once, linear_map, live, tracked
 from ._linop import LinearOperator, Mix, RealPart, _moved
+from ._rounding import halves
 from ._torchop import TorchOp
 
 
@@ -82,6 +83,9 @@ class NonlinearOperator:
         """The same in a solver's loop, which has no more use for ``J``, an
         earlier derivative: it may be written over and returned."""
         return self._evaluate_and_linearize(x)
+
+    def _solver_linearization(self, x: torch.Tensor, J: LinearOperator | None):
+        return self._approximate(x, J) if halves() else self._relinearize(x, J)
 
     def _approximate(self, x: torch.Tensor, J: LinearOperator | None):
         """``_relinearize`` for a solver's steps, where an operator may round

@@ -610,7 +610,10 @@ def _joined(
         if one is None:
             one = torch.ones((), device=as_given(like).device)
         total = a * one if total is None else total + a * one
-    storage = torch.bfloat16 if narrow else None
+    # Compact operands do not license a second rounding after algebra.
+    from ._rounding import halves
+
+    storage = torch.bfloat16 if narrow and halves() else None
     if isinstance(like, Mix):
         shape = as_given(like).shape
         middle = Mix(

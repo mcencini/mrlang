@@ -32,6 +32,7 @@ from ._nlop import NonlinearOperator, narrowed, refreshed, written_over
 from ._nufft import NUFFT
 from ._origin import noted
 from ._precond import Voxelwise, WithinVoxels, _Within
+from ._rounding import halves
 from ._runtime import lines
 from ._samples import Factors, FewSamples, FewSamplesNormal
 from ._torchop import TorchOp
@@ -773,7 +774,7 @@ class FrameByFrame:
         if self.by_formula():
             made = model._made_of(x[: self.G.maps])
         p = x[: self.G.maps]
-        if made is None and self.each_coil() and hasattr(model, "_halves"):
+        if made is None and halves() and self.each_coil() and hasattr(model, "_halves"):
             images = model._halves(p)
             if images is not None and self._served(images[0].amplitude, images[0].w):
                 normal = _CoilByCoil(self, x, images[0], images[0].w, images[1])
@@ -783,7 +784,7 @@ class FrameByFrame:
         if made is not None:
             w, real = made
         else:
-            s, J = model._approximate(p, None)
+            s, J = model._solver_linearization(p, None)
             factors = J._factors()
             if len(factors) < 2 or type(factors[0]) is not Mix:
                 return None

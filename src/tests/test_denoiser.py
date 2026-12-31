@@ -416,7 +416,7 @@ def test_forward_mode_and_second_derivatives_when_recorded():
 def test_the_card_has_a_half_precision_copy_that_follows_the_weights():
     net = seeded(Block)
     x = cplx(16, 16, 16, seed=9)
-    D = mr.Denoiser(net, 8, randshift=False)
+    D = mr.Denoiser(net, 8, randshift=False, dtype="auto")
     with torch.no_grad():
         a = D(x, 0.1)
         held = D._copy[0]
@@ -997,7 +997,8 @@ def test_a_processor_with_matrix_units_uses_them(monkeypatch):
     results = []
     for there in (False, True):
         monkeypatch.setattr(_denoiser, "_matrix_units", lambda there=there: there)
-        D = mr.Denoiser(net, 8, device="cpu", seed=2)
+        assert mr.Denoiser(net, 8, device="cpu").dtype is None
+        D = mr.Denoiser(net, 8, device="cpu", seed=2, dtype="auto")
         assert D.dtype == (torch.bfloat16 if there else None)
         assert ("channels last" in D.plan(x)) == there
         x.requires_grad_()
