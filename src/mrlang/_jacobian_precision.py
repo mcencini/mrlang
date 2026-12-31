@@ -5,7 +5,7 @@ from dataclasses import dataclass, replace
 
 import torch
 
-from . import _composed
+from . import _composed, _loops, _native, _solvers
 from ._autograd import live, tracked
 from ._linop import LinearOperator, Mix, RealPart, as_given, refilled
 from ._nlop import NonlinearOperator
@@ -354,16 +354,16 @@ def _step_plans(model, x, dy, encoding, max_error, max_normal_error, max_bytes):
     # so unchanged coefficients and phase tables have one backing store.
     prepared = [_stage(op, None) for op in stage[2:] if op is not None]
     reference = _bind(stage, 0, cap, 0, None, prepared)
-    # Keep the accumulated step and the recomputed residual across CG.
-    extra = 2 * x.nbytes
-    room = None if cap is None else cap - reference.retained_bytes - extra
-    if max_error and (room is None or room >= reference.workspace_bytes):
+    # The correction consumes its residual as CG's r. With six vectors
+    # we can release the right side during correction and regenerate it.
+    if max_error and (
+        cap is None or cap >= reference.retained_bytes + reference.workspace_bytes
+    ):
         try:
             # The compact plan can use any bytes already charged to
             # reference weights. Check the actual union after binding.
-            limit = None if cap is None else cap - extra
             compact = _bind(
-                stage, max_error, limit, max_normal_error, None, prepared, reference
+                stage, max_error, cap, max_normal_error, None, prepared, reference
             )
         except (MemoryError, _NoKernel):
             pass  # The reference alone already fits.
@@ -372,14 +372,26 @@ def _step_plans(model, x, dy, encoding, max_error, max_normal_error, max_bytes):
                 compact.error_bound > 0
                 and compact.retained_bytes < reference.retained_bytes
             ):
-                added = _joint_bytes(reference, compact) - reference.retained_bytes
-                return reference, compact, state + extra, added
+                joint = _joint_bytes(reference, compact)
+                work = max(compact.workspace_bytes, reference.workspace_bytes)
+                if cap is None or joint + work + x.nbytes <= cap:
+                    state += x.nbytes  # Keep the right side when it fits.
+                return reference, compact, state, joint - reference.retained_bytes
     return reference, None, state, 0
 
 
 def _size(v):
     # Avoid underflow when measuring small complex64 residuals.
     return float(torch.linalg.vector_norm(torch.view_as_real(v), dtype=torch.float64))
+
+
+@torch.no_grad()
+def _correction(normal, residual, *, lam, tol, check, iters):
+    # This is a private, freshly computed CPU residual. In both paths CG
+    # takes ownership and overwrites it. Preserve public CG's rounding floor.
+    solve = _loops.cg if _native.library(residual) else _solvers._cg_in_python
+    tol = _solvers._above_rounding(tol, residual)
+    return solve(normal, residual, lam, None, iters, tol, check, consume=True)
 
 
 def jacobian_step(
@@ -403,6 +415,8 @@ def jacobian_step(
     at most iters iterations. Raise if the relative normal residual exceeds
     tol. max_bytes covers retained plans, product workspace and solve vectors
     including the returned step. Excludes inputs, setup and library overhead.
+    A tight cap may require one extra reference VJP to restore the right
+    side after correction. Keep all inputs fixed until the call returns.
     """
     single = torch.finfo(torch.float32)
     if type(lam) not in (int, float) or not single.tiny <= lam <= single.max:
@@ -451,17 +465,22 @@ def jacobian_step(
 
     settings = dict(lam=lam, tol=tol / 10, check=1, iters=iters)
     if compact:
-        step = torch.zeros_like(target)
-        residual, previous = target, 1.0
-        for _ in range(2):
-            step.add_(cg(compact.normal, residual, **settings))
+        step = cg(compact.normal, target, **settings)
+        residual, ratio = check(step)
+        history.append(ratio)
+        if ratio <= tol:
+            return result(step, ratio)
+        if math.isfinite(ratio) and ratio < 1:
+            replay = state == 6 * x.nbytes
+            if replay:
+                del target
+            step.add_(_correction(compact.normal, residual, **settings))
+            if replay:
+                target = reference.vjp(dy)
             residual, ratio = check(step)
             history.append(ratio)
             if ratio <= tol:
                 return result(step, ratio)
-            if not math.isfinite(ratio) or ratio >= previous:
-                break
-            previous = ratio
         del step, residual
     step = cg(reference.normal, target, **settings)
     _, ratio = check(step)
