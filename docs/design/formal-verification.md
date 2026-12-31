@@ -1618,3 +1618,43 @@ these checks.
 python -m pytest -q compiler/test/test_profile_launch_certificate.py compiler/test/test_profile_store_certificate.py
 (cd verification && lake build MriVerification.ProfileStoreProducts)
 ```
+
+### CPU EPG group assignment and atomic tickets
+
+[ProfileShares](../../verification/MriVerification/ProfileShares.lean)
+models the two assignment paths of
+[`mrlang_kmpc_for_static_init_8u`](../../runtime/cpu/threads.cpp)
+for a zero-based group loop. The contiguous shares use the quotient
+and distribute the remainder to the first threads. Their boundaries
+meet exactly and every group has a unique owner, including when some
+shares are empty.
+
+When stealing work, a ticket is the zero-based position of a fetch-add
+in one share's atomic modification order. Its step is the share size
+divided by eight and rounded up. Successful tickets cover the share
+in disjoint half-open segments, clipping the last segment to the end.
+`signal` combines this partition with the signal write proof. Two
+different share and ticket pairs cannot write the same output byte.
+
+The proof bounds the EPG loop by 2⁶⁰ groups and assumes a fixed team
+of one to 2³¹ participants. Each share starts with a fresh zero counter.
+There are at most eight useful tickets. We assume at most one failed
+fetch per participant per share, since the persistent cursor advances
+on a miss. Under the resulting limit of team size plus eight fetches
+per share, `noWrap` and `counter` show the uint64 increment and returned
+offset are exact. This relies on atomic fetch-add semantics. It does
+not prove thread progress, visibility of other data, cursor lifetime or
+that the host actually drains every available segment.
+
+The [C++ probe](../../compiler/test/profile-shares.cpp) calls the real
+static initializer with simulated participants on one OS thread.
+It compares contiguous shares, round-robin requests and a single
+participant draining all shares for 4,128 combinations of team size
+and group count, including 2⁶⁰. The [source checks](../../compiler/test/test_profile_shares.py)
+pin zero initialization, the eight-piece step, relaxed load and atomic
+reservation. The probe does not exercise simultaneous threads.
+
+```sh
+python -m pytest -q compiler/test/test_profile_shares.py compiler/test/test_profile_store_certificate.py
+(cd verification && lake build MriVerification.ProfileShares)
+```
