@@ -1,0 +1,214 @@
+mr.fista, tol 0: PR 1008 repaired (c302fd8f) against main e613e767, A40, one process a run, the two versions in turn, alone on the card.
+ms an iteration: median (least to most) over the runs; run 0 of each settles the trials and is not counted.
+
+T2 shuffling on lines 192^3, 8 coils, rank 4, low rank: 12+12 runs, main 33.35 (33.27-33.46), pr 33.4 (33.29-33.52) ms, +0.13%; peak 648.0 / 648.0 MiB; first 1041 / 1036 ms; clock ['1740']
+64 frames 256^2, 8 coils, wavelets: 12+12 runs, main 1.386 (1.38-1.388), pr 1.392 (1.386-1.394) ms, +0.47%; peak 98.8 / 98.8 MiB; first 46 / 46 ms; clock ['1710', '1725', '1740']
+64 frames 256^2, 8 coils, L1: 5+5 runs, main 1.094 (1.093-1.096), pr 1.023 (1.022-1.023) ms, -6.52%; peak 96.0 / 96.0 MiB; first 76 / 74 ms; clock ['1740']
+192^3, 8 coils, L1: 5+5 runs, main 4.932 (4.928-4.933), pr 4.715 (4.713-4.716) ms, -4.39%; peak 162.0 / 162.0 MiB; first 151 / 145 ms; clock ['1740']
+192^3, 1 coil, L1: 5+5 runs, main 1.777 (1.776-1.778), pr 1.563 (1.562-1.563) ms, -12.03%; peak 162.0 / 162.0 MiB; first 56 / 49 ms; clock ['1740']
+
+All lines of the run:
+
+main6 e613e767618d3429eedafe64276a20a2a978949b
+pr1008b c302fd8f6f9f7773e962253bee0e11c4955a61ec
+22:21:26
+inactive
+active
+ 22:21:26 up 2 days, 14:13,  2 users,  load average: 1.07, 6.43, 12.49
+== other: trials settled by run 0
+pr1008b run 0: {"case": "T2 shuffling on lines 192^3, 8 coils, rank 4, low rank", "ms_an_iteration": 33.4222, "least": 33.3458, "most": 33.4486, "peak_mib": 648.0, "first_solve_ms": 1040.5, "clock_mhz_memory_mhz_celsius": "1740, 7251, 53"}
+pr1008b run 0:     Coils.H @ FFT.H @ Mix @ FFT @ Coils: (4, 192, 192, 192) -> (4, 192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ LineMix @ FFT @ Coils: (4, 192, 192, 192) -> (4, 192, 192, 192) memory: runs 
+pr1008b run 0: {"case": "64 frames 256^2, 8 coils, wavelets", "ms_an_iteration": 1.388, "least": 1.3843, "most": 1.394, "peak_mib": 98.8, "first_solve_ms": 46.2, "clock_mhz_memory_mhz_celsius": "1740, 7251, 51"}
+pr1008b run 0:     Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape: (64, 256, 256) -> (64, 256, 256) on cuda: 1 fused kernel 1. Reshape((64, 256, 256) -> (64, 256, 256)) [the same memory] 2. Co
+main6 run 0: {"case": "T2 shuffling on lines 192^3, 8 coils, rank 4, low rank", "ms_an_iteration": 33.4473, "least": 33.3899, "most": 33.5017, "peak_mib": 648.0, "first_solve_ms": 1040.9, "clock_mhz_memory_mhz_celsius": "1740, 7251, 57"}
+main6 run 0:     Coils.H @ FFT.H @ Mix @ FFT @ Coils: (4, 192, 192, 192) -> (4, 192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ LineMix @ FFT @ Coils: (4, 192, 192, 192) -> (4, 192, 192, 192) memory: runs 
+main6 run 0: {"case": "64 frames 256^2, 8 coils, wavelets", "ms_an_iteration": 1.3803, "least": 1.3791, "most": 1.3865, "peak_mib": 98.8, "first_solve_ms": 46.1, "clock_mhz_memory_mhz_celsius": "1740, 7251, 57"}
+main6 run 0:     Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape: (64, 256, 256) -> (64, 256, 256) on cuda: 1 fused kernel 1. Reshape((64, 256, 256) -> (64, 256, 256)) [the same memory] 2. Co
+== other: timed
+main6 run 1: {"case": "T2 shuffling on lines 192^3, 8 coils, rank 4, low rank", "ms_an_iteration": 33.397, "least": 33.2956, "most": 33.4209, "peak_mib": 648.0, "first_solve_ms": 1031.0, "clock_mhz_memory_mhz_celsius": "1740, 7251, 58"}
+main6 run 1:     Coils.H @ FFT.H @ Mix @ FFT @ Coils: (4, 192, 192, 192) -> (4, 192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ LineMix @ FFT @ Coils: (4, 192, 192, 192) -> (4, 192, 192, 192) memory: runs 
+main6 run 1: {"case": "64 frames 256^2, 8 coils, wavelets", "ms_an_iteration": 1.38, "least": 1.3772, "most": 1.3854, "peak_mib": 98.8, "first_solve_ms": 47.1, "clock_mhz_memory_mhz_celsius": "1740, 7251, 58"}
+main6 run 1:     Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape: (64, 256, 256) -> (64, 256, 256) on cuda: 1 fused kernel 1. Reshape((64, 256, 256) -> (64, 256, 256)) [the same memory] 2. Co
+pr1008b run 1: {"case": "T2 shuffling on lines 192^3, 8 coils, rank 4, low rank", "ms_an_iteration": 33.3074, "least": 33.2453, "most": 33.3403, "peak_mib": 648.0, "first_solve_ms": 1036.9, "clock_mhz_memory_mhz_celsius": "1740, 7251, 61"}
+pr1008b run 1:     Coils.H @ FFT.H @ Mix @ FFT @ Coils: (4, 192, 192, 192) -> (4, 192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ LineMix @ FFT @ Coils: (4, 192, 192, 192) -> (4, 192, 192, 192) memory: runs 
+pr1008b run 1: {"case": "64 frames 256^2, 8 coils, wavelets", "ms_an_iteration": 1.3874, "least": 1.3834, "most": 1.395, "peak_mib": 98.8, "first_solve_ms": 48.1, "clock_mhz_memory_mhz_celsius": "1740, 7251, 59"}
+pr1008b run 1:     Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape: (64, 256, 256) -> (64, 256, 256) on cuda: 1 fused kernel 1. Reshape((64, 256, 256) -> (64, 256, 256)) [the same memory] 2. Co
+pr1008b run 2: {"case": "T2 shuffling on lines 192^3, 8 coils, rank 4, low rank", "ms_an_iteration": 33.5155, "least": 33.483, "most": 33.5502, "peak_mib": 648.0, "first_solve_ms": 1029.7, "clock_mhz_memory_mhz_celsius": "1740, 7251, 63"}
+pr1008b run 2:     Coils.H @ FFT.H @ Mix @ FFT @ Coils: (4, 192, 192, 192) -> (4, 192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ LineMix @ FFT @ Coils: (4, 192, 192, 192) -> (4, 192, 192, 192) memory: runs 
+pr1008b run 2: {"case": "64 frames 256^2, 8 coils, wavelets", "ms_an_iteration": 1.3881, "least": 1.3825, "most": 1.3952, "peak_mib": 98.8, "first_solve_ms": 46.4, "clock_mhz_memory_mhz_celsius": "1740, 7251, 64"}
+pr1008b run 2:     Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape: (64, 256, 256) -> (64, 256, 256) on cuda: 1 fused kernel 1. Reshape((64, 256, 256) -> (64, 256, 256)) [the same memory] 2. Co
+main6 run 2: {"case": "T2 shuffling on lines 192^3, 8 coils, rank 4, low rank", "ms_an_iteration": 33.3821, "least": 33.3478, "most": 33.4727, "peak_mib": 648.0, "first_solve_ms": 1045.4, "clock_mhz_memory_mhz_celsius": "1740, 7251, 64"}
+main6 run 2:     Coils.H @ FFT.H @ Mix @ FFT @ Coils: (4, 192, 192, 192) -> (4, 192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ LineMix @ FFT @ Coils: (4, 192, 192, 192) -> (4, 192, 192, 192) memory: runs 
+main6 run 2: {"case": "64 frames 256^2, 8 coils, wavelets", "ms_an_iteration": 1.3838, "least": 1.3781, "most": 1.3883, "peak_mib": 98.8, "first_solve_ms": 46.1, "clock_mhz_memory_mhz_celsius": "1725, 7251, 66"}
+main6 run 2:     Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape: (64, 256, 256) -> (64, 256, 256) on cuda: 1 fused kernel 1. Reshape((64, 256, 256) -> (64, 256, 256)) [the same memory] 2. Co
+main6 run 3: {"case": "T2 shuffling on lines 192^3, 8 coils, rank 4, low rank", "ms_an_iteration": 33.3361, "least": 33.269, "most": 33.4013, "peak_mib": 648.0, "first_solve_ms": 1049.9, "clock_mhz_memory_mhz_celsius": "1740, 7251, 65"}
+main6 run 3:     Coils.H @ FFT.H @ Mix @ FFT @ Coils: (4, 192, 192, 192) -> (4, 192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ LineMix @ FFT @ Coils: (4, 192, 192, 192) -> (4, 192, 192, 192) memory: runs 
+main6 run 3: {"case": "64 frames 256^2, 8 coils, wavelets", "ms_an_iteration": 1.3872, "least": 1.3824, "most": 1.3913, "peak_mib": 98.8, "first_solve_ms": 46.0, "clock_mhz_memory_mhz_celsius": "1725, 7251, 67"}
+main6 run 3:     Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape: (64, 256, 256) -> (64, 256, 256) on cuda: 1 fused kernel 1. Reshape((64, 256, 256) -> (64, 256, 256)) [the same memory] 2. Co
+pr1008b run 3: {"case": "T2 shuffling on lines 192^3, 8 coils, rank 4, low rank", "ms_an_iteration": 33.319, "least": 33.2612, "most": 33.3771, "peak_mib": 648.0, "first_solve_ms": 1049.2, "clock_mhz_memory_mhz_celsius": "1740, 7251, 66"}
+pr1008b run 3:     Coils.H @ FFT.H @ Mix @ FFT @ Coils: (4, 192, 192, 192) -> (4, 192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ LineMix @ FFT @ Coils: (4, 192, 192, 192) -> (4, 192, 192, 192) memory: runs 
+pr1008b run 3: {"case": "64 frames 256^2, 8 coils, wavelets", "ms_an_iteration": 1.394, "least": 1.3882, "most": 1.3965, "peak_mib": 98.8, "first_solve_ms": 46.5, "clock_mhz_memory_mhz_celsius": "1725, 7251, 67"}
+pr1008b run 3:     Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape: (64, 256, 256) -> (64, 256, 256) on cuda: 1 fused kernel 1. Reshape((64, 256, 256) -> (64, 256, 256)) [the same memory] 2. Co
+pr1008b run 4: {"case": "T2 shuffling on lines 192^3, 8 coils, rank 4, low rank", "ms_an_iteration": 33.2895, "least": 33.2208, "most": 33.3282, "peak_mib": 648.0, "first_solve_ms": 1034.0, "clock_mhz_memory_mhz_celsius": "1740, 7251, 63"}
+pr1008b run 4:     Coils.H @ FFT.H @ Mix @ FFT @ Coils: (4, 192, 192, 192) -> (4, 192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ LineMix @ FFT @ Coils: (4, 192, 192, 192) -> (4, 192, 192, 192) memory: runs 
+pr1008b run 4: {"case": "64 frames 256^2, 8 coils, wavelets", "ms_an_iteration": 1.3864, "least": 1.382, "most": 1.3922, "peak_mib": 98.8, "first_solve_ms": 46.3, "clock_mhz_memory_mhz_celsius": "1740, 7251, 64"}
+pr1008b run 4:     Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape: (64, 256, 256) -> (64, 256, 256) on cuda: 1 fused kernel 1. Reshape((64, 256, 256) -> (64, 256, 256)) [the same memory] 2. Co
+main6 run 4: {"case": "T2 shuffling on lines 192^3, 8 coils, rank 4, low rank", "ms_an_iteration": 33.4629, "least": 33.4087, "most": 33.495, "peak_mib": 648.0, "first_solve_ms": 1042.6, "clock_mhz_memory_mhz_celsius": "1740, 7251, 63"}
+main6 run 4:     Coils.H @ FFT.H @ Mix @ FFT @ Coils: (4, 192, 192, 192) -> (4, 192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ LineMix @ FFT @ Coils: (4, 192, 192, 192) -> (4, 192, 192, 192) memory: runs 
+main6 run 4: {"case": "64 frames 256^2, 8 coils, wavelets", "ms_an_iteration": 1.3843, "least": 1.3784, "most": 1.3883, "peak_mib": 98.8, "first_solve_ms": 46.2, "clock_mhz_memory_mhz_celsius": "1725, 7251, 65"}
+main6 run 4:     Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape: (64, 256, 256) -> (64, 256, 256) on cuda: 1 fused kernel 1. Reshape((64, 256, 256) -> (64, 256, 256)) [the same memory] 2. Co
+main6 run 5: {"case": "T2 shuffling on lines 192^3, 8 coils, rank 4, low rank", "ms_an_iteration": 33.3847, "least": 33.317, "most": 33.4015, "peak_mib": 648.0, "first_solve_ms": 1032.7, "clock_mhz_memory_mhz_celsius": "1740, 7251, 66"}
+main6 run 5:     Coils.H @ FFT.H @ Mix @ FFT @ Coils: (4, 192, 192, 192) -> (4, 192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ LineMix @ FFT @ Coils: (4, 192, 192, 192) -> (4, 192, 192, 192) memory: runs 
+main6 run 5: {"case": "64 frames 256^2, 8 coils, wavelets", "ms_an_iteration": 1.3855, "least": 1.3831, "most": 1.3949, "peak_mib": 98.8, "first_solve_ms": 46.2, "clock_mhz_memory_mhz_celsius": "1710, 7251, 68"}
+main6 run 5:     Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape: (64, 256, 256) -> (64, 256, 256) on cuda: 1 fused kernel 1. Reshape((64, 256, 256) -> (64, 256, 256)) [the same memory] 2. Co
+pr1008b run 5: {"case": "T2 shuffling on lines 192^3, 8 coils, rank 4, low rank", "ms_an_iteration": 33.4316, "least": 33.3971, "most": 33.4569, "peak_mib": 648.0, "first_solve_ms": 1027.0, "clock_mhz_memory_mhz_celsius": "1740, 7251, 67"}
+pr1008b run 5:     Coils.H @ FFT.H @ Mix @ FFT @ Coils: (4, 192, 192, 192) -> (4, 192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ LineMix @ FFT @ Coils: (4, 192, 192, 192) -> (4, 192, 192, 192) memory: runs 
+pr1008b run 5: {"case": "64 frames 256^2, 8 coils, wavelets", "ms_an_iteration": 1.3928, "least": 1.389, "most": 1.3959, "peak_mib": 98.8, "first_solve_ms": 46.5, "clock_mhz_memory_mhz_celsius": "1710, 7251, 68"}
+pr1008b run 5:     Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape: (64, 256, 256) -> (64, 256, 256) on cuda: 1 fused kernel 1. Reshape((64, 256, 256) -> (64, 256, 256)) [the same memory] 2. Co
+pr1008b run 6: {"case": "T2 shuffling on lines 192^3, 8 coils, rank 4, low rank", "ms_an_iteration": 33.3681, "least": 33.2835, "most": 33.4011, "peak_mib": 648.0, "first_solve_ms": 1032.2, "clock_mhz_memory_mhz_celsius": "1740, 7251, 67"}
+pr1008b run 6:     Coils.H @ FFT.H @ Mix @ FFT @ Coils: (4, 192, 192, 192) -> (4, 192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ LineMix @ FFT @ Coils: (4, 192, 192, 192) -> (4, 192, 192, 192) memory: runs 
+pr1008b run 6: {"case": "64 frames 256^2, 8 coils, wavelets", "ms_an_iteration": 1.392, "least": 1.389, "most": 1.3973, "peak_mib": 98.8, "first_solve_ms": 46.5, "clock_mhz_memory_mhz_celsius": "1725, 7251, 67"}
+pr1008b run 6:     Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape: (64, 256, 256) -> (64, 256, 256) on cuda: 1 fused kernel 1. Reshape((64, 256, 256) -> (64, 256, 256)) [the same memory] 2. Co
+main6 run 6: {"case": "T2 shuffling on lines 192^3, 8 coils, rank 4, low rank", "ms_an_iteration": 33.3604, "least": 33.255, "most": 33.3993, "peak_mib": 648.0, "first_solve_ms": 1044.5, "clock_mhz_memory_mhz_celsius": "1740, 7251, 66"}
+main6 run 6:     Coils.H @ FFT.H @ Mix @ FFT @ Coils: (4, 192, 192, 192) -> (4, 192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ LineMix @ FFT @ Coils: (4, 192, 192, 192) -> (4, 192, 192, 192) memory: runs 
+main6 run 6: {"case": "64 frames 256^2, 8 coils, wavelets", "ms_an_iteration": 1.3876, "least": 1.3836, "most": 1.3911, "peak_mib": 98.8, "first_solve_ms": 46.0, "clock_mhz_memory_mhz_celsius": "1710, 7251, 68"}
+main6 run 6:     Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape: (64, 256, 256) -> (64, 256, 256) on cuda: 1 fused kernel 1. Reshape((64, 256, 256) -> (64, 256, 256)) [the same memory] 2. Co
+main6 run 7: {"case": "T2 shuffling on lines 192^3, 8 coils, rank 4, low rank", "ms_an_iteration": 33.342, "least": 33.2627, "most": 33.3885, "peak_mib": 648.0, "first_solve_ms": 1038.6, "clock_mhz_memory_mhz_celsius": "1740, 7251, 66"}
+main6 run 7:     Coils.H @ FFT.H @ Mix @ FFT @ Coils: (4, 192, 192, 192) -> (4, 192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ LineMix @ FFT @ Coils: (4, 192, 192, 192) -> (4, 192, 192, 192) memory: runs 
+main6 run 7: {"case": "64 frames 256^2, 8 coils, wavelets", "ms_an_iteration": 1.3866, "least": 1.3838, "most": 1.3919, "peak_mib": 98.8, "first_solve_ms": 46.2, "clock_mhz_memory_mhz_celsius": "1725, 7251, 68"}
+main6 run 7:     Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape: (64, 256, 256) -> (64, 256, 256) on cuda: 1 fused kernel 1. Reshape((64, 256, 256) -> (64, 256, 256)) [the same memory] 2. Co
+pr1008b run 7: {"case": "T2 shuffling on lines 192^3, 8 coils, rank 4, low rank", "ms_an_iteration": 33.4607, "least": 33.4068, "most": 33.5229, "peak_mib": 648.0, "first_solve_ms": 1043.3, "clock_mhz_memory_mhz_celsius": "1740, 7251, 66"}
+pr1008b run 7:     Coils.H @ FFT.H @ Mix @ FFT @ Coils: (4, 192, 192, 192) -> (4, 192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ LineMix @ FFT @ Coils: (4, 192, 192, 192) -> (4, 192, 192, 192) memory: runs 
+pr1008b run 7: {"case": "64 frames 256^2, 8 coils, wavelets", "ms_an_iteration": 1.3915, "least": 1.3871, "most": 1.3953, "peak_mib": 98.8, "first_solve_ms": 46.3, "clock_mhz_memory_mhz_celsius": "1725, 7251, 68"}
+pr1008b run 7:     Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape: (64, 256, 256) -> (64, 256, 256) on cuda: 1 fused kernel 1. Reshape((64, 256, 256) -> (64, 256, 256)) [the same memory] 2. Co
+pr1008b run 8: {"case": "T2 shuffling on lines 192^3, 8 coils, rank 4, low rank", "ms_an_iteration": 33.4233, "least": 33.3728, "most": 33.4778, "peak_mib": 648.0, "first_solve_ms": 1053.0, "clock_mhz_memory_mhz_celsius": "1740, 7251, 67"}
+pr1008b run 8:     Coils.H @ FFT.H @ Mix @ FFT @ Coils: (4, 192, 192, 192) -> (4, 192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ LineMix @ FFT @ Coils: (4, 192, 192, 192) -> (4, 192, 192, 192) memory: runs 
+pr1008b run 8: {"case": "64 frames 256^2, 8 coils, wavelets", "ms_an_iteration": 1.3926, "least": 1.3863, "most": 1.3953, "peak_mib": 98.8, "first_solve_ms": 46.4, "clock_mhz_memory_mhz_celsius": "1710, 7251, 68"}
+pr1008b run 8:     Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape: (64, 256, 256) -> (64, 256, 256) on cuda: 1 fused kernel 1. Reshape((64, 256, 256) -> (64, 256, 256)) [the same memory] 2. Co
+main6 run 8: {"case": "T2 shuffling on lines 192^3, 8 coils, rank 4, low rank", "ms_an_iteration": 33.3373, "least": 33.289, "most": 33.3464, "peak_mib": 648.0, "first_solve_ms": 1038.3, "clock_mhz_memory_mhz_celsius": "1740, 7251, 67"}
+main6 run 8:     Coils.H @ FFT.H @ Mix @ FFT @ Coils: (4, 192, 192, 192) -> (4, 192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ LineMix @ FFT @ Coils: (4, 192, 192, 192) -> (4, 192, 192, 192) memory: runs 
+main6 run 8: {"case": "64 frames 256^2, 8 coils, wavelets", "ms_an_iteration": 1.387, "least": 1.3835, "most": 1.3931, "peak_mib": 98.8, "first_solve_ms": 46.2, "clock_mhz_memory_mhz_celsius": "1725, 7251, 68"}
+main6 run 8:     Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape: (64, 256, 256) -> (64, 256, 256) on cuda: 1 fused kernel 1. Reshape((64, 256, 256) -> (64, 256, 256)) [the same memory] 2. Co
+main6 run 9: {"case": "T2 shuffling on lines 192^3, 8 coils, rank 4, low rank", "ms_an_iteration": 33.2867, "least": 33.2158, "most": 33.3469, "peak_mib": 648.0, "first_solve_ms": 1036.4, "clock_mhz_memory_mhz_celsius": "1740, 7251, 68"}
+main6 run 9:     Coils.H @ FFT.H @ Mix @ FFT @ Coils: (4, 192, 192, 192) -> (4, 192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ LineMix @ FFT @ Coils: (4, 192, 192, 192) -> (4, 192, 192, 192) memory: runs 
+main6 run 9: {"case": "64 frames 256^2, 8 coils, wavelets", "ms_an_iteration": 1.3854, "least": 1.382, "most": 1.3883, "peak_mib": 98.8, "first_solve_ms": 46.1, "clock_mhz_memory_mhz_celsius": "1725, 7251, 69"}
+main6 run 9:     Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape: (64, 256, 256) -> (64, 256, 256) on cuda: 1 fused kernel 1. Reshape((64, 256, 256) -> (64, 256, 256)) [the same memory] 2. Co
+pr1008b run 9: {"case": "T2 shuffling on lines 192^3, 8 coils, rank 4, low rank", "ms_an_iteration": 33.4521, "least": 33.4009, "most": 33.5208, "peak_mib": 648.0, "first_solve_ms": 1035.9, "clock_mhz_memory_mhz_celsius": "1740, 7251, 68"}
+pr1008b run 9:     Coils.H @ FFT.H @ Mix @ FFT @ Coils: (4, 192, 192, 192) -> (4, 192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ LineMix @ FFT @ Coils: (4, 192, 192, 192) -> (4, 192, 192, 192) memory: runs 
+pr1008b run 9: {"case": "64 frames 256^2, 8 coils, wavelets", "ms_an_iteration": 1.394, "least": 1.3888, "most": 1.4002, "peak_mib": 98.8, "first_solve_ms": 46.3, "clock_mhz_memory_mhz_celsius": "1725, 7251, 69"}
+pr1008b run 9:     Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape: (64, 256, 256) -> (64, 256, 256) on cuda: 1 fused kernel 1. Reshape((64, 256, 256) -> (64, 256, 256)) [the same memory] 2. Co
+pr1008b run 10: {"case": "T2 shuffling on lines 192^3, 8 coils, rank 4, low rank", "ms_an_iteration": 33.3247, "least": 33.2513, "most": 33.3905, "peak_mib": 648.0, "first_solve_ms": 1049.8, "clock_mhz_memory_mhz_celsius": "1740, 7251, 67"}
+pr1008b run 10:     Coils.H @ FFT.H @ Mix @ FFT @ Coils: (4, 192, 192, 192) -> (4, 192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ LineMix @ FFT @ Coils: (4, 192, 192, 192) -> (4, 192, 192, 192) memory: runs 
+pr1008b run 10: {"case": "64 frames 256^2, 8 coils, wavelets", "ms_an_iteration": 1.3931, "least": 1.385, "most": 1.3962, "peak_mib": 98.8, "first_solve_ms": 46.5, "clock_mhz_memory_mhz_celsius": "1725, 7251, 66"}
+pr1008b run 10:     Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape: (64, 256, 256) -> (64, 256, 256) on cuda: 1 fused kernel 1. Reshape((64, 256, 256) -> (64, 256, 256)) [the same memory] 2. Co
+main6 run 10: {"case": "T2 shuffling on lines 192^3, 8 coils, rank 4, low rank", "ms_an_iteration": 33.3631, "least": 33.3251, "most": 33.4139, "peak_mib": 648.0, "first_solve_ms": 1049.0, "clock_mhz_memory_mhz_celsius": "1740, 7251, 68"}
+main6 run 10:     Coils.H @ FFT.H @ Mix @ FFT @ Coils: (4, 192, 192, 192) -> (4, 192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ LineMix @ FFT @ Coils: (4, 192, 192, 192) -> (4, 192, 192, 192) memory: runs 
+main6 run 10: {"case": "64 frames 256^2, 8 coils, wavelets", "ms_an_iteration": 1.386, "least": 1.3834, "most": 1.3915, "peak_mib": 98.8, "first_solve_ms": 46.2, "clock_mhz_memory_mhz_celsius": "1725, 7251, 67"}
+main6 run 10:     Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape: (64, 256, 256) -> (64, 256, 256) on cuda: 1 fused kernel 1. Reshape((64, 256, 256) -> (64, 256, 256)) [the same memory] 2. Co
+main6 run 11: {"case": "T2 shuffling on lines 192^3, 8 coils, rank 4, low rank", "ms_an_iteration": 33.2749, "least": 33.2144, "most": 33.3279, "peak_mib": 648.0, "first_solve_ms": 1022.1, "clock_mhz_memory_mhz_celsius": "1740, 7251, 67"}
+main6 run 11:     Coils.H @ FFT.H @ Mix @ FFT @ Coils: (4, 192, 192, 192) -> (4, 192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ LineMix @ FFT @ Coils: (4, 192, 192, 192) -> (4, 192, 192, 192) memory: runs 
+main6 run 11: {"case": "64 frames 256^2, 8 coils, wavelets", "ms_an_iteration": 1.3864, "least": 1.3833, "most": 1.3933, "peak_mib": 98.8, "first_solve_ms": 46.2, "clock_mhz_memory_mhz_celsius": "1710, 7251, 69"}
+main6 run 11:     Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape: (64, 256, 256) -> (64, 256, 256) on cuda: 1 fused kernel 1. Reshape((64, 256, 256) -> (64, 256, 256)) [the same memory] 2. Co
+pr1008b run 11: {"case": "T2 shuffling on lines 192^3, 8 coils, rank 4, low rank", "ms_an_iteration": 33.4528, "least": 33.426, "most": 33.4947, "peak_mib": 648.0, "first_solve_ms": 1027.7, "clock_mhz_memory_mhz_celsius": "1740, 7251, 67"}
+pr1008b run 11:     Coils.H @ FFT.H @ Mix @ FFT @ Coils: (4, 192, 192, 192) -> (4, 192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ LineMix @ FFT @ Coils: (4, 192, 192, 192) -> (4, 192, 192, 192) memory: runs 
+pr1008b run 11: {"case": "64 frames 256^2, 8 coils, wavelets", "ms_an_iteration": 1.394, "least": 1.3906, "most": 1.4003, "peak_mib": 98.8, "first_solve_ms": 46.4, "clock_mhz_memory_mhz_celsius": "1725, 7251, 68"}
+pr1008b run 11:     Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape: (64, 256, 256) -> (64, 256, 256) on cuda: 1 fused kernel 1. Reshape((64, 256, 256) -> (64, 256, 256)) [the same memory] 2. Co
+pr1008b run 12: {"case": "T2 shuffling on lines 192^3, 8 coils, rank 4, low rank", "ms_an_iteration": 33.351, "least": 33.3021, "most": 33.3903, "peak_mib": 648.0, "first_solve_ms": 1037.9, "clock_mhz_memory_mhz_celsius": "1740, 7251, 66"}
+pr1008b run 12:     Coils.H @ FFT.H @ Mix @ FFT @ Coils: (4, 192, 192, 192) -> (4, 192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ LineMix @ FFT @ Coils: (4, 192, 192, 192) -> (4, 192, 192, 192) memory: runs 
+pr1008b run 12: {"case": "64 frames 256^2, 8 coils, wavelets", "ms_an_iteration": 1.3916, "least": 1.3846, "most": 1.3975, "peak_mib": 98.8, "first_solve_ms": 46.6, "clock_mhz_memory_mhz_celsius": "1725, 7251, 68"}
+pr1008b run 12:     Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape: (64, 256, 256) -> (64, 256, 256) on cuda: 1 fused kernel 1. Reshape((64, 256, 256) -> (64, 256, 256)) [the same memory] 2. Co
+main6 run 12: {"case": "T2 shuffling on lines 192^3, 8 coils, rank 4, low rank", "ms_an_iteration": 33.3242, "least": 33.247, "most": 33.3663, "peak_mib": 648.0, "first_solve_ms": 1047.7, "clock_mhz_memory_mhz_celsius": "1740, 7251, 66"}
+main6 run 12:     Coils.H @ FFT.H @ Mix @ FFT @ Coils: (4, 192, 192, 192) -> (4, 192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ LineMix @ FFT @ Coils: (4, 192, 192, 192) -> (4, 192, 192, 192) memory: runs 
+main6 run 12: {"case": "64 frames 256^2, 8 coils, wavelets", "ms_an_iteration": 1.3839, "least": 1.3801, "most": 1.3887, "peak_mib": 98.8, "first_solve_ms": 46.0, "clock_mhz_memory_mhz_celsius": "1725, 7251, 67"}
+main6 run 12:     Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape: (64, 256, 256) -> (64, 256, 256) on cuda: 1 fused kernel 1. Reshape((64, 256, 256) -> (64, 256, 256)) [the same memory] 2. Co
+== other: old against new
+T2 shuffling on lines 192^3, 8 coils, rank 4, low rank: distance 0.00e+00, equal bytes, norm 2341, zeros 0.000 0.000
+64 frames 256^2, 8 coils, wavelets: distance 0.00e+00, equal bytes, norm 1965, zeros 0.000 0.000
+== other: old against itself
+T2 shuffling on lines 192^3, 8 coils, rank 4, low rank: distance 0.00e+00, equal bytes, norm 2341, zeros 0.000 0.000
+64 frames 256^2, 8 coils, wavelets: distance 0.00e+00, equal bytes, norm 1965, zeros 0.000 0.000
+== simple: trials settled by run 0
+pr1008b run 0: {"case": "64 frames 256^2, 8 coils, L1", "ms_an_iteration": 1.0235, "least": 1.0224, "most": 1.0274, "peak_mib": 96.0, "first_solve_ms": 73.9, "clock_mhz_memory_mhz_celsius": "1740, 7251, 59"}
+pr1008b run 0:     Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape: (64, 256, 256) -> (64, 256, 256) on cuda: 1 fused kernel 1. Reshape((64, 256, 256) -> (64, 256, 256)) [the same memory] 2. Co
+pr1008b run 0: {"case": "192^3, 8 coils, L1", "ms_an_iteration": 4.7075, "least": 4.7051, "most": 4.7156, "peak_mib": 162.0, "first_solve_ms": 2086.5, "clock_mhz_memory_mhz_celsius": "1740, 7251, 58"}
+pr1008b run 0:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) memory: r
+pr1008b run 0: {"case": "192^3, 1 coil, L1", "ms_an_iteration": 1.5648, "least": 1.5634, "most": 1.5693, "peak_mib": 162.0, "first_solve_ms": 49.8, "clock_mhz_memory_mhz_celsius": "1740, 7251, 55"}
+pr1008b run 0:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (192, 192, 192) -> (192, 192
+main6 run 0: {"case": "64 frames 256^2, 8 coils, L1", "ms_an_iteration": 1.0933, "least": 1.091, "most": 1.0984, "peak_mib": 96.0, "first_solve_ms": 76.1, "clock_mhz_memory_mhz_celsius": "1740, 7251, 55"}
+main6 run 0:     Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape: (64, 256, 256) -> (64, 256, 256) on cuda: 1 fused kernel 1. Reshape((64, 256, 256) -> (64, 256, 256)) [the same memory] 2. Co
+main6 run 0: {"case": "192^3, 8 coils, L1", "ms_an_iteration": 4.9234, "least": 4.9203, "most": 4.9257, "peak_mib": 162.0, "first_solve_ms": 1900.7, "clock_mhz_memory_mhz_celsius": "1740, 7251, 56"}
+main6 run 0:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) memory: r
+main6 run 0: {"case": "192^3, 1 coil, L1", "ms_an_iteration": 1.7786, "least": 1.7766, "most": 1.7798, "peak_mib": 162.0, "first_solve_ms": 56.0, "clock_mhz_memory_mhz_celsius": "1740, 7251, 53"}
+main6 run 0:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (192, 192, 192) -> (192, 192
+== simple: timed
+main6 run 1: {"case": "64 frames 256^2, 8 coils, L1", "ms_an_iteration": 1.0932, "least": 1.0894, "most": 1.0982, "peak_mib": 96.0, "first_solve_ms": 76.1, "clock_mhz_memory_mhz_celsius": "1740, 7251, 54"}
+main6 run 1:     Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape: (64, 256, 256) -> (64, 256, 256) on cuda: 1 fused kernel 1. Reshape((64, 256, 256) -> (64, 256, 256)) [the same memory] 2. Co
+main6 run 1: {"case": "192^3, 8 coils, L1", "ms_an_iteration": 4.9281, "least": 4.9245, "most": 4.94, "peak_mib": 162.0, "first_solve_ms": 151.3, "clock_mhz_memory_mhz_celsius": "1740, 7251, 56"}
+main6 run 1:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) memory: r
+main6 run 1: {"case": "192^3, 1 coil, L1", "ms_an_iteration": 1.7766, "least": 1.7758, "most": 1.781, "peak_mib": 162.0, "first_solve_ms": 55.5, "clock_mhz_memory_mhz_celsius": "1740, 7251, 54"}
+main6 run 1:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (192, 192, 192) -> (192, 192
+pr1008b run 1: {"case": "64 frames 256^2, 8 coils, L1", "ms_an_iteration": 1.0234, "least": 1.021, "most": 1.026, "peak_mib": 96.0, "first_solve_ms": 74.0, "clock_mhz_memory_mhz_celsius": "1740, 7251, 54"}
+pr1008b run 1:     Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape: (64, 256, 256) -> (64, 256, 256) on cuda: 1 fused kernel 1. Reshape((64, 256, 256) -> (64, 256, 256)) [the same memory] 2. Co
+pr1008b run 1: {"case": "192^3, 8 coils, L1", "ms_an_iteration": 4.7151, "least": 4.709, "most": 4.7196, "peak_mib": 162.0, "first_solve_ms": 144.8, "clock_mhz_memory_mhz_celsius": "1740, 7251, 57"}
+pr1008b run 1:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) memory: r
+pr1008b run 1: {"case": "192^3, 1 coil, L1", "ms_an_iteration": 1.5629, "least": 1.5619, "most": 1.5652, "peak_mib": 162.0, "first_solve_ms": 49.2, "clock_mhz_memory_mhz_celsius": "1740, 7251, 55"}
+pr1008b run 1:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (192, 192, 192) -> (192, 192
+pr1008b run 2: {"case": "64 frames 256^2, 8 coils, L1", "ms_an_iteration": 1.0215, "least": 1.0211, "most": 1.0277, "peak_mib": 96.0, "first_solve_ms": 73.6, "clock_mhz_memory_mhz_celsius": "1740, 7251, 54"}
+pr1008b run 2:     Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape: (64, 256, 256) -> (64, 256, 256) on cuda: 1 fused kernel 1. Reshape((64, 256, 256) -> (64, 256, 256)) [the same memory] 2. Co
+pr1008b run 2: {"case": "192^3, 8 coils, L1", "ms_an_iteration": 4.7135, "least": 4.7093, "most": 4.7187, "peak_mib": 162.0, "first_solve_ms": 144.6, "clock_mhz_memory_mhz_celsius": "1740, 7251, 57"}
+pr1008b run 2:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) memory: r
+pr1008b run 2: {"case": "192^3, 1 coil, L1", "ms_an_iteration": 1.5631, "least": 1.5622, "most": 1.5665, "peak_mib": 162.0, "first_solve_ms": 52.2, "clock_mhz_memory_mhz_celsius": "1740, 7251, 55"}
+pr1008b run 2:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (192, 192, 192) -> (192, 192
+main6 run 2: {"case": "64 frames 256^2, 8 coils, L1", "ms_an_iteration": 1.094, "least": 1.089, "most": 1.0992, "peak_mib": 96.0, "first_solve_ms": 76.0, "clock_mhz_memory_mhz_celsius": "1740, 7251, 55"}
+main6 run 2:     Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape: (64, 256, 256) -> (64, 256, 256) on cuda: 1 fused kernel 1. Reshape((64, 256, 256) -> (64, 256, 256)) [the same memory] 2. Co
+main6 run 2: {"case": "192^3, 8 coils, L1", "ms_an_iteration": 4.9323, "least": 4.9247, "most": 4.9345, "peak_mib": 162.0, "first_solve_ms": 151.2, "clock_mhz_memory_mhz_celsius": "1740, 7251, 57"}
+main6 run 2:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) memory: r
+main6 run 2: {"case": "192^3, 1 coil, L1", "ms_an_iteration": 1.7779, "least": 1.7761, "most": 1.7835, "peak_mib": 162.0, "first_solve_ms": 55.5, "clock_mhz_memory_mhz_celsius": "1740, 7251, 56"}
+main6 run 2:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (192, 192, 192) -> (192, 192
+main6 run 3: {"case": "64 frames 256^2, 8 coils, L1", "ms_an_iteration": 1.0951, "least": 1.0926, "most": 1.1004, "peak_mib": 96.0, "first_solve_ms": 76.2, "clock_mhz_memory_mhz_celsius": "1740, 7251, 55"}
+main6 run 3:     Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape: (64, 256, 256) -> (64, 256, 256) on cuda: 1 fused kernel 1. Reshape((64, 256, 256) -> (64, 256, 256)) [the same memory] 2. Co
+main6 run 3: {"case": "192^3, 8 coils, L1", "ms_an_iteration": 4.9318, "least": 4.922, "most": 4.9383, "peak_mib": 162.0, "first_solve_ms": 150.9, "clock_mhz_memory_mhz_celsius": "1740, 7251, 58"}
+main6 run 3:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) memory: r
+main6 run 3: {"case": "192^3, 1 coil, L1", "ms_an_iteration": 1.7764, "least": 1.7749, "most": 1.7797, "peak_mib": 162.0, "first_solve_ms": 55.4, "clock_mhz_memory_mhz_celsius": "1740, 7251, 56"}
+main6 run 3:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (192, 192, 192) -> (192, 192
+pr1008b run 3: {"case": "64 frames 256^2, 8 coils, L1", "ms_an_iteration": 1.0227, "least": 1.0216, "most": 1.027, "peak_mib": 96.0, "first_solve_ms": 73.9, "clock_mhz_memory_mhz_celsius": "1740, 7251, 54"}
+pr1008b run 3:     Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape: (64, 256, 256) -> (64, 256, 256) on cuda: 1 fused kernel 1. Reshape((64, 256, 256) -> (64, 256, 256)) [the same memory] 2. Co
+pr1008b run 3: {"case": "192^3, 8 coils, L1", "ms_an_iteration": 4.7162, "least": 4.7115, "most": 4.7239, "peak_mib": 162.0, "first_solve_ms": 144.9, "clock_mhz_memory_mhz_celsius": "1740, 7251, 55"}
+pr1008b run 3:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) memory: r
+pr1008b run 3: {"case": "192^3, 1 coil, L1", "ms_an_iteration": 1.5632, "least": 1.5608, "most": 1.564, "peak_mib": 162.0, "first_solve_ms": 49.2, "clock_mhz_memory_mhz_celsius": "1740, 7251, 56"}
+pr1008b run 3:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (192, 192, 192) -> (192, 192
+pr1008b run 4: {"case": "64 frames 256^2, 8 coils, L1", "ms_an_iteration": 1.0228, "least": 1.0201, "most": 1.0262, "peak_mib": 96.0, "first_solve_ms": 73.6, "clock_mhz_memory_mhz_celsius": "1740, 7251, 55"}
+pr1008b run 4:     Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape: (64, 256, 256) -> (64, 256, 256) on cuda: 1 fused kernel 1. Reshape((64, 256, 256) -> (64, 256, 256)) [the same memory] 2. Co
+pr1008b run 4: {"case": "192^3, 8 coils, L1", "ms_an_iteration": 4.7132, "least": 4.7054, "most": 4.7273, "peak_mib": 162.0, "first_solve_ms": 144.9, "clock_mhz_memory_mhz_celsius": "1740, 7251, 58"}
+pr1008b run 4:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) memory: r
+pr1008b run 4: {"case": "192^3, 1 coil, L1", "ms_an_iteration": 1.5625, "least": 1.5611, "most": 1.5682, "peak_mib": 162.0, "first_solve_ms": 49.0, "clock_mhz_memory_mhz_celsius": "1740, 7251, 57"}
+pr1008b run 4:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (192, 192, 192) -> (192, 192
+main6 run 4: {"case": "64 frames 256^2, 8 coils, L1", "ms_an_iteration": 1.0959, "least": 1.0884, "most": 1.0981, "peak_mib": 96.0, "first_solve_ms": 76.0, "clock_mhz_memory_mhz_celsius": "1740, 7251, 56"}
+main6 run 4:     Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape: (64, 256, 256) -> (64, 256, 256) on cuda: 1 fused kernel 1. Reshape((64, 256, 256) -> (64, 256, 256)) [the same memory] 2. Co
+main6 run 4: {"case": "192^3, 8 coils, L1", "ms_an_iteration": 4.9325, "least": 4.9258, "most": 4.9432, "peak_mib": 162.0, "first_solve_ms": 151.1, "clock_mhz_memory_mhz_celsius": "1740, 7251, 58"}
+main6 run 4:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) memory: r
+main6 run 4: {"case": "192^3, 1 coil, L1", "ms_an_iteration": 1.7773, "least": 1.7755, "most": 1.7783, "peak_mib": 162.0, "first_solve_ms": 55.5, "clock_mhz_memory_mhz_celsius": "1740, 7251, 57"}
+main6 run 4:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (192, 192, 192) -> (192, 192
+main6 run 5: {"case": "64 frames 256^2, 8 coils, L1", "ms_an_iteration": 1.0935, "least": 1.0898, "most": 1.0962, "peak_mib": 96.0, "first_solve_ms": 75.7, "clock_mhz_memory_mhz_celsius": "1740, 7251, 56"}
+main6 run 5:     Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape: (64, 256, 256) -> (64, 256, 256) on cuda: 1 fused kernel 1. Reshape((64, 256, 256) -> (64, 256, 256)) [the same memory] 2. Co
+main6 run 5: {"case": "192^3, 8 coils, L1", "ms_an_iteration": 4.9286, "least": 4.9221, "most": 4.9704, "peak_mib": 162.0, "first_solve_ms": 151.1, "clock_mhz_memory_mhz_celsius": "1740, 7251, 57"}
+main6 run 5:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) memory: r
+main6 run 5: {"case": "192^3, 1 coil, L1", "ms_an_iteration": 1.7763, "least": 1.7753, "most": 1.7791, "peak_mib": 162.0, "first_solve_ms": 55.5, "clock_mhz_memory_mhz_celsius": "1740, 7251, 57"}
+main6 run 5:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (192, 192, 192) -> (192, 192
+pr1008b run 5: {"case": "64 frames 256^2, 8 coils, L1", "ms_an_iteration": 1.0226, "least": 1.0213, "most": 1.0263, "peak_mib": 96.0, "first_solve_ms": 74.0, "clock_mhz_memory_mhz_celsius": "1740, 7251, 54"}
+pr1008b run 5:     Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape: (64, 256, 256) -> (64, 256, 256) on cuda: 1 fused kernel 1. Reshape((64, 256, 256) -> (64, 256, 256)) [the same memory] 2. Co
+pr1008b run 5: {"case": "192^3, 8 coils, L1", "ms_an_iteration": 4.7163, "least": 4.7089, "most": 4.7204, "peak_mib": 162.0, "first_solve_ms": 144.8, "clock_mhz_memory_mhz_celsius": "1740, 7251, 58"}
+pr1008b run 5:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) memory: r
+pr1008b run 5: {"case": "192^3, 1 coil, L1", "ms_an_iteration": 1.5624, "least": 1.5613, "most": 1.5656, "peak_mib": 162.0, "first_solve_ms": 49.1, "clock_mhz_memory_mhz_celsius": "1740, 7251, 57"}
+pr1008b run 5:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (192, 192, 192) -> (192, 192
+== simple: old against new
+64 frames 256^2, 8 coils, L1: distance 0.00e+00, equal bytes, norm 2422, zeros 0.316 0.316
+192^3, 8 coils, L1: distance 0.00e+00, equal bytes, norm 954.2, zeros 0.380 0.380
+192^3, 1 coil, L1: distance 0.00e+00, equal bytes, norm 655.8, zeros 0.484 0.484
+== simple: old against itself
+64 frames 256^2, 8 coils, L1: distance 0.00e+00, equal bytes, norm 2422, zeros 0.316 0.316
+192^3, 8 coils, L1: distance 0.00e+00, equal bytes, norm 954.2, zeros 0.380 0.380
+192^3, 1 coil, L1: distance 0.00e+00, equal bytes, norm 655.8, zeros 0.484 0.484
+22:36:04
+== native_solvers: src/tests/test_native_solvers.py | exit 0, 113 s
+================= 498 passed, 2 warnings in 111.97s (0:01:51) ==================
