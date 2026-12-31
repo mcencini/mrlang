@@ -1,0 +1,135 @@
+Est. image size: 160 160 1
+ksp : [  1 320  21   8   1   7   1   1   1   1   1   1   1   1   1   1 ]
+cim : [160 160   1   8   1   7   1   1   1   1   1   1   1   1   1   1 ]
+traj: [  3 320  21   1   1   7   1   1   1   1   1   1   1   1   1   1 ]
+ksp : [  1 320  21   1   1   7   1   1   1   1   1   1   1   1   1   1 ]
+cim : [320 320   1   1   1   7   1   1   1   1   1   1   1   1   1   1 ]
+traj: [  3 320  21   1   1   7   1   1   1   1   1   1   1   1   1   1 ]
+wgh : [  1 320  21   1   1   7   1   1   1   1   1   1   1   1   1   1 ]
+>>> frame   0
+MODEL: W, F, R2*, fB0
+FP Scale[0]=1.000000
+FP Scale[1]=1.000000
+FP Scale[2]=1000.000000
+FP Scale[3]=1000.000000
+Physics-NLOP
+inputs: 1
+[160 160   1   1   1   1   4   1   1   1   1   1   1   1   1   1 ]
+outputs: 1
+[160 160   1   1   1   7   1   1   1   1   1   1   1   1   1   1 ]
+Encoding-NLOP
+inputs: 2
+[160 160   1   1   1   7   1   1   1   1   1   1   1   1   1   1 ]
+[160 160   1   8   1   1   1   1   1   1   1   1   1   1   1   1 ]
+outputs: 1
+[160 160   1   8   1   7   1   1   1   1   1   1   1   1   1   1 ]
+ >> linearized problem solved by CG
+Step: 0, Res: 99.999992
+	 cg:   2
+Step: 1, Res: 76.469479
+	 cg:   6
+Step: 2, Res: 46.538296
+	 cg:  17
+Step: 3, Res: 21.183137
+	 cg:  33
+Step: 4, Res: 10.847933
+	 cg:  35
+Step: 5, Res: 3.315532
+	 cg: 100
+Step: 6, Res: 1.216536
+	 cg: 100
+Step: 7, Res: 0.453737
+	 cg: 100
+Step: 8, Res: 0.189130
+	 cg: 100
+Step: 9, Res: 0.096863
+	 cg: 100
+Step: 10, Res: 0.073121
+	 cg: 100
+Step: 11, Res: 0.058814
+	 cg: 100
+Total Time: 2.51 s
+Freed 238501908 bytes.
+Vptr use 0.0B (CPU: 0.0B / GPU: 0.0B / CFL: 0.0B), peak was at  0.0B (CPU: 0.0B / GPU: 0.0B / CFL: 0.0B)
+bart moba run in 2.54e+00s, time per slice: 2.512e+00 +- 0.000e+00s
+BART, cuda: 2.9 s, peak 505 MiB of RAM, card's peak 725 MiB (0 before)
+bart, whole process: 4.543 s
+scales 2.113e-05 0.381
+mrlang, cuda, first run: 3.10 s, peak 1153 MiB of RAM, 86 MiB by PyTorch, card's peak 465 MiB (361 before)
+mrlang, cuda, second run: 1.60 s, peak 1154 MiB of RAM, 87 MiB by PyTorch, card's peak 467 MiB (465 before)
+mrlang, whole process: 7.494 s
+Est. image size: 160 160 1
+ksp : [  1 320  21   8   1   7   1   1   1   1   1   1   1   1   1   1 ]
+cim : [160 160   1   8   1   7   1   1   1   1   1   1   1   1   1   1 ]
+traj: [  3 320  21   1   1   7   1   1   1   1   1   1   1   1   1   1 ]
+ksp : [  1 320  21   1   1   7   1   1   1   1   1   1   1   1   1   1 ]
+cim : [320 320   1   1   1   7   1   1   1   1   1   1   1   1   1   1 ]
+traj: [  3 320  21   1   1   7   1   1   1   1   1   1   1   1   1   1 ]
+wgh : [  1 320  21   1   1   7   1   1   1   1   1   1   1   1   1   1 ]
+>>> frame   0
+MODEL: W, F, R2*, fB0
+FP Scale[0]=1.000000
+FP Scale[1]=1.000000
+FP Scale[2]=1000.000000
+FP Scale[3]=1000.000000
+Physics-NLOP
+inputs: 1
+[160 160   1   1   1   1   4   1   1   1   1   1   1   1   1   1 ]
+outputs: 1
+[160 160   1   1   1   7   1   1   1   1   1   1   1   1   1   1 ]
+Encoding-NLOP
+inputs: 2
+[160 160   1   1   1   7   1   1   1   1   1   1   1   1   1   1 ]
+[160 160   1   8   1   1   1   1   1   1   1   1   1   1   1   1 ]
+outputs: 1
+[160 160   1   8   1   7   1   1   1   1   1   1   1   1   1   1 ]
+ >> linearized problem solved by CG
+Step: 0, Res: 99.999991
+	 cg:   2
+Step: 1, Res: 76.469480
+	 cg:   6
+Step: 2, Res: 46.558374
+	 cg:  16
+Step: 3, Res: 21.184716
+	 cg:  32
+Step: 4, Res: 10.677223
+	 cg:  35
+Step: 5, Res: 3.278149
+	 cg: 100
+Step: 6, Res: 1.212214
+	 cg: 100
+Step: 7, Res: 0.455592
+	 cg: 100
+Step: 8, Res: 0.188090
+	 cg: 100
+Step: 9, Res: 0.097703
+	 cg: 100
+Step: 10, Res: 0.073926
+	 cg: 100
+Step: 11, Res: 0.058453
+	 cg: 100
+Total Time: 2.47 s
+Freed 238501908 bytes.
+Vptr use 0.0B (CPU: 0.0B / GPU: 0.0B / CFL: 0.0B), peak was at  0.0B (CPU: 0.0B / GPU: 0.0B / CFL: 0.0B)
+bart moba run in 2.50e+00s, time per slice: 2.472e+00 +- 0.000e+00s
+BART, cuda: 2.8 s, peak 505 MiB of RAM, card's peak 725 MiB (0 before)
+bart, whole process: 4.325 s
+scales 2.113e-05 0.381
+mrlang, cuda, first run: 2.88 s, peak 1116 MiB of RAM, 86 MiB by PyTorch, card's peak 465 MiB (361 before)
+mrlang, cuda, second run: 1.60 s, peak 1117 MiB of RAM, 87 MiB by PyTorch, card's peak 467 MiB (465 before)
+mrlang, whole process: 7.173 s
+tube  R2* [1/s] | R2* [%], fat [points], field [Hz] off, and deviations
+   1    12.5 | mrlang +13.79 (46.94)  +0.32 (0.81)  +0.01 (0.01) | BART +13.47 (46.43)  +0.34 (0.83)  +0.02 (0.01)
+   2    16.7 | mrlang +11.97 (35.64)  +0.21 (0.97)  +0.02 (0.01) | BART +11.88 (35.38)  +0.21 (0.94)  +0.03 (0.01)
+   3    20.0 | mrlang  +9.94 (30.88)  +0.28 (1.17)  +0.03 (0.01) | BART +10.07 (30.22)  +0.29 (1.19)  +0.03 (0.01)
+   4    25.0 | mrlang  +6.43 (20.04)  +0.33 (1.21)  +0.03 (0.01) | BART  +6.65 (19.97)  +0.33 (1.23)  +0.02 (0.01)
+   5    33.3 | mrlang  +4.22 (12.77)  +0.43 (1.34)  +0.03 (0.01) | BART  +4.24 (12.37)  +0.44 (1.36)  +0.03 (0.01)
+   6    40.0 | mrlang  +3.66 (12.55)  +0.47 (1.15)  +0.03 (0.01) | BART  +3.55 (12.26)  +0.46 (1.17)  +0.02 (0.01)
+   7    50.0 | mrlang  +3.60 (10.88)  +0.43 (1.33)  -0.00 (0.01) | BART  +3.60 (10.69)  +0.44 (1.36)  -0.00 (0.01)
+   8    66.7 | mrlang  +2.18 (7.02)  +0.41 (1.47)  +0.01 (0.01) | BART  +2.10 (6.94)  +0.41 (1.47)  +0.02 (0.01)
+   9    83.3 | mrlang  +1.46 (5.07)  +0.54 (1.44)  +0.03 (0.00) | BART  +1.46 (5.00)  +0.53 (1.44)  +0.02 (0.01)
+  10   100.0 | mrlang  +1.24 (4.54)  +0.53 (1.31)  +0.01 (0.01) | BART  +1.16 (4.42)  +0.52 (1.30)  +0.01 (0.01)
+  11    33.3 | mrlang  +4.09 (13.00)  +0.29 (1.32)  +0.00 (0.01) | BART  +4.05 (12.93)  +0.29 (1.31)  -0.00 (0.01)
+  12    50.0 | mrlang  +2.58 (8.29)  +0.40 (1.39)  +0.02 (0.01) | BART  +2.57 (8.12)  +0.40 (1.37)  +0.02 (0.01)
+  13    20.0 | mrlang  +6.12 (20.32)  +0.28 (1.46)  +0.01 (0.01) | BART  +6.24 (20.40)  +0.29 (1.45)  +0.01 (0.01)
+  14    25.0 | mrlang  +5.25 (17.38)  +0.34 (1.49)  +0.01 (0.01) | BART  +5.41 (17.30)  +0.35 (1.48)  +0.02 (0.01)
