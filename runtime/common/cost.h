@@ -202,14 +202,16 @@ constexpr int64_t MODEST = 256 << 20;
 
 // --- one kernel or several ----------------------------------------------------------
 
-/// Whether a signal model's Jacobian and its adjoint run apart from the zero-filled
-/// convolution between them on a card, for coefficient images of so many points
-/// together: where those before and after fit an eighth of the memory there is.
+/// Whether a signal model's Jacobian and its adjoint may run apart from the encoding
+/// between them on a card, for images of so many points together: where those before and
+/// after fit an eighth of the memory there is.  A trial says whether they do.
 ///
 /// One kernel holds no images, but every coil loads them through the matrix again and
 /// adds its answer to every map.  A40, 192^3, 4 coils, 4 coefficients of 3 maps: 135 ms
 /// and 3074 MiB in one kernel; apart 113 ms and 3344 MiB with the same transform, 77 ms
-/// and 3992 MiB with cuFFTDx, which the one kernel does not have.
+/// and 3992 MiB with cuFFTDx, which the one kernel does not have.  Without zero-filling, 8
+/// coils, one kernel and apart, ms: T1, 40 images of 256^2, 4.44 and 0.75; R2* and field, 8
+/// echoes of 64 x 192^2, 44.0 and 15.4: the encoding alone goes through the passes.
 inline bool model_apart(int64_t points, int64_t budget) {
   return 2 * COMPLEX * points <= budget / 8;
 }
