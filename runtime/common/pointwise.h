@@ -3,7 +3,7 @@
 //
 // One body for the solvers (runtime/layers.h) and the generated kernels of a card
 // (runtime/cuda/lines/lines.cuh).  The arithmetic is that of the passes they stand for:
-// k_shrink and `Cpu::shrink`, `Clamp`, `Above` and `Boxed` in passes.h.
+// `Cpu::shrink` and the step of its name on a card, `Clamp`, `Above` and `Boxed` in passes.h.
 
 #ifndef MRLANG_COMMON_POINTWISE_H
 #define MRLANG_COMMON_POINTWISE_H
