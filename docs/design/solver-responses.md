@@ -130,3 +130,11 @@ export PYTHONPATH=src OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
 python -m pytest -q src/tests/test_{root_response,proximal_curvature,grappa_calibration_reference,fixed_point_reference}.py
 python -m pytest -q src/tests/test_{gauss_newton_steps,encoded_echo_steps,stationary_signal,cg_steps,adaptive_grad}.py
 ```
+
+## Installed verification
+
+At d58ec645 the [CPU wheel check](../../tools/check_solver_wheel.py)
+passed 300 tests with zero JIT compilations, including all eleven
+response checks using the public exports. The [build procedure](solver-delivery.md)
+uses CPU libraries for x86-64-v4. The CPU response interface does
+not support accelerator tensors.
