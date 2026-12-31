@@ -129,6 +129,10 @@ qualify independently.
 Retained bytes include both snapshots and phase tables shared between
 directions. The workspace includes the intermediate image, an encoded
 result during the normal product and the largest simultaneous scratch.
+The normal releases the encoded result immediately after applying E*,
+before building the stacked input for J*. If y and z are the signal and
+encoded byte counts, either encoding pass needs y + z plus its scratch.
+The signal pullback then needs 3y plus its scratch.
 The search resumes after a missing adjoint or a failed normal or memory
 check. See `p.matrix.refusals` for these rejections. This plans products
 at one iterate and gives no bound on a complete iterative solution.
@@ -136,7 +140,7 @@ at one iterate and gives no bound on a complete iterative solution.
 The synthetic masked three-coil, four-echo 3 × 5 test uses independent
 complex128 signal differentiation and centered Fourier transforms.
 All choices below store the binary mask exactly in BF16 and report
-2,880 bytes of workspace. Measured errors are divided by input norm.
+2,040 bytes of workspace. Measured errors are divided by input norm.
 
 | Limit | Derivative / maps | Retained bytes | JVP error | VJP error | Normal error |
 |---:|---|---:|---:|---:|---:|
@@ -247,6 +251,11 @@ not differentiate the solve or select a nonlinear step length.
 
 `total_bytes` adds `reference_bytes`, `compact_bytes`, the larger product
 `workspace_bytes` and `state_bytes`. The two plans run sequentially.
+They share identical private coefficient copies and FFT phase tables.
+`compact_bytes` counts only additional backing allocations, identifying
+views by the base address of their live storage. If a candidate exceeds
+the joint budget, the search continues. A larger standalone candidate
+can share more storage with the reference.
 The reference solve reserves six parameter vectors for b, the four
 CG vectors and a temporary normal result. Mixed execution reserves two
 more for the accumulated step and the original residual. This includes
@@ -258,8 +267,19 @@ tensors, with no claim about process RSS.
 In the 3 × 5 example with λ = 1, `max_error=0.04` and `tol=2e-5`,
 the original residual ratio dropped from 0.00262 to 1.26e-5. The first
 update differs from the manual experiment because it uses the original
-right side. The two plans used 2,640 + 1,500 bytes, workspace used
-2,880 bytes and eight vectors used 3,840 bytes. At a 10,860-byte cap
-both plans fit. Removing one byte selected the reference solve alone
-at 8,400 bytes. A smaller cap raises `MemoryError`. This policy spends
-additional memory to try compact products and makes no speed guarantee.
+right side. At revision a9688ff2 the mixed solve used 10,860 bytes.
+Releasing the encoded data earlier cuts workspace from 2,880 to 2,040
+bytes. Sharing the mask and phase tables saves another 360 bytes. The
+reference still uses 2,640 bytes for coefficients. The mixed solve uses
+3,840 bytes for vectors.
+
+| Byte cap | Additional compact coefficients | Total bytes | Relative residual |
+|---:|---|---:|---:|
+| 9,660 | Matrix and coil maps (1,140 bytes) | 9,660 | 1.26e-5 |
+| 9,480 | Matrix (960 bytes) | 9,480 | 4.35e-6 |
+| 8,700 | Coil maps (180 bytes) | 8,700 | 7.37e-6 |
+| 8,699 | None, reference alone | 7,560 | 1.35e-6 |
+
+The reference path previously used 8,400 bytes. A cap below 7,560 bytes
+raises `MemoryError` on this fixture. The mixed path still spends more
+memory than reference execution. No speedup is assumed.
