@@ -952,7 +952,8 @@ PyMethodDef functions[] = {
                                                           "count, threads, budget, asked)"),
     answers<mrlang::cost::sets_apart>("sets_apart", "sets_apart(points, budget)"),
     answers<mrlang::cost::segments_stacked>("segments_stacked", "segments_stacked(segments, "
-                                                                "samples, voxels, axes, budget, card)"),
+                                                                "samples, voxels, axes, budget, card, "
+                                                                "chains, one)"),
     answers<mrlang::cost::segments_in_cache>("segments_in_cache", "segments_in_cache(segments, "
                                                                   "points, budget, card)"),
     python<arrange_places>("places", "places(products, priors, terms, solve, asked, order): which of "

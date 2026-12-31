@@ -875,10 +875,12 @@ An 8 GB budget changes none of these by more than 1 % or 6 MiB.
 | cine, 20 x 384^2 | 5.6, 436 (a kernel per frame) | 13.9, 468 | cuFFT |
 | stack of stars, 192^3 | 81.7, 1322 | 95.8, 1324 | cuFFT |
 
-The choice is made by `_choices.kernel_of`.  A signal model around a Toeplitz
-normal goes into its kernel only where its images do not fit an eighth of the
-budget (`_apply._model_apart`): 135 ms and 3074 MiB inside; outside 113 and
-3344 with the same transform, 77 and 3992 with cuFFTDx.
+The choice is made by `_choices.kernel_of`.  A signal model around a normal
+operator goes into its kernel where its images do not fit an eighth of the
+budget (`_apply._model_apart`), or where that is faster in a trial: every coil
+reads the model again.  Around a Toeplitz normal: 135 ms and 3074 MiB inside; outside 113
+and 3344 with the same transform, 77 and 3992 with cuFFTDx.  Without zero-filling:
+T1 of 40 images, 4.44 ms inside and 0.75 outside.
 
 ### Labels beyond Liberman and Poser
 

@@ -28,7 +28,7 @@ from ._algebra import _Block, hstack
 from ._apply import _run
 from ._between import Between
 from ._linop import FFT, Coils, Joint, LinearOperator, Mix, RealPart
-from ._nlop import NonlinearOperator, narrowed
+from ._nlop import NonlinearOperator, narrowed, refreshed, written_over
 from ._nufft import NUFFT
 from ._origin import noted
 from ._precond import Voxelwise, WithinVoxels, _Within
@@ -196,12 +196,17 @@ class LookLocker(NonlinearOperator):
         x = x.detach()
         one, decay, slope = self._curves(x[0].real, True)
         shape = (self.oshape[0], *self.ishape)
-        w = torch.empty(shape, dtype=torch.bfloat16, device=x.device)
+        w = written_over(J, shape, torch.bfloat16)
+        if w is None:
+            w = torch.empty(shape, dtype=torch.bfloat16, device=x.device)
+            J = None
         w[:, 0] = slope
         w[:, 1] = one.reshape(-1, *(1,) * (x.dim() - 1)) - decay
         w[:, 2] = -decay
-        real = RealPart(self.ishape, 1, x[1] + x[2])
-        return self._signal(x, one, decay), Mix(w, self.ishape) @ real
+        y, scale = self._signal(x, one, decay), x[1] + x[2]
+        if J is not None:
+            return y, refreshed(J, scale)
+        return y, Mix(w, self.ishape) @ RealPart(self.ishape, 1, scale)
 
     def _made_of(self, x: torch.Tensor) -> tuple[Factors, LinearOperator] | None:
         """The signal and its derivative with nothing of the size of the series:
@@ -272,17 +277,17 @@ class LookLockerT1(LookLocker):
         flat = one.reshape(-1, *(1,) * (x.dim() - 1))
         return x[2] * (q * flat - (1 + q) * decay)
 
-    def _derivative(self, x: torch.Tensor, real: bool):
+    def _derivative(self, x: torch.Tensor, real: bool, J=None):
         x = x.detach()
         R1, over, R1s = self._rates(x)
         one, decay, slope = self._curves(R1s, True)
         q = R1 * over
         M0 = 1.0 if real else x[2]
-        w = torch.empty(
-            (self.oshape[0], *self.ishape),
-            dtype=torch.bfloat16 if real else x.dtype,
-            device=x.device,
-        )
+        shape = (self.oshape[0], *self.ishape)
+        dtype = torch.bfloat16 if real else x.dtype
+        w = written_over(J, shape, dtype)
+        if w is None:
+            w, J = torch.empty(shape, dtype=dtype, device=x.device), None
         # By R1' at a fixed R1, by R1, and by M0; an image at a time.
         y = torch.empty(self.oshape, dtype=x.dtype, device=x.device)
         for t, of_one in enumerate(one.tolist()):
@@ -293,7 +298,10 @@ class LookLockerT1(LookLocker):
             w[t, 1] = M0 * slow.add_(risen)
             w[t, 2] = signal
             y[t] = x[2] * signal
-        R = RealPart(self.ishape, 2, x[2] if real else None)
+        if J is not None:
+            return y, refreshed(J, x[2] if real else None)
+        # A copy: the next derivative is written over this one, and ``x`` is not ours.
+        R = RealPart(self.ishape, 2, x[2].clone() if real else None)
         return y, Mix(w, self.ishape) @ R
 
     def _evaluate_and_linearize(self, x: torch.Tensor):
@@ -301,7 +309,7 @@ class LookLockerT1(LookLocker):
 
     def _approximate(self, x: torch.Tensor, J: LinearOperator | None):
         # Real but for the amplitude, and in half precision.
-        return self._derivative(x, 1 <= len(self.ishape) - 1 <= 3)
+        return self._derivative(x, 1 <= len(self.ishape) - 1 <= 3, J)
 
     def _made_of(self, x: torch.Tensor) -> tuple[Factors, LinearOperator] | None:
         # That of LookLocker at (R1*, q M0, M0), and what these change by.

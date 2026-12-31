@@ -218,15 +218,12 @@ def _check_precision(op: LinearOperator, dtype: torch.dtype) -> None:
 
 
 def _model_apart(factors: list, device: torch.device) -> list | None:
-    """The parts a signal model's Jacobian, a zero-filled convolution and the
-    Jacobian's adjoint run as on a card, in order of application; None where
-    one kernel is better (``cost::model_apart``)."""
-    from ._linop import _Adjoint, _real_parts, _through
+    """The parts a signal model's Jacobian, a normal operator and the Jacobian's
+    adjoint may run as on a card, in order of application; None where the images
+    between do not fit (``cost::model_apart``)."""
+    from ._linop import _real_parts, _through
 
     if device.type != "cuda":
-        return None
-    plain = (f.op if isinstance(f, _Adjoint) else f for f in factors)
-    if not any(getattr(f, "corner", False) for f in plain):
         return None
     a = int(len(factors) > 6 and _real_parts(factors[0], factors[-1]))
     if len(factors) < 2 * a + 5 or not _through(factors[a], factors[-1 - a]):
@@ -236,6 +233,54 @@ def _model_apart(factors: list, device: torch.device) -> list | None:
         return None
     runs = factors[-1 - a :], factors[a + 1 : -1 - a], factors[: a + 1]
     return [r[0] if len(r) == 1 else _compose(r) for r in runs]
+
+
+def _by_score(op: LinearOperator, plan: Plan | None, device: torch.device) -> float:
+    """The seconds ``op`` takes on a card as passes, if it runs as that by its ``plan``,
+    or by its kernel."""
+    if plan is not None and len(plan.steps) == 1:
+        if isinstance(passes := plan.steps[0].op, _composed.Composed):
+            if (known := passes.seconds(_choices.machine(device))) is not None:
+                return known
+    return min(_choices.predicted(op, way, device) for way in ("plain", "lines"))
+
+
+def _apart_pays(
+    op: LinearOperator, whole: Step, parts: list, device: torch.device
+) -> bool:
+    """Whether the ``parts`` of ``_model_apart`` are faster than one kernel, ``whole``:
+    timed once, from what the score of kernels and passes says."""
+    from ._linop import _through, as_given
+
+    J = next(f for f in parts[0]._factors() if _through(f.H, f))
+    images, table = math.prod(J.oshape), as_given(J)
+    # Before and after the encoding the model is read, and the images between with it.
+    moved = 2 * (table.numel() * table.element_size() + 8 * images)
+    card = _choices.machine(device)
+    costs = {
+        "whole": _by_score(op, None, device),
+        "apart": _by_score(parts[1], _plan(parts[1], device), device)
+        + moved / card.memory,
+    }
+
+    def runs():
+        x = _choices.example(op.ishape, torch.complex64, device, 24 * images)
+        if x is None:
+            return None
+        held: list = []
+        launch = _launch(Plan([whole], True), device, torch.complex64, held)
+
+        def in_parts():
+            y = x
+            for part in parts:
+                y = _run(part, y)
+
+        return {"whole": lambda held=held: _onto(launch, x, None), "apart": in_parts}
+
+    case = _composed.case_of(op)
+    name = _choices.pick("signal model", case, costs, runs, device)
+    _choices._give_back(device)
+    return name == "apart"
 
 
 def _product(run: list[LinearOperator]) -> LinearOperator:
@@ -418,6 +463,8 @@ def _plan(
     if device not in cache:
         whole = _step(bare(op), device, dtype)
         parts = None if whole is None or double else _model_apart(factors, device)
+        if parts is not None and not _apart_pays(op, whole, parts, device):
+            parts = None
         what = "the signal model"
         if parts is None and whole is not None and not double:
             parts, what = _sets_apart(factors, device), "the sets of maps"

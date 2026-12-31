@@ -1026,6 +1026,24 @@ def _of_maps(chain) -> torch.device | None:
     return (maps.kernels if hasattr(maps, "kernels") else as_given(maps)).device
 
 
+def _segments_by_score(transform, images: int) -> tuple[float, float]:
+    """The seconds of A^H A on a card with so many images beside each other, as a pair
+    of NUFFTs for each and as one convolution; 0 and 0 where a block does not hold a
+    line of all of them (``cost::segments_stacked``)."""
+    from . import _choices, _nufft, _runtime, _schedules
+
+    device, n = transform.traj.device, tuple(transform.spatial)
+    long = _nufft._line_lengths(n, device)
+    if _runtime.lines() is None or not _runtime.series_fits(max(long), images):
+        return 0.0, 0.0
+    card = _choices.machine(device)
+    (coils, _, _), asked = transform._asked()
+    of = card, coils, images, n
+    grid = _schedules.gridded(*of, *asked)
+    lines = _schedules.found(*of, long, real=False, has=("lines",))
+    return grid.seconds, min(way.seconds for way in lines)
+
+
 def _segments_together(encoding, b, c, form: str) -> LinearOperator | None:
     """``Segmented`` as one operator: the images times ``c`` are a stack
     through one coil loop and one transform (or two, with a wave), and ``b``
@@ -1071,7 +1089,8 @@ def _segments_together(encoding, b, c, form: str) -> LinearOperator | None:
             sizes = math.prod(samples.samples), voxels, samples.traj.shape[-1]
             device = samples.traj.device
             room, card = _stream.budget(device), device.type == "cuda"
-            if not extension().segments_stacked(images, *sizes, room, card):
+            both = _segments_by_score(samples, images) if card else (0.0, 0.0)
+            if not extension().segments_stacked(images, *sizes, room, card, *both):
                 return None
         else:
             largest = max(math.prod(f.oshape) for f in chain)
