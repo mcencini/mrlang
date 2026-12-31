@@ -1,5 +1,5 @@
-// One place of a product whose places along an axis of the image have nothing to do with
-// one another, as those along a readout that no factor transforms or mixes.
+// One place, or a few, of a product whose places along an axis of the image have nothing to
+// do with one another, as those along a readout that no factor transforms or mixes.
 //
 // The factors are those of compose.h, in the order in which they are applied.  Each says
 // what it does to the axis: leaves it, moves it somewhere else, or joins its entries, and
@@ -10,6 +10,7 @@
 #define MRLANG_COMMON_CUT_H
 
 #include <cstdint>
+#include <cstring>
 #include <vector>
 
 #include "compose.h"
@@ -21,8 +22,44 @@ struct Cut {
   struct Move {
     const char *data = nullptr; ///< of the first place; null: what is gathered for each
     int64_t step = 0;           ///< bytes from one place to the next
+    /// Weights that are packed for these places, of so many bytes each, with the lengths
+    /// and the strides that they have where they lie, in entries: none to read them there.
+    int64_t entry = 0;
+    std::vector<int64_t> shape, far;
+    int64_t bytes() const {
+      int64_t n = entry;
+      for (const int64_t k : shape)
+        n *= k;
+      return n;
+    }
+    /// The first `rows()` of them lie one behind the other in `into`.
+    int64_t rows() const { return shape.size() < 2 ? 1 : bytes() / (entry * shape.back()); }
+    void pack(int64_t first, char *into, int64_t row, int64_t end) const {
+      const int64_t n = shape.back(), jump = far.back();
+      for (; row < end; ++row) {
+        int64_t at = 0, left = row;
+        for (size_t k = shape.size() - 1; k-- > 0; left /= shape[k])
+          at += left % shape[k] * far[k];
+        const char *const from = data + first * step + at * entry;
+        char *const to = into + row * n * entry;
+        if (jump == 1)
+          std::memcpy(to, from, size_t(n * entry));
+        else if (entry == 8)
+          spread<double>(to, from, n, jump);
+        else if (entry == 4)
+          spread<float>(to, from, n, jump);
+        else
+          spread<int16_t>(to, from, n, jump);
+      }
+    }
+
+  private:
+    template <class T> static void spread(char *to, const char *from, int64_t n, int64_t jump) {
+      for (int64_t k = 0; k < n; ++k)
+        reinterpret_cast<T *>(to)[k] = reinterpret_cast<const T *>(from)[k * jump];
+    }
   };
-  std::vector<Factor> factors; ///< of one place, with the numbers of `moves` as addresses
+  std::vector<Factor> factors; ///< of `size` places, with the numbers of `moves` as addresses
   std::vector<Move> moves;
   const char *why = nullptr; ///< there are none
 };
@@ -49,17 +86,29 @@ inline int64_t across(const Factor &f, int64_t at, bool from_in) {
   return to >= 0 && to < m && a[at] == b[to] ? to : -1;
 }
 
-/// The product at one of the places along `axis` of its input.  Weights at `gathered` are
-/// brought together for each place, one entry behind the other, and those at `dropped`
-/// are in them by then.
-inline Cut cut(const std::vector<Factor> &given, int64_t axis, const char *gathered = nullptr,
-               const char *dropped = nullptr) {
+/// The bytes of an entry of the weights of `f`, if the places lie between others there, or 0.
+inline int64_t pack(const Factor &f, int64_t apart) {
+  bool between = false;
+  for (int64_t k = 0; k < f.out_rank; ++k)
+    between |= f.out[k] > 1 && f.strides[k] > apart;
+  return between && apart > 0 ? bytes_of(unsigned(f.type)) : 0;
+}
+
+/// The product at `size` neighbours of the places along `axis` of its input.  Weights at
+/// `gathered` are brought together for each place, one entry behind the other, and those at
+/// `dropped` are in them by then: of one place alone.  `packed`: weights whose places lie
+/// between those of others are packed for the places at hand, which all runs on them share.
+inline Cut cut(const std::vector<Factor> &given, int64_t axis, int64_t size = 1,
+               const char *gathered = nullptr, const char *dropped = nullptr,
+               bool packed = false) {
   Cut c;
   auto no = [&](const char *why) {
     c.factors.clear(), c.moves.clear();
     c.why = why;
     return c;
   };
+  if (gathered && size != 1)
+    return no("only the weights of one place are gathered");
   int64_t at = axis;
   for (Factor f : given) {
     const bool forward = !f.adjoint;
@@ -99,12 +148,14 @@ inline Cut cut(const std::vector<Factor> &given, int64_t axis, const char *gathe
     case Factor::REAL:
       if (i == 0 && f.axis != f.in[0])
         return no("some places are real");
-      f.axis = i == 0 ? 1 : f.axis;
+      f.axis = i == 0 ? size : f.axis;
       break;
     default:
       return no("a factor that says nothing of its places");
     }
-    f.in[i] = f.out[o] = 1;
+    if (size > f.in[i])
+      return no("fewer places than that");
+    f.in[i] = f.out[o] = size;
     at = to;
     if (dropped && f.kind == Factor::WEIGHTS && f.data == dropped)
       continue;
@@ -112,10 +163,26 @@ inline Cut cut(const std::vector<Factor> &given, int64_t axis, const char *gathe
     if (varies && (*varies || together)) {
       if (told_as(f.data))
         return no("weights that are told already");
-      c.moves.push_back(together ? Cut::Move{}
-                                 : Cut::Move{f.data, *varies * bytes_of(unsigned(f.type))});
-      f.data = reinterpret_cast<const char *>(intptr_t(int64_t(c.moves.size()) << TOLD));
-      if (together) {
+      Cut::Move move;
+      if (!together) {
+        move.data = f.data, move.step = *varies * bytes_of(unsigned(f.type));
+        move.entry = packed && f.kind == Factor::WEIGHTS ? pack(f, *varies) : 0;
+        for (int64_t k = 0; move.entry && k < f.out_rank; ++k)
+          if (f.out[k] > 1 && f.strides[k])
+            move.shape.push_back(f.out[k]), move.far.push_back(f.strides[k]);
+        move.entry = move.shape.empty() ? 0 : move.entry;
+      }
+      size_t alike = 0; // the maps and their adjoint
+      while (alike < c.moves.size() &&
+             !(move.entry && c.moves[alike].data == move.data && c.moves[alike].step == move.step &&
+               c.moves[alike].entry == move.entry && c.moves[alike].shape == move.shape &&
+               c.moves[alike].far == move.far))
+        ++alike;
+      const bool pack_it = move.entry != 0;
+      if (alike == c.moves.size())
+        c.moves.push_back(std::move(move));
+      f.data = reinterpret_cast<const char *>(intptr_t(int64_t(alike + 1) << TOLD));
+      if (together || pack_it) {
         int64_t step = 1;
         for (int64_t k = f.out_rank - 1; k >= 0; --k) {
           const bool there = f.out[k] > 1 && f.strides[k]; // not what all share
@@ -123,7 +190,7 @@ inline Cut cut(const std::vector<Factor> &given, int64_t axis, const char *gathe
           step *= there ? f.out[k] : 1;
         }
       }
-      *varies = 0;
+      *varies = size == 1 ? 0 : *varies; // of a pack too, where they are neighbours
     }
     c.factors.push_back(f);
   }

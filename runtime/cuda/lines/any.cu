@@ -2053,6 +2053,8 @@ struct Any {
 	std::vector<compose::Planes> planes;	/* for a card, which may take them a plane at a time */
 	std::vector<double> numbers;	/* of the weights that follow from their place, of the next run */
 	std::vector<const char*> given;	/* and the arrays of those that are told with it */
+	std::vector<compose::Cut::Move> moves;	/* whose places they are (`mrlang_lines_any_at`) */
+	std::vector<std::vector<char>> packs;	/* and what is packed for them */
 	bool spends = false;	/* whether that run may write over its input */
 
 	/* Where each image lies that is read, written and kept between the passes, if they do not
@@ -5108,9 +5110,31 @@ struct Any {
 		return ran(ok);
 	}
 
+	/* While the ways are looked for, the arrays that a run tells are somewhere: none is read then,
+	 * and a way that asks for them would be taken for one that there is not. */
+	struct Somewhere {
+
+		Any& a;
+
+		explicit Somewhere(Any& a): a(a)
+		{
+			static const char there[64] = {};
+			int64_t many = 0;
+
+			for (const compose::Factor& f : a.factors)
+				many = std::max(many, compose::told_as(f.data));
+
+			a.given.assign((size_t)many, there);
+		}
+
+		~Somewhere() { a.given.clear(); }
+	};
+
 	/* What its passes need beside them, for one way or for the rules.  Null, or why it has none. */
 	const char* settle(Way asked, int64_t count = 0)
 	{
+		const Somewhere here(*this);
+
 		way = asked;
 		sized = count;
 
@@ -5607,7 +5631,7 @@ extern "C" int mrlang_lines_any_call(const void* src, const void*, int64_t any, 
 extern "C" void* mrlang_lines_any_cut(const void* any, const char* gathered, const char* dropped,
 		const char** data, int64_t* steps, int64_t* count, int64_t* found, const char** why)
 {
-	const compose::Cut c = compose::cut(static_cast<const Any*>(any)->factors, 0, gathered, dropped);
+	const compose::Cut c = compose::cut(static_cast<const Any*>(any)->factors, 0, 1, gathered, dropped);
 
 	*why = c.why ? c.why : c.moves.size() > MRLANG_ANY_MOVES ? "too many arrays" : nullptr;
 
@@ -5667,6 +5691,61 @@ extern "C" void mrlang_lines_any_given(void* any, const double* numbers, int64_t
 	a.numbers.assign(numbers, numbers + 3 * rows);
 	a.given.assign((const char* const*)arrays, (const char* const*)arrays + count);
 	a.spends = 0 != spends;
+}
+
+/* From now on the passes of `mrlang_lines_any_few` are those of the places from `first` on. */
+extern "C" int mrlang_lines_any_at(void* any, int64_t first)
+{
+	Any& a = *static_cast<Any*>(any);
+
+	a.given.resize(a.moves.size());
+	a.packs.resize(a.moves.size());
+
+	for (size_t k = 0; k < a.moves.size(); k++) {
+
+		const compose::Cut::Move& m = a.moves[k];
+
+		a.given[k] = m.data + first * m.step;
+#ifdef MRLANG_LINES_LIBRARY
+		if (0 == m.entry)
+			continue;
+
+		a.packs[k].resize((size_t)m.bytes());
+		a.given[k] = a.packs[k].data();
+
+		over_threads((size_t)m.rows(), [&](size_t begin, size_t end) {
+
+			m.pack(first, a.packs[k].data(), (int64_t)begin, (int64_t)end);
+		});
+#endif
+	}
+
+	return 0;
+}
+
+/* The passes of `size` neighbours along `axis` of the image, where no factor looks from one place
+ * to another (runtime/common/cut.h), or null: `why` there are none.  They are the first ones until
+ * `mrlang_lines_any_at` says which: their weights are read where they lie. */
+extern "C" void* mrlang_lines_any_few(const void* any, int64_t axis, int64_t size, int64_t* found, const char** why)
+{
+#ifdef MRLANG_LINES_LIBRARY
+	const bool packed = true;	/* a line of the cache has several places, and memory is far */
+#else
+	const bool packed = false;
+#endif
+	const compose::Cut c = compose::cut(static_cast<const Any*>(any)->factors, axis, size, nullptr, nullptr, packed);
+
+	*why = c.why;
+
+	void* const few = c.why ? nullptr : mrlang_lines_any(c.factors.data(), (int64_t)c.factors.size(), found, why);
+
+	if (few) {
+
+		static_cast<Any*>(few)->moves = c.moves;
+		mrlang_lines_any_at(few, 0);
+	}
+
+	return few;
 }
 
 /* How many images `any` reads and writes, and whether each may lie at an address of its own

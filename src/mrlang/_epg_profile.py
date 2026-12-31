@@ -1,4 +1,7 @@
-"""Profile gather inputs shared by generated and handwritten CPU EPG paths."""
+"""What the EPG kernels with a slice profile are given, for the generated and the
+handwritten ones.  Shapes, types, places and devices are looked at on every device; the
+numbers in an array on a processor only, as a card would have to be waited for.  Rows of
+pulses and samples are in host memory too, and are read there for a card."""
 
 from contextlib import contextmanager
 from threading import Lock, get_ident
@@ -8,13 +11,19 @@ import torch
 from ._autograd import plain_tensor
 
 ARRAY = 64  # Pulse flag in LowerEPG.cpp and epg_adjoint.h.
+CPU = torch.device("cpu")
 
 
-def _profile_input(t, rank, dtype, name, *, strided=False):
+def _elsewhere(t, device):
+    """Whether ``t`` is not on ``device``: a card's number counts, a processor's not."""
+    return t.device.type != device.type or (device.type != "cpu" and t.device != device)
+
+
+def _profile_input(t, rank, dtype, name, *, strided=False, device=CPU):
     """Check the actual memref backing the profile calculation before reading it."""
     t = plain_tensor(t).detach()
     if (
-        t.device.type != "cpu"
+        _elsewhere(t, device)
         or t.layout != torch.strided
         or t.ndim != rank
         or t.dtype != dtype
@@ -41,10 +50,10 @@ def _span(t):
     return 1 + sum((n - 1) * st for n, st in zip(t.shape, t.stride(), strict=True))
 
 
-def _separate(outputs, inputs):
+def _separate(outputs, inputs, device=CPU):
     """Check all caller-owned reads before any accumulation can zero them."""
     for tensor in inputs:
-        if tensor is None or tensor.device.type != "cpu" or not tensor.numel():
+        if tensor is None or _elsewhere(tensor, device) or not tensor.numel():
             continue
         t = plain_tensor(tensor)
         width = t.element_size()
@@ -55,12 +64,14 @@ def _separate(outputs, inputs):
         ):
             raise ValueError("invalid EPG input storage")
         lo = t.data_ptr()
+        size = size if lo else 0  # on ``meta`` there is no memory to share
         if any(start < lo + size and lo < end for start, end, _ in outputs):
             raise ValueError("overlapping EPG output and input")
 
 
 def _check_forward(tables, tissue, signal, basis, wrt, amplitude, chain, jacobian):
-    """CPU profile descriptors, before shortcuts or zeroing an average."""
+    """Profile descriptors, before shortcuts or zeroing an average."""
+    device = signal.device
     rows = tables.samples if basis is None else basis.shape[1] * tables.parts
     voxels, columns = signal.shape[-1], len(wrt)
     if not rows or not voxels:
@@ -71,7 +82,7 @@ def _check_forward(tables, tissue, signal, basis, wrt, amplitude, chain, jacobia
             t = plain_tensor(t).detach()
         if (
             t is None
-            or t.device.type != "cpu"
+            or _elsewhere(t, device)
             or t.layout != torch.strided
             or t.shape != shape
             or t.dtype != dtype
@@ -103,7 +114,8 @@ def _check_forward(tables, tissue, signal, basis, wrt, amplitude, chain, jacobia
         # shared through two different wrappers around the same allocation.
         start = t.data_ptr()
         width = t.element_size()
-        return start, start + span * width, t.stride(0) * width
+        end = start + span * width if start else 0  # nothing to share on ``meta``
+        return start, end, t.stride(0) * width
 
     sig = descriptor(signal, "signal", (rows, voxels), torch.complex64, output=True)
     outputs = (sig,)
@@ -128,7 +140,7 @@ def _check_forward(tables, tissue, signal, basis, wrt, amplitude, chain, jacobia
     cached = ()
     if basis is None or not basis.is_inference():
         key = (
-            "cpu",
+            str(device),
             None if basis is None else id(basis),
             0 if basis is None else basis._version,
         )
@@ -140,8 +152,8 @@ def _check_forward(tables, tissue, signal, basis, wrt, amplitude, chain, jacobia
         outputs,
         (
             *cached,
-            profiles.get(("cpu", False)),
-            profiles.get(("cpu", True)),
+            profiles.get((str(device), False)),
+            profiles.get((str(device), True)),
             tables.pulse_ints,
             tables.pulse_values,
             tables.sample_ints,
@@ -152,6 +164,7 @@ def _check_forward(tables, tissue, signal, basis, wrt, amplitude, chain, jacobia
             basis,
             *tissue.values(),
         ),
+        device,
     )
     return outputs
 
@@ -168,21 +181,23 @@ def _check_columns(sig, jac, rows):
         raise ValueError("overlapping EPG signal and Jacobian")
 
 
-def _check_maps(maps, voxels):
-    """Each CPU map used by a worker has one real entry per voxel."""
+def _check_maps(maps, voxels, device=CPU):
+    """Each map has one real entry per voxel."""
     for t in maps:
         if t is not None:
-            t = _profile_input(t, 1, torch.float32, "tissue", strided=True)
+            t = _profile_input(
+                t, 1, torch.float32, "tissue", strided=True, device=device
+            )
             if t.numel() != voxels:
                 raise ValueError("EPG tissue size must match voxel count")
 
 
-def _check_cotangent(t, samples, voxels, columns=None):
+def _check_cotangent(t, samples, voxels, columns=None, device=CPU):
     """The native adjoint reads one complex pair per sample and voxel."""
     t = plain_tensor(t)
     shape = (samples, voxels) if columns is None else (samples, columns, voxels)
     if (
-        t.device.type != "cpu"
+        _elsewhere(t, device)
         or t.dtype != torch.complex64
         or t.layout != torch.strided
         or not voxels
@@ -228,9 +243,9 @@ def _check_rows(tables):
         raise ValueError("invalid EPG sample destination")
 
 
-def _profile_pulses(fixed):
-    ids = _profile_input(fixed[0], 2, torch.int32, "pulse indices")
-    values = _profile_input(fixed[1], 2, torch.float32, "pulse values")
+def _profile_pulses(fixed, device=CPU):
+    ids = _profile_input(fixed[0], 2, torch.int32, "pulse indices", device=device)
+    values = _profile_input(fixed[1], 2, torch.float32, "pulse values", device=device)
     if ids.shape[1] < 6 or values.shape[1] < 9 or ids.shape[0] != values.shape[0]:
         raise ValueError("invalid EPG profile pulse columns or rows")
     return ids, values
@@ -247,21 +262,28 @@ def _check_profile(
     whole=False,
     native=False,
     repeat_check=None,
+    device=CPU,
+    rows=None,
 ):
-    """Runtime premises of IndirectAccess.profileByte in the CPU launch paths."""
-    profile = _profile_input(profile, 4 if whole else 3, torch.float32, "profile")
+    """Runtime premises of IndirectAccess.profileByte in the launch paths.  ``rows``:
+    the pulses' indices in host memory, for a card, whose own are not read back."""
+    profile = _profile_input(
+        profile, 4 if whole else 3, torch.float32, "profile", device=device
+    )
     shapes, bins, width = profile.shape[-3:]
     if whole and (profile.shape[0] >= 2**31 or profile.shape[0] * voxels >= 2**63):
         raise ValueError("invalid EPG profile position count")
     if width != 8 or not 2 <= bins <= 2**28:
         raise ValueError("EPG profiles need 2 to 2**28 knots with eight fields")
-    ids, values = _profile_pulses(fixed)
+    ids, values = _profile_pulses(fixed, device)
     if native:
         # Row widths are signed 32-bit counts at the C++ boundary.
         if max(ids.shape[1], values.shape[1]) >= 2**31:
             raise ValueError("EPG pulse row too wide")
     if not native or b1 is not None:  # C++ takes a null B1 as one.
-        b1 = _profile_input(b1, 1, torch.float32, "B1", strided=not native)
+        b1 = _profile_input(
+            b1, 1, torch.float32, "B1", strided=not native, device=device
+        )
         if b1.numel() != voxels:
             raise ValueError("EPG B1 size must match voxel count")
 
@@ -285,11 +307,32 @@ def _check_profile(
         if error:
             raise ValueError("invalid EPG profile knot input")
         return
+    if driven is not None:
+        driven = _profile_input(driven, 2, torch.float32, "transmit", device=device)
+        column = 7 if pools else 6
+        if ids.shape[1] <= column or driven.shape[1] != voxels or driven.shape[0] % 3:
+            raise ValueError("invalid EPG transmit dimensions")
+        if native and driven.shape[0] >= 2**31:
+            raise ValueError("EPG transmit offsets exceed signed i32")
+    if device.type != "cpu":
+        rows = _profile_input(rows, 2, torch.int32, "pulse indices")
+        if rows.shape != ids.shape:
+            raise ValueError("EPG pulse rows do not match those on the device")
+        ids = rows
     if native and driven is None and bool((ids[:, 0] & ARRAY).any()):
         raise ValueError("EPG array pulse requires a transmit table")
     first, last = torch.aminmax(ids[:, 5])
     if int(first) < 0 or int(last) >= shapes:
         raise ValueError("EPG pulse shape index outside profile")
+    if driven is not None:
+        shim = ids[:, column].long()
+        # Each shim occupies three rows, each array two triples (a pair
+        # of complex rotations and the power used for semisolid pools).
+        end = shim + 1 + ((ids[:, 0] & ARRAY) != 0)
+        if int(shim.min()) < 0 or int(end.max()) > driven.shape[0] // 3:
+            raise ValueError("EPG transmit index outside drive table")
+    if device.type != "cpu":  # its kernels clamp a knot, and nan to the first
+        return
 
     # Reject invalid products even when the kernel clamps NaN to knot zero.
     # Bound every partial product, leaving room for f32 rounding. Reduce
@@ -305,18 +348,6 @@ def _check_profile(
     if b1 is not None:
         bound *= magnitude(b1 if b1.stride(0) else b1[:1])
     if driven is not None:
-        driven = _profile_input(driven, 2, torch.float32, "transmit")
-        column = 7 if pools else 6
-        if ids.shape[1] <= column or driven.shape[1] != voxels or driven.shape[0] % 3:
-            raise ValueError("invalid EPG transmit dimensions")
-        shim = ids[:, column].long()
-        # Each shim occupies three rows, each array two triples (a pair
-        # of complex rotations and the power used for semisolid pools).
-        end = shim + 1 + ((ids[:, 0] & ARRAY) != 0)
-        if int(shim.min()) < 0 or int(end.max()) > driven.shape[0] // 3:
-            raise ValueError("EPG transmit index outside drive table")
-        if native and driven.shape[0] >= 2**31:
-            raise ValueError("EPG transmit offsets exceed signed i32")
         bound *= magnitude(driven[::3])
     if not bound <= 2**127:
         raise ValueError("nonfinite or excessive EPG profile knot input")

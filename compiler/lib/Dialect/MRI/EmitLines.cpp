@@ -2324,6 +2324,18 @@ bool emitGridded(func::FuncOp fn, ApplyOp apply, ArrayRef<Factor> factors, Strin
     if (i->coils)
       refuse(size(i->arg, 0) + " != coils");
   }
+  // A leading weight dimension is either shared or indexed at every
+  // coil/coefficient. Check before the first gather or spread, including
+  // when a caller supplies a descriptor with a truncated bank.
+  for (const Pointwise &p : all) {
+    if (!p.made.empty() || p.rank <= d)
+      continue;
+    const unsigned before = p.rank - d;
+    for (unsigned k = 0; k < before; ++k) {
+      auto n = size(p.arg, k);
+      refuse("(" + n + " != 1) && (" + n + " != " + (lead - before + k == 0 ? "coils" : "count") + ")");
+    }
+  }
   for (int k = 0; k < 2; ++k)
     if (grids[k]) {
       refuse(size(weights[k], 0) + " != M");

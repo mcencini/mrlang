@@ -22,17 +22,17 @@ def columns(source):
     pulses = functions["_profile_pulses"]
     if (
         len(pulses) != 4
-        or ast.unparse(pulses[0])
-        != "ids = _profile_input(fixed[0], 2, torch.int32, 'pulse indices')"
-        or ast.unparse(pulses[1])
-        != "values = _profile_input(fixed[1], 2, torch.float32, 'pulse values')"
+        or ast.unparse(pulses[0]) != "ids = "
+        "_profile_input(fixed[0], 2, torch.int32, 'pulse indices', device=device)"
+        or ast.unparse(pulses[1]) != "values = "
+        "_profile_input(fixed[1], 2, torch.float32, 'pulse values', device=device)"
         or not isinstance(pulses[2], ast.If)
         or pulses[2].orelse
         or len(pulses[2].body) != 1
         or not isinstance(pulses[2].body[0], ast.Raise)
         or ast.unparse(pulses[3]) != "return (ids, values)"
         or ast.unparse(functions["_check_profile"][5])
-        != "ids, values = _profile_pulses(fixed)"
+        != "ids, values = _profile_pulses(fixed, device)"
     ):
         raise ValueError("unexpected pulse guard")
     return match(

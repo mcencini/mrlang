@@ -55,8 +55,8 @@ def extract(text):
     fields, low, high = match(
         r"width != (\d+) or not (\d+) <= bins <= 2 \*\* (\d+)", rejects(profile[4])
     )
-    if ast.unparse(profile[10]) != "first, last = torch.aminmax(ids[:, 5])" or (
-        rejects(profile[11]) != "int(first) < 0 or int(last) >= shapes"
+    if ast.unparse(profile[12]) != "first, last = torch.aminmax(ids[:, 5])" or (
+        rejects(profile[13]) != "int(first) < 0 or int(last) >= shapes"
     ):
         raise ValueError("unexpected shape reduction")
     cpu = bodies["_made"][4]
