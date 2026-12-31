@@ -34,12 +34,11 @@ and closures into a percentage.
 
 For a requirement that also calls for hardware measurements, check the
 host work independently. Its numbered box still needs all evidence in
-the original scope. Keep the 65 baseline IDs fixed. **64 remain open**
-after completing 412.03, with 52 in phase 1 and 12 in phase 2.
+the original scope. Keep the 65 baseline IDs fixed. **63 remain open**
+after completing 412.03 and 290.06, with 51 in phase 1 and 12 in phase 2.
 
 These checks follow the original requirements. Checked examples apply
-only to the paths named. The two outstanding solver and stencil items
-can proceed in parallel with the remaining checks below.
+only to the paths named. The open steps below can proceed on CPU.
 
 - [x] (294.02 → 294.04) [Compare finite and stationary mixed products](gauss-newton-steps.md#cpu-comparison-on-a-common-objective)
   on the same trainable non-Cartesian fit with four step sizes, independent
@@ -48,18 +47,26 @@ can proceed in parallel with the remaining checks below.
   and compare setup peaks and reuse at matched accuracy (#913).
 - [x] (173.03 → 173.02) [Check CPU repeat and sequence adjoint profiles](formal-verification.md#handwritten-cpu-profile-gathers)
   and verify their shared C++ gather against Clang 18 and Lean (#916).
-- [ ] (173.03 → 173.02) Verify the host guards and other EPG accesses.
-  Check cached rotation freshness separately from address validity.
+- [x] (173.03 → 173.02) [Check EPG rotation freshness and host guards](formal-verification.md#cpu-profile-guards-and-rotation-freshness)
+  for tracked edits, shape extrema and storage bounds (#920).
+- [ ] (173.03 → 173.02) Verify remaining EPG access paths, including
+  floating-point index conversion, control flow and concurrent writes.
 - [x] (412.04 → 412.05) [Compare the full reported set, executable ways and shortlists](scheduling-acceptance.md#cpu-coverage-at-equal-trial-budgets)
   on six CPU development grids at matched trial and workspace budgets
   (#915). Unavailable schedules have no assigned timing.
-- [ ] (412.04 → 412.05) Compare additional native transformations and
-  distinct builds. Isolate the observed four-worker gap between the
-  final trial and warmed public calls before changing selection.
-- [ ] (290.06 → 259.07) Check null spaces, range compatibility and the
-  chosen gauge before allowing these systems in automatic selection.
-- [ ] (287.01 → 287.02) Carry the common local rules through CPU
-  lowering and compare with independent boundary and adjoint references.
+- [x] (412.04 → 412.05) [Separate timing scope and call grouping](scheduling-acceptance.md#four-worker-call-timing)
+  using the same four finalists and independent public evaluation (#921).
+- [ ] (412.04 → 412.05) Compare the adaptive timer, distinct builds
+  and additional transformations under matched costs.
+- [x] (290.06 → 259.07) [Check singular periodic systems and gradient fits](periodic-poisson.md)
+  before automatic admission. Verify whole-component masks, range
+  compatibility and the chosen gauge against independent SVDs (#918).
+- [ ] (290.07 → 259.07) Check field-split and Schur recovery on coupled
+  systems before admitting compatible preconditioners.
+- [x] (287.01 → 287.02) [Lower channel routes and shared coefficients](local-sparse-contract.md#channel-routes-and-shared-coefficients)
+  and compare CPU boundaries and both adjoints independently (#919).
+- [ ] (287.01 → 287.02) Carry decimation and nonlinear local rules
+  through CPU lowering with independent boundary and adjoint checks.
 
 The live observer in draft #737 needs campaign review before integration.
 Actual GPU execution, device memory peaks and asynchronous behavior need
@@ -119,6 +126,7 @@ It does not block the other CPU paths.
 - [ ] **259.05** Lower equivalent formulations through general normal, axis and packed rules. Preserve conditioning and solution correspondence without global dense normals.
 - [ ] **259.06** M2. Select among no preconditioner, diagonal, block, circulant and justified low-rank or coarse options using setup, memory, spectral evidence and original residuals.
 - [ ] **259.07** Admit only compatible direct, iterative, proximal, projection and coarse methods in auto mode. Require explicit choices for unsupported or ambiguous nonconvex semantics.
+  - [x] Admit only compatible direct Fourier solves for [fixed periodic gradient problems](periodic-poisson.md) and reject unsupported pins (#918).
 - [ ] **259.08** Price setup amortization, convergence uncertainty, derivative work, movement and total memory at matched accuracy. Bound and explain retries.
 - [ ] **259.09** M3. Provide a pre-execution recommendation, overrides and replay across primal and derivative plans. Report eliminations, assumptions, stopping status and fallback.
 
@@ -128,7 +136,8 @@ It does not block the other CPU paths.
 - [ ] **290.02** Specify applicability, real and complex pairings, residual and constraint tests, fixed or flexible preconditioners and failure status. Require evidence for symmetry and definiteness.
 - [ ] **290.04** M1. Decide from measured workloads whether MINRES and restarted GMRES or flexible GMRES are warranted. For admitted methods bound storage, enforce metric and preconditioner rules, test orthogonalization, breakdown and true residuals.
 - [ ] **290.05** Use #258 topology and reduction profiles to decide whether pipelining is justified. If so, test stability and residual replacement as an explicit algorithm.
-- [ ] **290.06** M2. Expose null spaces, range compatibility and explicit mean-zero, minimum-norm or constrained gauges. Exercise singular and incompatible right-hand sides without silent projection.
+- [x] **290.06** M2. Expose null spaces, range compatibility and explicit mean-zero, minimum-norm or constrained gauges. Exercise singular and incompatible right-hand sides without silent projection.
+  - [x] [Certify the null space from active axes and whole-component masks](periodic-poisson.md) for systems and rank-deficient gradient fits. Check range before inversion and the gauge and original residual on return (#918).
 - [ ] **290.07** Implement bounded field-split and Schur preconditioners with checked coupling and recovery. Keep the fine objective intact.
 - [ ] **290.08** Evaluate mask- and boundary-aware transfer, smoothing and coarse correction on eligible problems. Verify convergence against the fine system.
 - [ ] **290.09** M3. Integrate native tapes, fused vectors, basis memory, precision and communication. Check converged and exposed finite-step derivatives including preconditioner dependence.
@@ -137,7 +146,9 @@ It does not block the other CPU paths.
 ### Stencils and mechanics · [#287](https://github.com/mcencini/mrlang/issues/287) · [evidence](mechanics-acceptance.md)
 
 - [ ] **287.01** M0. Complete the common local IR across differences, convolution, wavelets and learned priors. Encode offsets, channels, varying coefficients, boundaries, masks, spacing, nonlinear expressions and reach.
+  - [x] [Route channels and share coefficient slots](local-sparse-contract.md#channel-routes-and-shared-coefficients) in static local terms (#919).
 - [ ] **287.02** M1. Generate CPU and GPU AOT passes for general 2D and 3D stencils, arbitrary offsets, derivatives and Laplacians. Reuse compatible libraries.
+  - [x] Generate CPU gathers for routed field and coefficient adjoints, including prebuilt bundle replay with JIT disabled (#919).
 - [ ] **287.03** Generate race-free adjoints with boundary multiplicities, nonlinear and coefficient derivatives, weighted normals and linearizations without avoidable intermediates.
 - [ ] **287.04** Integrate TV, TGV and other eligible priors and solver steps. Retain independent comparisons with existing implementations.
 - [ ] **287.05** M2. Propagate reach, fuse and tile with halos. Price overlap, layout, traffic, cache, shared memory and registers. Compare direct, separable and transform routes only for equivalent operators.
@@ -152,6 +163,7 @@ It does not block the other CPU paths.
   - [x] [Verify EPG profile gathers and a disjoint scatter fixture](formal-verification.md#indirect-gathers-and-scatters) in LLVM 18 (#906).
   - [x] [Check the EPG profile shape, descriptors and knot inputs](formal-verification.md#indirect-gathers-and-scatters) before generated CPU forward and reverse launches (#911).
   - [x] [Validate native CPU profile loads](formal-verification.md#handwritten-cpu-profile-gathers) in repeats and sequence adjoints. Prove the shared gather bound under the stated input premises (#916).
+  - [x] [Check the integer guard expressions and prove storage bounds](formal-verification.md#cpu-profile-guards-and-rotation-freshness) for gathered profiles and rotation rows. Invalidate stale CPU artifacts on tracked edits (#920).
   - [ ] Cover other access paths and concurrent mutation. Reject invalid indices and prove or refuse conflicting writes, including atomic updates.
   - [ ] Connect solver last use, host-staged solves, borrowed buffers, legal reuse and aliases to complete access extraction.
   - [ ] Check byte arithmetic, alignment, capacity, headroom and rejection paths through production optimization and machine code.
@@ -171,6 +183,7 @@ It does not block the other CPU paths.
   - [x] [Force and validate all 156 runnable choices](scheduling-acceptance.md#cpu-coverage-at-equal-trial-budgets) in 24 synthetic runs and distinguish screening from final choice loss (#915).
 - [ ] **412.05** S5. Compare calibrated, diverse and pruned portfolios at equal build, binary, startup, workspace and trial budgets. Perturb calibration and preserve a legal fallback.
   - [x] [Compare cost ranking and greedy and exhaustive feature coverage](scheduling-acceptance.md#three-name-comparison) over 408 fallback-preserving subsets in one CPU build (#915).
+  - [x] [Compare internal and public CPU calls](scheduling-acceptance.md#four-worker-call-timing) at matched call counts. Neither grouping nor entry point consistently explained the observed losses (#921).
 - [ ] **412.06** S6. Verify CPU and CUDA lowering, packaging, runtime, calibration, numerics and performance separately. Record hardware gaps and track AMD and Metal in #590.
 
 ## 2. Validate complete programs
@@ -202,6 +215,7 @@ negative results. Each item below links back by issue number to phase 1.
 - [x] (294.04) [Compare two and six finite updates with a stationary solution](gauss-newton-steps.md#cpu-comparison-on-a-common-objective) on one common noisy non-Cartesian problem (#914).
 - [x] (254.20) [Compare one and eight uses](jacobian-precision.md#encoding-costs-and-matrix-reuse) with identical normal products and independent step residuals (#913).
 - [ ] (294.04, 254.20) Extend those comparisons to the whole CPU pipelines, including derivative costs, synchronized timings and process peaks at matched accuracy.
+- [x] (290.11) [Check masked periodic systems and deficient fits against FP64 pseudoinverses](periodic-poisson.md#reproduce-the-checks) and a 96 × 128 manufactured image with the public normal (#918).
 - [ ] (259.10, 290.03, 290.11) Complete CPU solver comparisons and record which methods earned inclusion.
 - [ ] (287.08) Measure CPU halo, intermediate storage and realistic application costs.
 - [ ] (173.04–05) Check CPU numerical and uncertainty bounds against the implementation.
