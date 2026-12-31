@@ -449,6 +449,15 @@ class Native:
 
     #: Whether the image is a real one, two neighbours along its last axis an entry.
     pairs = False
+    domain = None  # independent solver parts only, see Turn
+
+    def _listed(self, shape):
+        """Operators are bound to a part, but the list still describes the image."""
+        if self.domain is None:
+            return tuple(shape)
+        if tuple(shape) != self.domain.image:
+            raise OtherLayout
+        return self.domain.shape
 
     def __init__(self, normal, like: torch.Tensor, plans: dict) -> None:
         self._normal, self.like, self.plans = normal, like, plans
@@ -494,7 +503,9 @@ class Native:
     def _add(self, kind, terms, shape, *, what=-1, t=ONE, part=0, dual=False) -> int:
         """One operation on numbered arrays: ``terms`` is what goes in, of each a
         coefficient, its scalar's number or -1, and the array."""
-        return self.step.add(kind, tuple(terms), what, t, part, tuple(shape), dual)
+        return self.step.add(
+            kind, tuple(terms), what, t, part, self._listed(shape), dual
+        )
 
     def _in(self, v) -> int:
         """The number of an array, one of the caller's or one of the tape's."""
@@ -503,7 +514,7 @@ class Native:
             return v.at
         self._there(t)
         if id(t) not in self.known:
-            self.known[id(t)] = self.step.array(tuple(t.shape))
+            self.known[id(t)] = self.step.array(self._listed(t.shape))
             self.inputs.append(t)
         return self.known[id(t)]
 
@@ -759,7 +770,7 @@ class Native:
         key = (
             (id(normal), self.like.dtype, self.like.device, _stream._SETTINGS.get()),
             _places._asked(),
-            (constant, self.pairs, results),
+            (constant, self.pairs, results, self.domain),
             self.step.key(),
             tuple(self.marks),
             tuple(outputs),
@@ -776,7 +787,7 @@ class Native:
                 self.pairs,
                 results,
             )
-            plan = Plan(normal, self.step, whats, shapes, *how)
+            plan = Plan(normal, self.step, whats, shapes, *how, domain=self.domain)
             while len(plans) >= PLANS:
                 plans.pop(next(iter(plans)))
             plans[key] = plan
@@ -818,13 +829,20 @@ class Interrupted(Exception):
     """A step that PyTorch has to run a part of."""
 
 
+class OtherLayout(Exception):
+    """The solver needs a list built directly on the part."""
+
+
 class Turn(Native):
     """Collects one step of many that run one after another in C++: the arrays that
     a step hands to the next are ``Value``s here."""
 
-    def __init__(self, normal, like: torch.Tensor, plans: dict, shapes) -> None:
+    def __init__(
+        self, normal, like: torch.Tensor, plans: dict, shapes, domain=None
+    ) -> None:
         super().__init__(normal, like, plans)
-        arrays = [self.step.array(tuple(s)) for s in shapes]
+        self.domain = domain
+        arrays = [self.step.array(self._listed(s)) for s in shapes]
         self.state = [Value(s, at=k) for s, k in zip(shapes, arrays, strict=True)]
         self.first = len(arrays)
         #: The priors that Python runs, by the number of their steps.
@@ -1437,6 +1455,7 @@ class Plan:
         like,
         pairs=False,
         results=False,
+        domain=None,
     ) -> None:
         self.pairs = pairs  # see ``Native.pairs``
         self.normal, self.step, self.whats = normal, step, list(whats)
@@ -1448,7 +1467,14 @@ class Plan:
         self._grids = [self._describe(i, w) for i, w in enumerate(whats)]
         if results:  # see ``Step::result`` (runtime/common/list.h)
             step.results()
+        if domain is not None:
+            domain.dependencies(step, len(self.whats))
         inputs = step.finish(outputs, learned, constant, _on_card(self.device))
+        self.placed = None
+        if domain is not None:
+            self.placed = domain.apply(step, local=True)
+            if self.placed is None:
+                raise OtherLayout
         self.none = (False,) * len(inputs)
         self._forward: dict = {}
         self._backward: dict = {}

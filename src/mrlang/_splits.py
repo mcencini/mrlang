@@ -10,7 +10,7 @@ from collections.abc import Sequence
 
 import torch
 
-from . import _native, _tape
+from . import _loops, _native, _tape
 from ._blocks import ADMMBlock
 from ._field import Strained
 from ._loops import launched
@@ -34,6 +34,7 @@ class _Iteration:
         self.priors, self.G, self.linear = priors, G, linear
         self.alpha, self.measured, self._varies = alpha, measured, False
         self.rho = 1.0  # of the step that is described
+        self.domain = None
         self.pairs = False  # see ``_tape.Native``
 
     def prior_at(self, j: int, _k: int):
@@ -75,7 +76,9 @@ class _Iteration:
         """The plan of a step that takes rho from ``old`` to ``new``, its scalars, the
         arrays that no step changes, and the priors that Python runs."""
         arrays = Arrays(state)
-        t = _tape.Turn(normal, state.b, plans, [v.shape for v in arrays.of(state)])
+        t = _tape.Turn(
+            normal, state.b, plans, [v.shape for v in arrays.of(state)], self.domain
+        )
         t.waits, t.pairs = self._varies, self.pairs
         if self._varies:
             old, new = _tape.Moving(old), _tape.Moving(new)
@@ -220,6 +223,7 @@ def admm(
     places=None,
     paired=False,
     launch=launched,
+    partition=None,
 ):
     """See ``_solvers.admm``.  Returns x, the scaled duals and the last rho.
     With ``image_only`` the priors are not applied after the last solve.  ``paired``:
@@ -255,6 +259,9 @@ def admm(
         alpha = _tape.Moving(alpha)
     step = _Iteration(priors, G, linear, alpha, balance.wanted)
     step.pairs = paired
+    selected = None
+    if partition is not None and all(g is None for g in G) and not balance.wanted:
+        selected, step.domain = _loops.partition(partition)
     state = step.start(like)
     plans: dict = {}
     each = _changes(rhos, hogwild, iters)
@@ -289,8 +296,14 @@ def admm(
                 while len(pairs) > 1 and pairs[-1] == pairs[-2]:
                     pairs.pop()
             given = normal, state, plans
-            rows = [step.described(*given, *pair, alpha) for pair in pairs]
+            try:
+                rows = [step.described(*given, *pair, alpha) for pair in pairs]
+            except _tape.OtherLayout:
+                step.domain = None
+                rows = [step.described(*given, *pair, alpha) for pair in pairs]
             plan, _, constants, called = rows[0]
+            if selected is not None:
+                selected.placed = plan.placed
             if held is None and started:
                 # The state of the start is what an iteration leaves that has solved
                 # for it, from zero and without relaxation.

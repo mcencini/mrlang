@@ -276,7 +276,13 @@ def place_gradient(prior, started, pqr, flat, size):
     if type(prior) not in (priors.L1, priors.L2, priors.NonNegative):
         return None
     rank = len(flat.shape)
-    axes, whole = _layout.looks(prior, rank)
+    # For frames and nested parts, without()/moved() has checked all priors
+    # and renumbered their axes already. Only the cut is known independent.
+    axes, whole = (
+        (_coupled(flat), False)
+        if isinstance(flat, Domain)
+        else _layout.looks(prior, rank)
+    )
     if whole or not _can_place(flat):
         return None
     step = _gradient(tuple(flat.shape), (), 0, started, pqr, 0, (axes, _coupled(flat)))
@@ -293,10 +299,71 @@ def _coupled(flat):
 
 
 def _place(step, flat, size):
+    if isinstance(flat, Domain):
+        return flat.apply(step)
     tile = step.by_places(tuple(flat.order), size)
     if tile is None:
         return None
     return Placed(step, *tile)
+
+
+class Domain(NamedTuple):
+    """Image at the list boundary, and the part that its handles were bound on."""
+
+    shape: tuple[int, ...]
+    order: tuple[int, ...]
+    size: int
+    image: tuple[int, ...]
+    stride: tuple[int, ...] = ()
+    at: int = 0
+
+    def apply(self, step, local=False):
+        tile = step.by_parts(self.order, self.size, self.stride, self.at, local)
+        if tile is None or tile[0] != self.image:
+            return None
+        return Placed(step, *tile)
+
+    def dependencies(self, step, handles):
+        for i in range(handles):
+            step.mixes(i, _coupled(self))
+
+
+def partition(parts):
+    """The innermost partition that will run this list, after _each selected it."""
+    from . import _items, _layout, priors
+
+    if parts.device.type != "cpu" or not hasattr(_call.extension().Step, "by_parts"):
+        return None, None
+    if isinstance(parts, _items.Items):
+        parts = parts.places or parts
+    if any(
+        type(p) not in (priors.L1, priors.L2, priors.NonNegative) for p in parts.priors
+    ):
+        return None, None
+    image = tuple(parts.like.shape)
+    if isinstance(parts, _items.Items):
+        found = parts.found
+        order = tuple(range(len(found.shape)))
+        d = Domain(found.shape, order, parts.size, image, tuple(found.stride), found.at)
+    elif type(parts.flat) in (_layout.Flat, _layout.Several):
+        flat = parts.flat
+        d = Domain(tuple(flat.shape), tuple(flat.order), parts.size, image)
+    else:
+        return None, None
+    return (parts, d) if _can_place(d) else (None, None)
+
+
+def on_parts(parts, iteration):
+    from . import _items
+
+    if not isinstance(parts, _items.Items):
+        return parts.placed
+    if iteration is not None:
+        selected, domain = partition(parts)
+        if domain is not None:
+            selected.placed = iteration(domain, domain.size)
+            return selected.placed
+    return None
 
 
 class Placed(NamedTuple):

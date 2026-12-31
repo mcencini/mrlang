@@ -457,7 +457,7 @@ def _cg(
         if parts is not None:
 
             def run(N, b, _, x0, launch):
-                placed = parts.placed if type(parts) is _places.Places else None
+                placed = _loops.on_parts(parts, iteration)
                 _loops.cg(
                     N,
                     b,
@@ -993,7 +993,7 @@ def fista(
 
             def made(N, b, priors, x0, launch):
                 p = _counted(priors[0])
-                placed = parts.placed if type(parts) is _places.Places else None
+                placed = _loops.on_parts(parts, iteration)
                 _loops.fista(
                     N, b, p, x0, steps, tol, check, pqr, None, launch, placed=placed
                 )
@@ -1583,7 +1583,7 @@ def admm(
             def run(N, b, priors, x0, launch):
                 G = [p.transform(tuple(b.shape)) for p in priors]
                 given = N, b, [_counted(p) for p in priors], G, rhos, iters, solve, x0
-                more = {"image_only": True, "launch": launch}
+                more = {"image_only": True, "launch": launch, "partition": parts}
                 _splits.admm(*given, alpha, balance, hogwild, None, **more)
 
             shape = tuple(parts.like.shape)

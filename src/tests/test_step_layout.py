@@ -174,3 +174,97 @@ def test_multishot_layout_and_stopping_guard(monkeypatch):
     assert seen == [True, False]
     monkeypatch.setenv("MRLANG_PLACES", "0")
     torch.testing.assert_close(parts, run(0), atol=1e-6, rtol=4e-6)
+
+
+@pytest.mark.parametrize("kind", ["cg", "fista", "pogm", "admm"])
+@pytest.mark.parametrize("case", ["planes", "volumes", "contrasts first"])
+@pytest.mark.parametrize("width", [1, 2])
+def test_frames_and_inner_places(monkeypatch, kind, case, width):
+    from test_items import cplx, problem
+
+    monkeypatch.setenv("MRLANG_HALVES", "0")
+    # 1 in the environment delegates to the cost model. Force one frame
+    # here, retaining width 2 for the nested spatial cut.
+    monkeypatch.setenv("MRLANG_PLACES", "2")
+    if width == 1:
+        monkeypatch.setattr(_call.extension(), "items", lambda *_: 1)
+    a = problem(case)
+    b = cplx(*a.ishape)
+    seen = []
+    pack = _native.parts_of
+
+    def observe(places, *args):
+        d = pack(places, *args)
+        if getattr(places, "placed", None) is not None:
+            seen.append(places.placed.image)
+            assert tuple(places.like.shape) == places.placed.image
+        return d
+
+    monkeypatch.setattr(_native, "parts_of", observe)
+
+    def run():
+        if kind == "cg":
+            return mr.cg(a.N, b, lam=0.5, iters=7)
+        p = mr.priors.L1(0.01)
+        if kind == "admm":
+            return mr.admm(
+                a.N,
+                b,
+                [p, mr.priors.L2(0.02)],
+                rho=0.3,
+                iters=4,
+                cg_iters=7,
+                x0=0.1 * b,
+            )
+        pqr = "optimized" if kind == "pogm" else (1.0, 1.0, 4.0)
+        return mr.fista(a.N, b, p, step=0.02, iters=7, pqr=pqr)
+
+    x = run()
+    assert len(seen) == 1, seen
+    monkeypatch.setattr(_loops, "_can_place", lambda _: False)
+    y = run()
+    assert len(seen) == 1
+    torch.testing.assert_close(x, y, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("kind", ["l1", "joint", "l2", "nonnegative", "two"])
+@pytest.mark.parametrize("started", [True, False])
+def test_admm_local_residuals(monkeypatch, kind, started):
+    monkeypatch.setenv("MRLANG_HALVES", "0")
+    monkeypatch.setenv("MRLANG_PLACES", "3")
+    a, b, *_ = _problem(2, 2, (7, 8, 11))
+    p = {
+        "l1": mr.priors.L1(0.01),
+        "joint": mr.priors.L1(0.02, joint_axes=(0,)),
+        "l2": mr.priors.L2(0.01),
+        "nonnegative": mr.priors.NonNegative(),
+        "two": [mr.priors.L1(0.02), mr.priors.L2(0.01)],
+    }[kind]
+    seen = []
+    pack = _native.parts_of
+
+    def observe(places, *args):
+        seen.append(places.placed is not None)
+        return pack(places, *args)
+
+    monkeypatch.setattr(_native, "parts_of", observe)
+
+    def run():
+        return mr.admm(
+            a.N, b, p, rho=0.3, iters=5, cg_iters=7, x0=0.1 * b if started else None
+        )
+
+    x = run()
+    assert seen == [True]
+    monkeypatch.setattr(_loops, "_can_place", lambda _: False)
+    y = run()
+    assert seen == [True, False]
+    torch.testing.assert_close(x, y, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("stride", [(3, 1), (3, 2, 1), (35, 1, 1), (35, 7, -1)])
+def test_bad_frame_strides(stride):
+    step = gradient((3, 5, 7))
+    before = step.key()
+    assert step.by_parts((0, 1, 2), 1, stride, 1, False) is None
+    assert step.key() == before

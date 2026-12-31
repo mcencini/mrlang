@@ -1733,7 +1733,8 @@ public:
   struct Tile {
     Shape image, shape, stride, near;
   };
-  Tile by_places(const std::vector<int> &order, int64_t size) {
+  Tile by_places(const std::vector<int> &order, int64_t size, Shape strides = {},
+                 int at = 0, bool local_solve = false) {
     if (shapes.empty() || outputs.empty() || card || measured || count || !kept.empty())
       return {};
     const Shape &whole = shapes.front();
@@ -1747,18 +1748,35 @@ public:
       seen |= 1u << a;
     }
     const int along = order.front();
-    if (size > whole[along])
+    const bool frames = !strides.empty();
+    if (size > whole[along] || at < 0 || at >= rank || (frames && rank < 2))
       return {};
+    if (frames) {
+      // The first axis of the view may join several frame axes. Validate
+      // that its strides enumerate the storage once, without holes or overlaps.
+      if (strides.size() != whole.size())
+        return {};
+      std::vector<int> axes = order;
+      std::sort(axes.begin(), axes.end(), [&](int a, int b) { return strides[a] < strides[b]; });
+      int64_t expected = 1;
+      for (int i : axes) {
+        if (strides[i] < 0 || (whole[i] > 1 && strides[i] != expected))
+          return {};
+        expected *= whole[i];
+      }
+    }
     for (const Shape &s : shapes)
       if (s != whole)
         return {};
     for (const Node &n : nodes) {
-      // Only a standalone solve already selected to run independently by places.
-      // Its CG scalars belong to that part. Never split a solve inside another step.
+      // A solve inside an iteration is legal only with explicitly local residuals
+      // and reductions (the ADMM runner selected independent solves before tracing).
+      const bool single = nodes.size() == 1 && n.known == Known::Nothing;
       if (n.kind != RUN && n.kind != SUM && n.kind != LEAP && n.kind != STEP &&
-          !(n.kind == SOLVE && nodes.size() == 1 && n.known == Known::Nothing))
+          !(n.kind == SOLVE && (single || local_solve)) &&
+          !(local_solve && (n.kind == SHRINK || n.kind == CLAMP)))
         return {};
-      if (n.kind == RUN || n.kind == STEP || n.kind == SOLVE) {
+      if (n.kind != SUM && n.kind != LEAP) {
         if (n.what < 0 || n.what >= int(whats.size()) || whats[n.what].across != n.across)
           return {};
       }
@@ -1767,29 +1785,45 @@ public:
     }
     for (const What &w : whats)
       if (!w.room.empty() || !w.behind.empty() || !w.image.empty() || !w.result.empty() ||
-          w.apart || !w.terms.empty() || w.real != NONE)
+          w.apart || !w.terms.empty() || w.real != NONE || w.second || w.point || w.beyond ||
+          (w.first && !local_solve))
         return {};
 
     // Both products fit because array() checked the full shape and the tile is smaller.
     Tile t{Shape(rank), Shape(4, 1), Shape(4), Shape(4)};
-    Shape contiguous(rank);
-    int64_t far = 1, near = 1;
-    for (int i = rank - 1; i >= 0; --i) {
-      contiguous[i] = far;
-      far *= whole[i];
+    if (!frames) {
+      strides.resize(rank);
+      int64_t far = 1;
+      for (int i = rank - 1; i >= 0; --i) {
+        strides[i] = far;
+        far *= whole[i];
+      }
+    }
+    // Carries enumerate the parts first. In the solver itself a batch of frames
+    // returns to its operator's axis, and a single frame loses the axis.
+    const bool drop = frames && size == 1;
+    auto axis = [&](int i) { return i == 0 ? at : i - int(drop || i <= at); };
+    Shape local(rank);
+    int64_t near = 1;
+    for (int i = 0; i < rank; ++i) {
+      const int j = i ? i + 4 - rank : 0;
+      t.shape[j] = i ? whole[order[i]] : size;
+      t.stride[j] = strides[order[i]];
+      t.image[i ? i - int(i <= at) : at] = t.shape[j];
     }
     for (int i = rank - 1; i >= 0; --i) {
-      const int j = i ? i + 4 - rank : 0;
-      t.image[i] = t.shape[j] = i ? whole[order[i]] : size;
-      t.stride[j] = contiguous[order[i]];
-      t.near[j] = near;
+      local[i] = near;
       near *= t.image[i];
     }
+    for (int i = 0; i < rank; ++i)
+      t.near[i ? i + 4 - rank : 0] = local[i ? i - int(i <= at) : at];
+    if (drop)
+      t.image.erase(t.image.begin() + at);
     auto moved = [&](uint32_t mask) {
       uint32_t result = 0;
-      for (int i = 0; i < rank; ++i)
+      for (int i = int(drop); i < rank; ++i)
         if ((mask >> order[i]) & 1)
-          result |= 1u << i;
+          result |= 1u << axis(i);
       return result;
     };
     for (Node &n : nodes)
