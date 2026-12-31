@@ -47,9 +47,17 @@ def compare(n):
     mask = (torch.rand(model.oshape, generator=g) > 0.3).float()
     encoding = mr.Sense(maps, image_shape=model.oshape, mask=mask)
     dy = torch.randn(encoding.oshape, dtype=x.dtype, generator=g)
-    for limit in (0.0, 0.04):
+
+    def solve(limit, cap=None):
         out = mr.jacobian_step(
-            model, x, dy, lam=1.0, encoding=encoding, max_error=limit, tol=2e-5
+            model,
+            x,
+            dy,
+            lam=1.0,
+            encoding=encoding,
+            max_error=limit,
+            max_bytes=cap,
+            tol=2e-5,
         )
         if limit and (
             not out.compact_residuals
@@ -59,15 +67,38 @@ def compare(n):
         residual = _residual(times, x, maps, mask, dy, out.step)
         if not residual <= 2e-5:
             raise RuntimeError(f"independent residual {residual} exceeds tolerance")
-        yield dict(
+        if cap is not None and (
+            out.total_bytes != cap or out.state_bytes != 6 * x.nbytes
+        ):
+            raise RuntimeError("expected the six-vector plan at the specified budget")
+        return out, dict(
             side=n,
             max_error=limit,
+            max_bytes=cap,
             execution_bytes=out.total_bytes,
+            compact_bytes=out.compact_bytes,
             workspace_bytes=out.workspace_bytes,
             compact_residuals=out.compact_residuals,
             reported_residual=out.relative_residual,
             independent_residual=residual,
         )
+
+    reference, row = solve(0.0)
+    yield row
+    mixed, row = solve(0.04)
+    yield row
+    tight, row = solve(0.04, mixed.total_bytes - x.nbytes)
+    if tight.compact_bytes != mixed.compact_bytes or not torch.equal(
+        tight.step.view(torch.uint8), mixed.step.view(torch.uint8)
+    ):
+        raise RuntimeError("regenerating the target changed the compact step")
+    yield row
+    # Two 16-bit components per compact coil coefficient.
+    map_bytes = 4 * maps.numel()
+    maps_only, row = solve(0.04, reference.total_bytes + map_bytes)
+    if maps_only.compact_bytes != map_bytes:
+        raise RuntimeError("expected only compact coil maps")
+    yield row
 
 
 if __name__ == "__main__":
