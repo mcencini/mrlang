@@ -1716,6 +1716,17 @@ the extracted layouts and rejects nine changes to allocation, accumulation
 or readout shifts. The extractor also rejects changes to the division,
 row ordering, factor stride, loop guards, branches and scratch references.
 
+The checker matches the two instruction orders reproduced by building
+the lowering with Clang and GCC. One issues the row-zero test after the
+safe previous-row load. Both require the clamped predecessor calculation
+and the same selection for row zero. The projection and Jacobian checks
+follow both scratch loads and the exact real and imaginary operands into
+the interleaved store, including the variant that reads imaginary first.
+The real scratch pointer must still feed all derivative offsets. Reversing
+the order of two independent products must preserve each subtraction and
+the real and imaginary lane order. Mutations of the predecessor clamp and
+the imaginary scratch offset are additional negative controls.
+
 On CPU, [simulate](../../src/mrlang/_epg.py) checks projection dimensions
 before dispatch. A basis with zero columns and a matching output needs
 no work. The public [sequence model](../../src/mrlang/_sequences.py)
