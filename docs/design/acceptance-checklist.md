@@ -34,11 +34,11 @@ and closures into a percentage.
 
 For a requirement that also calls for hardware measurements, check the
 host work independently. Its numbered box still needs all evidence in
-the original scope. Keep the 65 baseline IDs fixed. **17 remain open**
-after completing 173.01–02, 254.01–04, 254.06, 254.09, 254.11–13, 254.15–19,
+the original scope. Keep the 65 baseline IDs fixed. **15 remain open**
+after completing 173.01–02, 254.01–04, 254.06, 254.09–13, 254.15–20,
 259.01–10, 287.01, 287.03–04, 287.06–08, 290.01–11,
 294.01, 294.03, 412.03–05.
-Of these, 11 are in phase 1 and 6 in phase 2. The [CPU delivery review](solver-delivery.md)
+Of these, 11 are in phase 1 and 4 in phase 2. The [CPU delivery review](solver-delivery.md)
 for #290 is complete. Its hardware requirements remain separate.
 
 These checks follow the original requirements. Checked examples apply
@@ -206,8 +206,8 @@ MRLANG_JIT=0 MRLANG_WISDOM=0 OMP_NUM_THREADS=1 python -m pytest -q src/tests/tes
 
 - [x] **254.01** M0. Represent logical, stored, arithmetic and accumulator types in IR with rounding, complex layout, scale granularity, range, overflow and saturation rules.
   - [x] [Lower typed shared operands to generated CPU products](precision-program.md).
-- [x] **254.02** Audit existing implicit conversions and enforce exact defaults, explicit approximation budgets and user pins through every rewrite. Preserve rank, regularization and solver and NUFFT tolerances.
-  - [x] [One switch keeps operator and solver storage in full; half precision stays the default](precision-policy.md), including derivative and grouped Toeplitz paths. Check storage pins across batch expansion and GRAPPA folding (#977).
+- [x] **254.02** Audit existing implicit conversions and enforce the agreed storage defaults, explicit approximation budgets and user pins through every rewrite. Preserve rank, regularization and solver and NUFFT tolerances.
+  - [x] [Check full storage with MRLANG_HALVES=0 and the default half-storage policy](precision-policy.md), including derivative and grouped Toeplitz paths. Check storage pins across batch expansion and GRAPPA folding (#977). The [#979 decision](https://github.com/mcencini/mrlang/pull/979) preserves default rounding without an error guarantee. The denoiser has its own dtype setting.
 - [x] **254.03** Rank general IR alternatives using measured setup, conversion, scaling, arithmetic, reuse, metadata, temporary lifetimes, memory and device capabilities.
 - [x] **254.04** Expose all four precision roles, approximation sites, choice reasons and fallbacks in the compiler plan.
 - [ ] **254.05** Verify a bounded set of selected CPU and GPU AOT variants in a package that runs without the compiler.
@@ -366,6 +366,10 @@ MRLANG_JIT=0 MRLANG_WISDOM=0 OMP_NUM_THREADS=1 python -m pytest -q src/tests/tes
 
 ## 2. Validate complete programs
 
+The supported paths have **12/12** CPU evaluations and **8/12** full
+evaluations. The four remaining cross-target rows are 294.04, 173.04,
+173.05 and 412.07. All five shared checks have separate host evidence.
+
 The [five CPU comparisons](cpu-integration.md#2-compare-complete-programs)
 are available as development evidence. Use the same objectives, operator
 conventions, tolerances and memory allowances across alternatives. Record
@@ -373,12 +377,14 @@ negative results. Each item below links back by issue number to phase 1.
 
 - [ ] **294.04** M4. Verify an MRI estimation pipeline through signal, acquisition and solver with independent high-precision references, finite differences across step sizes, adjoints, mixed products and justified Hessian symmetry. Compare finite and converged solutions separately, including shared parameters, calibration, discontinuities and refusal cases. Report derivative counts, scaling, time and memory on CPU and A40.
   - [x] CPU scope. [Measure gradients and both Hessian columns](phase-response.md#independent-checks) against independent finite and implicit references. Device runs remain open.
-- [ ] **254.10** M1. Run realistic 3D MRF or subspace reconstruction with the #150 dictionary workloads under unrestricted and tight budgets, including preprocessing, final fitting and projection in the loop.
+- [x] **254.10** M1. Run realistic 3D MRF or subspace reconstruction with the #150 dictionary workloads under unrestricted and tight budgets, including preprocessing, final fitting and projection in the loop.
+  - [x] [Measure 39 quantitative reconstructions](volume-mrf.md) with the #150 dictionaries, iterative projections and final tissue fitting.
 - [x] **254.13** M2. Check phase, quantitative outputs and model sensitivity on Cartesian, non-Cartesian, subspace and off-resonance compositions. Use known truth, multiple SNRs and raw data where available. Report bias, RMSE, complex errors, residuals and convergence.
   - [x] [Compare phase and quantitative output drift](phase-response.md) on 32 matched pairs with two noise levels and four acquisition families.
 - [x] **254.16** M3. Check implicit gradients and dictionary active sets. Verify deterministic recovery on divergence, cancellation, near-singularity, underflow, overflow and unsupported hardware.
   - [x] [Verify CPU recovery, label transitions and implicit derivatives](precision-recovery.md), including repeated rejected updates and a failed rescue.
-- [ ] **254.20** M4. Compare automatic precision against the best fixed alternatives at matched accuracy and measured peak memory on complete MRI programs including quantitative reconstruction. Identify whether any substantial workload improves in time or peak memory.
+- [x] **254.20** M4. Compare automatic precision against the best fixed alternatives at matched accuracy and measured peak memory on complete MRI programs including quantitative reconstruction. Identify whether any substantial workload improves in time or peak memory.
+  - [x] [Compare automatic and eligible fixed plans](volume-mrf.md) on MRF and Cartesian SENSE at both allowances. No general improvement was established.
 - [x] **259.10** M3. Compare manual, pinned, custom and automatic choices for regular Cartesian, realistic non-Cartesian or subspace quantitative, and eligible nonlinear joint fitting problems. Include poor conditioning and default wins. Verify solution recovery and gradients.
   - [x] [Compare complete MRI programs](solver-planning.md#imaging-comparisons) and [84 joint fits](echo-selection.md) against independent references, including poor conditioning and faster custom choices.
 - [x] **290.03** M0. Prioritize a small set of methods from measured scientific benefit, established implementations, license compatibility and deployment cost. Record why alternatives were retained or declined.
@@ -403,7 +409,7 @@ negative results. Each item below links back by issue number to phase 1.
 - [x] (254.20) [Reproduce the two four-coil development grids](jacobian-precision.md#setup-and-execution-peaks) and check the residual under the same execution cap.
 - [x] (294.04) [Compare two and six finite updates with a stationary solution](gauss-newton-steps.md#cpu-comparison-on-a-common-objective) on one common noisy non-Cartesian problem (#914).
 - [x] (254.20) [Compare one and eight uses](jacobian-precision.md#encoding-costs-and-matrix-reuse) with identical normal products and independent step residuals (#913).
-- [ ] (294.04, 254.20) Extend those comparisons to the whole CPU pipelines, including derivative costs, synchronized timings and process peaks at matched accuracy.
+- [x] (294.04, 254.20) Compare [whole estimation pipelines and derivatives](phase-response.md) and [quantitative reconstruction and projection pullbacks](volume-mrf.md) with synchronous CPU timings and peak RSS under both budgets.
 - [x] (290.11) [Check masked periodic systems and deficient fits against FP64 pseudoinverses](periodic-poisson.md#reproduce-the-checks) and a 96 × 128 manufactured image with the public normal (#918).
 - [x] (259.10, 290.11) [Check coupled field recovery against a small complex128 DFT](field-split.md#development-evidence) and compare with ordinary CG at three grid sizes. Include the two smaller plain-CG wins (#925).
 - [x] (259.10, 290.11) [Compare two shifts on a noisy masked image](screened-poisson.md#cpu-development-comparison) including setup, fine products, planned bytes and the plain CG win (#930).
@@ -427,8 +433,11 @@ report to all affected requirements. They are not additional features.
 - [ ] Run fresh independent real and complex development regressions for supported APIs, including small or odd shapes, random compositions, layout, training, gradients, full solves, failure paths and pinned choices.
   - [x] CPU scope. [Check 17 new real and complex API cases](fresh-cpu-regressions.md) with JIT disabled.
 - [ ] Report synchronized cold and warm times and measured peak host and device memory under unrestricted and tight budgets on CPU and A40. Include setup, metadata, copies, scratch, transfers, communication and iteration counts. Keep planned tensor bytes separate from measured peaks.
+  - [x] CPU scope. [Measure cold and warm reconstructions](volume-mrf.md), [derivative costs](phase-response.md) and [solver peaks](solver-peaks.md). Process peaks include setup and live buffers. Device transfers are outside the host runs.
 - [ ] Test actual multi-device and peer or host-staged execution where available. Record unavailable targets and limitations explicitly, including optional scanner hardware.
+  - [x] CPU scope. [Exercise two Gloo ranks and halo exchange](stencil-halos.md#cpu-checks) and [count CPU solver communication](solver-decisions.md#communication-decision). Loopback only. No physical device pair, peer link or scanner was available.
 - [ ] Check AOT package deployment with native C++ or MLIR planning and kernels and no required end-user compiler. Record tested revision, environment, commands, thresholds and known exclusions for each parent.
+  - [x] CPU scope. [Check isolated installed solver, precision and access suites](solver-delivery.md#installed-execution) with the #977 counts and exclusions above. [Replay the generic lines bundle](host-solve-audit.md#reproduction) without a compiler. Coverage applies only to the named builds and families.
 
 ## 3. Review evidence and close the seven parents
 

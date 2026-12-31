@@ -25,6 +25,24 @@ def require(ok, why):
         raise ValueError(why)
 
 
+def host_decisions(section, complete):
+    # A partial CPU decision must be recorded separately and link to evidence.
+    host = set()
+    for block in re.split(r"(?m)(?=^- \[[ x]\] \*\*\d+\.\d+\*\*)", section)[1:]:
+        key = block.split("**")[1]
+        marks = re.findall(r"^  - \[([ x])\] CPU scope\. (.+)$", block, re.M)
+        require(len(marks) <= 1, f"duplicate CPU decision for {key}")
+        if marks and marks[0][0] == "x":
+            require("](" in marks[0][1], f"missing CPU evidence for {key}")
+            host.add(key)
+        if key in host or key in complete:
+            require(
+                not re.search(r"^  - \[ \] (?!Device scope\.)", block, re.M),
+                f"unfinished CPU substep for {key}",
+            )
+    return host
+
+
 def audit(text):
     before, implementation = text.split("## 1. Complete implementation and integration")
     implementation, evaluation = implementation.split(
@@ -54,20 +72,24 @@ def audit(text):
         in before,
         "stale phase counts",
     )
-    # A partial CPU decision must be recorded separately and link to evidence.
-    host = set()
-    for block in re.split(r"(?m)(?=^- \[[ x]\] \*\*\d+\.\d+\*\*)", implementation)[1:]:
-        key = block.split("**")[1]
-        marks = re.findall(r"^  - \[([ x])\] CPU scope\. (.+)$", block, re.M)
-        require(len(marks) <= 1, f"duplicate CPU decision for {key}")
-        if marks and marks[0][0] == "x":
-            require("](" in marks[0][1], f"missing CPU evidence for {key}")
-            host.add(key)
-        if key in host or key in implemented:
-            require(
-                not re.search(r"^  - \[ \] (?!Device scope\.)", block, re.M),
-                f"unfinished CPU substep for {key}",
-            )
+    host = host_decisions(implementation, implemented)
+    rows, evidence = evaluation.split("### CPU evidence for the evaluations")
+    evidence, shared = evidence.split("### Shared evidence required by the parents")
+    cpu_evaluations = evaluated | host_decisions(rows, evaluated)
+    require(len(cpu_evaluations) == 12, "incomplete CPU evaluation")
+    require(
+        f"**{len(cpu_evaluations)}/12** CPU" in evaluation
+        and f"**{len(evaluated)}/12** full" in evaluation,
+        "stale evaluation totals",
+    )
+    require(not re.search(r"^ *- \[ \]", evidence, re.M), "unfinished CPU evidence")
+    groups = re.split(r"(?m)(?=^- \[[ x]\] )", shared)[1:]
+    require(len(groups) == 5, "expected five shared checks")
+    for group in groups:
+        require(
+            re.search(r"^  - \[x\] CPU scope\. .*\]\(", group, re.M),
+            "missing shared CPU evidence",
+        )
     summary = re.findall(
         r"^\| #(\d+) \| (\d+)/(\d+) \| ([^|]+) \|", implementation, re.M
     )
@@ -104,13 +126,14 @@ def audit(text):
     return (
         len(implemented | host),
         len(implemented),
+        len(cpu_evaluations),
         len(evaluated),
         sum(m == "x" for m, _ in reviews),
     )
 
 
 if __name__ == "__main__":
-    cpu, full, evaluation, reviews = audit(CHECKLIST.read_text())
+    cpu, full, measured, evaluation, reviews = audit(CHECKLIST.read_text())
     print(f"Phase 1 CPU {cpu}/53, full requirements {full}/53")
-    print(f"Phase 2 full evaluations {evaluation}/12")
+    print(f"Phase 2 CPU {measured}/12, full evaluations {evaluation}/12")
     print(f"Phase 3 CPU reviews {reviews}/7")
