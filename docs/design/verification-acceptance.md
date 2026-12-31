@@ -39,14 +39,17 @@ compares all five products after OpenMP and LLVM dialect lowering with
 those same certificates. A [third check](formal-verification.md#addresses-after-llvm-ir-translation)
 extracts relative addresses from unoptimized LLVM 18 IR after OpenMP
 outlining. It assumes valid IR, the extractor, worksharing semantics
-and the ABI. Optimization and machine code remain outside this check.
+and the ABI. The [optimized check](formal-verification.md#addresses-after-llvm-optimization)
+compares the same products after early common subexpression elimination,
+control flow simplification and dead code elimination. Vectorization,
+the full production pipeline and machine code remain open.
 
 From the repository root with `build/compiler/mrlang-opt`, LLVM 18's
-`mlir-translate`, a CPU C++
+`mlir-translate` and `opt`, a CPU C++
 toolchain and the [pinned Lean environment](formal-verification.md#reproducing-proof-checks), run
 
 ```sh
-python -m pytest -q compiler/test/test_{formal_subspace_gram,parallel_certificate,lowered_certificate,translated_certificate,precision_types}.py
+python -m pytest -q compiler/test/test_{formal_subspace_gram,parallel_certificate,lowered_certificate,translated_certificate,optimized_certificate,precision_types}.py
 python -m pytest -q compiler/test/test_{solver_liveness,scratch_sizes,cpu_reduction_numerics,packed_map_numerics}.py
-(cd verification && lake build MriVerification.LoweredProducts MriVerification.TranslatedProducts)
+(cd verification && lake build MriVerification.LoweredProducts MriVerification.TranslatedProducts MriVerification.OptimizedProducts)
 ```

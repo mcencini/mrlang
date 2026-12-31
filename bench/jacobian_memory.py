@@ -1,0 +1,77 @@
+"""Measure correction tensor budgets on synthetic four-coil CPU acquisitions."""
+
+import json
+
+import torch
+
+
+def _residual(times, x, maps, mask, dy, step):
+    """Check (B* B + I)s = B* dy with analytic water derivatives and centered FFTs."""
+    rate, field, water = x.cdouble()
+    t = times.double()[:, None, None]
+    decay = torch.exp(t * (2j * torch.pi * field.real - rate.real))
+    jac = torch.stack(
+        (-t * water * decay, 2j * torch.pi * t * water * decay, decay), dim=1
+    )
+    coils = maps.cdouble()[:, None]
+    axes = (-2, -1)
+
+    def centered(transform, values):
+        shifted = torch.fft.ifftshift(values, dim=axes)
+        return torch.fft.fftshift(transform(shifted, dim=axes, norm="ortho"), dim=axes)
+
+    def adjoint(data):
+        image = (centered(torch.fft.ifftn, mask * data) * coils.conj()).sum(0)
+        v = torch.einsum("ij...,i...->j...", jac.conj(), image)
+        v[:2].imag.zero_()
+        return v
+
+    s = step.cdouble()
+    direction = s.clone()
+    direction[:2].imag.zero_()
+    echo = torch.einsum("ij...,j...->i...", jac, direction)
+    k = centered(torch.fft.fftn, coils * echo) * mask
+    b = adjoint(dy.cdouble())
+    return float((b - adjoint(k) - s).norm() / b.norm())
+
+
+def compare(n):
+    import mrlang as mr
+
+    g = torch.Generator().manual_seed(883)
+    times = torch.linspace(0.005, 0.04, 8)
+    model = mr.MultiEcho(times, (n, n))
+    x = model.initial(R2=25, field=4, water=1 + 0.3j)
+    maps = torch.randn(4, n, n, generator=g, dtype=x.dtype)
+    maps = maps / maps.abs().square().sum(0).sqrt()
+    mask = (torch.rand(model.oshape, generator=g) > 0.3).float()
+    encoding = mr.Sense(maps, image_shape=model.oshape, mask=mask)
+    dy = torch.randn(encoding.oshape, dtype=x.dtype, generator=g)
+    for limit in (0.0, 0.04):
+        out = mr.jacobian_step(
+            model, x, dy, lam=1.0, encoding=encoding, max_error=limit, tol=2e-5
+        )
+        if limit and (
+            not out.compact_residuals
+            or out.compact_residuals[-1] != out.relative_residual
+        ):
+            raise RuntimeError("comparison requires an accepted compact step")
+        residual = _residual(times, x, maps, mask, dy, out.step)
+        if not residual <= 2e-5:
+            raise RuntimeError(f"independent residual {residual} exceeds tolerance")
+        yield dict(
+            side=n,
+            max_error=limit,
+            execution_bytes=out.total_bytes,
+            workspace_bytes=out.workspace_bytes,
+            compact_residuals=out.compact_residuals,
+            reported_residual=out.relative_residual,
+            independent_residual=residual,
+        )
+
+
+if __name__ == "__main__":
+    torch.set_num_threads(1)
+    for side in (64, 128):
+        for row in compare(side):
+            print(json.dumps(row, allow_nan=False), flush=True)
