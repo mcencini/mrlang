@@ -204,7 +204,11 @@ def plan(
     priors = [_weighed(p, flat.image) for p in found]
     terms = [_turned(g, flat.order, b.shape) for g in terms]
     placed = None
-    if iteration is not None and type(flat) is _layout.Flat and device.type == "cpu":
+    if (
+        iteration is not None
+        and type(flat) in (_layout.Flat, _layout.Several)
+        and device.type == "cpu"
+    ):
         placed = iteration(flat, size)
     few = Places(flat, priors, b, device, size, real, weight, placed=placed)
     few.held = vectors

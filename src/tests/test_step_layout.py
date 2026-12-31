@@ -139,3 +139,38 @@ def test_native_solver_carries(monkeypatch, kind, axis, rank, started):
     else:
         residual = torch.stack([E.N(x) + 0.5 * x for x in result]) - b
         assert residual.norm() <= 1.1e-5 * b.norm()
+
+
+def test_multishot_layout_and_stopping_guard(monkeypatch):
+    """The sum shares the same spatial layout even when every shot has its own phase."""
+    g = torch.Generator().manual_seed(151)
+    shape = (7, 9, 11)
+    maps = torch.randn(3, *shape, generator=g, dtype=torch.complex64)
+    phases = torch.polar(torch.ones(2, *shape), 6 * torch.rand(2, *shape, generator=g))
+    masks = (torch.rand(2, *shape[:2], 1, generator=g) < 0.6).float()
+    shots = [
+        mr.Sense(maps, mask=k) @ mr.Diagonal(p, shape)
+        for k, p in zip(masks, phases, strict=True)
+    ]
+    n = mr.stack(shots).N
+    b = torch.randn(*shape, generator=g, dtype=torch.complex64)
+    seen = []
+    pack = _native.parts_of
+
+    def observe(places, *args):
+        seen.append(places.placed is not None)
+        return pack(places, *args)
+
+    monkeypatch.setattr(_native, "parts_of", observe)
+    monkeypatch.setenv("MRLANG_HALVES", "0")
+    monkeypatch.setenv("MRLANG_PLACES", "3")
+
+    def run(tol):
+        return mr.fista(n, b, mr.priors.L2(0.1), iters=6, step=0.01, tol=tol)
+
+    parts = run(0)
+    assert seen == [True]
+    run(1e-4)
+    assert seen == [True, False]
+    monkeypatch.setenv("MRLANG_PLACES", "0")
+    torch.testing.assert_close(parts, run(0), atol=1e-6, rtol=4e-6)
