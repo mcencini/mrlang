@@ -34,10 +34,10 @@ and closures into a percentage.
 
 For a requirement that also calls for hardware measurements, check the
 host work independently. Its numbered box still needs all evidence in
-the original scope. Keep the 65 baseline IDs fixed. **33 remain open**
-after completing 173.02, 254.09, 254.11–12, 254.15, 259.01–10, 287.04, 287.06–07, 290.01–11,
+the original scope. Keep the 65 baseline IDs fixed. **29 remain open**
+after completing 173.02, 254.01, 254.03–04, 254.06, 254.09, 254.11–12, 254.15, 259.01–10, 287.04, 287.06–07, 290.01–11,
 294.01, 294.03 and 412.03.
-Of these, 24 are in phase 1 and 9 in phase 2. The [CPU delivery review](solver-delivery.md)
+Of these, 20 are in phase 1 and 9 in phase 2. The [CPU delivery review](solver-delivery.md)
 for #290 is complete. Its hardware requirements remain separate.
 
 These checks follow the original requirements. Checked examples apply
@@ -161,14 +161,15 @@ The remaining implementation work can proceed in parallel. The completed A40 com
 
 ### Precision · [#254](https://github.com/mcencini/mrlang/issues/254) · [evidence](precision-acceptance.md)
 
-- [ ] **254.01** M0. Represent logical, stored, arithmetic and accumulator types in IR with rounding, complex layout, scale granularity, range, overflow and saturation rules.
+- [x] **254.01** M0. Represent logical, stored, arithmetic and accumulator types in IR with rounding, complex layout, scale granularity, range, overflow and saturation rules.
+  - [x] [Lower typed shared operands to generated CPU products](precision-program.md).
 - [ ] **254.02** Audit existing implicit conversions and enforce exact defaults, explicit approximation budgets and user pins through every rewrite. Preserve rank, regularization and solver and NUFFT tolerances.
-- [ ] **254.03** Rank general IR alternatives using measured setup, conversion, scaling, arithmetic, reuse, metadata, temporary lifetimes, memory and device capabilities.
-- [ ] **254.04** Expose all four precision roles, approximation sites, choice reasons and fallbacks in the compiler plan.
+- [x] **254.03** Rank general IR alternatives using measured setup, conversion, scaling, arithmetic, reuse, metadata, temporary lifetimes, memory and device capabilities.
+- [x] **254.04** Expose all four precision roles, approximation sites, choice reasons and fallbacks in the compiler plan.
 - [ ] **254.05** Verify a bounded set of selected CPU and GPU AOT variants in a package that runs without the compiler.
   - [x] [Verify installed CPU precision paths](precision-acceptance.md#compiler-free-cpu-precision-deployment) without JIT or a compiler. GPU deployment remains open.
-- [ ] **254.06** M1. Lower matching and dictionary priors through common passes. Preserve complex correlation, normalization, amplitude, phase, ties and active-set derivatives.
-  - [x] [Expose CPU refinement](dictionary-refined.md) through matching, projection, saved-label derivatives and accuracy-constrained automatic selection. General compiler lowering remains open.
+- [x] **254.06** M1. Lower matching and dictionary priors through common passes. Preserve complex correlation, normalization, amplitude, phase, ties and active-set derivatives.
+  - [x] [Expose CPU refinement](dictionary-refined.md) through matching, projection, saved-label derivatives and accuracy-constrained automatic selection. [Deploy compact rows via common match and projection formulas](dictionary-deployment.md).
 - [ ] **254.07** Compare exhaustive FP32, FP16, BF16 and scaled INT8 at fixed rank, including Tensor Core matching. Consider INT4 only with supporting evidence.
   - [x] [Compare four CPU formats at common rank](dictionary-arithmetic.md) and decide on INT4. GPU Tensor Core checks remain open.
 - [ ] **254.08** Check hardware candidate selection and near-tie FP32 rescoring. Require conservative exclusion or exhaustive fallback for any exact guarantee. Measure approximate misses separately.
@@ -183,7 +184,7 @@ The remaining implementation work can proceed in parallel. The completed A40 com
   - [x] [Reduce duplicate Jacobian storage under an explicit cap](jacobian-precision.md#regenerating-a-compact-matrix-in-tiles) and charge the live buffer (#904).
   - [x] [Stream tight-cap setup and measure conversion and peak tensor allocations](jacobian-precision.md#setup-and-execution-peaks) separately for setup and execution (#910).
   - [x] [Bound simultaneous copies for late tiling and exact BF16 references](jacobian-precision.md#encoding-costs-and-matrix-reuse) on eligible grids. Include Linux process high-water marks alongside tensor peaks (#913).
-  - [ ] Incorporate setup, workspace and reuse into general cost ranking.
+  - [x] [Rank generated alternatives including setup, workspace and reuse](precision-program.md).
 - [x] **254.12** Check forward, adjoint, normal and derivative consistency across formats, including Toeplitz error, Hermitian and positivity guards and fallback.
   - [x] [Check the paired map, derivative and normal bounds](tiled-mix.md) and reject unsafe Toeplitz replacements on independent fixtures.
 - [ ] **254.14** M3. Compare justified native low-precision arithmetic with higher-precision reductions on dictionary, subspace, calibration or dense local work. Leave sensitive operations at adequate precision.
