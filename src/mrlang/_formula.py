@@ -89,16 +89,18 @@ def _smooth(formula: Formula) -> None:
             raise NotImplementedError(f"second-order signal equation excludes {name}")
 
 
-def _trace_jvp(model, x, direction):
+def _trace_jvp(model, x, direction, *fixed):
     from torch.fx.experimental.proxy_tensor import make_fx
 
-    def tangent(p, d):
-        return torch.func.jvp(model, (p,), (d,), strict=True)[1]
+    def tangent(p, d, *args):
+        # A first derivative can be constant. Keep the bound directions
+        # as explicit graph inputs when differentiating it a second time.
+        return torch.func.jvp(lambda z: model(z, *args), (p,), (d,), strict=not args)[1]
 
     # Differentiate fake arrays before naming the voxel operations.
     # Remove dead primal outputs and forward-AD layout queries.
     graph = make_fx(tangent, tracing_mode="fake", _allow_non_fake_inputs=True)(
-        x, direction
+        x, direction, *fixed
     )
     for node in graph.graph.nodes:
         if node.op != "call_function":
@@ -135,6 +137,33 @@ def directional(model, x, direction, jvp) -> tuple[Formula, Formula]:
     if result.contrasts != primal.contrasts:
         raise ValueError("JVP and signal must have the same number of contrasts")
     return primal, result
+
+
+def mixed_directional(model, x, u, v):
+    """Compile F''(p)[u,v]. The adjoint includes the third derivative."""
+    try:
+        first = _trace_jvp(model, x, u)
+        # The JVP of an affine signal does not read the point. Both
+        # higher products vanish and need no constant image program.
+        if not next(iter(first.graph.nodes)).users:
+            return None
+        rule = _trace_jvp(first, x, v, u)
+
+        def tangent(p):
+            def bind(d):
+                return p.like(p.nodes.known(d, p.voxels), None, p.shape, p.voxels)
+
+            return rule(p, bind(v), bind(u))
+
+        result = _read(tangent, x)
+        _smooth(result)
+        return result
+    except (NotImplementedError, MemoryError, torch.OutOfMemoryError):
+        raise
+    except Exception as error:
+        raise NotImplementedError(
+            f"cannot lower third-order signal equation: {error}"
+        ) from error
 
 
 #: Programs by the equation's nodes: a fit reads its function again at every step.

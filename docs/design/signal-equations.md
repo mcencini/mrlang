@@ -561,3 +561,54 @@ per-sample bases, zero weights and a zero basis frame. Dense mixed
 derivatives check every cotangent. The refresh test rejects a stale
 fit after either parameter changes and compares the updated response
 with a freshly constructed encoding.
+
+### Mixed second responses at a stationary fit
+
+`stationary_mixed` returns the mixed derivative of the fitted parameter
+array along two independent, straight perturbations of the inputs. Each
+dictionary takes the tangent names from `stationary_jvp`. Missing changes
+are zero. In the non-Cartesian example above, change the sample weights
+and temporal basis independently.
+
+```python
+d2x = model.stationary_mixed(
+    data, x, dict(dweights=dw), dict(dbasis=db), **options
+)
+```
+
+This differentiates the smooth stationary branch twice. Use a detached
+solution, the same CPU assumptions as for `stationary_jvp`, and an
+automatically differentiated equation admitting a third derivative.
+Three linear solves share the same Hessian and each must pass the
+residual check. The result is a detached product. It does not describe
+a finite number of Gauss–Newton iterations.
+
+Let a and b denote the two input directions, u and v their first
+solution responses, s the signal and J its Jacobian. Write e = E s − y,
+r = E.H e. The mixed response z solves the following system, using the
+real adjoint for J and its directional derivatives. The suffix ab on e
+and r omits the contribution of z, which is already included in H z.
+
+```text
+e_a  = E J(u) + E_a s - y_a
+r_a  = E.H e_a + E_a.H e                    (likewise for b and v)
+e_ab = E F''[u,v] + E_a J(v) + E_b J(u) + E_ab s
+r_ab = E.H e_ab + E_a.H e_b + E_b.H e_a + E_ab.H e
+H z  = -J.H r_ab - J_u.H r_b - J_v.H r_a - J_uv.H r
+       - λ_a (v - x0_b) - λ_b (u - x0_a)
+```
+
+The CPU formula reader binds u and v as voxel maps in the second
+directional derivative. Its native adjoint contracts the third derivative
+with r. This retains residual curvature without assembling a dense
+third-order array. E_ab includes both orders of changes to distinct
+factors, and two spatial ramps for trajectory pairs. Zero weights and
+zero basis entries require no division.
+
+Run `python -m pytest -q src/tests/test_stationary_signal.py` with the CPU
+formula and NUFFT libraries. The non-Cartesian tests compare swapped
+directions and four-corner differences of independent complex128 direct
+Fourier refits at two step sizes on 2D and 3D grids. They vary trajectory,
+maps, weights, data, prior, penalty and the basis where supplied. Other
+checks cover Cartesian map and basis products, a linear signal, a
+nonlinear voxel fit and refusal of invalid directions or inaccurate solves.
