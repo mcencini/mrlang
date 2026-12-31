@@ -145,8 +145,8 @@ def Sense(  # noqa: N802
         followed by ``mr.RealImage(phase)``; see there.
     toeplitz_storage : ``torch.float32`` or ``torch.bfloat16``, optional
         With ``traj``: how the function of the normal operator is kept.
-        With ``MRLANG_HALVES=1``,
-        large ones may be rounded to bfloat16, which moves the
+        Unless told otherwise, here or by ``MRLANG_HALVES=0``,
+        large ones are rounded to bfloat16, which moves the
         gradient through a long solve by a few per cent; ``torch.float32`` keeps
         them exact at twice the memory.  Figures under ``storage`` of ``NUFFT``.
     **nufft

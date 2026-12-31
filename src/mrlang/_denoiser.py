@@ -233,7 +233,7 @@ class Denoiser(nn.Module):
         frames: bool = False,
         scale: str | float | None = "peak",
         device: str | torch.device | None = None,
-        dtype: torch.dtype | str | None = None,
+        dtype: torch.dtype | str | None = "auto",
         batch: int | str = "auto",
         randshift: bool = True,
         seed: int = 0,

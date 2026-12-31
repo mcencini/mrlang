@@ -1,4 +1,4 @@
-"""Lossy storage is opt-in. No large allocation or device required."""
+"""Half precision, the default, and all in full.  No device or much memory needed."""
 
 import mrlang as mr
 import pytest
@@ -12,7 +12,7 @@ def test_precision_default(monkeypatch, value):
         monkeypatch.delenv("MRLANG_HALVES", raising=False)
     else:
         monkeypatch.setenv("MRLANG_HALVES", value)
-    legacy = value == "1"
+    legacy = value != "0"
     assert _native.halves() == legacy
     model = mr.LookLocker(torch.tensor([0.13, 0.57, 0.82]), (4, 5))
     x = torch.ones(model.ishape, dtype=torch.complex64)
@@ -31,7 +31,7 @@ def test_toeplitz_policy_is_part_of_plan_identity(monkeypatch):
     def make(**kwargs):
         return mr.NUFFT(traj, (3, 7, 7), basis=basis, **kwargs)
 
-    monkeypatch.delenv("MRLANG_HALVES", raising=False)
+    monkeypatch.setenv("MRLANG_HALVES", "0")
     exact = make()
     key = exact._samples_key()
     assert key is not None
@@ -41,13 +41,13 @@ def test_toeplitz_policy_is_part_of_plan_identity(monkeypatch):
     assert compact._narrow(256**3) is torch.bfloat16
     assert exact._narrow(256**3) is None
     assert make(storage=torch.float32)._narrow(256**3) is None
-    monkeypatch.delenv("MRLANG_HALVES")
+    monkeypatch.setenv("MRLANG_HALVES", "0")
     assert make(storage=torch.bfloat16)._narrow(256**3) is torch.bfloat16
     assert compact._narrow(256**3) is torch.bfloat16
 
 
-def test_joint_real_coefficients_are_exact_unless_requested(monkeypatch):
-    monkeypatch.delenv("MRLANG_HALVES", raising=False)
+def test_joint_real_coefficients_are_exact_where_told_to_be(monkeypatch):
+    monkeypatch.setenv("MRLANG_HALVES", "0")
     jac = torch.full((2, 1, 5), 1.001)
     args = torch.ones(2, 5), torch.ones(1, 5)
     op = mr.Joint(jac, *args)
@@ -62,7 +62,7 @@ def test_joint_real_coefficients_are_exact_unless_requested(monkeypatch):
 def test_fold_of_explicit_bf16_does_not_round_again(monkeypatch):
     from mrlang import _rewrite
 
-    monkeypatch.delenv("MRLANG_HALVES", raising=False)
+    monkeypatch.setenv("MRLANG_HALVES", "0")
     a, b = (
         mr.Diagonal(torch.full((7,), t, dtype=torch.bfloat16)) for t in (1.0, 2**-10)
     )
@@ -75,7 +75,7 @@ def test_fold_of_explicit_bf16_does_not_round_again(monkeypatch):
 def test_framed_image_keeps_exact_pass(monkeypatch, real):
     from mrlang.tools import _Image
 
-    monkeypatch.delenv("MRLANG_HALVES", raising=False)
+    monkeypatch.setenv("MRLANG_HALVES", "0")
     model = _Image((5, 7), real, True)
     x = torch.randn(model.ishape, dtype=torch.complex64)
     y, jac = model._framed_linearization(x)
@@ -90,7 +90,7 @@ def test_coil_rewrites_keep_storage_contract(monkeypatch, storage):
 
     from mrlang import _beside, _coils, _grappa
 
-    monkeypatch.delenv("MRLANG_HALVES", raising=False)
+    monkeypatch.setenv("MRLANG_HALVES", "0")
     g = torch.Generator().manual_seed(976)
     maps = torch.randn(3, 5, 7, dtype=torch.complex64, generator=g)
     coils = mr.Coils(maps, (5, 7), storage=storage)

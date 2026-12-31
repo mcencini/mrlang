@@ -1,8 +1,8 @@
-"""Opt-in for the legacy, empirical half-storage optimizations."""
+"""Whether mrlang may keep in half precision what it is not told to keep in full."""
 
 import os
 
 
 def halves() -> bool:
-    """Only an explicit 1 allows automatic rounding. Set before building plans."""
-    return os.environ.get("MRLANG_HALVES") == "1"
+    """``MRLANG_HALVES=0`` turns it off everywhere.  Set before plans are made."""
+    return os.environ.get("MRLANG_HALVES", "") != "0"

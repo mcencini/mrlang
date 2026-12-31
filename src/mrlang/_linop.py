@@ -705,7 +705,7 @@ class Multiply(_Weighted):
     weights then carry about three significant digits, so check the image
     error for the use at hand.  Real ``bfloat16`` weights are stored as given.
 
-    With ``MRLANG_HALVES=1``, one exception permits rounding inside
+    Unless ``MRLANG_HALVES=0``, one exception permits rounding inside
     ``mr.fista`` and ``mr.admm`` on a card, for a Cartesian volume and where no
     gradient is recorded, complex maps are rounded to 32 bits a number for the
     few slices at hand.  The image changes by 1e-4 to 4e-4, and the solve takes
@@ -1620,7 +1620,7 @@ class Joint(LinearOperator):
         y[c, t] = maps[c] * sum_p jac[t, p] * x[p] + images[t] * x[P + c]
 
     ``jac`` is ``(images, parameters, *grid)``, kept in complex64
-    unless supplied as bfloat16 or real with ``MRLANG_HALVES=1``.
+    unless real or supplied as bfloat16 (``MRLANG_HALVES=0``: the latter only).
     ``images`` ``(images, *grid)`` and ``maps``
     ``(coils, *grid)`` are complex.  In front of an encoding for
     every image and its adjoint it is part of the generated kernel, which

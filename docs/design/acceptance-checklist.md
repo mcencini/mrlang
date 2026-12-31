@@ -207,7 +207,7 @@ MRLANG_JIT=0 MRLANG_WISDOM=0 OMP_NUM_THREADS=1 python -m pytest -q src/tests/tes
 - [x] **254.01** M0. Represent logical, stored, arithmetic and accumulator types in IR with rounding, complex layout, scale granularity, range, overflow and saturation rules.
   - [x] [Lower typed shared operands to generated CPU products](precision-program.md).
 - [x] **254.02** Audit existing implicit conversions and enforce exact defaults, explicit approximation budgets and user pins through every rewrite. Preserve rank, regularization and solver and NUFFT tolerances.
-  - [x] [Make legacy operator and solver rounding opt-in](precision-policy.md), including derivative and grouped Toeplitz paths. Check storage pins across batch expansion and GRAPPA folding (#977).
+  - [x] [One switch keeps operator and solver storage in full; half precision stays the default](precision-policy.md), including derivative and grouped Toeplitz paths. Check storage pins across batch expansion and GRAPPA folding (#977).
 - [x] **254.03** Rank general IR alternatives using measured setup, conversion, scaling, arithmetic, reuse, metadata, temporary lifetimes, memory and device capabilities.
 - [x] **254.04** Expose all four precision roles, approximation sites, choice reasons and fallbacks in the compiler plan.
 - [ ] **254.05** Verify a bounded set of selected CPU and GPU AOT variants in a package that runs without the compiler.
