@@ -46,7 +46,15 @@ def conditions(seed, repeat):
     return order
 
 
-def capture(row, repeat):
+def check_library(plans, runtime):
+    # The public launcher sends the ASK flag via the runtime library before
+    # a capability query with null operands. Only that library sees the flag.
+    if plans is None or runtime is None or plans._handle != runtime._handle:
+        raise ValueError("public launch and plan must use the same CPU lines library")
+
+
+def finalists(row):
+    """Bind the same development input to every finalist and both call paths."""
     import mrlang as mr
     import torch
     from mrlang import _apply, _composed, _packed, _runtime, _wisdom
@@ -54,6 +62,7 @@ def capture(row, repeat):
     device = torch.device("cpu")
     if _wisdom.on() or torch.get_num_threads() != 4 or not _runtime.threads_attached():
         raise ValueError("use four CPU workers with wisdom disabled")
+    check_library(_composed._library(device), _runtime.cpu_lines())
     if (
         row["library"] != _packed.content(Path(_composed._library(device)._name))
         or row["runtime"] != _packed.content(Path(_runtime.runtime("cpu")._name))
@@ -100,6 +109,23 @@ def capture(row, repeat):
             raise RuntimeError("input changed")
 
     check()
+    return public, bound, errors, check
+
+
+def evaluate(public, repeat, trial_seed):
+    """Measure warmed public calls separately from the selection block."""
+    evaluation = {}
+    for calls in (BATCH, 1) if repeat % 2 else (1, BATCH):
+        block(public, 2, 1, trial_seed + 1)
+        evaluation[str(calls)] = block(
+            public, 21 if calls == 1 else 7, calls, trial_seed + 2
+        )
+    return evaluation
+
+
+def capture(row, repeat):
+    public, bound, errors, check = finalists(row)
+    seed = row["seed"]
     order = conditions(seed, repeat)
     trials = {}
     trial_seed = seed + 10000 * repeat
@@ -109,13 +135,7 @@ def capture(row, repeat):
         block(runs, 2, 1, trial_seed - 1)
         trials[arm] = block(runs, CALLS // calls, calls, trial_seed)
     check()
-    # No evaluation times participate in the four selections.
-    evaluation = {}
-    for calls in (BATCH, 1) if repeat % 2 else (1, BATCH):
-        block(public, 2, 1, trial_seed + 1)
-        evaluation[str(calls)] = block(
-            public, 21 if calls == 1 else 7, calls, trial_seed + 2
-        )
+    evaluation = evaluate(public, repeat, trial_seed)
     check()
     return dict(
         seed=seed,
