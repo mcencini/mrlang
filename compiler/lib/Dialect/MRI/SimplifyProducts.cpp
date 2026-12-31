@@ -36,9 +36,15 @@ struct SimplifyProductsPass
                      llvm::cl::desc("frames that are never joined, and nothing else"),
                      llvm::cl::init(false)};
 
+  Option<bool> slabs{*this, "slabs",
+                     llvm::cl::desc("form loops over declared leading axes"),
+                     llvm::cl::init(false)};
+
   void runOnOperation() override {
     RewritePatternSet patterns(&getContext());
-    if (items)
+    if (slabs)
+      mrlang::mri::populateSlabRules(patterns);
+    else if (items)
       mrlang::mri::populateItemRules(patterns);
     else if (planes)
       mrlang::mri::populatePlaceRules(patterns);
