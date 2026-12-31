@@ -7,7 +7,7 @@ import torch
 
 from . import _least_squares as ls
 from . import _runtime
-from ._linop import Coils, _Compose
+from ._linop import Coils, Diagonal, _Compose
 from ._operator_precision import plan_precision
 from ._precision_solve import LeastSquares
 from ._sense_storage import _inputs, _Maps, _projector
@@ -40,6 +40,15 @@ def _power(maps):
         power.addcmul_(c.real, c.real).addcmul_(c.imag, c.imag)
     magnitude, peak = power.flatten().max(0)
     return power, float(magnitude), int(peak)
+
+
+def _jacobi(power, mask, shift):
+    # A positive scalar multiple of the inverse diagonal gives the same
+    # PCG steps. Normalize in double before narrowing so a small shift
+    # cannot overflow the inverse. The single-precision condition screen
+    # bounds the ratio of these weights away from underflow.
+    diagonal = power.mul(float(mask.double().mean())).add_(shift)
+    return Diagonal((diagonal.min() / diagonal).float())
 
 
 def _cost(upper, shift, goal, iters):
@@ -82,6 +91,7 @@ def adaptive_cg(
     iters: int = 100,
     implicit: bool = False,
     map_policy: str = "auto",
+    precond: str | None = None,
 ) -> AdaptiveSolution:
     """Solve positively damped Cartesian SENSE with reliable updates.
 
@@ -97,12 +107,18 @@ def adaptive_cg(
     correction. "compact" prefers the smallest eligible map storage and
     "full" keeps complex64 maps. Explicit full storage always wins.
 
+    precond="jacobi" applies the inverse diagonal of the original
+    shifted equation to single-precision CG, including response solves.
+    The double rescue always uses symmetric Jacobi scaling.
+
     iters limits each CG invocation. At most two corrections per storage
     policy and one double-precision rescue. With implicit=True differentiate
     the original damped equation with respect to maps and data. Derivative
     accuracy depends on primal and response errors. Use a tight accuracy
     and image_accuracy for training.
     """
+    if precond not in (None, "jacobi"):
+        raise ValueError("precond must be None or jacobi")
     if map_policy not in ("auto", "compact", "full"):
         raise ValueError("map_policy must be auto, compact or full")
     if not isinstance(implicit, bool):
@@ -123,10 +139,19 @@ def adaptive_cg(
         iters,
         data=data,
         map_policy=map_policy,
+        precond=precond,
     )
     if implicit:
         return bind(
-            out, trainable, mask, shift, accuracy, image_accuracy, iters, map_policy
+            out,
+            trainable,
+            mask,
+            shift,
+            accuracy,
+            image_accuracy,
+            iters,
+            map_policy,
+            precond,
         )
     return out
 
@@ -168,6 +193,7 @@ def _solve(
     map_policy="auto",
     geometry=None,
     prepared=None,
+    precond=None,
 ):
     """Solve the primal from data or a normal equation with an image RHS."""
     reference = _Maps(torch.view_as_real(maps.resolve_conj().resolve_neg()), None, mask)
@@ -206,6 +232,7 @@ def _solve(
             iters=iters,
             tol=tol,
             check=1,
+            precond=inverse if single else None,
             device="cpu",
         )
         if scale is not None:
@@ -252,6 +279,11 @@ def _solve(
     elif _runtime.solver_library("cpu") is None or _runtime.cpu_lines() is None:
         decisions.append("generated CPU solver unavailable")
     else:
+        inverse = precond
+        if isinstance(precond, str):
+            inverse = _jacobi(power, mask, shift)
+        if inverse is not None:
+            decisions.append("Jacobi for single precision")
         # With inner residual t and normal error e, contraction in exact
         # arithmetic is at most t + (1+t)e/shift. Reserve half the desired
         # two-step contraction for the coefficient error.

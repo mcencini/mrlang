@@ -16,6 +16,17 @@ import MriVerification.CacheRelease
 import MriVerification.StreamLifetime
 import MriVerification.ViewBounds
 import MriVerification.ParallelProducts
+import MriVerification.LoweredProducts
+import MriVerification.TranslatedProducts
+import MriVerification.OptimizedProducts
+import MriVerification.VectorProducts
+import MriVerification.MaskedProducts
+import MriVerification.IndirectProducts
+import MriVerification.NativeProfileProducts
+import MriVerification.ProfileGuardProducts
+import MriVerification.ProfileConversion
+import MriVerification.ProfileFlowProducts
+import MriVerification.ProfileLaunchProducts
 import MriVerification.PassBindings
 import MriVerification.PassScratch
 import MriVerification.PassBorrow
@@ -475,3 +486,139 @@ import MriVerification.StencilShift
 /-- info: 'MriVerification.ParallelAccess.read_separate' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in
 #print axioms MriVerification.ParallelAccess.read_separate
+
+/-- info: 'MriVerification.ParallelAccess.coverage' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.ParallelAccess.coverage
+
+/-- info: 'MriVerification.LoweredAccess.address' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.LoweredAccess.address
+
+/-- info: 'MriVerification.LoweredAccess.certified' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.LoweredAccess.certified
+
+/-- info: 'MriVerification.LoweredAccess.translated' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.LoweredAccess.translated
+
+/-- info: 'MriVerification.LoweredAccess.optimized' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.LoweredAccess.optimized
+
+/-- info: 'MriVerification.VectorAccess.indices' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.VectorAccess.indices
+
+/-- info: 'MriVerification.VectorAccess.transition' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.VectorAccess.transition
+
+/-- info: 'MriVerification.VectorAccess.coverage' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.VectorAccess.coverage
+
+/-- info: 'MriVerification.VectorAccess.certified' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.VectorAccess.certified
+
+/-- info: 'MriVerification.VectorAccess.whole' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.VectorAccess.whole
+
+/-- info: 'MriVerification.MaskedAccess.trip' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.MaskedAccess.trip
+
+/-- info: 'MriVerification.MaskedAccess.disjoint' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.MaskedAccess.disjoint
+
+/-- info: 'MriVerification.MaskedAccess.active' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.MaskedAccess.active
+
+/-- info: 'MriVerification.MaskedAccess.coverage' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.MaskedAccess.coverage
+
+/-- info: 'MriVerification.MaskedAccess.whole' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.MaskedAccess.whole
+
+/-- info: 'MriVerification.MaskedAccess.fallback' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.MaskedAccess.fallback
+
+/-- info: 'MriVerification.IndirectAccess.profileIndex' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.IndirectAccess.profileIndex
+
+/-- info: 'MriVerification.IndirectAccess.profileByte' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.IndirectAccess.profileByte
+
+/-- info: 'MriVerification.IndirectAccess.nativeProfileByte' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.IndirectAccess.nativeProfileByte
+
+/-- info: 'MriVerification.IndirectAccess.moveBounds' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.IndirectAccess.moveBounds
+
+/-- info: 'MriVerification.IndirectAccess.scatterExclusive' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.IndirectAccess.scatterExclusive
+
+/-- info: 'MriVerification.ProfileConversion.endpoint' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.ProfileConversion.endpoint
+
+/-- info: 'MriVerification.ProfileConversion.conversion' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.ProfileConversion.conversion
+
+/-- info: 'MriVerification.ProfileConversion.gather' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.ProfileConversion.gather
+
+/-- info: 'MriVerification.ProfileFlow.invariant' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.ProfileFlow.invariant
+
+/-- info: 'MriVerification.ProfileFlow.readByte' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.ProfileFlow.readByte
+
+/-- info: 'MriVerification.ProfileFlow.gatherByte' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.ProfileFlow.gatherByte
+
+/-- info: 'MriVerification.ProfileLaunch.forwarded' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.ProfileLaunch.forwarded
+
+/-- info: 'MriVerification.ProfileLaunch.worker' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.ProfileLaunch.worker
+
+/-- info: 'MriVerification.ProfileLaunch.groupBound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.ProfileLaunch.groupBound
+
+/-- info: 'MriVerification.ProfileLaunch.b1Byte' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.ProfileLaunch.b1Byte
+
+/-- info: 'MriVerification.ProfileGuards.shapeRow' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.ProfileGuards.shapeRow
+
+/-- info: 'MriVerification.ProfileGuards.gathered' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.ProfileGuards.gathered
+
+/-- info: 'MriVerification.ProfileGuards.rotation' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.ProfileGuards.rotation

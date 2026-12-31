@@ -9,7 +9,7 @@ from typing import NamedTuple
 import torch
 
 from . import _least_squares as ls
-from . import _stream
+from . import _poisson, _screened, _stream
 from ._autograd import live, tracked
 from ._linop import LinearOperator, Mix, _Adjoint, as_given
 
@@ -28,7 +28,7 @@ class LeastSquares:
 
 
 class Decision(NamedTuple):
-    result: ls.LeastSquaresResult
+    result: ls.LeastSquaresResult | _poisson.PoissonResult | _screened.ScreenedResult
     precision: str | None
     peak_gram_bytes: int
     refusals: tuple[str, ...]
@@ -54,6 +54,7 @@ class _Policy:
     trainable: bool = False
     jacobi: bool = False
     require_jacobi: bool = False
+    split: str | None = None
 
     @property
     def direct(self):
@@ -107,7 +108,7 @@ def _budget(memory):
 
 
 def solve(
-    problem: LeastSquares,
+    problem: LeastSquares | _poisson.PeriodicPoisson | _screened.ScreenedPoisson,
     *,
     memory: int | str | None = None,
     accuracy: float = 1e-5,
@@ -119,7 +120,17 @@ def solve(
     implicit: bool = False,
     precond: str | None = None,
 ) -> Decision:
-    """Solve a positively damped LeastSquares problem on fixed complex64 CPU data.
+    """Solve a LeastSquares, PeriodicPoisson or ScreenedPoisson problem on CPU.
+
+    ScreenedPoisson runs fixed-data double precision CG with optional
+    Jacobi or two_level scaling. Check .result for the fine residual
+    after rounding to the load dtype, coarse size and product count.
+
+    PeriodicPoisson requires an explicit gauge and supports only direct
+    double-precision Fourier inversion on fixed data. Inspect .result for
+    the nullity, compatibility defect, gauge defect and original residual.
+
+    LeastSquares requires positive damping and complex64 CPU data.
 
     Accuracy bounds the final normal residual relative to ||A.H b||. Raise
     on failure. Latency uses structural selection without calibration.
@@ -133,7 +144,10 @@ def solve(
     With precond="auto", consider Jacobi for fixed Cartesian SENSE
     without derivatives when CG, LSQR or LSMR is selected. None keeps
     the iteration unscaled. Require scaling with precond="jacobi" and
-    an explicit iterative method. See .result.reason and .refusals.
+    an explicit iterative method. For Cartesian samples of a field Mix,
+    CG admits precond="field_split" or "schur". With precond="auto",
+    eligible CG solves consider Schur scaling when the local blocks
+    have sufficient spread. See .result.reason and .refusals.
 
     With implicit=True differentiate the converged solution in the data
     and supported full-precision inputs (direct NUFFT points and weights,
@@ -148,8 +162,56 @@ def solve(
     direct factors, .peak_planned_bytes for the largest modeled attempt
     and .refusals for alternatives rejected during selection.
     """
+    if isinstance(problem, _screened.ScreenedPoisson):
+        ls._settings(0, accuracy, iters, check, None, False, False)
+        if (
+            implicit is not False
+            or method not in ("auto", "cg")
+            or precision not in ("auto", "double")
+        ):
+            raise ValueError(
+                "screened systems require fixed data and double precision CG"
+            )
+        if optimize not in ("memory", "latency"):
+            raise ValueError("expected latency or memory")
+        if precond not in (None, "auto", "jacobi", "two_level"):
+            raise ValueError(
+                "expected screened precond=None, auto, jacobi or two_level"
+            )
+        if method != "cg" and precond not in (None, "auto"):
+            raise ValueError("pin CG to require a screened preconditioner")
+        with _stream.memory(budget=_budget(memory), device="cpu"):
+            result, refusals = _screened.solve(
+                problem,
+                accuracy,
+                iters,
+                check,
+                precond,
+                optimize == "memory",
+                _stream.budget(torch.device("cpu")),
+            )
+        return Decision(
+            result, "double", 0, refusals, peak_planned_bytes=result.state_bytes
+        )
+    if isinstance(problem, _poisson.PeriodicPoisson):
+        ls._settings(0, accuracy, iters, check, None, False, False)
+        if implicit is not False or precond is not None:
+            raise ValueError(
+                "periodic direct solve requires fixed data and no preconditioner"
+            )
+        if optimize not in ("memory", "latency"):
+            raise ValueError("expected latency or memory")
+        if method not in ("auto", "direct") or precision not in ("auto", "double"):
+            raise ValueError("periodic systems require direct double precision")
+        with _stream.memory(budget=_budget(memory), device="cpu"):
+            result = _poisson.solve(
+                problem, accuracy, _stream.budget(torch.device("cpu"))
+            )
+        return Decision(result, "double", 0, (), peak_planned_bytes=result.state_bytes)
     if not isinstance(problem, LeastSquares):
-        raise TypeError("expected a LeastSquares problem")
+        raise TypeError(
+            "expected a LeastSquares, PeriodicPoisson or ScreenedPoisson problem"
+        )
     a, b, damp = problem.encoding, problem.data, problem.damp
     ls._settings(damp, accuracy, iters, check, None, True, implicit)
     if not damp:
@@ -165,12 +227,21 @@ def solve(
     if implicit and precision == "single":
         raise ValueError("the direct adjoint requires double factor precision")
     if precond is not None:
-        if not isinstance(precond, str) or precond not in ("auto", "jacobi"):
-            raise ValueError("expected precond=None, 'auto' or 'jacobi'")
+        if not isinstance(precond, str) or precond not in (
+            "auto",
+            "jacobi",
+            "field_split",
+            "schur",
+        ):
+            raise ValueError(
+                "expected precond=None, 'auto', 'jacobi', 'field_split' or 'schur'"
+            )
         if implicit or method == "direct" or precision != "auto":
             raise ValueError(
                 "preconditioning requires nonimplicit iteration without factor pins"
             )
+        if precond in ("field_split", "schur") and method != "cg":
+            raise ValueError("pin CG to require a field split")
         if precond == "jacobi" and method == "auto":
             raise ValueError("pin a Krylov method to require Jacobi preconditioning")
     policy = _Policy(
@@ -181,10 +252,14 @@ def solve(
         iters,
         check,
         minimal=optimize == "memory",
-        jacobi=precond is not None,
+        jacobi=precond in ("auto", "jacobi"),
+        split=precond if precond in ("field_split", "schur") else None,
         require_jacobi=precond == "jacobi",
         implicit=implicit,
     )
+    if policy.split:
+        # Keep a field pin out of the separate Toeplitz route.
+        return _run(a, b, policy=policy, memory=memory)
     if isinstance(a, LinearOperator) and (
         (implicit and live(a))
         or any(type(f) is ls.NUFFT and f.asked is True for f in a._factors())
@@ -419,13 +494,20 @@ def _iterate(a, b, policy, method, cap, reason):
     if cap is not None and peak > cap:
         raise MemoryError(f"{method} needs {peak} bytes of solver state")
     attempt = None
-    if policy.jacobi:
-        from . import _jacobi_solve
+    if policy.jacobi or policy.split:
+        from . import _field_split, _jacobi_solve
 
-        attempt = _jacobi_solve.attempt(a, b, policy, cap, method)
+        if policy.split or (
+            method == "cg" and not policy.require_jacobi and _field_split.eligible(a)
+        ):
+            attempt = _field_split.attempt(a, b, policy, cap)
+        else:
+            attempt = _jacobi_solve.attempt(a, b, policy, cap, method)
         if attempt.result is not None:
-            return Decision(attempt.result, None, 0, (), 0, attempt.peak)
-        if policy.require_jacobi:
+            return Decision(
+                attempt.result, None, attempt.gram, (), attempt.tile, attempt.peak
+            )
+        if policy.require_jacobi or policy.split:
             if attempt.over_budget:
                 raise MemoryError(attempt.refusal)
             raise ValueError(attempt.refusal)

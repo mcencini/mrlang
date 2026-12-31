@@ -53,3 +53,76 @@ def test_whole_planes(rows):
         plan = rows[f"readout{axis}"]["structural"]
         assert plan["plane_groups"] == 1
         assert plan["passes"] == 3 * plan["parts"]
+
+
+def test_named_replay_and_reference_coverage(rows):
+    for case, row in rows.items():
+        trace = row["cpu"]
+        ref = row["structural"]
+        errors = row["route_errors"]
+        assert {
+            c["name"] for c in trace["candidates"] if c["state"] == "eligible"
+        } == set(errors)
+        assert trace["selected"] in errors and max(errors.values()) < 1e-5
+        assert ref["listed_with_tables"] == ref["restored_with_tables"] == 1
+        assert ref["uncompiled_with_tables"] == 0
+        matches = row["reference_routes"]
+        assert matches
+        if case == "partial":
+            # The CPU report groups missing kernels under not_representable.
+            # The native limit experiment distinguishes this case explicitly.
+            assert ref["uncompiled_without_tables"] == 1
+            assert ref["listed_without_tables"] == ref["restored_without_tables"] == 0
+            assert not set(matches).intersection(errors)
+            assert all(c["reason"] for c in trace["candidates"] if c["name"] in matches)
+        else:
+            assert ref["uncompiled_without_tables"] == 0
+            assert ref["listed_without_tables"] == ref["restored_without_tables"] == 1
+            assert set(matches).intersection(errors)
+
+
+def test_reference_does_not_cross_factorizations():
+    from bench.schedule_history import reference_routes
+
+    trace = dict(
+        candidates=[
+            dict(name=n)
+            for n in (
+                "short: plan / strips",
+                "given: plan / strips",
+                "short: plan2 / coils",
+                "short: plan",
+                "short: plan / parts",
+            )
+        ]
+    )
+    assert reference_routes(trace, "plan", "short: ") == [
+        "short: plan / strips",
+        "short: plan",
+        "short: plan / parts",
+    ]
+
+
+def test_replay_rejects_changed_metadata_and_errors(monkeypatch):
+    from types import SimpleNamespace
+
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("mrlang")
+    from mrlang import _composed
+
+    from bench.schedule_history import _execute
+
+    x = torch.ones(3)
+    plan = SimpleNamespace(work=2, launches=1, moved=24, _apply_native=lambda v: -v)
+    monkeypatch.setattr(_composed, "_way_of", lambda *_: plan)
+    entry = dict(
+        name="route", state="eligible", moved_bytes=24, work_bytes=16, launches=1
+    )
+    trace = dict(selected="route", candidates=[entry])
+    for key in ("moved_bytes", "work_bytes", "launches"):
+        with pytest.raises(RuntimeError, match=key):
+            _execute(None, dict(trace, candidates=[entry | {key: 0}]), x, x)
+    with pytest.raises(RuntimeError, match="relative error"):
+        _execute(None, trace, x, x)
+    with pytest.raises(RuntimeError, match="missing selected"):
+        _execute(None, dict(trace, selected="absent"), x, -x)

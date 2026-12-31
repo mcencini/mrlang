@@ -125,3 +125,72 @@ It checks joint tangents and both mixed orders in the data, initial maps,
 times, coil sensitivities, sampling weights and penalty. It also checks
 that a fully sampled unitary transform with normalized
 maps preserves the image-domain fit.
+
+## Finite and stationary responses with non-Cartesian SENSE
+
+`mr.gauss_newton_steps` also accepts a smooth `mr.SignalModel` equation,
+a real float32 CPU start of shape `(*spatial, parameters)` and complex64
+measurements. The equation returns the last axis of contrasts. Without
+an acquisition, the data have contrasts first. With a non-Cartesian
+SENSE acquisition, its input spans the whole stack of contrasts, and
+its output gives the data coordinates. All voxels and parameters share
+one CG recurrence.
+
+For example, vary the coil maps and trajectory independently, leaving the
+observations fixed. Here `model` is a SignalModel, `probe` has the shape
+of the start, and `dm` and `dk` match their respective parameters.
+
+```python
+s, t = torch.zeros(2, requires_grad=True).unbind()
+E = mr.Sense(
+    maps + s * dm, image_shape=model(start).shape, traj=trajectory + t * dk,
+    tolerance=1e-6, upsampling=2, toeplitz=False,
+)
+fit = mr.gauss_newton_steps(
+    model, data, start, encoding=E, lam=6.0, iters=2, cg_iters=2,
+    checkpoint_every=1,
+)
+(ds,) = torch.autograd.grad((fit * probe).sum(), s, create_graph=True)
+(mixed,) = torch.autograd.grad(ds, t)
+```
+
+This path records ordinary reverse derivatives through the signal
+equation and both directions of the acquisition. Use shared complex64
+coil maps and a float32 trajectory on a 2D or 3D grid. Sample weights
+and temporal basis entries may be trainable float32 or complex64.
+Supply a deterministic equation with automatic derivatives. Keep inputs
+fixed through backward. Outer forward AD, `torch.func` transforms and
+custom Jacobian rules are unsupported for this path. Checkpointing
+recomputes inner CG segments. Outer linearizations remain live.
+
+Use [stationary_mixed](signal-equations.md#mixed-second-responses-at-a-stationary-fit)
+when the target is the smooth stationary solution. A small difference
+between fitted images alone does not establish agreement between their
+derivatives.
+
+### CPU comparison on a common objective
+
+Run `python -m pytest -q src/tests/test_signal_derivative_targets.py`.
+The noisy 3 × 3 case uses two coils, three coefficients and four frames
+of three samples each. One direction varies the maps and temporal basis.
+The other varies the trajectory and complex sampling weights, including
+a zero weight. The test pairs the fitted parameters with a fixed probe.
+
+| Target | CPU mixed product | Independent reference |
+|---|---:|---:|
+| Two full updates with two inner CG steps each | 1.157604 | 1.157608 |
+| Same steps with inner checkpointing | 1.157604 | 1.157608 |
+| Six full updates with two inner CG steps each | 1.171203 | 1.171204 at the stationary point |
+| Stationary product at the six-update candidate | 1.171203 | 1.171204 |
+
+At two updates the distance from the stationary
+point is about 0.000029, while the mixed derivative
+still differs by about 0.014. Both reverse orders agree. The reference
+uses explicit complex128 Fourier sums. At each finite update it projects
+the real Jacobian system onto the span of b and A b, with a nonzero
+remaining residual. For the stationary solution it refits by dense
+float64 Newton iterations. Both use four-corner differences with step
+sizes 0.002, 0.001, 0.0005 and 0.00025. The test checks error refinement
+and extrapolates the last two estimates. This small example tests
+derivative semantics and gives no performance or general convergence
+guarantee.

@@ -23,15 +23,17 @@ void add_block(const Sums &s, int32_t way, int64_t first, float *held) {
   const float part = float(s.more / (s.before + s.more));
   for (int i = 0; i < s.outputs; ++i) {
     const float *const v = s.v[i] + first * s.step[i];
-    float *const d = held + i * BLOCK, *const mean = s.mean + i * s.voxels + first;
+    float *const d = held + i * BLOCK;
     const int64_t step = s.step[i];
     for (int64_t x = 0; x < n; ++x)
       d[x] = v[x * step];
-    if (way != PRODUCTS)
+    if (way != PRODUCTS) {
+      float *const mean = s.mean + i * s.voxels + first;
       for (int64_t x = 0; x < n; ++x) {
         d[x] -= mean[x];
         mean[x] += d[x] * part;
       }
+    }
   }
   const float by = way == PRODUCTS ? 1.f : float(s.before * s.more / (s.before + s.more));
   for (int p = 0; p < s.count; ++p) {

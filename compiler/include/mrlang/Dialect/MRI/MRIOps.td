@@ -196,7 +196,7 @@ def MRI_FoldOp : MRI_Op<"fold", [Pure]> {
 def MRI_StencilOp : MRI_Op<"stencil", [Pure]> {
   let summary = "Weighted finite offsets on a fixed grid.";
   let description = [{
-    A single field on a static grid. Each successive rank-sized slice of
+    A field on a static grid. Each successive spatial-rank-sized slice of
     offsets is one signed displacement d[t]. The periodic flags choose
     wrap (true) or zero exterior (false) independently on each axis.
     An optional clamp flag per axis changes zero exterior to extension
@@ -206,16 +206,37 @@ def MRI_StencilOp : MRI_Op<"stencil", [Pure]> {
     gathers with the conjugated weight at each source point. Include
     every preimage of a clamped endpoint, including at corners.
 
+    Optional positive strides s decimate the output. The output extent
+    on each axis is ceil(input extent / s). Offsets are measured on
+    the input grid from the anchor s*p. Sitewise coefficients are on
+    the output grid and the transpose gathers only from retained sites.
+
+    With routes, fields have a leading channel dimension. One triple
+    (output channel, input channel, weight slot) per term specifies the
+    sum at each output channel. Weights have shape (slots) or (slots,
+    grid) and slots may repeat. Offsets and boundaries remain spatial.
+
+    Each fixed factor z[j] multiplies the term by z[j][s*p + e[j,t]]
+    on the same input channel with the same grid extension. Store
+    factor_offsets in factor, term, axis order. For fixed weights and
+    factors the map stays linear in x. Exchanging a factor and its
+    offsets with x and its offsets gives the derivative in that factor.
+
     With by_weights the given operand is the fixed field x. The domain
     is now the weight tensor. The forward map is the same sum applied
-    to weight tangents. Its adjoint sums conj(x[p + d[t]]) y[p] over
-    uses of each weight, taking the real part for real weights.
+    to weight tangents. Its adjoint sums conj(x[s*p + d[t]]) y[p] over
+    uses of each weight, including each conjugated factor if present,
+    taking the real part for real weights.
   }];
-  let arguments = (ins AnyRankedTensor:$given, DenseI64ArrayAttr:$offsets,
+  let arguments = (ins AnyRankedTensor:$given, Variadic<AnyRankedTensor>:$factor,
+                       DenseI64ArrayAttr:$offsets,
+                       OptionalAttr<DenseI64ArrayAttr>:$strides,
+                       OptionalAttr<DenseI64ArrayAttr>:$factor_offsets,
                        DenseBoolArrayAttr:$periodic,
-                       OptionalAttr<DenseBoolArrayAttr>:$clamp, UnitAttr:$by_weights);
+                       OptionalAttr<DenseBoolArrayAttr>:$clamp,
+                       OptionalAttr<DenseI64ArrayAttr>:$routes, UnitAttr:$by_weights);
   let results = (outs MRI_LinopType:$result);
-  let assemblyFormat = "$given attr-dict `:` type($given) `as` type($result)";
+  let assemblyFormat = "$given (`factor` $factor^ `:` type($factor))? attr-dict `:` type($given) `as` type($result)";
   let hasVerifier = 1;
 }
 

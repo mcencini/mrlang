@@ -33,3 +33,42 @@ registers or spills. Likewise, `moved_bytes` is the planner estimate. Neither
 the CPU trace nor the structural probe identifies a compiled card kernel.
 Joining per-kernel resources to launches and linking remembered decisions
 to original trials remain separate S1 obligations.
+
+## Enumeration and execution checks
+
+The probe also enumerates `compose::plans` twice on the same live factors,
+changing only `Limits.tables`. The reference stays fixed. Under each set
+of limits it counts matching eligible and uncompiled candidates using
+`detail::same`, the planner's structural comparison. It asks for the
+reference by name and checks the restored layout with the same comparison.
+A printed plan name alone cannot establish equivalence.
+
+The Python report links that name to CPU choices in the same factorization
+via `reference_routes`. Each eligible pass route is rebound by its exact
+name, checked against the trace's moved bytes, workspace and launch count,
+then run directly. The separate `kernels` choice binds the kernels of the
+parts. `route_errors` records errors against the independent complex128
+reference. Missing, duplicate, inconsistent or numerically wrong eligible
+routes fail the replay. The recorded byte and launch counts are planner
+estimates, not hardware observations.
+
+On the Linux CPU development build at b8efe7fc, with wisdom disabled and
+both OMP_NUM_THREADS and MKL_NUM_THREADS set to the column count, the
+five inputs gave the following numbers of executed CPU choices.
+
+| Input | One thread | Four threads | Structural reference without tables |
+|---|---:|---:|---|
+| Volume | 6 | 6 | Listed and restored |
+| Partial Fourier | 20 | 22 | Uncompiled |
+| Readout axis 0 | 14 | 16 | Listed and restored |
+| Readout axis 1 | 13 | 15 | Listed and restored |
+| Readout axis 2 | 11 | 11 | Listed and restored |
+
+All 64 and 70 executions had relative error below 1.18e-7. Enabling
+tables in the native probe admitted and restored all five reference
+layouts. In particular, the partial Fourier `<round1>` layout is absent
+from eligible CPU routes because of a kernel limit. The CPU trace labels
+this refusal `not_representable` with reason “samples added up beside a
+transform”. The native experiment separates that limit from a search
+omission. The selected CPU route used explicit picks around the round.
+This is no evidence about register use or actual coil retention on a card.

@@ -1,0 +1,499 @@
+"""Runtime premises of the generated CPU EPG profile gathers."""
+
+import math
+
+import pytest
+import torch
+from mrlang import _adjoint, _epg
+
+
+def _case():
+    # A two-knot hard pulse in the last shape, made without a pulse library.
+    t = _epg.Train().pulse(1.0).sample().tables(1)
+    t.phased = True
+    t.factors.fill_(1)
+    t.pulse_ints = torch.nn.functional.pad(t.pulse_ints, (0, 1), value=1)
+    t.pulse_values = torch.nn.functional.pad(t.pulse_values, (0, 1), value=1)
+    t.profile = torch.zeros(1, 2, 2, 8)
+    t.profile[0, 1, 0, 0] = 1.0
+    t.profile[0, 1, 1, 0] = math.cos(0.5)
+    t.profile[0, 1, 1, 3] = -math.sin(0.5)
+    b1 = torch.tensor([-1.0, 0, 1, 2, 3]).repeat_interleave(2)[1::2]
+    tissue = dict(T1=torch.full_like(b1, 1000), T2=torch.full_like(b1, 100), B1=b1)
+    return t, tissue, torch.empty(1, 5, dtype=torch.complex64)
+
+
+def test_cpu_profile_clamps_at_both_ends():
+    t, tissue, out = _case()
+    _epg.simulate(t, tissue, out)
+    expected = -1j * tissue["B1"].clamp(0, 1).sin()
+    torch.testing.assert_close(out[0], expected)
+    tissue["B1"] = torch.tensor(1.0).expand(5)
+    _epg.simulate(t, tissue, out)
+    torch.testing.assert_close(out, expected[-1].expand_as(out))
+
+
+@pytest.mark.parametrize("native", [False, True])
+@pytest.mark.parametrize("back", [False, True])
+@pytest.mark.parametrize("shims", [False, True])
+def test_checked_tensors_reach_generated_entry(monkeypatch, native, back, shims):
+    """Observe the actual launch packet with a recording kernel."""
+    import ctypes
+
+    from mrlang import _call
+
+    if native:
+        if _call.extension() is None:
+            pytest.skip("needs the native CPU argument packer")
+    else:
+        monkeypatch.setattr(_call, "extension", lambda: None)
+    monkeypatch.setattr(_epg, "REPEATED", False)
+    monkeypatch.setattr(_epg, "simulated", lambda *args: False)
+    t, tissue, out = _case()
+    kind = "profile" + "+flow+diffusion+shims" * shims
+    if shims:
+        t.pulse_ints = torch.nn.functional.pad(t.pulse_ints, (0, 1))
+        tissue["drive"] = torch.ones(5, 1)
+        tissue["drive_phase"] = torch.zeros(5, 1)
+    # Force nonzero view offsets in addition to the strided B1 input.
+    t.pulse_ints = torch.cat([t.pulse_ints] * 2)[1:]
+    t.pulse_values = torch.cat([t.pulse_values] * 2)[1:]
+    t.profile = torch.cat([t.profile] * 2)[1:]
+    module = _adjoint if back else _epg
+    checked = {}
+    received = []
+    check = module._check_profile
+
+    def observe(fixed, profile, b1, voxels, driven, *args, **kwargs):
+        check(fixed, profile, b1, voxels, driven, *args, **kwargs)
+        assert not checked and voxels == 5
+        inputs = {0: fixed[0], 7: fixed[1], 47: b1, 67 + 10 * shims: profile}
+        if shims:
+            inputs[86] = driven
+        for start, tensor in inputs.items():
+            ptr = tensor.data_ptr()
+            checked[start] = (ptr, ptr, 0, *tensor.shape, *tensor.stride())
+
+    words = 84 + 17 * shims + (22 + 7 * shims) * back
+
+    @ctypes.CFUNCTYPE(None, *([ctypes.c_int64] * words))
+    def record(*packet):
+        received.append(packet)
+
+    def kernel(form, *args):
+        assert form == _epg.epg_form((), True, True, False, 0, kind, back=back)
+        return record
+
+    class Recorded(Exception):
+        pass
+
+    def launch(fn, *given, kind):
+        assert checked and kind == "cpu" and fn is record
+        # Check arity before dispatching to the fixed-size ctypes callback.
+        assert (
+            sum(3 + 2 * t.ndim if isinstance(t, torch.Tensor) else 1 for t in given)
+            == words
+        )
+        _call.call(fn, *given, kind=kind)
+        raise Recorded  # No kernel outputs to consume.
+
+    monkeypatch.setattr(module, "_check_profile", observe)
+    monkeypatch.setattr(module, "kernel", kernel)
+    monkeypatch.setattr(module, "call", launch)
+    with pytest.raises(Recorded):
+        if back:
+            _adjoint._generated(t, tissue, out[:, None], kind)
+        else:
+            _epg.simulate(t, tissue, out)
+    (packet,) = received
+    assert packet[81 + 17 * shims] == 2 * out.shape[-1]
+    for start, descriptor in checked.items():
+        assert packet[start : start + len(descriptor)] == descriptor
+
+
+@pytest.fixture()
+def no_launch(monkeypatch):
+    def fail(*args, **kwargs):
+        pytest.fail("invalid inputs reached a kernel")
+
+    for mod in (_epg, _adjoint):
+        monkeypatch.setattr(mod, "kernel", lambda *args: object())
+        monkeypatch.setattr(mod, "call", fail)
+
+
+@pytest.mark.parametrize("index", [-1, 2])
+@pytest.mark.parametrize("back", [False, True])
+def test_cached_shape_ids_are_rechecked(no_launch, index, back):
+    t, tissue, out = _case()
+    with torch.inference_mode():
+        t.pulse_ints = t.pulse_ints.clone()
+        cached = t.on(out.device, None)
+        cached[0][0, 5] = index
+        with pytest.raises(ValueError, match="shape index"):
+            if back:
+                _adjoint._generated(t, tissue, out[:, None], "profile")
+            else:
+                _epg.simulate(t, tissue, out)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        torch.empty(2, 1, 8),
+        torch.empty(2, 2, 7),
+        torch.empty(2, 2, 8, 1),
+        torch.empty(2, 2, 8, dtype=torch.float64),
+        torch.empty(2, 2, 16)[..., ::2],
+        torch.frombuffer(bytearray(129), offset=1, dtype=torch.float32).view(2, 2, 8),
+    ],
+)
+def test_invalid_profile_descriptor(no_launch, bad):
+    t, tissue, out = _case()
+    t._profiles = {("cpu", False): bad}
+    with pytest.raises(ValueError, match="EPG profile"):
+        _epg.simulate(t, tissue, out)
+
+
+@pytest.mark.parametrize(
+    "where, value",
+    [
+        ("B1", math.nan),
+        ("B1", math.inf),
+        ("B1", 3e38),
+        (1, math.nan),
+        (8, 0),
+        (8, math.inf),
+    ],
+)
+def test_undefined_knot_is_refused(no_launch, where, value):
+    t, tissue, out = _case()
+    if where == "B1":
+        tissue["B1"][-1] = value
+    else:
+        t.pulse_values[0, where] = value
+    with pytest.raises(ValueError, match="EPG profile knot"):
+        _epg.simulate(t, tissue, out)
+
+
+@pytest.mark.parametrize("bad", ["shape", "scale", "rows", "voxels"])
+def test_profile_input_capacity(no_launch, bad):
+    t, tissue, out = _case()
+    if bad == "shape":
+        t.pulse_ints = t.pulse_ints[:, :5]
+    if bad == "scale":
+        t.pulse_values = t.pulse_values[:, :8]
+    if bad == "rows":
+        t.pulse_values = t.pulse_values.repeat(2, 1)
+    if bad == "voxels":
+        tissue["B1"] = tissue["B1"][:-1]
+    with pytest.raises(ValueError, match="EPG"):
+        _epg.simulate(t, tissue, out)
+
+
+@pytest.mark.parametrize("bad", ["index", "pair", "drive"])
+def test_transmit_table_is_checked(no_launch, bad):
+    t, tissue, out = _case()
+    t.pulse_ints = torch.nn.functional.pad(t.pulse_ints, (0, 1))
+    tissue.update(drive=torch.ones(5, 1), drive_phase=torch.zeros(5, 1))
+    if bad == "index":
+        t.pulse_ints[0, 6] = 1
+    if bad == "pair":
+        t.pulse_ints[0, 0] |= _epg.ARRAY
+    if bad == "drive":
+        tissue["drive"][0, 0] = math.nan
+    with pytest.raises(ValueError, match="EPG"):
+        _epg.simulate(t, tissue, out)
+
+
+def test_last_float_knot_still_has_a_signed_far_slope():
+    # Simulate the largest legal descriptor without allocating eight GiB.
+    bins = 2**28
+    last = torch.tensor(bins - 1, dtype=torch.int32).float()
+    raw = last.to(torch.int32)
+    assert int(raw) == bins
+    assert int(raw.clamp_max(bins - 2) * 8 + 15) == 2**31 - 1
+
+
+def test_whole_profile_and_transmit_extent():
+    t, tissue, out = _case()
+    t.pulse_ints = torch.nn.functional.pad(t.pulse_ints, (0, 2))
+    t.pulse_ints[0, 0] |= _epg.ARRAY
+    profile = t.profile.repeat(2, 1, 1, 1)
+    args = t.on(out.device, None), profile, tissue["B1"], 5
+    _epg._check_profile(*args, torch.ones(6, 5), pools=True, whole=True)
+    with pytest.raises(ValueError, match="transmit"):
+        _epg._check_profile(*args, torch.ones(4, 5), pools=True, whole=True)
+    with pytest.raises(ValueError, match="profile"):
+        _epg._check_profile(*args, None, pools=True)
+
+
+def _repeat_case():
+    t, tissue, out = _case()
+    n = 12
+    t.pulse_ints = t.pulse_ints.repeat(n, 1)
+    t.pulse_ints[:, 2] += torch.arange(n)
+    t.pulse_ints[:, 4] += torch.arange(n)
+    t.pulse_values = t.pulse_values.repeat(n, 1)
+    t.sample_ints = t.sample_ints.repeat(n, 1)
+    t.sample_ints[:, 2] += torch.arange(n)
+    t.sample_times = t.sample_times.repeat(n, 1)
+    t.factors = t.factors.repeat(n)
+    t.profile = t.profile.repeat(2, 1, 1, 1)
+    return t, tissue, out.repeat(n, 1)
+
+
+@pytest.mark.parametrize("single", [True, False])
+def test_generated_pulse_row_views(single, monkeypatch):
+    monkeypatch.setattr(_epg, "simulated", lambda *args: False)
+    monkeypatch.setattr(_epg, "REPEATED", False)
+    t, tissue, out = _case() if single else _repeat_case()
+    t.profile = t.profile[:1]
+    expected = torch.empty_like(out)
+    _epg.simulate(t, tissue, expected)
+
+    # Offset into storage with extra columns per row. A singleton row may
+    # have a noncanonical stride while remaining contiguous.
+    def view(tensor):
+        padded = torch.nn.functional.pad(tensor, (0, 3, 1, 0))[1:]
+        if single:
+            padded = padded.as_strided(padded.shape, (0, 1))
+        assert padded.is_contiguous() and padded.storage_offset() > 0
+        return padded
+
+    t.pulse_ints, t.pulse_values = view(t.pulse_ints), view(t.pulse_values)
+    if single:
+        t.pulse_ints[:, 5] = 0
+        selected = t.profile[:, 1:]
+        t.profile = selected.as_strided(selected.shape, (0, 0, 8, 1))
+        assert t.profile.is_contiguous() and t.profile.storage_offset() > 0
+    _epg.simulate(t, tissue, out)
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+    t.pulse_ints[-1, 5] = 2
+    with pytest.raises(ValueError, match="shape index"):
+        _epg.simulate(t, tissue, out)
+
+
+@pytest.fixture()
+def native(monkeypatch):
+    from mrlang import _repeats
+
+    class Fail:
+        profile_check = None
+
+        def __getattr__(self, name):
+            pytest.fail(f"invalid profile reached {name}")
+
+    monkeypatch.setattr(_repeats, "repeats_library", lambda kind: Fail())
+    monkeypatch.setattr(_adjoint, "adjoint_library", lambda kind: Fail())
+    return _repeats
+
+
+@pytest.mark.parametrize("bad", ["shape", "nan", "knots", "array", "tangent"])
+def test_handwritten_adjoint_rejects_bad_profile(native, bad):
+    t, tissue, out = _case()
+    direction = None
+    if bad == "shape":
+        t.pulse_ints[0, 5] = -1
+    if bad == "nan":
+        tissue["B1"][-1] = torch.nan
+    if bad == "knots":
+        t.profile = t.profile[:, :, :1]
+    if bad == "array":
+        t.pulse_ints[0, 0] |= _epg.ARRAY
+    if bad == "tangent":
+        direction = {"B1": torch.ones(4)}
+    with pytest.raises(ValueError, match="EPG"):
+        _adjoint.adjoint(t, tissue, torch.ones_like(out), direction)
+
+
+@pytest.mark.parametrize("bad", ["shape", "nan", "knots", "period", "rotations"])
+def test_repeat_shortcut_rechecks_profile_cache(native, bad):
+    t, tissue, out = _repeat_case()
+    assert native.period_of(t) is not None
+    native._made(t, out.device, None, None, out.shape[1])
+    if bad == "shape":
+        t.pulse_ints[0, 5] = 2
+    if bad == "nan":
+        tissue["B1"][-1] = torch.nan
+    if bad == "knots":
+        rotation, profile = t._repeats[out.device]
+        t._repeats[out.device] = rotation, profile[:, :, :1].contiguous()
+    if bad == "period":
+        t._repeats["period"] = 0, 1, 13, 1
+    if bad == "rotations":
+        del tissue["B1"]
+        rotation, profile = t._repeats[out.device]
+        t._repeats[out.device] = rotation[:1], profile
+    with pytest.raises(ValueError, match="EPG"):
+        native.simulated(t, tissue, out, None, (), None, None, None)
+
+
+def test_repeat_shortcut_guards_before_interpolation(native, monkeypatch):
+    t, tissue, out = _repeat_case()
+    t.pulse_ints[:, 5] = -1
+    monkeypatch.setattr(native, "_rotations", lambda *args: pytest.fail("unvalidated"))
+    with pytest.raises(ValueError, match="shape index"):
+        native.simulated(t, tissue, out, None, (), None, None, None)
+
+
+@pytest.mark.parametrize("mapped", [True, False])
+def test_repeat_shortcut_matches_generated_cpu(mapped, monkeypatch):
+    from mrlang import _repeats
+
+    if _repeats.repeats_library("cpu") is None:
+        pytest.skip("needs CPU repeats module")
+    t, tissue, out = _repeat_case()
+    if not mapped:
+        del tissue["B1"]
+    assert _repeats.simulated(t, tissue, out, None, (), None, None, None)
+    monkeypatch.setattr(_epg, "simulated", lambda *args: False)
+    monkeypatch.setattr(_epg, "REPEATED", False)
+    ref = torch.empty_like(out)
+    _epg.simulate(t, tissue, ref)
+    torch.testing.assert_close(out, ref, rtol=2e-5, atol=2e-5)
+
+
+def test_handwritten_adjoint_matches_generated_cpu():
+    if _adjoint.adjoint_library("cpu") is None:
+        pytest.skip("needs CPU adjoint module")
+    t, tissue, out = _case()
+    tissue["B1"] = torch.linspace(0.1, 0.9, out.shape[1])
+    cotangent = torch.full_like(out, 1 + 1j)
+    direct = _adjoint.adjoint(t, tissue, cotangent)
+    generated = _adjoint._back(t, tissue, cotangent[:, None])
+    torch.testing.assert_close(direct, generated, rtol=2e-5, atol=2e-5)
+
+
+@pytest.mark.parametrize("bad", ["array", "low", "high", "scale", "nan", "large"])
+def test_repeat_native_and_tensor_preflight_agree(bad):
+    from mrlang import _repeats
+
+    lib = _repeats.repeats_library("cpu")
+    if lib is None or lib.profile_check is None:
+        pytest.skip("needs CPU repeats module with fused checks")
+    t, tissue, out = _repeat_case()
+    b1 = tissue["B1"].contiguous()
+    assert _repeats.period_of(t) is not None
+    if bad == "array":
+        t.pulse_ints[-1, 0] |= _epg.ARRAY
+    if bad == "low":
+        t.pulse_ints[-1, 5] = -1
+    if bad == "high":
+        t.pulse_ints[-1, 5] = 2
+    if bad == "scale":
+        t.pulse_values[-1, 8] = 0
+    if bad == "nan":
+        b1[-1] = torch.nan
+    if bad == "large":
+        t.pulse_values[-1, 1] = 1e38
+    for check in (None, lib.profile_check):
+        with pytest.raises(ValueError, match="EPG"):
+            _repeats._made(t, out.device, None, b1, b1.numel(), check)
+
+
+@pytest.mark.parametrize("inference", [False, True])
+@pytest.mark.parametrize(
+    "change", ["profile", "flip", "shape", "rebind", "rotation", "copy", "replace"]
+)
+def test_repeat_rotations_follow_the_latest_inputs(inference, change):
+    from mrlang import _repeats
+
+    if _repeats.repeats_library("cpu") is None:
+        pytest.skip("needs CPU repeats module")
+    with torch.inference_mode(inference):
+        t, tissue, out = _repeat_case()
+        del tissue["B1"]
+        # A non-contiguous source forces an independently stored profile.
+        base = t.profile.repeat_interleave(2, dim=-1)
+        t.profile = base[..., ::2]
+
+        def run():
+            assert _repeats.simulated(t, tissue, out, None, (), None, None, None)
+            return t._repeats[out.device][0]
+
+        before = run()
+        assert run() is before
+        expected = out.clone()
+        if change == "profile":
+            base[:, 1, 1, 0] = 0.6
+        if change == "replace":
+            t.profile = t.profile.clone()
+            t.profile[:, 1, 1, 0] = 0.6
+        if change == "flip":
+            t.pulse_values[:, 1].mul_(0.5)
+        if change == "shape":
+            t.pulse_ints[:, 5] = 0
+        if change == "rebind":
+            t.pulse_values = t.pulse_values.clone()
+            t.pulse_values[:, 5] = -1
+        if change == "copy":
+            t.profile_on(out.device, whole=True).zero_()
+        if change == "rotation":
+            # The cached result is a separate dependency, even if its own
+            # sources are still unchanged.
+            before.zero_()
+        after = run()
+        assert after is not before
+        assert run() is after
+        assert torch.equal(out, expected) == (change in ("rotation", "copy"))
+        torch.testing.assert_close(
+            after, _repeats._rotations(t.pulse_ints, t.pulse_values, t.profile)
+        )
+        # Independent generated simulation, with the repeat shortcut disabled.
+        fresh = torch.empty_like(out)
+        from unittest.mock import patch
+
+        with (
+            patch.object(_epg, "simulated", return_value=False),
+            patch.object(_epg, "REPEATED", False),
+        ):
+            _epg.simulate(t, tissue, fresh)
+        torch.testing.assert_close(out, fresh, rtol=2e-5, atol=2e-5)
+
+
+@pytest.mark.parametrize("inference", [False, True])
+def test_repeat_period_invalidated_and_restored(inference):
+    from mrlang import _repeats
+
+    with torch.inference_mode(inference):
+        t, tissue, out = _repeat_case()
+        period = _repeats.period_of(t)
+        assert period is not None
+        _repeats._made(t, out.device, None, None, out.shape[-1])
+        values = t.pulse_values.clone()
+        t.pulse_values[:, 1] = torch.linspace(0.1, 1, t.pulse_values.size(0))
+        assert _repeats.period_of(t) is None
+        assert out.device not in t._repeats
+        t.pulse_values.copy_(values)
+        assert _repeats.period_of(t) == period
+
+
+def test_mapped_and_individual_positions_do_not_reuse_whole_rotations():
+    from mrlang import _repeats
+
+    t, tissue, out = _repeat_case()
+    t.profile[0, 1, 1, 0] = 0.6
+    _repeats.period_of(t)
+    _, none, _, _ = _repeats._made(t, out.device, None, tissue["B1"].contiguous(), 5)
+    assert none is None
+    _, both, _, _ = _repeats._made(t, out.device, None, None, 5)
+    for position, one in enumerate(t.across_slice()):
+        _, rotation, _, _ = _repeats._made(one, out.device, None, None, 5)
+        torch.testing.assert_close(rotation, both[position : position + 1])
+
+
+def test_removed_profile_drops_derived_tables():
+    from mrlang import _repeats
+
+    t, _, out = _repeat_case()
+    t.across_slice()
+    _repeats._made(t, out.device, None, None, 5)
+    assert t._repeats and t._across and t._profiles
+    old = t.profile
+    t.profile = None
+    with pytest.raises(ValueError, match="active profile"):
+        t.profile_on(out.device, whole=True)
+    for name in ("_across", "_profiles", "_repeats", "_inputs"):
+        assert not hasattr(t, name)
+    t.profile = old.clone()
+    assert t.profile_on(out.device, whole=True) is t.profile

@@ -3,8 +3,9 @@
 ## Public CPU equilibrium
 
 `mr.elastic_equilibrium` solves for displacement on a fixed grid. Use a
-source build with the CPU libraries, a built `mrlang-opt`, LLVM 18 and
-`MRLANG_JIT=1` for the generated stencils. The call does not turn on the
+[prebuilt CPU stencil bundle](local-sparse-contract.md#prebuilt-cpu-stencil-bundles)
+or a source build with the CPU libraries, a built `mrlang-opt`, LLVM 18
+and `MRLANG_JIT=1`. The call does not turn on the
 compiler or change the grid, material or requested accuracy. Disable CPU
 autocast during the solve and differentiation.
 

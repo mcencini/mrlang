@@ -189,8 +189,8 @@ The C++ checks also cover composition across a periodic seam and signed
 
 ## Weighted finite offsets in the MRI dialect
 
-The internal `mri.stencil` linear operator maps one real or complex field
-on a fixed grid to another of the same type. This example sums two
+The scalar form of `mri.stencil` maps one real or complex field on a
+fixed grid to another of the same type. This example sums two
 weighted neighbours, one row above and one column to the right. The first
 axis has zero exterior and the second wraps.
 
@@ -223,8 +223,9 @@ vectors, one explicit boundary flag per axis, and f32 or f64 components.
 Weights match either the field or its real component. Both directions use
 the same bounded displacement calculation as tile analysis. Each application
 generates one parallel Linalg gather with the term list expanded in its body.
-Code size therefore grows with the number of terms and axes. This lowering
-does not yet handle channel mixing or dynamic shapes.
+Code size therefore grows with the number of terms and axes. The
+[routed form](#channel-routes-and-shared-coefficients) adds channel
+mixing. Dynamic shapes remain unsupported.
 
 Run `pytest compiler/test/test_stencil_lowering.py` with the compiler built.
 The CPU test compares generated forward, adjoint and normal products to
@@ -252,7 +253,7 @@ the real part under the real inner product. Zero-exterior terms outside
 the grid contribute zero. Clamped axes use the forward clamped coordinate
 of the fixed field. A spatial coefficient receives its own value
 at each point. A shared coefficient sums across all grid axes. Duplicate
-offsets still represent distinct parameters.
+offsets still represent distinct parameters in the scalar form.
 
 The coefficient adjoint uses a Linalg loop over terms and grid points.
 Only shared weights require reduction. The implementation uses the same
@@ -299,6 +300,223 @@ outside the public namespace and the solver planner.
 Run `pytest src/tests/test_stencil.py` with the compiler available. The
 tests enable JIT in an isolated cache, compare the emitted CPU loops to
 differentiable pointwise sums, and check first and second derivatives.
+
+## Channel routes and shared coefficients
+
+The optional `routes` attribute on `mri.stencil` encodes one triple of
+zero-based indices per displacement in the order used by
+[`LocalStencil.h`](../../compiler/include/mrlang/Dialect/MRI/LocalStencil.h).
+Each triple names an output channel, an input channel and a coefficient
+slot. The verifier checks the channel and slot ranges. The leading
+channel axis has no displacement or exterior rule. The input and output
+may have different channel counts. Unit strides preserve the spatial grid.
+
+For example, the following divergence-like sum takes two forward
+differences with the same pair of coefficients. The row extension
+clamps to its endpoint and the column extension wraps.
+
+```python
+import torch
+from mrlang._stencil import stencil
+
+x = torch.randn(2, 3, 5, dtype=torch.complex64)
+w = torch.tensor([-1., 1.], requires_grad=True)
+rule = dict(
+    offsets=[(0, 0), (1, 0), (0, 0), (0, 1)],
+    periodic=[False, True], clamp=[True, False],
+    channels=(2, 1),
+    routes=[(0, 0, 0), (0, 0, 1), (0, 1, 0), (0, 1, 1)],
+)
+y = stencil(x, w, **rule)
+back = stencil(y, w, adjoint=True, **rule)
+(dw,) = torch.autograd.grad(y.abs().square().sum(), w)
+```
+
+A single generated gather owns each destination element. For the field
+adjoint it matches the input channel, visits all boundary preimages and
+reads the conjugated coefficient at each original output point. For the
+coefficient adjoint it matches the slot and sums all uses. A sitewise
+slot has one result per point. A spatially shared slot also reduces over
+the grid. Duplicate contributions remain distinct and unused destinations
+are zero. No channel scatter or intermediate stack of shifted fields is
+needed. The implementation expands terms in the loop body and tests their
+channel or slot, so large filter banks still need performance evaluation.
+
+Run `python -m pytest -q src/tests/test_stencil_routes.py` with the CPU
+compiler. Independent scalar sums and their PyTorch pullbacks cover
+2D and 3D mixed boundaries, unequal channel counts, repeated slots,
+joint JVPs and real or complex weights. A prebuilt bundle replays both
+adjoints with JIT disabled. `compiler/test/test_stencil_lowering.py`
+also checks forward, adjoint and normal products in both domains against
+an independent NumPy scatter and basis probes under AddressSanitizer.
+
+## Products of two local samples
+
+With a fixed second input `z`, the same `mri.stencil` operation can
+multiply two shifted samples per term. The optional `factor` operand
+and `factor_offsets` array must occur together. Both fields share the
+forward input shape, type, channel and boundary rules. Their offsets
+can differ. For a route `(o, i, s)` with offsets `d` and `e`, the term
+contributes
+
+```text
+w[s,p] * z[i, boundary(p+e)] * x[i, boundary(p+d)]
+```
+
+to output `(o,p)`. Either sample falling outside a zero-exterior axis
+suppresses the entire term. With spatially shared coefficients, replace
+`w[s,p]` by `w[s]`. Each product is evaluated inside the existing
+CPU gather. No array of shifted samples or per-term products is required.
+The compiler's linear operator type remains valid because the second
+field is fixed for that application. Passing the same differentiable
+tensor for both fields gives a quadratic rule.
+
+For instance, on a one-dimensional grid the following expression is
+the squared forward difference, with zero difference at the clamped
+endpoint. Its coefficients can be trained.
+
+```python
+import torch
+from mrlang._stencil import stencil
+
+x = torch.linspace(-1., 1., 5, dtype=torch.float64, requires_grad=True)
+w = x.new_tensor([1., -2., 1.], requires_grad=True)
+y = stencil(
+    x, w, [(1,), (1,), (0,)], [False], clamp=[True],
+    factor=x, factor_offsets=[(1,), (0,), (0,)],
+)
+dx, dw = torch.autograd.grad(y.sum(), (x, w))
+```
+
+The field adjoint gathers every forward preimage. Its coefficient
+uses the conjugate of `w[s,p] * z[i, boundary(p+e)]` at each original
+output position, including distinct preimages of a clamped endpoint.
+The adjoint for `z` exchanges the fields and offsets. The weight
+adjoint pairs the conjugate of the two-sample product with the output
+cotangent, sums over all uses of each slot and projects to real for
+real weights. The JVP sums three partial products. For a tied field
+autograd adds both field contributions. The explicit `adjoint=True`
+flag transposes only the first field with the second fixed.
+
+The internal frontend copies overlapping input buffers to respect
+restricted reads. This can require a field-sized copy when the two
+inputs coincide. Bundles include all three adjoints, sharing identical
+forms for equal displacements. Any future tiling rule must cover
+both sets of offsets.
+
+Run `python -m pytest -q src/tests/test_stencil_products.py` with the
+CPU compiler. The checks include tied inputs, independent 2D and 3D
+scalar sums and gradients, joint tangents, mixed second derivatives,
+zero exterior with a nonfinite dummy read and JIT-disabled replay.
+`compiler/test/test_stencil_lowering.py` checks the same operation as
+a linear map in the first field and in the weights against NumPy sums,
+scatters and coefficient basis probes with AddressSanitizer.
+
+## Local polynomial expressions
+
+A single CPU `mri.stencil` gather can evaluate a sum of products of
+three or more samples, including repeated uses of one field. The
+internal frontend accepts a sequence of `(tensor, offsets)` pairs in
+`factors`. The original `factor` and `factor_offsets` arguments, if
+present, precede this sequence. A term with route `(o, i, s)` and
+anchor `a` contributes the following value to output `(o, p)`.
+
+```text
+w[s,p] * x[i, boundary(a + d[t])]
+       * product_j z[j][i, boundary(a + e[j,t])]
+```
+
+All fields use the same grid, input channel, element type and boundary
+extension. An absent sample on any zero-exterior axis suppresses the
+entire term. The IR stores factor offsets in factor, term, axis order.
+The verifier checks every operand and the total displacement count.
+
+For example, the following trainable cubic starts as the cube of a
+forward difference. Clamping makes its last difference zero.
+
+```python
+import torch
+from mrlang._stencil import stencil
+
+x = torch.linspace(-1., 2., 5, dtype=torch.float64, requires_grad=True)
+w = x.new_tensor([1., -3., 3., -1.], requires_grad=True)
+y = stencil(
+    x, w, [(1,), (1,), (1,), (0,)], [False], clamp=[True],
+    factors=[(x, [(1,), (1,), (0,), (0,)]),
+             (x, [(1,), (0,), (0,), (0,)])],
+)
+torch.testing.assert_close(y, torch.diff(x, append=x[-1:]).pow(3))
+dx, dw = torch.autograd.grad(y.sum(), (x, w))
+```
+
+The partial derivative in any factor exchanges that operand and its
+offset block with the primary field. Its adjoint gathers each preimage
+with the remaining factors conjugated, just as for two samples. Tied
+inputs sum their partial derivatives. A JVP evaluates the contributions
+from each changing slot separately. The compiler multiplies samples
+inside the gather. The frontend still copies overlapping buffers for
+restricted reads and builds an adjoint form for each distinct slot.
+The native argument limit applies to all field descriptors together.
+
+Each term in a call has the same number of samples. Mixed degrees
+require separate calls or explicit constant fields. General expression
+graphs and independent input channels per factor remain open.
+
+Run `python -m pytest -q src/tests/test_stencil_polynomials.py` for direct
+2D and 3D comparisons, four-field gradients and tangents, and JIT-off
+cubic bundle replay with first and second derivatives.
+`compiler/test/test_stencil_lowering.py` checks decimated routed cubic
+maps against independent NumPy sums, scatters and coefficient probes.
+
+## Decimated CPU stencils
+
+The optional `strides` attribute on `mri.stencil` gives one positive
+integer per spatial axis. With stride `s` and input length `n`, the
+output has length `ceil(n/s)`. Output coordinate `p` uses the anchor
+`s*p` on the input grid. All offsets of a product are relative to
+that anchor, with the usual boundary rule on the input grid. Spatially
+varying weights use the output grid. The CPU loop visits only retained
+anchors and needs no full-resolution intermediate.
+
+The internal frontend infers the fine shape from a forward input. A
+decimated transpose needs `input_spatial` because both seven and eight
+samples yield four pairs at stride two. Omit the channel axis from
+this argument. For example, these two Haar bands use a zero exterior
+for the last unmatched sample.
+
+```python
+import torch
+from mrlang._stencil import stencil
+
+x = torch.arange(7, dtype=torch.float64).view(1, 7)
+w = x.new_tensor([1., -1.]) / 2**0.5
+rule = dict(
+    channels=(1, 2),
+    offsets=[(0,), (1,), (0,), (1,)],
+    periodic=[False],
+    routes=[(0, 0, 0), (0, 0, 0), (1, 0, 0), (1, 0, 1)],
+    strides=(2,),
+    input_spatial=(7,),
+)
+bands = stencil(x, w, **rule)
+recovered = stencil(bands, w, adjoint=True, **rule)
+torch.testing.assert_close(recovered, x)
+```
+
+The transpose gathers on the fine grid. It inverts the boundary map
+before checking stride alignment, which matters for odd periodic
+lengths. A clamped preimage interval `[lo, hi)` contributes all coarse
+indices in `[ceil(lo/s), ceil(hi/s))`. The reach query in
+`LocalStencil.h` projects inverse intervals similarly. Forward queries
+preserve gaps between anchors by enumerating retained coordinates
+separately on each strided axis. The metadata cost can grow with the
+width of a requested tile along that axis.
+
+Run `python -m pytest -q src/tests/test_stencil_strides.py` for direct
+2D and 3D comparisons, derivatives, adjoints and one-level Haar bundle
+replay with JIT disabled. `compiler/test/local_stencil.cpp` checks
+tile reach against enumeration. Automatic multilevel wavelet lowering
+and scheduling across levels remain open.
 
 ## Differentiable finite differences
 
@@ -347,3 +565,67 @@ Run `pytest src/tests/test_differences.py` with the CPU compiler and
 runtime available. Checks include physical polynomial derivatives, joint
 field, spacing and coefficient gradients, and comparison of periodic
 forward differences with `Gradient` and isotropic `TotalVariation`.
+
+## Prebuilt CPU stencil bundles
+
+A developer with LLVM 18, `mrlang-opt` and `MRLANG_JIT=1` can package
+the scalar stencils used by a fixed application. Run representative
+calls in a build process. Give the context a **new directory**.
+
+```python
+import mrlang as mr
+import torch
+
+with mr.build_stencils("bar"):
+    mr.elastic_equilibrium(
+        torch.tensor([[0.01, 0.02, -0.01, 0.03]], dtype=torch.double),
+        material="neo_hookean", axes=(0,), boundary=("clamp",),
+        scheme="forward", spacing=(1.,), shift=torch.tensor(3., dtype=torch.double),
+        lam=torch.tensor(0.5, dtype=torch.double), mu=torch.tensor(0.7, dtype=torch.double),
+        iters=6, cg_iters=30, tol=1e-10,
+    )
+```
+
+This executes the example and then builds one shared library for the
+selected CPU instruction level. Each distinct stencil contributes the
+forward, field adjoint and weight adjoint forms, plus the adjoint
+for each additional factor. It reuses the ordinary
+MLIR lowering, symbol naming and CPU calling convention. Example field
+and weight values are absent from the library.
+
+Deploy the trusted directory with the matching MRLang build, CPU runtime,
+platform and instruction level. In a separate process with
+`MRLANG_JIT=0`, no compiler or build cache is needed for those forms.
+
+```python
+import mrlang as mr
+import torch
+
+load = torch.tensor([[0.01, 0.02, -0.01, 0.03]], dtype=torch.double,
+                    requires_grad=True)
+with mr.use_stencils("bar"):
+    u = mr.elastic_equilibrium(
+        load, material="neo_hookean", axes=(0,), boundary=("clamp",),
+        scheme="forward", spacing=(1.25,), shift=load.new_tensor(3.),
+        lam=load.new_tensor(0.5), mu=load.new_tensor(0.7),
+        iters=6, cg_iters=30, tol=1e-10,
+    )
+    (sensitivity,) = torch.autograd.grad(u.sum(), load)
+```
+
+Use the same Python execution context for all calls, including backward.
+Do not nest bundle contexts or replace loaded libraries at the same path.
+Only CPU stencil dispatch changes. Other operators still need their own
+runtime support. Include every branch that uses different grid or weight
+shapes, types, offsets or boundary flags. The active bundle rejects missing
+forms even with JIT enabled. Spacing can change the weights while leaving
+the form unchanged. These helpers were tested on Linux x86-64.
+Windows import libraries are unsupported.
+
+Run `python -m pytest -q src/tests/test_stencil_bundle.py` on the build
+host. A fresh process with JIT off, an empty executable search path and
+an absent compiler checks a complex spatially weighted stencil, its JVP,
+both pullbacks, a manufactured neo-Hookean bar and the derivative of
+total displacement. The consumer compiled zero forms. The two example
+stencils produced six exported kernels in one 18,360-byte x86-64-v4
+library in the development run. Size depends on the toolchain.

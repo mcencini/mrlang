@@ -548,3 +548,55 @@ def test_expected_uses_multiecho_matrix_against_double():
         assert p.weights[0].storage == dtype
         assert p.error_bound <= 0.01
         assert (p.operator(v) - ref).norm() <= (p.error_bound + 1e-6) * v.norm()
+
+
+def test_deferred_overflow_keeps_coefficient_cap():
+    from mrlang import _operator_precision as precision
+
+    weights = (
+        torch.ones(1, dtype=torch.float32),
+        torch.full((1,), torch.finfo(torch.float32).max, dtype=torch.float32),
+        torch.ones(1, dtype=torch.float32),
+    )
+    assert weights[1].bfloat16().isinf().all()
+    groups = [precision._group(mr.Diagonal(w), w, i) for i, w in enumerate(weights)]
+    for group in groups:
+        precision._prepare(group, False)
+    # With one expected use, all conversions are deferred. Discovering
+    # that the middle coefficient cannot narrow must not let a queued
+    # full-size choice skip its original extra bytes before binding.
+    assert list(precision._choices(groups, 0.0, 8, 1)) == [((True, False, True), 0.0)]
+
+
+def test_rounding_majorant_recovers_after_intermediate_underflow():
+    from fractions import Fraction
+
+    from mrlang import _operator_precision as precision
+
+    small = torch.full((1,), 1e-38, dtype=torch.float32)
+    large = torch.full((1,), 1e38, dtype=torch.float32)
+    groups = [
+        precision._group(mr.Diagonal(w), w, i) for i, w in enumerate((small, large))
+    ]
+    for i, group in enumerate(groups):
+        group.positions = list(range(9 * i, 9 * (i + 1)))
+    precision._prepare(groups[0], True)
+    precision._prepare(groups[1], False)
+
+    # The exact scalar product majorant uses the measured FP32/BF16
+    # coefficients, not the floating-point order of their application.
+    a = Fraction(float(small.item()))
+    q = Fraction(float(small.bfloat16().item()))
+    b = Fraction(float(large.item()))
+    expected = ((a + abs(q - a)) ** 9 - a**9) * b**9
+    assert expected > Fraction(1, 1000)
+    found = precision._bound(groups, (True, False))
+    assert Fraction(found) >= expected
+    assert found < 0.01
+    assert precision._bound(groups, (True,)) == found
+    assert precision._bound(groups, (False, False)) == 0
+    assert precision._bound(groups[:1], (True,)) > 0
+    # The old zero bound let this assignment into the candidate search.
+    choices = list(precision._choices(groups, 0.001, 8, 1))
+    assert ((False, False), 0.0) in choices
+    assert all(not flags[0] for flags, _ in choices)

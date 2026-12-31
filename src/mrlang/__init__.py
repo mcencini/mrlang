@@ -46,13 +46,15 @@ from ._distributed import distribute
 from ._echoes import InversionMultiEcho, MultiEcho, fat_signal
 from ._encodings import DynamicNUFFT, FieldCorrected, Segmented, Sense
 from ._epg import Train
+from ._field_split import field_split
 from ._files import series
 from ._fixed_point import FixedPoint
 from ._gauss_newton_steps import gauss_newton_steps
+from ._gmres import gmres
 from ._grappa import Grappa, SliceGrappa
 from ._implicit_echo import implicit_echo_fit
 from ._inr import INR
-from ._jacobian_precision import plan_jacobian
+from ._jacobian_precision import jacobian_step, plan_jacobian
 from ._joint import JointCoils, LookLocker, LookLockerT1, SmoothMaps, SmoothUnknown
 from ._lbfgs import lbfgs
 from ._least_squares import least_squares, lsmr, lsqr
@@ -79,6 +81,7 @@ from ._nufft import NUFFT
 from ._operator_precision import plan_precision
 from ._partial_fourier import RealImage
 from ._pocs import POCSBlock, pocs
+from ._poisson import PeriodicPoisson
 from ._precision_solve import LeastSquares, solve
 from ._precond import Circulant, Voxelwise, cg_plan
 from ._pridu import PRIDUBlock, pridu
@@ -94,18 +97,20 @@ from ._runtime import (
     threads_attached,
 )
 from ._sampled import Sampled
+from ._screened import ScreenedPoisson
 from ._sense_storage import tune_sense_storage
 from ._sequences import FSE, MRF, EPGSequence, SequenceModel
 from ._shape import Convolve, Extract, Permute, Reshape, Roll
 from ._smooth import nmapg
 from ._solvers import admm, cg, fista, max_eig, soft_threshold, solver_plan
+from ._stencil import build_stencils, use_stencils
 from ._stream import memory, pin, release, reserve
 from ._torchop import TorchOp
 from ._transition import PulseShape
 from ._tune_adaptive import tune_adaptive_cg
 from ._tune_dictionary import tune_dictionary
 from ._tune_least_squares import load_least_squares_plan, tune_least_squares
-from ._tune_solve import tune_solve
+from ._tune_solve import load_solve_plan, tune_solve
 from ._unfold import SenseUnfolding
 from ._unrolled import Unrolled
 from ._varpro import varpro
@@ -178,11 +183,17 @@ __all__ = [
     "jit_compile_count",
     "threads_attached",
     "cg",
+    "gmres",
     "adaptive_cg",
     "cg_plan",
+    "field_split",
     "cg_steps",
     "elastic_equilibrium",
+    "build_stencils",
+    "use_stencils",
     "LeastSquares",
+    "PeriodicPoisson",
+    "ScreenedPoisson",
     "solve",
     "solve_many",
     "least_squares",
@@ -192,7 +203,9 @@ __all__ = [
     "tune_sense_storage",
     "plan_precision",
     "plan_jacobian",
+    "jacobian_step",
     "load_least_squares_plan",
+    "load_solve_plan",
     "lsmr",
     "lsqr",
     "admm",

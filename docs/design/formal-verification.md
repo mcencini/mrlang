@@ -1068,9 +1068,10 @@ roundoff, generated device instructions or GPU runtime behavior.
 checks a single zero-based, unit-step `scf.parallel` loop with static
 bounds. A load index may select a loop variable or a constant, including
 a broadcast position or one component of a complex pair. The store
-must use the induction variables in order. With the declared bindings,
-every lane of every access has an address inside its allocation and
-below the signed 64-bit relative byte limit. Distinct iterations cannot
+must use the induction variables in order and the full output extents.
+If each loop iteration runs once, every logical output byte has a producer.
+With the declared bindings, every accessed lane has an address inside
+its allocation and below the signed 64-bit relative byte limit. Distinct iterations cannot
 store to the same byte, and no store overlaps any load. Repeated reads
 are allowed.
 
@@ -1082,9 +1083,9 @@ including copies and opaque calls, fail extraction. Compiler CI compares
 the result with [ParallelProducts.lean](../../verification/MriVerification/ParallelProducts.lean),
 which formal CI checks as part of the proof library. Five products cover
 BF16 and FP16 component pairs, broadcast reads, coil expansion and a 3D
-complex FP32 product. Changing a pair lane to 2 or fixing a stored row
-to zero in the emitted text gives rejected certificates. Further checks
-reject output aliasing and a one-byte-short destination.
+complex FP32 product. The checker rejects changing a pair lane to 2,
+fixing a stored row to zero or shortening the loop by one row.
+Further checks reject output aliasing and a one-byte-short destination.
 
 From the repository root with the CPU compiler built, run
 
@@ -1101,3 +1102,471 @@ allocations with the stated capacities. The result ends before loop
 serialization, OpenMP and LLVM lowering. It does not cover dynamic
 views, external aliasing, numerical agreement or machine code. All
 checking is offline.
+
+## Addresses after CPU lowering
+
+[This compiler test](../../compiler/test/test_lowered_certificate.py)
+runs the same five static products through the last CPU MLIR pass,
+`--reconcile-unrealized-casts`. It checks the expanded argument ABI,
+descriptor field insertions and aligned pointer extractions. It recognizes
+one zero-based OpenMP worksharing loop around one or two serial loops,
+including signed comparisons, branch targets and unit increments.
+It reads every scalar LLVM dialect load and store, checking its element
+size against the corresponding `llvm.getelementptr`. Unknown operations
+or changes to this control-flow pattern fail extraction.
+
+The emitted indices are sums of induction variables or literals multiplied
+by constant strides. For the BF16 example the second weight lane reads
+element `6*i + 2*j + 1` at two bytes per element. The output writes
+element `3*i + j` at eight bytes per element. The extractor retains
+zero broadcast terms, storage identities and the order of the accesses.
+
+[LoweredProducts.lean](../../verification/MriVerification/LoweredProducts.lean)
+checks those extracted addresses against the earlier `ParallelProducts`
+certificates. [LoweredAccess.certified](../../verification/MriVerification/LoweredAccess.lean)
+proves that each lane of each accepted access computes its original
+relative byte inside the allocation and below 2⁶³. The proof models
+unflagged i64 multiplication and addition modulo 2⁶⁴. It uses the original
+capacity bound to recover the exact natural-number byte offset.
+
+Three edits to emitted text fail the Lean comparison. They change the
+BF16 row stride from six to seven, redirect the store to the image input
+and omit the last inner iteration. The Python extractor also rejects
+an extra load, reversed branches, changed increments, extracting the
+allocation pointer instead of the aligned pointer, and a wrong GEP width.
+No edited code executes.
+
+```sh
+python -m pytest -q compiler/test/test_{parallel,lowered}_certificate.py
+(cd verification && lake build MriVerification.LoweredProducts)
+```
+
+This offline comparison trusts valid printed MLIR, the extractor and
+its interpretation of these loop patterns and modular sums. It assumes
+the same disjoint, aligned, zero-offset allocations as the earlier check,
+64-bit pointer indices, an eight-byte pair of f32 values, and execution
+of each worksharing iteration once. It does not check absolute pointer
+validity, the OpenMP implementation, numerical computations, translation
+to LLVM IR, optimization or machine code.
+
+## Addresses after LLVM IR translation
+
+[The LLVM 18 test](../../compiler/test/test_translated_certificate.py)
+sends all five CPU products above through `mlir-translate --mlir-to-llvmir`.
+Outlining an OpenMP region moves the kernel body into a worker function.
+A swapped capture can therefore redirect a load or store even if every
+stride stays the same.
+
+The test rebuilds each descriptor from the declared argument types.
+It matches the [wrapper and worker](../../compiler/test/product-llvm.ll.in)
+against the LLVM 18 form, including capture slots, descriptor reloads,
+the static scheduler's inclusive upper bound, the adjustment from
+worker-local to global iteration, serial loop edges and the barrier.
+It then extracts the worker's scalar GEP indices, checking the descriptor
+field, element type and alignment of each load and store. The check is
+deliberately sensitive to changes in the LLVM printer and outlining
+conventions. A new pattern requires review.
+
+A broadcast index originally written as `0 * 14` in the FP16 product
+becomes a literal zero. [LoweredAccess.translated](../../verification/MriVerification/LoweredAccess.lean)
+proves that this folding preserves the relative byte of every lane,
+including the wrapping arithmetic used in the index calculation.
+[The checked examples](../../verification/MriVerification/TranslatedProducts.lean)
+compare all five translations to the parallel access certificates.
+Lean rejects a changed BF16 row stride and a store redirected to the
+input. Ten further edits fail extraction, including a swapped capture,
+an omitted barrier, an extra load and a stronger alignment claim.
+
+```sh
+python -m pytest -q compiler/test/test_translated_certificate.py
+(cd verification && lake build MriVerification.TranslatedProducts)
+```
+
+This offline check trusts valid printed LLVM IR, the extractor, the
+64-bit ABI and the allocation and worksharing assumptions above. The
+Lean theorem covers scalar accesses to the user buffers. The wrapper's
+stack objects and control flow are checked structurally. The scope ends
+before runtime symbol substitution, optimization and machine code.
+Runtime scheduling, absolute pointer validity and numerical results
+remain separate obligations.
+
+## Addresses after LLVM optimization
+
+[The optimizer test](../../compiler/test/test_optimized_certificate.py)
+runs LLVM 18 `opt -passes=early-cse,simplifycfg,dce -verify-each` on
+the five translations above. The passes share address computations,
+merge control flow blocks and remove dead instructions. In the BF16
+pair, both weight loads now use a single extracted base pointer. The
+output store reuses the input's element index with a different base.
+Checking only the arithmetic would miss a write to the input.
+
+The extractor checks the [simplified wrapper and worker](../../compiler/test/product-optimized.ll.in)
+including captures, loop bounds, back edges and the barrier. It traces
+each scalar memory instruction to a descriptor and expands the shared
+integer expressions at that use. [LoweredAccess.optimized](../../verification/MriVerification/LoweredAccess.lean)
+proves that removing zero terms preserves relative addresses under
+wrapping i64 arithmetic and transfers the parallel byte bounds to
+each accepted access. [Lean examples](../../verification/MriVerification/OptimizedProducts.lean)
+reject a store using the weight index, a store using the input pointer
+and a second weight load using the first lane. Eleven further edits
+fail extraction. No mutated program executes.
+
+```sh
+python -m pytest -q compiler/test/test_{translated,optimized}_certificate.py
+(cd verification && lake build MriVerification.OptimizedProducts)
+```
+
+This offline check uses the allocation, worksharing, extractor and
+ABI assumptions of the translation check above. The theorem applies
+to the extracted access records. It does not verify LLVM's passes in
+general or cover the full production optimization pipeline, vectorized
+loops, machine code, numerical results or device kernels.
+
+## Vectorized pair products
+
+[The vector test](../../compiler/test/test_vector_certificate.py)
+lowers CPU products with interleaved complex weights, BF16
+`3×N×2` and FP16 `7×N×2` for `N = 32, 33, 34, 35`.
+To exercise a reproducible vector path
+it runs LLVM 18 `opt -passes=default<O2> -verify-each -disable-loop-unrolling
+-force-vector-width=4 -force-vector-interleave=1 -enable-interleaved-mem-accesses`
+on the translation. These flags apply only to this test.
+
+Each vector iteration loads eight floats and eight halfwords and
+stores eight floats, processing four complex numbers. A scalar fallback
+handles one complex number per iteration. The extractor checks the
+[wrapper and worker](../../compiler/test/product-vector.ll.in) and the
+format-specific instructions in both branches. It recovers the buffer
+identities, row strides and inclusive row bound from the optimized IR.
+For rows of 33–35 columns, the worker finishes the last one to three
+columns in the scalar loop. Its phi node starts at zero on fallback and
+at 32 after vector execution. The extractor reads this resume point,
+the vector exit and the scalar exit independently.
+
+[VectorAccess](../../verification/MriVerification/VectorAccess.lean)
+proves that the vector loop stops on a four-column boundary and the
+scalar tail starts at the first unprocessed column. Each column has a
+unique packet and lane on either path. The proof checks index ranges and
+maps every byte of each load or store, including the last scalar store,
+to a bounded access in the original parallel loop. For each format, the
+[Lean examples](../../verification/MriVerification/VectorProducts.lean)
+reject a changed weight stride, a larger upper bound, an extra vector
+and a store redirected to the input. For each remainder they reject an
+overlap, a skipped column, an extra vector and an extra scalar iteration. Nineteen further
+mutations per format fail extraction.
+
+```sh
+python -m pytest -q compiler/test/test_vector_certificate.py
+(cd verification && lake build MriVerification.VectorProducts)
+```
+
+This check assumes valid LLVM IR, the translation ABI, appropriate buffer
+allocation and separation, correct extraction and OpenMP worksharing.
+It covers contiguous rows with full packets and optional scalar tails.
+Masked or partial vector operations, numerical equivalence, the production
+optimization pipeline, machine code and device execution remain outside
+the proof.
+
+## Masked vector tails
+
+[The masked test](../../compiler/test/test_masked_certificate.py) uses the same
+parallel products for 33, 34 and 35 columns in both formats. It adds
+`-enable-masked-interleaved-mem-accesses`,
+`-prefer-predicate-over-epilogue=predicate-dont-vectorize`,
+`-force-tail-folding-style=data-without-lane-mask`,
+`-mtriple=x86_64-unknown-linux-gnu` and `-mcpu=skylake-avx512` to the
+LLVM 18 test flags above. Only the IR is generated. The test runs on
+hosts without AVX-512 and leaves production compilation unchanged.
+
+The [worker](../../compiler/test/product-masked.ll.in) advances by four
+complex columns and exits at 36. It compares four column indices with the
+row width and duplicates each comparison bit for both components. The
+extractor checks that both masked loads and the masked store use that same
+eight-bit mask. For 33 columns only two physical lanes may access memory
+in the last packet. The other six must stay inactive even when the next
+row shares the same allocation.
+
+[MaskedAccess](../../verification/MriVerification/MaskedAccess.lean)
+proves that the packet start and lane index have disjoint bits, that the
+rounded loop bound is reachable, and that each real and imaginary component
+has exactly one active lane. It proves byte bounds for all enabled accesses
+and for the scalar fallback. The [Lean examples](../../verification/MriVerification/MaskedProducts.lean)
+reject 36 changes to the mask limit, vector exit, stride or destination.
+Another 26 changes fail extraction, including a changed shuffle and
+bypasses of each masked operand.
+
+```sh
+python -m pytest -q compiler/test/test_{vector,masked}_certificate.py
+(cd verification && lake build MriVerification.MaskedProducts)
+```
+
+The same ABI, allocation, worksharing and extraction assumptions apply.
+The proof relies on LLVM's masked intrinsic contract that an inactive
+lane performs no memory access. It covers these contiguous interleaved
+loads and stores. Gather/scatter operations, numerical results and
+machine code remain outside the proof.
+
+## Indirect gathers and scatters
+
+[The indirect test](../../compiler/test/test_indirect_certificate.py) follows
+two CPU paths through MLIR translation and LLVM 18
+`opt -passes=instcombine,early-cse -verify-each`. It regenerates the
+[Lean examples](../../verification/MriVerification/IndirectProducts.lean)
+from optimized IR. No kernel runs.
+
+The four-lane `mri.epg` profile worker performs 16 masked gathers per
+interpolation, all lanes enabled. The extractor follows each gather's
+pointer back through the signed extension, displacement, shift, capped
+knot and [profile descriptor](../../compiler/test/indirect-profile.ll.in).
+[IndirectAccess.profileIndex](../../verification/MriVerification/IndirectAccess.lean)
+proves that the low-bit ORs are disjoint and each field offset fits a
+nonnegative signed i32. `profileByte` bounds all four bytes within the
+selected shape and allocation, including the far slope in the last bin.
+
+Before each generated CPU launch, the [forward](../../src/mrlang/_epg.py)
+and [reverse](../../src/mrlang/_adjoint.py) paths check the actual tensors
+passed to the kernel, including cached tables. The guard checks dtype,
+rank, four-byte alignment, storage span including the view offset, and a
+contiguous profile of shape `[shapes, bins, 8]` with 2 through 2²⁸ bins
+and at most 2⁶³ bytes. Pulse rows must agree and all shape indices must
+lie in the profile. B1 may use a strided or broadcast view. Transmit
+indices need three drive rows per shim or six per array, including power.
+Host emulation of averaging also checks the position dimension.
+
+The LLVM witness follows the tail-clamped B1 loads, flip and knots per
+radian to both multiplies and the clamps. The capacity-zero CPU worker
+sends unordered places to zero in its existing lower clamp. This prevents
+NaN from producing a poison gather address without adding a comparison
+or a branch. The host still rejects invalid products, including for
+older compiled kernels. The guard requires a positive
+scale and bounds the product of the maximum absolute inputs, including
+any drive, with each maximum rounded up to at least one. The 2¹²⁷ limit
+leaves room for intermediate FP32 rounding. It can conservatively refuse
+extreme inputs whose maxima never coincide. At 2²⁸ bins the last endpoint
+rounds up to 2²⁸ in FP32, still within signed i32. The subsequent integer
+minimum with `bins - 2` keeps the last field within 2³¹ − 1.
+
+[ProfileConversion](../../verification/MriVerification/ProfileConversion.lean)
+models binary32 magnitudes in units of 2⁻¹⁴⁹. Given a nonnegative
+nearest binary32 conversion of `bins - 1`, `endpoint` proves the upper
+bound using 2²⁸ as a representable candidate. For every defined lane,
+`conversion` shows that both the generated ordered ≥ 0 and native
+ordered > 0 selects yield a nonnegative signed conversion in range.
+This includes NaN, infinities and both signed zeros. `gather` connects
+the generated i32 result to the field bounds. The extractor pins the
+LLVM compares, selects and conversions. A Clang test executes the
+four-lane LLVM slice up to the signed minimum for six bin counts,
+including 2²⁸, without allocating a full table. This assumes ordinary
+IEEE comparisons and truncation, no upstream poison or undef, and
+faithful translation from the checked LLVM instructions. This result
+does not establish interpolation accuracy or cover other lowerings.
+
+[CPU tests](../../src/tests/test_epg_profile.py) exercise the first and
+last knots, invalid descriptors, mutated inference tables and nonfinite
+inputs. The checks run once per launch, outside the voxel-by-pulse loop.
+On one CPU thread with 100 alternating warm pairs, median process time
+without and with the guard was 126 and 181 µs for one pulse at 17 voxels,
+and 16.56 and 16.90 ms for 100 pulses at 16,384 voxels. These local
+measurements used a single state, hard-pulse profiles and spatially
+varying B1. Outputs agreed bitwise. Short launches pay a visible fixed
+cost. These checks assume valid PyTorch storage and no concurrent
+mutation. The proof covers gather addresses for the four-lane fixture.
+Other EPG accesses, device kernels and full host implementation
+correspondence remain open.
+
+The [synthetic backend test](../../compiler/test/indirect-move.mlir.in)
+lowers MLIR `vector.gather` and `vector.scatter` together. The extractor
+checks its [entire translated module](../../compiler/test/indirect-move.ll.in).
+The mask compares four runtime i32 indices against eight as unsigned
+values. Only enabled lanes read an eight-float source and write to
+their own eight-float destination bands. `moveBounds` checks the index
+load and all active data bytes. `scatterExclusive` proves that different
+lanes cannot write the same byte, even with repeated source indices.
+This test assumes distinct, aligned allocations, defined index words and
+LLVM's inactive-lane contract. It exercises the CPU backend independently
+of high-level operator selection. Arbitrary overlapping scatters and atomic
+updates remain outside this result.
+
+Six mutations fail Lean acceptance, including a knot cap one bin too high,
+an overlapping destination band and an out-of-range destination band.
+Twenty-three further mutations fail extraction.
+
+```sh
+python -m pytest -q compiler/test/test_indirect_certificate.py src/tests/test_epg_profile.py
+(cd verification && lake build MriVerification.IndirectProducts MriVerification.ProfileConversion)
+```
+
+### Handwritten CPU profile gathers
+
+The [repeated train](../../src/mrlang/_repeats.py) and the
+[sequence adjoint](../../src/mrlang/_adjoint.py) now use the same
+[descriptor and input checks](../../src/mrlang/_epg_profile.py) as
+generated CPU launches. They require contiguous native arrays, signed
+32-bit row widths and enough room for every referenced shape. The
+repeat path checks the period and guards the pulse indices before
+computing rotations in Python. It checks cached rotation dimensions
+when B1 is absent. The adjoint checks array shims, B1 tangents and
+the two absorption rows per profile shape when supplied.
+
+The two modules share [one C++ gather](../../runtime/cpu/epg_profile.h).
+The [Clang 18 test](../../compiler/test/test_native_profile_certificate.py)
+compiles that helper on Linux x86-64 at `-O1`, retaining the nested loops.
+It matches the [four-lane function](../../compiler/test/native-profile.ll.in)
+and extracts the upper knot cap, two shifts and both loop bounds.
+[NativeProfileProducts](../../verification/MriVerification/NativeProfileProducts.lean)
+checks those five constants in Lean and refuses one mutation of each.
+Six further changes fail extraction.
+[IndirectAccess.nativeProfileByte](../../verification/MriVerification/IndirectAccess.lean)
+bounds every field byte within the selected shape and position given
+the checked dimensions and indices and a defined, nonnegative conversion.
+This covers the shared address calculation. The C++ callers, floating
+point preflight, other optimized binaries, concurrent changes and the
+numerical freshness of precomputed rotations remain outside this proof.
+
+New repeat modules check the pulse columns in a single native pass.
+Older modules use tensor reductions. For the two-position, twelve-pulse
+fixture in [the CPU tests](../../src/tests/test_epg_profile.py), varying
+B1 from 0.7 to 1.3, the following median process times include a warm
+call to `simulated`. Each of 100 rounds rotated the order of three
+variants on one thread. The unchecked comparison bypassed the profile
+check locally while retaining the period check.
+
+| Voxels | Without profile check | Tensor check | Native check |
+|---:|---:|---:|---:|
+| 17 | 20 µs | 72 µs | 36 µs |
+| 16,384 | 998 µs | 1,212 µs | 1,060 µs |
+
+The local results show a remaining fixed cost for small calls.
+The CPU tests compare both native paths with generated kernels, including
+multiple positions and a final partial vector. To include native execution,
+install the CPU repeats and epg_adjoint modules before running the tests.
+
+```sh
+python -m pytest -q compiler/test/test_native_profile_certificate.py src/tests/test_epg_profile.py
+(cd verification && lake build MriVerification.NativeProfileProducts)
+```
+
+### CPU profile guards and rotation freshness
+
+[ProfileGuards](../../verification/MriVerification/ProfileGuards.lean)
+connects three integer checks to the CPU address bounds. Given the actual
+extrema of signed pulse IDs, `shapeRow` puts every ID within its table.
+`gathered` supplies the knot and table bounds for `nativeProfileByte` and
+accounts for the view offset in the backing allocation. `rotation` bounds
+the alternate nine-float read at every pulse of a valid repeated block.
+
+The [host test](../../compiler/test/test_profile_guard_certificate.py)
+extracts selected rejection predicates from the Python syntax trees and
+regenerates [the Lean examples](../../verification/MriVerification/ProfileGuardProducts.lean).
+Five altered constants fail Lean acceptance. Six other changes, including
+omitting the storage offset, fail extraction. The proof assumes truthful
+contiguous descriptors, reductions, a defined nonnegative conversion,
+and no writes during use. The extractor checks these expressions locally.
+Control flow, runtime metadata, the native value scan and floating-point
+operations still need independent justification.
+
+[CPU repeat tables](../../src/mrlang/_repeats.py) now invalidate a cached
+period, projections, slice views and rotations on replacement or observed
+mutation of their inputs. Ordinary tensors use their PyTorch versions.
+Inference tensors need a detached snapshot of their values. Slices share
+the pulse snapshots and use views of the profile snapshot. Replacing a
+profile or dropping it releases the stale caches on the next lookup.
+A write to a materialized copy or a cached rotation forces regeneration.
+With a B1 map, the native path can now skip the rotation allocation entirely.
+
+The [cache tests](../../src/tests/test_epg_profile.py) compare the updated
+signal with an independent generated CPU launch, including edits through
+the base of a noncontiguous view. For the twelve-pulse fixture above with
+17 voxels and no B1 map, 100 alternating warm pairs on one thread gave
+median calls of 35 and 42 µs without and with input freshness checks for
+ordinary tensors. Inference calls took 32 and 48 µs. Larger timings varied
+too much to estimate the difference reliably. Recreate tables after
+untracked writes through NumPy aliases, raw pointers or `.data`. Such
+writes can bypass version counters. The checks do not synchronize
+concurrent edits.
+
+```sh
+python -m pytest -q compiler/test/test_profile_guard_certificate.py src/tests/test_epg_profile.py src/tests/test_epg_cache.py
+(cd verification && lake build MriVerification.ProfileGuardProducts)
+```
+
+### CPU EPG pulse loop control flow
+
+The [control-flow extractor](../../compiler/test/test_profile_flow_certificate.py)
+checks the four-lane profile worker after LLVM InstCombine and EarlyCSE.
+It records all 50 branch edges, the pulse phi and increment, the signed
+row test and the blocks containing all 16 gathers. It follows uses of
+both pulse pointers to 13 scalar loads and checks the corresponding
+[host guard](../../src/mrlang/_epg_profile.py) for equal row counts and
+minimum widths of six integers and nine floats.
+
+[ProfileFlow.invariant](../../verification/MriVerification/ProfileFlow.lean)
+proves that every path into the pulse region passes the true arm of
+the signed row comparison. The index can equal the row count at exit.
+It stays strictly below the count at the latch and at each read, so
+the i64 increment cannot wrap. Other branches may take either successor.
+`readByte` bounds all four bytes of each scalar pulse load, including the
+view offset. `gatherByte` uses reachability to apply the host shape-ID
+extrema to the current pulse. It then composes the knot conversion and
+gather field bounds to prove the selected byte is inside profile storage.
+Both proofs allow arbitrary outer strides on singleton dimensions.
+
+[Eight changes](../../verification/MriVerification/ProfileFlowProducts.lean)
+fail Lean acceptance, including a direct edge around the comparison.
+Nine more fail extraction. [Runtime tests](../../src/tests/test_epg_profile.py)
+compare padded and offset pulse views bitwise with their compact inputs,
+exercise zero-stride singleton rows and shapes, and reject a bad ID on
+the last pulse. All added checks run during verification or tests.
+
+The proof assumes truthful descriptors, stable contents, correct extrema,
+defined LLVM operands and the floating-point contract above. It covers
+this worker's pulse and profile reads. Other pointers, upstream arithmetic,
+the whole Python launch path, other worker variants, termination and
+concurrent edits remain outside its scope.
+
+```sh
+python -m pytest -q compiler/test/test_profile_flow_certificate.py src/tests/test_epg_profile.py
+(cd verification && lake build MriVerification.ProfileFlowProducts)
+```
+
+### CPU EPG launch arguments and B1 reads
+
+The [launch extractor](../../compiler/test/test_profile_launch_certificate.py)
+follows the same four-lane forward worker from its public LLVM entry.
+The entry receives 84 ABI words and derives a voxel count by halving
+the interleaved signal width. OpenMP captures 59 integers indirectly
+through stack slots and 26 pointers directly. The outlined function
+reloads these words in a different order before calling the worker.
+The extractor checks the capture and reload instructions, the fork
+target and the [static loop](../../compiler/test/profile-launch.ll.in).
+
+[ProfileLaunch.forwarded](../../verification/MriVerification/ProfileLaunch.lean)
+checks the composition of both index maps for arbitrary word values.
+`worker` recovers the count and every host argument in order.
+`groupBound` proves that a nonempty interval assigned within the
+requested range has a representable trip count and starting voxel.
+`b1Byte` connects the B1 descriptor to the worker and bounds each
+four-byte load, including the tail lanes that repeat the final voxel.
+It covers broadcast and strided views whose pointers already include
+the view offset. [Six mutations](../../verification/MriVerification/ProfileLaunchProducts.lean)
+fail Lean acceptance and nine more fail extraction.
+
+The [recording-kernel tests](../../src/tests/test_epg_profile.py)
+run real forward and adjoint CPU launch code with and without shims.
+After the guard succeeds they compare its pulse, B1, profile and
+transmit tensors to the words received through the native argument
+packer and the Python ctypes fallback. The recording callback replaces
+the numerical kernel. These tests exercise the Python path on concrete
+inputs. The LLVM proof applies to the four-lane forward wrapper only.
+
+This assumes a synchronous OpenMP fork, stable stack storage, a
+nonempty signal with signed i64 dimensions, a valid active interval
+from the static scheduler, and truthful descriptor and storage checks.
+The proof does not establish scheduler coverage, absence of concurrent
+writes, the general Python or native marshalling implementation, or
+other generated wrappers. All checks run outside production code.
+
+```sh
+python -m pytest -q compiler/test/test_profile_launch_certificate.py src/tests/test_epg_profile.py
+(cd verification && lake build MriVerification.ProfileLaunchProducts)
+```

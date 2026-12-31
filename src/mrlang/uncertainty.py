@@ -53,6 +53,9 @@ SMALLER = 1 / 8  # than the noise: the step that tells a derivative from a bend
 #: with the smaller step from which on the derivative counts as another program's.
 NEAR, WRONG = 0.05, 0.1
 ROUNDING = 1e-5  # of an output: less is no change of one that has no derivative
+DRAWS = (
+    1 << 44
+)  # of a source: runtime/moments.h keeps 20 bits of the counter for places
 REPLICAS = 1 << 32  # added to a source's number, so that replicas are other draws
 
 
@@ -178,6 +181,8 @@ class Noisy:
         self, into: torch.Tensor, seed: int, source: int, number: int, back: bool, at=0
     ):
         """``into``: all, or the entries from ``at`` on of the first axis."""
+        if not 0 <= number < DRAWS:  # it would repeat the noise of another draw
+            raise ValueError(f"number: from 0 to {DRAWS - 1}")
         outer, C, inner = self._lay
         first, channels, place = 0, C, 0
         whole = into.shape == self.data.shape
@@ -584,13 +589,40 @@ def _part(t: torch.Tensor, some: slice) -> torch.Tensor:
 
 
 def _total(a: torch.Tensor, b: torch.Tensor) -> float:
-    """``<a, b>`` of real numbers, added up in double precision a part at a time: the
-    products of all would take three times what one of them does."""
+    """``<a, b>`` of real numbers in bounded double-precision chunks.
+
+    Widen before multiplying: finite float32 factors can have products that
+    underflow or overflow even when their sum is representable.
+    """
     a, b = (
         torch.view_as_real(t.resolve_conj()) if t.is_complex() else t for t in (a, b)
     )
     parts = zip(a.reshape(-1).split(1 << 18), b.reshape(-1).split(1 << 18), strict=True)
-    return float(sum((x * y).sum(dtype=torch.float64) for x, y in parts))
+    return float(sum(torch.dot(x.double(), y.double()) for x, y in parts))
+
+
+def _sum_voxel_products(into, a, b) -> None:
+    """Sum local gradient products, rounding only the completed voxel covariance."""
+    rows = []
+    for x, y in zip(a, b, strict=True):
+        x, y = (
+            torch.view_as_real(t.resolve_conj()) if t.is_complex() else t[..., None]
+            for t in (x, y)
+        )
+        shape = -1, into.numel(), x.shape[-1]
+        rows.append((x.reshape(shape), y.reshape(shape)))
+    # Batch rows and reduce one real component at a time. This avoids
+    # a vecdot launch for each row and bounds all widened temporaries.
+    for start in range(0, into.numel(), 1 << 15):
+        stop = min(start + (1 << 15), into.numel())
+        total = torch.zeros(stop - start, device=into.device, dtype=torch.float64)
+        for x, y in rows:
+            for i in range(0, x.shape[0], 8):
+                for c in range(x.shape[-1]):
+                    v = x[i : i + 8, start:stop, c].double()
+                    w = y[i : i + 8, start:stop, c].double()
+                    total += (v * w).sum(0)
+        into[start:stop].copy_(total)
 
 
 def _by_gradients(
@@ -607,7 +639,7 @@ def _by_gradients(
     along = [torch.zeros(outputs.voxels, **single) for _ in range(n if test else 0)]
 
     def summed(into, a, b) -> None:
-        """Their products over what belongs to a voxel."""
+        """Diagnostic products along one source draw over what belongs to a voxel."""
         for x, y in zip(a, b, strict=True):
             x, y = (
                 torch.view_as_real(t.resolve_conj()) if t.is_complex() else t[..., None]
@@ -619,32 +651,38 @@ def _by_gradients(
 
     def numbers(into, a, b) -> None:
         """The same for one voxel, from gradients that are as large as the data."""
+        total = 0.0
         for s, x, y in zip(sources, a, b, strict=True):
             for some in s._pieces():
                 p = s._back(_part(x, some), some.start)
                 q = p if x is y else s._back(_part(y, some), some.start)
-                into += _total(p, q)
+                total += _total(p, q)
                 del p, q
+        # Convert to the output precision only after all pieces and sources.
+        into += total
 
     one = outputs.voxels == 1
     last = {i: max(j for a, j in outputs.pairs if a == i) for i in range(n)}
     for j in range(n):
         g = J.back(outputs.ones(j, 1.0, device))
+        direction = 0.0
         for i, (s, v) in enumerate(zip(sources, g, strict=True)):
             if test and one:
                 drawn = s._drawn(test[0], i, test[1])
                 for some in s._pieces():
                     more = drawn.part(some.start, some.stop - some.start)
-                    along[j] += _total(_part(v, some), more)
+                    direction += _total(_part(v, some), more)
                     del more
             elif test:  # for each output: beside two gradients it would be a third
                 summed(along[j], [v], [s.draw(test[0], i, test[1])])
             del v
+        if test and one:
+            along[j] += direction
         waits[j] = g if one else [s._back(g.pop(0)) for s in sources]
         del g
         for p, (i, k) in enumerate(outputs.pairs):
             if k == j:
-                (numbers if one else summed)(out[p], waits[i], waits[j])
+                (numbers if one else _sum_voxel_products)(out[p], waits[i], waits[j])
         waits = {i: v for i, v in waits.items() if last[i] > j}
     return out.reshape(-1, *outputs.space), along
 

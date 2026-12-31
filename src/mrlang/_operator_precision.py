@@ -3,6 +3,8 @@
 import heapq
 import math
 from dataclasses import dataclass
+from decimal import ROUND_CEILING, Context, Decimal, localcontext
+from sys import float_info
 
 import torch
 
@@ -108,19 +110,25 @@ class _Group:
     delta: float
     fixed: str
     compact: LinearOperator | None = None
+    full: LinearOperator | None = None
 
     def make(self, narrow):
-        if narrow and self.compact is not None:
-            return self.compact
+        cached = self.compact if narrow else self.full
+        if cached is not None:
+            return cached
         f = self.factor
         # The selected operator owns its storage, even at full precision.
         w = self.w if narrow else self.w.clone(memory_format=torch.contiguous_format)
         storage = torch.bfloat16 if narrow else None
         if type(f) is Mix:
-            return Mix(w, f.ishape, axis=f.axis, storage=storage, packed=f.packed)
-        if f._asked:
-            storage = torch.complex64
-        return type(f)(w, f.ishape, storage=storage)
+            op = Mix(w, f.ishape, axis=f.axis, storage=storage, packed=f.packed)
+        else:
+            if f._asked:
+                storage = torch.complex64
+            op = type(f)(w, f.ishape, storage=storage)
+        if not narrow:
+            self.full = op
+        return op
 
     def report(self, narrow, reason):
         if narrow:
@@ -305,6 +313,31 @@ def _collect(op, uses):
     return groups, factors
 
 
+def _bound_wide(groups, flags):
+    # Only for a rare range failure: keep the positive recurrence in a
+    # wider exponent range, rounding upward and never silently returning 0.
+    with localcontext(Context(prec=40, rounding=ROUND_CEILING)):
+        scale, error = Decimal(1), Decimal(0)
+        for i, g in enumerate(groups):
+            norm = Decimal.from_float(g.norm)
+            delta = (
+                Decimal.from_float(g.delta)
+                if i < len(flags) and flags[i]
+                else Decimal(0)
+            )
+            for _ in g.positions:
+                error = (norm + delta) * error + delta * scale
+                scale *= norm
+        found = float(error)
+        if not math.isfinite(float(scale)) or not math.isfinite(found):
+            raise ValueError("operator bound overflow")
+        if Decimal.from_float(found) < error:
+            found = math.nextafter(found, math.inf)
+        if not math.isfinite(found):
+            raise ValueError("operator bound overflow")
+        return found
+
+
 def _bound(groups, flags):
     # ||Q B - A C|| <= (||A|| + delta) ||B-C|| + delta ||C||.
     # Grouping equal factors is valid for this scalar majorant only.
@@ -312,10 +345,18 @@ def _bound(groups, flags):
     for i, g in enumerate(groups):
         delta = g.delta if i < len(flags) and flags[i] else 0.0
         for _ in g.positions:
-            error = (g.norm + delta) * error + delta * scale
-            scale *= g.norm
-            if not math.isfinite(scale) or not math.isfinite(error):
+            new_error = (g.norm + delta) * error + delta * scale
+            new_scale = scale * g.norm
+            if not math.isfinite(new_scale) or not math.isfinite(new_error):
                 raise ValueError("operator bound overflow")
+            # A later factor can amplify a positive intermediate that
+            # underflows. Re-evaluate the entire bound rather than losing it.
+            if (new_scale < float_info.min and scale > 0 and g.norm > 0) or (
+                new_error < float_info.min
+                and ((error > 0 and g.norm + delta > 0) or (delta > 0 and scale > 0))
+            ):
+                return _bound_wide(groups, flags)
+            scale, error = new_scale, new_error
     return error
 
 
@@ -323,7 +364,13 @@ def _choices(groups, limit, cap, uses):
     # Rank by extra cost above the cheapest assignment, then rounding
     # error. Unassigned factors add no penalty or error. Storage has its
     # own optimistic bound, independent of the cost ordering.
-    smallest = sum(g.w.nbytes // (1 if g.fixed else 2) for g in groups)
+    # The optimistic base is fixed for this search. A deferred conversion
+    # may discover BF16 overflow and set g.fixed after other states are
+    # queued. Those states must still pay the original full-size increment.
+    full_extra = tuple(0 if g.fixed else g.w.nbytes // 2 for g in groups)
+    smallest = sum(
+        g.w.nbytes - extra for g, extra in zip(groups, full_extra, strict=True)
+    )
     if smallest > cap:
         return
     pending = [(0, 0.0, (), smallest, False)]
@@ -346,7 +393,7 @@ def _choices(groups, limit, cap, uses):
             continue
         g = groups[len(flags)]
         premium = _premium(g, uses) if not g.fixed else 0
-        full = size + (0 if g.fixed else g.w.nbytes // 2)
+        full = size + full_extra[len(flags)]
         if full <= cap:
             heapq.heappush(
                 pending, (cost + max(0, -premium), error, flags + (False,), full, False)
@@ -396,8 +443,46 @@ def plan_precision(
     This is a traffic heuristic, with no wall-time guarantee.
     Use the returned operator on complex64 CPU data. Re-plan after edits.
     """
+    plans, *_ = next(_stage_candidates((op,), max_error, max_bytes, expected_uses))
+    return plans[0]
+
+
+def _stage(op, uses):
     if not isinstance(op, LinearOperator):
         raise TypeError("expected a LinearOperator")
+    op._renew()
+    if (
+        live(op)
+        or torch._C._are_functorch_transforms_active()
+        or not math.prod(op.ishape)
+        or not math.prod(op.oshape)
+    ):
+        raise ValueError("need a fixed nonempty operator")
+    return _collect(op, uses)
+
+
+def _retained(*passes):
+    # Odd centered transforms also hold phase tables. Count each
+    # backing allocation once, including views reused by adjoints.
+    allocations = {
+        w.untyped_storage().data_ptr(): w.untyped_storage().nbytes()
+        for result in passes
+        for w in _composed._arrays(result._held, "cpu")
+    }
+    return sum(allocations.values())
+
+
+class _NoKernel(RuntimeError):
+    """No qualifying storage assignment could bind all required passes."""
+
+
+def _stage_candidates(ops, max_error, max_bytes, expected_uses, *, prepared=None):
+    """Rank stage snapshots jointly by cost and product perturbation.
+
+    Stage boundaries may change representation, so callers must justify
+    the local norm estimates and any intervening operations. Each stage
+    owns its coefficients. Repeated factors within one stage still share.
+    """
     if (
         type(max_error) not in (int, float)
         or not math.isfinite(max_error)
@@ -414,33 +499,39 @@ def plan_precision(
         or expected_uses <= 0
     ):
         raise ValueError("need positive integer expected_uses")
-    op._renew()
-    if (
-        live(op)
-        or torch._C._are_functorch_transforms_active()
-        or not math.prod(op.ishape)
-        or not math.prod(op.oshape)
-    ):
-        raise ValueError("need a fixed nonempty operator")
-    groups, factors = _collect(op, expected_uses)
+    # A single solve can search twice over the same private snapshot.
+    # Preserve its FFT tables, measured bounds and coefficient copies.
+    stages = (
+        prepared if prepared is not None else [_stage(op, expected_uses) for op in ops]
+    )
+    groups = [g for stage, _ in stages for g in stage]
     if _runtime.cpu_lines() is None:
         raise RuntimeError("generated CPU passes require the lines library")
     cap = math.inf if max_bytes is None else max_bytes
     reasons = []
     over = False
+    found = False
     for flags, error in _choices(groups, max_error, cap, expected_uses):
-        result = _build(groups, factors, flags)
-        if isinstance(result, str) or result.called is None:
-            reasons.append(result if isinstance(result, str) else "no native CPU call")
+        results = []
+        start = 0
+        size = work = 0
+        for stage, factors in stages:
+            end = start + len(stage)
+            selection = flags[start:end]
+            result = _build(stage, factors, selection)
+            if isinstance(result, str) or result.called is None:
+                reasons.append(
+                    result if isinstance(result, str) else "no native CPU call"
+                )
+                break
+            retained = _retained(result)
+            size += retained
+            work = max(work, 8 * result.work)
+            local = error if len(stages) == 1 else _bound(stage, selection)
+            results.append((result, retained, local, start, end))
+            start = end
+        if len(results) != len(stages):
             continue
-        # Odd centered transforms also hold phase tables. Count each
-        # backing allocation once, including views reused by adjoints.
-        allocations = {
-            w.untyped_storage().data_ptr(): w.untyped_storage().nbytes()
-            for w in _composed._arrays(result._held, "cpu")
-        }
-        size = sum(allocations.values())
-        work = 8 * result.work
         if size + work > cap:
             over = True
             reasons.append(f"needs {size + work} bytes with workspace")
@@ -462,17 +553,24 @@ def plan_precision(
                         f"joint rounding bound {bound:g} exceeds limit {max_error:g}"
                     )
             report.append(g.report(flags[i], reason))
-        return PrecisionPlan(
-            result,
-            tuple(report),
-            error,
-            size,
-            work,
-            tuple(reasons),
-            expected_uses=expected_uses,
+        plans = tuple(
+            PrecisionPlan(
+                result,
+                tuple(report[start:end]),
+                local,
+                retained,
+                8 * result.work,
+                tuple(reasons),
+                expected_uses=expected_uses,
+            )
+            for result, retained, local, start, end in results
         )
+        found = True
+        yield plans, error, groups, flags
+    if found:
+        return
     if over or not reasons:
         raise MemoryError(
             "no qualifying precision fits the storage and workspace budget"
         )
-    raise RuntimeError(f"generated CPU product unavailable: {reasons[0]}")
+    raise _NoKernel(f"generated CPU product unavailable: {reasons[0]}")

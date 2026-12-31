@@ -755,7 +755,9 @@ prioritizes smaller Gram storage. The faster factor precision varied.
 Positive damping gives a unique minimizer. Each call to `mr.solve` checks
 the current inputs, so changing a mask can change the selected method.
 Use `implicit=True` to differentiate in the data and supported weights.
-Use the existing `least_squares` API for undamped objectives.
+Use the existing `least_squares` API for supported undamped objectives.
+For singular periodic gradient systems and gradient fitting with an
+explicit mean or minimum norm, see [PeriodicPoisson](periodic-poisson.md).
 
 ```python
 problem = mr.LeastSquares(A, b, damp=0.1)

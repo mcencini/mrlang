@@ -1028,7 +1028,11 @@ void Emitter::readShape(Value i, Value flags) {
       // Past the grid the table is held, and has no slope.
       Value outside = below(last, at);
       at = m.select(outside, last, at);
-      at = m.select(below(at, m.cst(0.0)), m.cst(0.0), at);
+      // In the capacity-zero CPU worker, send unordered places to zero
+      // before fptosi, so NaN cannot produce a poison gather address.
+      auto low = op.getCapacity() == 0 ? arith::CmpFPredicate::ULT
+                                       : arith::CmpFPredicate::OLT;
+      at = m.select(ordered(low, at, m.cst(0.0)), m.cst(0.0), at);
       Value knot = b.create<arith::FPToSIOp>(loc, m.integer(), at);
       Value top = b.create<arith::IndexCastOp>(loc, b.getI32Type(), m.isub(bins, m.index(2)));
       if (m.lanes > 1)

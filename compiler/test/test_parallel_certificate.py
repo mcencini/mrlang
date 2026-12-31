@@ -29,7 +29,7 @@ CASES = (
 )
 
 
-def lower(weights, domain, codomain, attrs):
+def lower(weights, domain, codomain, attrs, *, final=False):
     types = (weights, f"{domain}xcomplex<f32>", f"{codomain}xcomplex<f32>")
     w, x, y = (f"tensor<{t}>" for t in types)
     op = f"!mri.linop<{x} -> {y}>"
@@ -44,7 +44,9 @@ def lower(weights, domain, codomain, attrs):
   return
 }}
 """
-    stop = _compile._CPU.index("--convert-linalg-to-parallel-loops") + 1
+    stop = (
+        None if final else _compile._CPU.index("--convert-linalg-to-parallel-loops") + 1
+    )
     flags = ["--canonicalize", "--mri-lower-to-linalg", "--mri-share-places"]
     result = subprocess.run(
         [OPT, *flags, *_compile._FRONT, *_compile._CPU[:stop]],
@@ -146,7 +148,12 @@ open ParallelAccess
     text, types = lower(*CASES[0][1:])
     lane = text.replace(", %c1] : memref<2x3x2xbf16>", ", %c2] : memref<2x3x2xbf16>")
     race = re.sub(r"%arg2\[%\w+, ", "%arg2[%c0, ", text)
-    for name, changed in (("badLane", lane), ("sharedRow", race)):
+    short = text.replace("to (%c2, %c3)", "to (%c1, %c3)")
+    for name, changed in (
+        ("badLane", lane),
+        ("sharedRow", race),
+        ("missingRow", short),
+    ):
         yield f"def {name} : Loop :=\n  {extract(changed, types)}"
         yield f"example : ¬ accepts {name} := by decide\n"
     yield """-- Redirect the output to the input's storage and shorten an allocation.

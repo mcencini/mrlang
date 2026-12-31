@@ -155,6 +155,16 @@ def test_draws_are_normal(device, request):
         assert abs(float((u.double() * v.double()).mean())) < 5 / math.sqrt(n)
 
 
+def test_draws_never_repeat_silently():
+    """The counter keeps 44 bits of a draw's number: 2^44 was draw 0 again."""
+    noisy = Noisy(torch.zeros(8), std=1.0)
+    first, last = noisy.draw(1, 0, 0), noisy.draw(1, 0, (1 << 44) - 1)
+    assert not torch.equal(first, last)
+    for number in (-1, 1 << 44, (1 << 64) + 1):
+        with pytest.raises(ValueError, match="number: from 0"):
+            noisy.draw(1, 0, number)
+
+
 def test_a_draw_depends_on_nothing_else(device):
     noise = Noisy(
         torch.zeros(5, 3, 7, dtype=torch.complex64, device=device), 1, positive(3), 1
@@ -1769,3 +1779,90 @@ def test_linearity_odd_range(device, scale, step, mode):
     )
     found = uncertainty._diagnostic_odd(up, down, at, step)
     assert found == pytest.approx(expected, rel=3e-6, abs=1e-12)
+
+
+def test_scalar_gradient_variance_small_products(device):
+    y = Noisy(torch.zeros(1024, dtype=torch.float32, device=device))
+    weight = y.data.new_tensor(1e-23)
+    found = covariance(
+        lambda a: (a * weight).sum(), y, space=0, method="gradients", check=False
+    )
+    expected = (1024 * weight.double().square()).float()
+    assert expected > 0
+    torch.testing.assert_close(found.variance(0), expected, atol=0, rtol=0)
+
+
+def test_scalar_gradient_variance_rounds_after_all_sources(device):
+    a = Noisy(torch.zeros(1, dtype=torch.float32, device=device))
+    b = Noisy(torch.zeros_like(a.data))
+    weight = a.data.new_tensor(2e-23)
+    found = covariance(
+        lambda x, y: ((x + y) * weight).sum(),
+        a,
+        b,
+        space=0,
+        method="gradients",
+        check=False,
+    )
+    expected = (2 * weight.double().square()).float()
+    assert weight.square() == 0
+    assert expected > 0
+    torch.testing.assert_close(found.variance(0), expected, atol=0, rtol=0)
+
+
+def test_scalar_products_cancel_before_rounding(device):
+    a = torch.tensor([2e20, 2e20], dtype=torch.float32, device=device)
+    b = torch.tensor([2e20, -2e20], dtype=torch.float32, device=device)
+    assert uncertainty._total(a, b) == 0.0
+
+
+def test_voxel_gradient_variance_small_products(device):
+    y = Noisy(torch.zeros(1024, 2, dtype=torch.float32, device=device))
+    weight = y.data.new_tensor(1e-23)
+    found = covariance(
+        lambda a: (a * weight).sum(dim=0),
+        y,
+        space=1,
+        method="gradients",
+        check=False,
+    )
+    expected = (1024 * weight.double().square()).float().expand(2)
+    assert bool((expected > 0).all())
+    torch.testing.assert_close(found.variance(0), expected, atol=0, rtol=0)
+
+
+def test_voxel_gradient_variance_rounds_after_all_sources(device):
+    a = Noisy(torch.zeros(2, dtype=torch.float32, device=device))
+    b = Noisy(torch.zeros_like(a.data))
+    weight = a.data.new_tensor(2e-23)
+    found = covariance(
+        lambda x, y: (x + y) * weight,
+        a,
+        b,
+        space=1,
+        method="gradients",
+        check=False,
+    )
+    expected = (2 * weight.double().square()).float().expand(2)
+    assert bool((expected > 0).all())
+    torch.testing.assert_close(found.variance(0), expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("kind", [torch.float32, torch.complex64])
+def test_voxel_products_cancel_before_rounding(device, kind):
+    a = torch.full((2, 5), 2e20, dtype=kind, device=device)
+    b = a.clone()
+    b[1].neg_()
+    out = torch.zeros(5, device=device)
+    uncertainty._sum_voxel_products(out, [a], [b])
+    assert torch.count_nonzero(out) == 0
+
+
+@pytest.mark.parametrize("kind", [torch.float32, torch.complex64])
+def test_voxel_products_row_and_voxel_tile_edges(device, kind):
+    a = torch.full((17, (1 << 15) + 1), 1e-23, dtype=kind, device=device)
+    out = torch.zeros(a.shape[1], device=device)
+    uncertainty._sum_voxel_products(out, [a], [a])
+    expected = (17 * a[0, 0].real.double().square()).float().expand_as(out)
+    assert bool((expected > 0).all())
+    torch.testing.assert_close(out, expected, atol=0, rtol=0)

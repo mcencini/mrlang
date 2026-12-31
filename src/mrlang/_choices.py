@@ -34,6 +34,7 @@ import functools
 import math
 import os
 import time
+import uuid
 from dataclasses import asdict, dataclass, fields, replace
 
 import torch
@@ -449,11 +450,25 @@ def _case(what: str, case: tuple, among, device: torch.device) -> tuple[str, str
     return machine_name, _wisdom.key(machine_name, version, what, case, among)
 
 
-def remembered(what: str, case: tuple, among, device: torch.device) -> str | None:
+def _origin(key: str, entry: dict) -> dict:
+    """The case identifies a cache slot. A new measurement replaces its trial."""
+    return {
+        "wisdom_key": key,
+        "trial_id": entry.get("trial_id"),
+        "libraries": entry.get("libraries"),
+    }
+
+
+def remembered(
+    what: str, case: tuple, among, device: torch.device
+) -> tuple[str, dict] | None:
     """What ``pick`` found before, for ways that ``case`` alone tells: ``among`` stands
     for their names, which take time to list."""
-    known = _wisdom.get("winners", _case(what, (*case, "lean"), among, device)[1])
-    return None if known is None else known.get("pick")
+    key = _case(what, (*case, "lean"), among, device)[1]
+    known = _wisdom.get("winners", key)
+    if known is None or known.get("pick") is None:
+        return None
+    return known["pick"], _origin(key, known)
 
 
 #: The seconds that the trials within a trial have taken so far.
@@ -463,7 +478,12 @@ _INNER: contextvars.ContextVar[list | None] = contextvars.ContextVar(
 
 
 def _in_turns(
-    ways: dict, close: list, device: torch.device, spent, behind: bool = False
+    ways: dict,
+    close: list,
+    device: torch.device,
+    spent,
+    behind: bool = False,
+    preliminary: dict | None = None,
 ) -> tuple:
     """Milliseconds of each way in ``close`` that ran, and those that ran in turns, for
     as long as ``spent()`` leaves patience.  ``behind``: as for ``_best``."""
@@ -478,6 +498,9 @@ def _in_turns(
             _give_back(device)
             if len(took) > 1 and spent() > PATIENCE / 2:
                 break
+        # Preserve the screen before the timed turns overwrite its values.
+        if preliminary is not None:
+            preliminary.update(took)
         close = near({n: 1e-3 * took[n] for n in sorted(took, key=took.get)[:MANY]})
     # In turns, so that a machine that is busy for a while is so for all of them; what
     # takes less than a millisecond several times a turn, or its noise decides.
@@ -532,6 +555,11 @@ def pick(
     first = fastest(costs)
     if held is not None:
         case = *case, "lean"
+    told.pop("origin", None)
+    told.pop("trial_ms", None)
+    told.pop("shortlist", None)
+    told.pop("preliminary_ms", None)
+    told.pop("finalists", None)
     told["decision"] = "only" if len(costs) == 1 else "formula"
     if len(costs) == 1:
         return first
@@ -540,7 +568,7 @@ def pick(
     )
     known = _wisdom.get("winners", key)
     if known is not None and known.get("pick") in costs:
-        told["decision"] = "wisdom"
+        told.update(decision="wisdom", origin=_origin(key, known))
         return known["pick"]
     close = near(costs)
     if len(close) == 1 or not tries() or runs is None:
@@ -550,19 +578,20 @@ def pick(
         return first
     close = [n for n in close if n in ways]
     close = close or near({n: costs[n] for n in ways})
+    preliminary = {} if what == "passes" and held is not None else None
     before, begun = _INNER.set(inner := [0.0]), time.perf_counter()
 
     def spent() -> float:  # what a way tries for itself, once, is not its own time
         return time.perf_counter() - begun - inner[0]
 
     try:
-        took, timed = _in_turns(ways, close, device, spent, behind)
+        took, timed = _in_turns(ways, close, device, spent, behind, preliminary)
     finally:
         _INNER.reset(before)
         if (outer := _INNER.get()) is not None:
             outer[0] += time.perf_counter() - begun
     best = fastest({n: took[n] for n in timed})
-    told.update(decision="trial", trial_ms=took)
+    told.update(decision="trial", trial_ms=took, shortlist=close)
     if held is not None and best != min(timed, key=took.get):
         told["decision"] = "memory"
     if held is not None:
@@ -571,14 +600,24 @@ def pick(
         first = best
     entry = {
         "what": what,
+        "trial_id": uuid.uuid4().hex,
+        "libraries": _runtime.identity(torch.device(device).type),
         "machine": machine_name,
         "pick": first,
         "ms": {n: round(v, 4) for n, v in took.items()},
         "predicted_ms": {n: round(1e3 * v, 4) for n, v in costs.items()},
     }
+    if preliminary is not None:
+        told.update(preliminary_ms=preliminary, finalists=timed)
+        entry.update(
+            shortlist=list(close),
+            preliminary_ms={n: round(v, 4) for n, v in preliminary.items()},
+            finalists=list(timed),
+        )
     if device.type == "cuda":
         free, total = torch.cuda.mem_get_info(device)
         entry["card_MiB"] = round((total - free) / 2**20)
+    told["origin"] = _origin(key, entry)
     _wisdom.put("winners", key, entry)
     return first
 
