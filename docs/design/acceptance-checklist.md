@@ -68,8 +68,9 @@ only to the paths named. The open steps below can proceed on CPU.
   and guard empty CPU bases before dispatch and steady-state sizing.
 - [x] (173.03 → 173.02) Verify [T1/T2 Jacobian writes](formal-verification.md#cpu-epg-jacobian-writes-for-t1-and-t2)
   at three widths with and without projection. Check both host argument packers.
-- [ ] (173.03 → 173.02) Verify other derivative sets, physics and accumulation loops, reverse workers,
-  general marshalling, concurrent writes and upstream arithmetic.
+- [x] (173.03 → 173.02) Verify [CPU derivative sets, physics indexing and accumulation](formal-verification.md#cpu-profile-ownership-across-calls),
+  reverse signatures, input guards, output ownership and conflicting host calls.
+  Check [upstream sizing and staged solver lifetimes](solver-access.md).
 - [x] (412.04 → 412.05) [Compare the full reported set, executable ways and shortlists](scheduling-acceptance.md#cpu-coverage-at-equal-trial-budgets)
   on six CPU development grids at matched trial and workspace budgets
   (#915). Unavailable schedules have no assigned timing.
@@ -288,10 +289,10 @@ The remaining implementation work can proceed in parallel. The completed A40 com
   - [x] [Validate native CPU profile loads](formal-verification.md#handwritten-cpu-profile-gathers) in repeats and sequence adjoints. Prove the shared gather bound under the stated input premises (#916).
   - [x] [Check the integer guard expressions and prove storage bounds](formal-verification.md#cpu-profile-guards-and-rotation-freshness) for gathered profiles and rotation rows. Invalidate stale CPU artifacts on tracked edits (#920).
   - [x] [Check the EPG knot clamp and index conversion](formal-verification.md#indirect-gathers-and-scatters) in LLVM and Lean through 2²⁸ bins under the stated floating-point assumptions (#923).
-  - [ ] Cover other access paths and concurrent mutation. Reject invalid indices and prove or refuse conflicting writes, including atomic updates.
-  - [ ] Connect solver last use, host-staged solves, borrowed buffers, legal reuse and aliases to complete access extraction.
+  - [x] Cover [CPU profile access and concurrent calls](formal-verification.md#cpu-profile-ownership-across-calls). Reject invalid sample indices, check worker ownership and atomic reservations, and require callers to exclude external writes.
+  - [x] Check [all logical field combinations](solver-access.md#logical-field-coverage) and connect solver last use, host staging, borrowed buffers, reuse and aliases to [complete image arena traces for the CPU CG fixtures](solver-access.md#solver-lifetimes-and-machine-accesses).
   - [x] Reconcile the vector and mask certificate mismatch seen in [Ubuntu CI](https://github.com/mcencini/mrlang/actions/runs/52950738760/job/163954316207) with the exact emitted instructions.
-  - [ ] Check byte arithmetic, alignment, capacity, headroom and rejection paths through production optimization and machine code.
+  - [x] Check [CPU byte arithmetic, alignment, capacity, headroom and rejection paths](solver-access.md#optimized-byte-checks) through production optimization and machine code.
   - [ ] Validate device lowering, concurrent ownership, barriers, atomics, stream visibility and asynchronous retirement against actual execution.
 
 ### Scheduling · [#412](https://github.com/mcencini/mrlang/issues/412) · [evidence](scheduling-acceptance.md)

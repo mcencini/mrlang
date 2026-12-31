@@ -159,3 +159,21 @@ chronology within each step. Comparison to the whole launch checks
 the aggregate sets and the nested operator accesses. APART exercises
 the actual CPU branch with CPU storage. Device transfers, page locking,
 visibility and asynchronous retirement require separate evidence.
+
+## Logical field coverage
+
+Run `python -m pytest -q compiler/test/test_solver_fields.py`. The
+[independent field probe](../../compiler/test/solver_fields.cpp)
+uses the actual C++ node visitors with both compilers at `-O3`. It
+covers all 20 operation tags, source and second counts from zero through
+four and every subset of six optional input and five optional output
+IDs. Each compiler passed 1,024,000 combinations, including repeated
+uses. The expected multiset distinguishes logical array touches from
+scalar and operator metadata. Both reads and writes count toward last
+use, including an output updated in place. These are visitor inputs,
+not a claim that every possible field combination is a valid equation.
+
+This is the input schema of the Lean last-use scan. The machine trace
+above checks the link to actual loads and stores separately, within
+the stated CG scope. A new operator with hidden operands needs its own
+access contract and implementation check.
