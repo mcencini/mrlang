@@ -34,9 +34,9 @@ and closures into a percentage.
 
 For a requirement that also calls for hardware measurements, check the
 host work independently. Its numbered box still needs all evidence in
-the original scope. Keep the 65 baseline IDs fixed. **41 remain open**
-after completing 254.09, 259.01–10, 287.06, 290.01–11 and 412.03.
-Of these, 32 are in phase 1 and 9 in phase 2. The [CPU delivery review](solver-delivery.md)
+the original scope. Keep the 65 baseline IDs fixed. **40 remain open**
+after completing 173.02, 254.09, 259.01–10, 287.06, 290.01–11 and 412.03.
+Of these, 31 are in phase 1 and 9 in phase 2. The [CPU delivery review](solver-delivery.md)
 for #290 is complete. Its hardware requirements remain separate.
 
 These checks follow the original requirements. Checked examples apply
@@ -256,7 +256,8 @@ The remaining implementation work can proceed in parallel. The completed A40 com
 ### Compiler verification · [#173](https://github.com/mcencini/mrlang/issues/173) · [evidence](verification-acceptance.md)
 
 - [ ] **173.01** Extend exact rewrite correspondence outside the normal rules to remaining gather, scatter, basis, map, sparse and local passes with checked premises.
-- [ ] **173.02** Attach theorem identifiers and guard certificates to MLIR rewrites. Evaluate MLIR hooks, SMT for shape, alias and index checks and Alive2 for supported LLVM fragments. Document trust boundaries.
+- [x] **173.02** Attach theorem identifiers and guard certificates to MLIR rewrites. Evaluate MLIR hooks, SMT for shape, alias and index checks and Alive2 for supported LLVM fragments. Document trust boundaries.
+  - [x] [Replay theorem and guard certificates at the Gram pass](gram-certificates.md) and evaluate MLIR verification, Z3 and Alive2 with negative controls.
 - [ ] **173.03** Establish memory and concurrency correspondence for emitted programs and schedules.
   - [x] [Bound projection rows and private scratch](formal-verification.md#projected-cpu-epg-profile-writes) for the phased CPU profile worker at three widths. Test public empty projections and zero Jacobians.
   - [x] [Prove disjoint atomic tickets](formal-verification.md#cpu-epg-group-assignment-and-atomic-tickets) under explicit team and counter assumptions. Check actual fork and dispatch with simultaneous workers.
