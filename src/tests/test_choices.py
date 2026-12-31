@@ -1526,7 +1526,7 @@ def test_a_budget_asks_for_another_way(monkeypatch):
     ways = _composed._every_way(N, HOST, lacking=False)
     works = {n: 8 * w.work for n, w in ways.items() if not isinstance(w, str)}
     wide = max(works, key=works.get)
-    assert works[wide] > 2 * entry
+    assert works[wide] > entry
     monkeypatch.setattr(
         _choices, "remembered", lambda kind, case, among, device: (wide, "a test")
     )
@@ -1541,7 +1541,8 @@ def test_a_budget_asks_for_another_way(monkeypatch):
         return seen[-1]
 
     monkeypatch.setattr(_stream, "choose", noted)
-    for budget in (2 * entry, entry // 4):  # the second is less than any way needs
+    # The second is less than any way needs.
+    for budget in (works[wide] - 1, entry // 4):
         with mr.memory(budget=budget):
             got = N(x)
             lean = way_taken(N)

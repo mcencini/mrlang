@@ -653,7 +653,13 @@ def test_passes_run_a_place_at_a_time_in_a_solve(storage, kind, monkeypatch):
     _close(one, solved()[1], limit)
 
 
-def test_frames_with_lines_of_their_own_at_a_size_where_places_are_listed():
+@pytest.mark.parametrize("listed", [False, True])
+def test_frames_with_lines_of_their_own_at_a_size_where_places_are_listed(
+    listed, monkeypatch
+):
+    """By the general passes, and by the kernel of the list where it is asked for."""
+    if listed:
+        monkeypatch.setenv("MRLANG_COLUMNS", "1")
     g = torch.Generator().manual_seed(1)
     n, frames = (256, 256), 20
     maps = torch.randn(8, *n, dtype=torch.complex64, generator=g)
@@ -663,7 +669,7 @@ def test_frames_with_lines_of_their_own_at_a_size_where_places_are_listed():
     x = torch.randn(E.ishape, dtype=torch.complex64, generator=g)
     N = E.N
     y = N(x)
-    assert any(getattr(f, "_in_lines", False) for f in N._kept.values())
+    assert listed == any(getattr(f, "_in_lines", False) for f in N._kept.values())
     _close(E.H(E(x)), y, 1e-5)
 
 

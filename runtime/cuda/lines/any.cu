@@ -83,6 +83,8 @@ MRLANG_ANY_TURN(8, ) MRLANG_ANY_TURN(10, )
 /* parts: 4 */
 #if MRLANG_FIRST
 
+static compose::Limits limits_of(void);
+
 namespace mrlang_lines MRLANG_LOCAL {
 
 #ifdef MRLANG_LINES_LIBRARY
@@ -2038,7 +2040,7 @@ struct Any {
 	std::vector<compose::Group> groups;	/* parts that go together */
 	/* How threads or blocks go through the passes, none of which changes the answer: by the rules
 	 * below, or one of them that was asked for by its name (`way_of`). */
-	enum Way { RULES, STRIPS, THIN, COILS, SLABS, FOLDS, PARTS, PASSES, PLANES, LAUNCHES, IMAGES, TURNED, WAYS };
+	enum Way { RULES, STRIPS, THIN, COILS, SLABS, FOLDS, PARTS, PASSES, PLACES, PLANES, LAUNCHES, IMAGES, TURNED, WAYS };
 
 	Way way = RULES;
 	/* Of a card's way: the parts of a launch, or the columns of a plane that a block has.  0: as
@@ -2054,6 +2056,10 @@ struct Any {
 	std::vector<compose::Cut::Move> moves;	/* whose places they are (`mrlang_lines_any_at`) */
 #ifdef MRLANG_LINES_LIBRARY
 	std::vector<Working<char>> packs;	/* and what is packed for so many of them */
+	/* The passes of one place along an axis that no factor looks along (`PLACES`), and how many
+	 * entries of the image lie in front of that axis, along it and behind. */
+	std::unique_ptr<Any> one;
+	int64_t around[3] = { 1, 0, 1 };
 #endif
 	int64_t places = 0;	/* 0: this is a product by itself */
 	bool spends = false;	/* whether that run may write over its input */
@@ -5067,6 +5073,147 @@ struct Any {
 	}
 #endif
 
+#ifdef MRLANG_LINES_LIBRARY
+	/* The last axis of the image whose places have nothing to do with one another, by a rule of
+	 * the factors alone (runtime/common/cut.h), and the passes of one of them. */
+	bool by_places(void)
+	{
+		const compose::Factor &first = factors.front(), &last = factors.back();
+		const int64_t *const n = first.adjoint ? first.out : first.in, *const m = last.adjoint ? last.in : last.out;
+		const int64_t rank = first.adjoint ? first.out_rank : first.in_rank;
+
+		if ((rank != (last.adjoint ? last.in_rank : last.out_rank)) || !std::equal(n, n + rank, m))
+			return false;
+
+		for (int64_t axis = rank; axis-- > 0;) {
+
+			if (n[axis] < 2)
+				continue;
+
+			compose::Cut c = compose::cut(factors, axis, 1, nullptr, nullptr, true);
+
+			if (nullptr != c.why)
+				continue;
+
+			const compose::Plan plan = compose::plan(c.factors.data(), (int64_t)c.factors.size(), limits_of());
+
+			if (!plan.good)
+				continue;
+
+			one.reset(new Any{ std::move(c.factors) });
+			one->plan = plan;
+			one->moves = std::move(c.moves);
+			one->settle(RULES);
+
+			const auto times = std::multiplies<int64_t>();
+
+			around[0] = std::accumulate(n, n + axis, (int64_t)1, times);
+			around[1] = n[axis];
+			around[2] = std::accumulate(n + axis + 1, n + rank, (int64_t)1, times);
+			return true;
+		}
+
+		return false;
+	}
+
+	/* How many a thread takes at once: a line of the cache holds eight entries, and every thread
+	 * gets some. */
+	int64_t at_a_time(void) const { return std::min((int64_t)8, (around[1] + threads_of() - 1) / threads_of()); }
+
+	/* Entries of an image of one place, up to the border of a line. */
+	int64_t place(void) const { return (around[0] * around[2] + 7) / 8 * 8; }
+
+	/* Entries that a thread works in: places of the input and the output, and their weights that
+	 * lie between those of others. */
+	int64_t room_of_places(void) const
+	{
+		int64_t all = 2 * at_a_time() * place();
+
+		for (const compose::Cut::Move& m : one->moves)
+			if (0 != m.entry)
+				all += (((0 != m.step) ? at_a_time() : 1) * m.bytes() + 63) / 64 * 8;
+
+		return all;
+	}
+
+	static void put(cplx* to, const cplx* from, int64_t n, bool keep)
+	{
+		if (!keep)
+			std::copy_n(from, n, to);
+		else
+			for (int64_t k = 0; k < n; k++)
+				to[k] = { to[k].x + from[k].x, to[k].y + from[k].y };
+	}
+
+	/* Every thread brings a few places together and takes them through all passes, one after the
+	 * other, so what lies between the passes stays in its cache. */
+	bool run_places(const cplx* src, cplx* dst, bool keep) const
+	{
+		const int64_t before = around[0], count = around[1], behind = around[2];
+		const int64_t some = at_a_time(), size = place();
+		std::atomic<bool> ok{ true };
+
+		over_threads((size_t)((count + some - 1) / some), [&](size_t begin, size_t end) {
+
+			const Lent room((size_t)room_of_places());
+			cplx *const x = room.p, *const y = x + some * size;
+			char* at = (char*)(y + some * size);
+			std::vector<char*> packs;
+			std::vector<const char*> here(one->moves.size());
+			const std::vector<const char*>* const outer = arrays_here();
+
+			for (const compose::Cut::Move& m : one->moves) {
+
+				packs.push_back(at);
+
+				if (0 == m.entry)
+					continue;
+
+				if (0 == m.step)	/* all places share it */
+					m.pack(0, 1, at, 0, m.rows());
+
+				at += (((0 != m.step) ? some : 1) * m.bytes() + 63) / 64 * 64;
+			}
+
+			arrays_here() = &here;
+
+			for (size_t g = begin; ok && (g < end); g++) {
+
+				const int64_t first = (int64_t)g * some, now = std::min(some, count - first);
+
+				for (size_t k = 0; k < here.size(); k++)
+					if (const compose::Cut::Move& m = one->moves[k]; (0 != m.entry) && (0 != m.step))
+						m.pack(first, now, packs[k], 0, m.rows());
+
+				for (int64_t b = 0; b < before; b++)
+					for (int64_t p = 0; p < now; p++)
+						std::copy_n(src + (b * count + first + p) * behind, behind, x + p * size + b * behind);
+
+				for (int64_t p = 0; p < now; p++) {
+
+					for (size_t k = 0; k < here.size(); k++) {
+
+						const compose::Cut::Move& m = one->moves[k];
+
+						here[k] = (0 != m.entry) ? packs[k] + ((0 != m.step) ? p * m.bytes() : 0) : m.data + (first + p) * m.step;
+					}
+
+					if (0 != one->run(x + p * size, y + p * size, false))
+						ok = false;
+				}
+
+				for (int64_t b = 0; b < before; b++)
+					for (int64_t p = 0; p < now; p++)
+						put(dst + (b * count + first + p) * behind, y + p * size + b * behind, behind, keep);
+			}
+
+			arrays_here() = outer;
+		});
+
+		return ok;
+	}
+#endif
+
 	/* `keep`: the answer is added to what the output holds. */
 	int run(const cplx* src, cplx* dst, bool keep) const
 	{
@@ -5087,6 +5234,9 @@ struct Any {
 
 		/* Images that lie one by one are taken pass by pass. */
 		const bool apart = !from.empty() || !onto.empty() || !hold.empty();
+
+		if (!apart && (PLACES == way))
+			return ran(run_places(src, dst, keep));
 
 		/* Coils that a thread's own cache holds. */
 		if (!apart && !in_turn.empty() && ((COILS == way) || side_by_side(parts, before_turns(), 1, true))) {
@@ -5275,6 +5425,7 @@ struct Any {
 		case COILS: return !in_turn.empty() ? nullptr : "parts that do not end with one transform in a thread's memory";
 		case SLABS: return in_slabs ? nullptr : "parts that are not a fold, one axis there and back, and a fold";
 		case FOLDS: return !in_folds.empty() ? nullptr : "parts that do not end with a fold onto one image in a thread's memory";
+		case PLACES: return by_places() ? nullptr : "no axis whose places have nothing to do with one another";
 		case PARTS: return ((plan.parts.size() > 1) && (groups.size() == plan.parts.size())) ? nullptr : "one part, or parts that go together";
 		default: return "a card's way";
 		}
@@ -5398,6 +5549,7 @@ struct Any {
 		case STRIPS: case THIN: return held() * (int64_t)threads_of();
 		case SLABS: return (int64_t)slab() * (int64_t)threads_of();
 		case COILS: case FOLDS: return held() * threads;
+		case PLACES: return (room_of_places() + one->held()) * std::min((int64_t)threads_of(), around[1]);
 		case PARTS: return (held() + (meets() ? (int64_t)written() : 0)) * threads;
 		default: return held();
 		}
@@ -5409,7 +5561,7 @@ struct Any {
 	}
 };
 
-static const char* const way_names[Any::WAYS] = { "", "strips", "thin strips", "coils", "slabs", "folds", "parts", "passes", "planes", "launches", "images", "turned" };
+static const char* const way_names[Any::WAYS] = { "", "strips", "thin strips", "coils", "slabs", "folds", "parts", "passes", "places", "planes", "launches", "images", "turned" };
 
 static std::string way_name(Any::Way way, int64_t many) { return way_names[way] + ((0 != many) ? " " + std::to_string(many) : std::string()); }
 
@@ -5494,7 +5646,13 @@ static void said(const Any& any, int64_t* found)
 	found[3] = 0;
 	found[4] = compose::moved(any.plan);
 
-#ifndef MRLANG_LINES_LIBRARY
+#ifdef MRLANG_LINES_LIBRARY
+	if (any.one) {
+
+		found[1] = (int64_t)compose::detail::passes_of(any.one->plan);
+		found[4] = any.around[1] * compose::moved(any.one->plan);
+	}
+#else
 	if (Any::PLANES == any.taken()) {	/* all that lies between the passes stays in the cache */
 
 		found[3] = (int64_t)any.planes.size();
@@ -5662,6 +5820,9 @@ extern "C" void* mrlang_lines_any_ways(const compose::Factor* factors, int64_t c
 			if (way < Any::PLANES)
 				continue;
 #endif
+			if ((Any::PLACES == way) && !c.chosen)	/* their passes are not those of this plan */
+				continue;
+
 			for (const int64_t n : Any::numbers_of(way, c.plan))
 				add(way, n);
 		}

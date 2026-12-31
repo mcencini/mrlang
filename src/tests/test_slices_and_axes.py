@@ -297,6 +297,7 @@ def test_whole_lines_of_all_items_make_one_kernel(axes, each, monkeypatch):
     # Another: without a kernel for shared maps those of the first are written out now.
     A = mr.Sense(cplx(SETS, COILS, 12, 16), **how)
     monkeypatch.setattr(_layout, "_one_pass", lambda D, *a: seen.append(D))
+    monkeypatch.setenv("MRLANG_COLUMNS", "1")  # the kernels of the list
     _layout.apart(A.N, torch.device("cpu"))
     # One set of maps for all the items, and for all the coefficients.
     assert [D.weights.shape for D in seen] == [(COILS, SETS, 1, 12, 16)]

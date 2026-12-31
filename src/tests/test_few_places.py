@@ -62,6 +62,55 @@ def test_a_few_places_alone_are_the_product_there(seed):
         assert (got - there).norm() <= 2e-6 * there.norm() + 1e-30
 
 
+@pytest.mark.parametrize("grid", [(12, 12), (12, 10), (10, 12)])
+def test_places_of_slices_excited_together(grid):
+    """The maps read the image as other axes than the factor before them leaves it: on a
+    square grid the places once went on along the lines."""
+    g, (lines, count) = torch.Generator().manual_seed(4), grid
+    mask = (torch.rand(7, lines, 1, generator=g) < 0.5).float()
+    phase = _complex((4, 7, lines, 1), g)
+    basis = torch.linalg.qr(torch.rand(7, 2, generator=g))[0].T.contiguous()
+    maps = _complex((4, 3, *grid), g)
+    A = mr.Sense(maps, mask=mask, slice_phase=phase / phase.abs(), basis=(basis,))
+    x = _complex(A.ishape, g)
+    want = A.H(A(x))
+    few = _composed.few(_composed.composed(A.N, CPU), 3, 2)
+    got = torch.stack(
+        [
+            few.at(k)._apply_native(x[..., k : k + 2].movedim(-1, 0).contiguous())
+            for k in range(0, count, 2)
+        ]
+    )
+    assert _rel(got.flatten(0, 1).movedim(0, -1), want) < 1e-5
+
+
+@pytest.mark.parametrize("seed", range(40))
+@pytest.mark.parametrize("threads", [1, 3])
+def test_the_way_through_a_product_by_places(seed, threads):
+    """``places`` of any.cu, into an array and on top of what it holds."""
+    op, x, _, _ = _swapped(seed)
+    before = torch.get_num_threads()
+    torch.set_num_threads(threads)
+    try:
+        way = _composed.composed(op, CPU, _by_places(op))
+        assert isinstance(way, _composed.Composed), way
+        want, onto = op.H(x), torch.ones_like(x)
+        assert _rel(way._apply_native(x), want) < 1e-5
+        way._apply_native(x, onto, add=True)
+        assert _rel(onto - 1, want) < 1e-5
+    finally:
+        torch.set_num_threads(before)
+
+
+def _by_places(op) -> str:
+    ways = _composed.ways(op, CPU, lacking=False)
+    return next(name for name in ways if name.endswith("/ places"))
+
+
+def _rel(got, want) -> float:
+    return float((got - want).norm() / want.norm())
+
+
 def test_axes_that_a_factor_looks_along_are_refused():
     op, _, axis, _ = _swapped(1)
     passes = _composed.composed(op, CPU)
