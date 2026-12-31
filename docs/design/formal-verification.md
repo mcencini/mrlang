@@ -1619,6 +1619,96 @@ python -m pytest -q compiler/test/test_profile_launch_certificate.py compiler/te
 (cd verification && lake build MriVerification.ProfileStoreProducts)
 ```
 
+### Projected CPU EPG profile writes
+
+The [projection test](../../compiler/test/test_profile_projection_certificate.py)
+lowers the phased forward profile form with B1 and a temporal basis at 4,
+8 and 16 lanes. It checks the same launch packet and store branches as
+the unprojected worker. The [surrounding loops](../../compiler/test/profile-projection.ll.in)
+allocate and clear scratch, divide output rows by the coefficient count,
+read pulse boundaries and accumulate complex factors. After each part,
+they write row `coefficient * parts + part` and clear scratch again.
+
+[ProfileProjection](../../verification/MriVerification/ProfileProjection.lean)
+proves that both boundary reads fit, including the unconditional load for
+part zero. It bounds factor and scratch bytes, proves the two scratch slot
+indices have the required low bit for LLVM's disjoint OR, and establishes
+a unique coefficient and part for each output row. The launch theorem
+uses the forwarded sizes and recovers the part count before applying the
+full and masked store bounds. The same group ownership result below
+applies to these stores. [Lean checks](../../verification/MriVerification/ProfileProjectionProducts.lean)
+the extracted layouts and rejects nine changes to allocation, accumulation
+or readout shifts. The extractor also rejects changes to the division,
+row ordering, factor stride, loop guards, branches and scratch references.
+
+On CPU, [simulate](../../src/mrlang/_epg.py) checks projection dimensions
+before dispatch. A basis with zero columns and a matching output needs
+no work. The public [sequence model](../../src/mrlang/_sequences.py)
+also bypasses steady-state workspace sizing in this case and supplies a
+zero Jacobian. [CPU tests](../../src/tests/test_epg_profile.py) check
+empty outputs and gradients, malformed shapes and nonempty padded
+multi-part projections against an explicit complex contraction.
+
+The proofs assume valid sample indices, correctly formed and stable
+descriptors, contiguous float pairs in the factor buffer, enough private
+stack and signed byte spans. They also assume valid pulse boundaries,
+nonaliasing outputs and the assignment conditions below. They leave the
+intervening simulation arithmetic, the source of the pulse and sample
+indices, derivative workers and alternate launch paths outside this
+certificate. The host checks inspect shapes only, with no scan of basis
+values or extra work inside generated loops.
+
+```sh
+python -m pytest -q compiler/test/test_profile_projection_certificate.py src/tests/test_epg_profile.py
+(cd verification && lake build MriVerification.ProfileProjectionProducts)
+```
+
+### CPU EPG Jacobian writes for T1 and T2
+
+The [derivative test](../../compiler/test/test_profile_derivative_certificate.py)
+lowers six phased profile forms with B1, with and without projection at
+4, 8 and 16 lanes. All use [one launch packet](../../verification/MriVerification/ProfileDerivativeProducts.lean)
+with 110 host words and the derived voxel count. The additional 26 words
+describe the real and imaginary amplitude views, the chain factors and
+the Jacobian. The checker follows each clamped lane through its strided
+loads and consumes the contiguous LLVM slice from the signal write
+through both Jacobian writes and the row loop latch. It rejects extra
+references to these descriptors, pointers or internal branches. Negative
+tests alter the capture order, stride, low-level addresses, clamp, masks,
+branches, projected scratch size and slot indices.
+
+[ProfileDerivative](../../verification/MriVerification/ProfileDerivative.lean)
+bounds each input byte for the selected lane, including broadcasts and
+the clamped lanes of a partial vector. It bounds the four projected
+derivative vector reads within six slots per coefficient. With the
+forwarded pitches and extents, the launch theorem bounds Jacobian writes
+in the full and masked paths. The uniqueness theorem allows padding and
+proves that equal byte addresses require equal row, column, group, lane
+and byte in the row-major case.
+
+The [CPU guard](../../src/mrlang/_epg_profile.py) checks descriptors
+before the shortcut or generated worker runs. It reads shape, stride,
+dtype, alignment and storage metadata once per dispatch. Inputs may
+broadcast. Outputs need consecutive voxels and separated rows and
+columns, checked in increasing stride order. This sufficient condition
+can reject exotic interleaved views. The guard checks each output
+individually. Disjointness between signal, Jacobian and inputs remains
+a caller obligation. The proof assumes stable views, valid source rows
+and part and coefficient indices, sufficient private stack, and the
+group assignment conditions below. It excludes the intervening physics
+and accumulation loops, other derivative sets, reverse-mode workers
+and the native repeat implementation.
+
+[Runtime tests](../../src/tests/test_epg_profile.py) inspect the actual
+arguments from native and Python packet builders. They compare complex
+scaling and projection on padded shared output storage with a unit
+derivative reference at 1, 7, 17 and 33 voxels.
+
+```sh
+python -m pytest -q compiler/test/test_profile_derivative_certificate.py src/tests/test_epg_profile.py
+(cd verification && lake build MriVerification.ProfileDerivativeProducts)
+```
+
 ### CPU EPG group assignment and atomic tickets
 
 [ProfileShares](../../verification/MriVerification/ProfileShares.lean)

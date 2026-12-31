@@ -81,7 +81,7 @@ def pair(report):
     return out
 
 
-def capture(shape, coils, seed, repeat):
+def capture(shape, coils, seed, repeat, selector=pair):
     import mrlang as mr
     import torch
     from mrlang import _composed, _native
@@ -106,15 +106,16 @@ def capture(shape, coils, seed, repeat):
     want = [reference(system, b.cdouble(), STEPS) for b in rhs]
     start = perf_counter_ns()
     report = _composed.told(normal(), device)
-    plans = pair(report)
+    plans = selector(report)
     discovery = (perf_counter_ns() - start) / 1e6
     if plans is None:
         raise ValueError("need a matched pair under the fallback budget")
     rng = random.Random(seed + 10000 * repeat)
-    samples = {k: [] for k in OWNERS}
+    owners = OWNERS if selector is pair else tuple(plans)
+    samples = {k: [] for k in owners}
     ops, handles, errors = {}, {}, {}
     for i in range(PREFIX + MORE):
-        for owner in rng.sample(OWNERS, 2):
+        for owner in rng.sample(owners, len(owners)):
             name = plans[owner]["name"]
             start = perf_counter_ns()
             if i == 0:

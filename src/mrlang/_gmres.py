@@ -2,11 +2,25 @@
 
 import ctypes
 import math
+from collections.abc import Callable
+from functools import partial
 from typing import NamedTuple
 
 import torch
 
-from . import _least_squares, _native, _stream
+from . import _field_split, _least_squares, _mix_solve, _native, _stream
+from ._autograd import live, tracked
+from ._linop import (
+    FFT,
+    Diagonal,
+    LinearOperator,
+    Mix,
+    Multiply,
+    Sampling,
+    _Adjoint,
+    _once,
+    as_given,
+)
 from ._runtime import solver_library
 
 
@@ -177,13 +191,148 @@ def _run(a, b, restart, width, iters, tol, state):
     )
 
 
-def gmres(a, b, *, restart: int, iters: int, tol: float = 1e-5, max_state_bytes=None):
+def _implicit_plan(a):
+    """Factor tests suffice for these compositions, in either orientation."""
+    for factor in a._factors():
+        op = factor.op if isinstance(factor, _Adjoint) else factor
+        if type(op) is FFT:
+            continue
+        if op.ishape != op.oshape or not isinstance(op, Mix | Multiply):
+            raise ValueError("implicit GMRES needs square FFT, diagonal or Mix factors")
+        w = as_given(op)
+        if isinstance(op, Mix):
+            # One panel must fit. Cover the gather, widened input, small
+            # matrix copies, singular values and tile coordinates.
+            k = w.shape[0]
+            panel = 64 * (k * k + k + w.ndim)
+            compact, _ = _mix_solve.matrix_layout(w)
+            yield compact.movedim((0, 1), (-2, -1)).unsqueeze(-3), panel
+        else:
+            yield _once(w), 0
+
+
+def _check_factors(plan, state):
+    eps = torch.finfo(torch.float32).eps
+    for w, panel in plan:
+        if not panel:
+            if not torch.isfinite(w).all() or (w == 0).any():
+                raise ValueError("implicit GMRES needs finite nonzero diagonals")
+            continue
+        for ix in _field_split._tiles(w.shape[:-2], min(1024, state // panel)):
+            block = w[ix].cdouble()
+            if not torch.isfinite(block).all():
+                raise ValueError("implicit GMRES needs finite Mix weights")
+            sigma = torch.linalg.svdvals(block)
+            if not (sigma[:, -1] > w.size(-1) * eps * sigma[:, 0]).all():
+                raise ValueError(
+                    "implicit GMRES needs numerically full-rank Mix blocks"
+                )
+            del block, sigma
+
+
+class _System(NamedTuple):
+    bindings: list[tuple[LinearOperator, tuple]]
+    fixed: LinearOperator
+    apply: Callable
+    solve: Callable
+    active: tuple[int, ...]
+
+
+class _ParameterSolution(torch.autograd.Function):
+    """Implicit derivative of either A x = b or its adjoint equation."""
+
+    @staticmethod
+    def forward(ctx, system, reverse, primal, rhs, *weights):
+        ctx.system, ctx.reverse = system, reverse
+        if primal is None:
+            for op, saved in system.bindings:
+                _least_squares._check_bindings(op, saved)
+            op = system.fixed.H if reverse else system.fixed
+            x = system.solve(op, rhs.detach()).x
+        else:
+            x = primal.view_as(primal)
+        # Keep the returned solution attached, including when taking a
+        # derivative of the adjoint solution inside a higher derivative.
+        ctx.save_for_forward(x, *weights)
+        ctx.save_for_backward(x, *weights)
+        return x
+
+    @staticmethod
+    def _partial(ctx, x, weights):
+        # x is held constant only for this partial. Each occurrence of a
+        # shared parameter is an input and autograd sums its contributions.
+        active = ctx.system.active
+
+        def residual(*values):
+            inputs = list(weights)
+            for i, value in zip(active, values, strict=True):
+                inputs[i] = value
+            return -ctx.system.apply(x, inputs, ctx.reverse)
+
+        return torch.func.vjp(residual, *(weights[i] for i in active))[1]
+
+    @staticmethod
+    def backward(ctx, g):
+        x, *weights = ctx.saved_tensors
+        dual = _ParameterSolution.apply(ctx.system, not ctx.reverse, None, g, *weights)
+        pull = _ParameterSolution._partial(ctx, x, weights)
+        gradients = [None] * len(weights)
+        for i, gradient in zip(ctx.system.active, pull(dual), strict=True):
+            gradients[i] = gradient
+        return None, None, None, dual, *gradients
+
+    @staticmethod
+    def jvp(ctx, _system, _reverse, _primal, db, *dw):
+        x, *weights = ctx.saved_tensors
+        pull = _ParameterSolution._partial(ctx, x, weights)
+        # A forward-AD level is already active. Transpose the linear
+        # weight pullback to obtain -dA x (or -dA.H x on a reverse solve).
+        _, push = torch.func.vjp(pull, torch.zeros_like(x))
+        (correction,) = push(tuple(dw[i] for i in ctx.system.active))
+        return _ParameterSolution.apply(
+            ctx.system, ctx.reverse, None, db + correction, *weights
+        )
+
+
+def _trainable(a):
+    # Recover occurrences before numerical simplification. Rebind the
+    # native operator from the very sources used in its residual partials.
+    from . import _encoding_solve
+
+    for factor in _encoding_solve._factors(a):
+        op = factor.op if type(factor) is _Adjoint else factor
+        if op.ishape != op.oshape or type(op) not in (FFT, Mix, Diagonal, Sampling):
+            raise ValueError(
+                "trainable GMRES needs square FFT, diagonal or Mix factors"
+            )
+        if type(op) is Sampling and live(op):
+            raise ValueError("use Diagonal for continuous trainable gains")
+    return _encoding_solve._encoding(a)
+
+
+def gmres(
+    a,
+    b,
+    *,
+    restart: int,
+    iters: int,
+    tol: float = 1e-5,
+    max_state_bytes=None,
+    implicit: bool = False,
+):
     """Solve a(x) = b from zero by explicit unpreconditioned restarted GMRES.
 
-    Supply a fixed square CPU operator accepted by least_squares and
-    complex64 data. No Hermitian, definiteness or uniqueness assumption.
+    Supply a square CPU operator and complex64 data. By default both
+    must be fixed. No Hermitian or definiteness assumption.
     This checks the equation only, without selecting a gauge or minimizing
-    the solution norm. Differentiation and changing operators are unsupported.
+    the solution norm. Changing operators are unsupported.
+
+    With implicit=True differentiate the unique converged solution in b
+    and full-precision Diagonal gains or dense Mix weights. Products may
+    contain unitary FFTs, finite nonzero diagonals and numerically
+    full-rank square Mix blocks. Each primal, tangent and
+    adjoint solve must converge with the same settings. This does not
+    differentiate a finite iteration trace. The default rejects derivatives.
 
     Choose 1 <= restart <= 128 and a total Arnoldi step cap iters.
     Check ||a(x) - b|| <= tol ||b|| at each cycle end, the final step
@@ -204,12 +353,21 @@ def gmres(a, b, *, restart: int, iters: int, tol: float = 1e-5, max_state_bytes=
         or not 1 <= restart <= 128
     ):
         raise ValueError("GMRES restart must be an integer in [1, 128]")
-    _least_squares._validate(a, b, False)
+    trainable = implicit is True and isinstance(a, LinearOperator) and live(a)
+    if trainable:
+        bindings, a, apply, weights = _trainable(a)
+        _least_squares._validate(a, b, implicit)
+    else:
+        weights = _least_squares._validate(a, b, implicit)
     if a.ishape != a.oshape:
         raise ValueError("GMRES requires a square operator on the same space")
     width = min(restart, iters, b.numel())
     # Row basis, wide work vectors and four small projected arrays.
     state = 16 * ((width + 12) * b.numel() + 4 * (width + 1) ** 2)
+    plan = tuple(_implicit_plan(a)) if implicit else ()
+    # Rank checks finish before Arnoldi starts. Both solve directions
+    # have the same shape. Never keep a basis for a derivative.
+    state = max(state, max((size for _, size in plan), default=0))
     if (
         max_state_bytes is not None and state > max_state_bytes
     ) or state > _stream.budget(b.device):
@@ -219,4 +377,29 @@ def gmres(a, b, *, restart: int, iters: int, tol: float = 1e-5, max_state_bytes=
         _stream.memory(device="cpu"),
         _stream.reserve(b.new_empty(1), state // b.element_size()),
     ):
-        return _run(a, b, restart, width, iters, tol, state)
+        _check_factors(plan, state)
+        result = _run(a, b.detach(), restart, width, iters, tol, state)
+    if not implicit:
+        return result
+    if not result.converged:
+        raise RuntimeError(
+            f"implicit GMRES did not converge ({result.status}, "
+            f"residual {result.residual:g})"
+        )
+    if trainable or tracked(b):
+        solve = partial(
+            gmres,
+            restart=restart,
+            iters=iters,
+            tol=tol,
+            max_state_bytes=max_state_bytes,
+            implicit=True,
+        )
+        if trainable:
+            active = tuple(i for i, w in enumerate(weights) if tracked(w))
+            system = _System(bindings, a, apply, solve, active)
+            x = _ParameterSolution.apply(system, False, result.x, b, *weights)
+        else:
+            x = _least_squares._DataSolution.apply(b, result.x, a, solve, *weights)
+        result = result._replace(x=x)
+    return result

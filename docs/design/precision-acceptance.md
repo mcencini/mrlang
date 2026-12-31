@@ -40,16 +40,16 @@ below are under [src/mrlang](../../src/mrlang), tests under
 | Separate exact rewrites from approximation | **Partial.** [Operator planning](operator-precision.md) defaults to zero coefficient error, permits exact masks and respects full pins. Compact solvers and approximate dictionary selection require opt-in. This does not audit every existing implicit storage choice, including the slice path documented on `_linop.Multiply`. |
 | Extend the cost model | **Partial.** `expected_uses` accounts for setup and repeated coefficient reads. Byte caps check actual retained allocations and pass scratch. `test_operator_precision.py` enumerates constrained choices. Calibration, conversions, lifetime overlap, hardware arithmetic and device capabilities lack one shared cost model. |
 | Expose chosen precisions and fallback | **Partial.** Inspect `PrecisionPlan.weights`, `arithmetic`, `accumulation`, `error_bound`, `refusals` and adaptive correction histories. These reports are local to the APIs. A combined compiler trace remains open. |
-| Keep AOT deployment, CPU and GPU | **Partial.** CPU plans bind existing generated passes and export MLIR. The lowering checks require a developer compiler. GPU coverage and compiler-free package deployment across all selected combinations remain unverified. |
+| Keep AOT deployment, CPU and GPU | **Partial.** CPU plans bind existing generated passes and export MLIR. The lowering checks require a developer compiler. [Compiler-free CPU deployment](#compiler-free-cpu-precision-deployment) passes for a bounded set. GPU coverage remains unverified. |
 
 ## M1 — Quantized dictionary matching
 
 | Original requirement | Evidence and remaining work |
 |---|---|
-| Extend the compiled match and prior | **Partial.** `_compact_dictionary.py` and `priors.InDictionary` use the [CPU scorer](dictionary-cpu-native.md). `test_compact_dictionary.py` covers real and complex correlation, scale, original-index ties, saved-label JVP and pullback. FP16 directions can switch active sets. Deployment through the general compiler remains open. |
-| Compare FP32 exhaustive with FP16, BF16 and INT8 | **Partial.** [Half storage](dictionary-half.md) and [scaled INT8](dictionary-int8.md) keep coefficient count fixed. CPU comparisons do not settle INT8 Tensor Core performance. No evidence here justifies INT4. |
+| Extend the compiled match and prior | **Partial.** `_compact_dictionary.py` and `priors.InDictionary` use the [CPU scorer](dictionary-cpu-native.md). `test_compact_dictionary.py` covers real and complex correlation, scale, original-index ties, saved-label JVP and pullback. FP16 directions can switch active sets. [Refined dictionary](dictionary-refined.md) rescores survivors from borrowed rows under an explicit example tolerance. Deployment through the general compiler remains open. |
+| Compare FP32 exhaustive with FP16, BF16 and INT8 | **CPU comparison complete.** [Common-rank four-format selection](dictionary-arithmetic.md) favors exhaustive FP32 on all four fixtures. [Half storage](dictionary-half.md) and [scaled INT8](dictionary-int8.md) keep coefficient count fixed. CPU comparisons do not settle INT8 Tensor Core performance. No evidence here justifies INT4. |
 | Candidate selection then FP32 rescoring | **Partial.** CPU investigation complete, including near ties and [fallback](dictionary-rescan.md). A fixed prefix can miss winners. Hardware evaluation and machine-certified exclusion intervals remain open. |
-| Bound selection and refinement memory | **Partial.** [Workspace](dictionary-workspace.md) and [rescanning](dictionary-rescan.md) count tiled scores, extra reference rows and scratch. `_tune_dictionary.retained_bytes` counts unique retained tensors. Peak calibration, source duplicates, regeneration and device transfers still need joint accounting. |
+| Bound selection and refinement memory | **Met for CPU search and refinement.** [Observed and planned peaks](dictionary-memory.md) include source storage, FP32 references, metadata, calibration arrays, prefixes and second scans. No transfers or regeneration on this path. Keeping the FP32 directions cost more than grouped FP32. Regenerating selected rows from borrowed atoms saved 4 MiB in each compact run on this example. [Tiled calibration](dictionary-calibration.md) reduces peak RSS when ordinary matching cannot fit. The retained limit does not bound process memory. |
 | Test final fit and projection inside reconstruction | **Met.** [48 cases](dictionary-reconstruction.md) compare exhaustive FP32 at CG, post-fit and iterative stages with real and complex atoms, noiseless, 40 and 20 dB signals, bias, RMSE, ambiguities, scale, phase and tiled complex128 checks. [Native compact replay](quantitative-integration.md) verifies 41 projections per 40-step FISTA solve and checks the original atoms and acquisition. This covers synthetic 2D subspace SENSE. |
 | Benchmark #150 workloads including realistic 3D MRF | **Open.** The 24² experiment uses a 2 MiB dictionary allowance. A realistic volume with paired unrestricted and tight whole-program budgets is missing. |
 
@@ -58,18 +58,18 @@ below are under [src/mrlang](../../src/mrlang), tests under
 | Original requirement | Evidence and remaining work |
 |---|---|
 | Extend BF16 to suitable reusable operands | **Met for fixed CPU products.** `_operator_precision.py` handles coils, real bases, masks, complex diagonals and dense or packed real sample matrices. [Voxelwise Jacobian](jacobian-precision.md) checks include complex sensitivities via a real stack. Complex matrix readers stay full. Toeplitz and preconditioner formats have separate evidence. |
-| Fuse decode, widen and scale | **Partial.** Generated BF16 passes widen at use. [SENSE storage](sense-storage.md) also tests FP16 and scaled INT8 with one-coil decoding. Block-scale studies below are experimental. A general fused scaled reader is missing. |
-| Preserve forward, adjoint, normal and derivative consistency | **Partial.** `test_operator_precision.py` checks shared weights, adjoints, normal singular values and #860 range recovery. `test_jacobian_precision.py` checks paired actions and [one encoded correction](jacobian-precision.md#checking-a-complete-gaussnewton-step) against a full plan. [Automatic correction](jacobian-precision.md#automatic-correction-with-a-byte-limit) checks the original equation and includes shared reference storage in its execution budget. [Four-coil checks](jacobian-precision.md#four-coil-memory-check) measure uniform and spatially varying rates at two image sizes. Bit-identical Jacobian blocks can share storage on leading sample axes. The checks include recomputing the right-hand side under tight budgets and [avoiding a full coil stack](jacobian-precision.md#avoiding-the-intermediate-coil-stack) for eligible solves. The 128² varying-rate example costs 1.75 MiB above reference with all compact coefficients resident or 448 KiB with [BF16 matrix refills](jacobian-precision.md#regenerating-a-compact-matrix-in-tiles). The smaller layout is slower. [Streamed setup](jacobian-precision.md#setup-and-execution-peaks) cuts the tight-cap tensor peak on two grids. [Late tiling and reuse](jacobian-precision.md#encoding-costs-and-matrix-reuse) cover one and eight normal products on a fixed grid. The execution cap excludes setup and library overhead. [Toeplitz guards](toeplitz-guard.md) diagnose curvature on small fixtures. Arbitrary quantized normals lack a positivity or differentiation guarantee. |
+| Fuse decode, widen and scale | **Met for supported CPU readers.** Generated BF16 passes widen at use. [SENSE storage](sense-storage.md) also tests FP16 and scaled INT8 with one-coil decoding. [Tiled Mix](tiled-mix.md) streams FP16 panels and fuses row and block scales into generated INT8 consumers using exact BF16 staging. |
+| Preserve forward, adjoint, normal and derivative consistency | **Met for supported fixed products.** [Tiled Mix](tiled-mix.md) bounds coefficient and normal changes and checks dense Toeplitz counterexamples. `test_operator_precision.py` checks shared weights, adjoints, normal singular values and #860 range recovery. `test_jacobian_precision.py` checks paired actions and [one encoded correction](jacobian-precision.md#checking-a-complete-gaussnewton-step) against a full plan. [Automatic correction](jacobian-precision.md#automatic-correction-with-a-byte-limit) checks the original equation and includes shared reference storage in its execution budget. [Four-coil checks](jacobian-precision.md#four-coil-memory-check) measure uniform and spatially varying rates at two image sizes. Bit-identical Jacobian blocks can share storage on leading sample axes. The checks include recomputing the right-hand side under tight budgets and [avoiding a full coil stack](jacobian-precision.md#avoiding-the-intermediate-coil-stack) for eligible solves. The 128² varying-rate example costs 1.75 MiB above reference with all compact coefficients resident or 448 KiB with [BF16 matrix refills](jacobian-precision.md#regenerating-a-compact-matrix-in-tiles). The smaller layout is slower. [Streamed setup](jacobian-precision.md#setup-and-execution-peaks) cuts the tight-cap tensor peak on two grids. [Late tiling and reuse](jacobian-precision.md#encoding-costs-and-matrix-reuse) cover one and eight normal products on a fixed grid. The execution cap excludes setup and library overhead. [Toeplitz guards](toeplitz-guard.md) diagnose curvature on small fixtures. Arbitrary quantized normals lack a positivity or differentiation guarantee. |
 | Assess phase and quantitative outputs across encodings | **Partial.** [Quantitative replay](quantitative-integration.md) checks phase separately. [Non-Cartesian comparisons](noncartesian-integration.md) and block INT8 experiments do not establish joint precision selection for NUFFT, subspace and off-resonance products. |
 
 ## M3 — Mixed arithmetic and adaptive solvers
 
 | Original requirement | Evidence and remaining work |
 |---|---|
-| Low-precision arithmetic where warranted | **Open.** BF16 storage widens before FP32 computation. Native Tensor Core comparisons at matched accuracy remain outstanding. |
+| Low-precision arithmetic where warranted | **CPU comparison complete.** [Native BF16](subspace-arithmetic.md) beat storage-only. FP32 was faster and more accurate. Native Tensor Core comparisons at matched accuracy remain outstanding. |
 | Mixed CG inner solves and reliable updates | **Met for positively damped Cartesian CPU SENSE.** [Adaptive CG](adaptive-cg.md) uses FP32 corrections, optional BF16 maps, optional Jacobi, complex128 accumulation and symmetric Jacobi rescue. `test_adaptive_cg.py` injects stagnation and nonfinite updates and checks ill-conditioned inputs, fallback and refusal. |
 | Check the original residual or name the approximation | **Met for these solves.** `_adaptive_cg._solve` checks every proposed correction against original maps in complex128. `image_accuracy` adds a separate image bound. [Released-map replay](sense-storage.md) instead estimates original error using stored perturbation metadata and can refuse. Neither a compact residual alone nor a final dtype cast carries the original guarantee. |
-| Extend to ADMM, FISTA and nonlinear solvers | **Partial.** In-loop dictionary projection is explicitly approximate. The Jacobian plan controls fixed-point products at one linearization. Neither provides adaptive arithmetic for an entire nonlinear optimization or ADMM run. |
+| Extend to ADMM, FISTA and nonlinear solvers | **Met for eligible CPU problems.** [Adaptive stages](adaptive-stages.md) use cost, conditioning and progress against the original data for L1 proximal steps and Look-Locker fits. Differentiated outputs retain full stationary corrections. |
 | Verify derivatives, divergence and extreme inputs | **Partial.** `_adaptive_grad.py`, `test_adaptive_grad.py` and `test_adaptive_pcg.py` check implicit responses. Fixed-label derivatives are tested separately. The new cancellation check below complements overflow, range and failure tests. Broader solvers and device reproducibility remain open. |
 
 [Cancellation regression](../../src/tests/test_precision_cancellation.py).
@@ -133,3 +133,32 @@ formats into automatic production choices.
   remaining formats are open. Continue with scoped PRs and numerical
   checks before adopting each optimization. A substantial matched
   latency or peak-memory win remains a separate completion gate.
+
+## Compiler-free CPU precision deployment
+
+The development wheel built from cc65ca73 on Linux x86-64-v4
+passed 277 execution checks with the compiler absent from PATH,
+no JIT, an empty cache and zero skipped tests. The
+[isolated runner](../../tools/check_solver_wheel.py) checks imports
+against wheel metadata. Use the same targeted host libraries and
+[package procedure](solver-delivery.md#installed-execution) as the
+solver suite. No operator catalogue additions were needed.
+
+```bash
+python -I tools/check_solver_wheel.py --precision
+```
+
+The check covers operator snapshots, shared and packed blocks,
+Jacobian actions, cancellation and recovery, local factor precision,
+solve accuracy, FP16 matching and projection, borrowed-row refinement,
+and dictionary calibration and storage. It excludes five developer
+lowering checks. On the build machine these five passed separately
+with the CPU compiler and the following command.
+
+```bash
+python -m pytest -q src/tests/test_operator_precision.py \
+  -k 'test_selected_form_lowers_with_original_arithmetic or test_block_mlir'
+```
+
+The test establishes deployment for this bounded CPU set. It does not
+establish GPU, other ISA levels or arbitrary format combinations.

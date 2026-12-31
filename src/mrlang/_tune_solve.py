@@ -16,6 +16,7 @@ from ._autograd import tracked
 from ._linop import Coils, LinearOperator, _Compose
 from ._nufft import NUFFT
 from ._precision_solve import Decision, LeastSquares, _budget, solve
+from ._solve_cost import Estimate, price
 from ._tune_least_squares import _integer, _pick, _signature, _versions
 
 
@@ -168,6 +169,33 @@ class SolvePlan(SolvePolicy):
     tuning_ns: int
     max_image_error: float | None = None
 
+    def for_workload(self, uses, *, budget, measure, risk="mean"):
+        """Return a replay policy and cost breakdown for a deployment.
+
+        Call measure(policy) once per numerically eligible CPU trial.
+        Supply SolveCosts from the target environment or None to exclude
+        an unmeasured trial. Budget is the total measured peak allowance,
+        distinct from the solver-array cap. Calibration is already paid.
+        Use risk="worst" to price every call at its slowest observed sample.
+        This empirical selection cannot enforce a process memory limit.
+        """
+        best, rows = price(self, uses, budget, measure, risk=risk)
+        return WorkloadPlan(
+            best.trial,
+            self.settings,
+            self._encoding,
+            self._versions,
+            self._bindings,
+            self._threads,
+            self._outer_budget,
+            best,
+            rows,
+            self.tuning_ns,
+            uses,
+            budget,
+            risk,
+        )
+
     def break_even_solves(self) -> int | None:
         """Estimate payback assuming the measured acquisition mix repeats."""
         baseline = self.trials[0]
@@ -177,6 +205,16 @@ class SolvePlan(SolvePolicy):
         if gain <= 0:
             return None
         return (self.tuning_ns * len(self.sample_indices) + gain - 1) // gain
+
+
+@dataclass(frozen=True, eq=False)
+class WorkloadPlan(SolvePolicy):
+    estimate: Estimate
+    estimates: tuple[Estimate, ...]
+    tuning_ns: int
+    uses: int
+    budget: int
+    risk: str
 
 
 def _encoding_signature(a):
@@ -198,7 +236,7 @@ def _validate_choice(choice, implicit):
         or precision not in ("auto", "single", "double")
         or (method != "direct" and precision != "auto")
         or (implicit and precision == "single")
-        or precond not in (None, "jacobi", "field_split", "schur")
+        or precond not in (None, "jacobi", "field_split", "schur", "circulant")
         or (precond in ("field_split", "schur") and method != "cg")
         or (precond and (implicit or method == "direct"))
         or not isinstance(convolution, bool)
@@ -354,6 +392,8 @@ def tune_solve(
     Each replay redoes setup and checks convergence.
     For fixed direct NUFFT or non-Cartesian SENSE, try_toeplitz adds
     a full-precision convolution CG trial with direct residual checks.
+    Eligible scalar images also compare circulant scaling for each
+    permitted Krylov method without implicit derivatives.
     Its operator storage falls outside the solver-array budget.
 
     Pin method to calibrate only compatible choices. Optional references
@@ -412,11 +452,16 @@ def tune_solve(
         choices.append(_Choice("direct", "double"))
         if not implicit:
             choices.append(_Choice("direct", "single"))
+    from . import _circulant_solve
+
     for krylov in ("cg", "lsqr", "lsmr"):
         if method == "auto":
             choices.append(_Choice(krylov))
         if not implicit and method in ("auto", krylov):
-            choices.append(_Choice(krylov, precond="jacobi"))
+            if _circulant_solve.eligible(a):
+                choices.append(_Choice(krylov, precond="circulant"))
+            else:
+                choices.append(_Choice(krylov, precond="jacobi"))
     if not implicit and method in ("auto", "cg"):
         from ._field_split import eligible
 

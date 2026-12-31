@@ -24,6 +24,7 @@ from . import design, nets, priors, trains, uncertainty
 from ._across import joint_series
 from ._adam import adam
 from ._adaptive_cg import adaptive_cg
+from ._adaptive_stages import adaptive_echo_fit, adaptive_proximal
 from ._algebra import (
     Identity,
     Zero,
@@ -88,7 +89,9 @@ from ._pridu import PRIDUBlock, pridu
 from ._priors import Wavelet, low_rank_threshold
 from ._pulse import play_pulse, spinors
 from ._ramp import RampResampling
+from ._refined_dictionary import RefinedDictionary
 from ._rigid import JointPoses, RigidTransform, ShotSense
+from ._root_response import calibration_response, fixed_point_response, ist_response
 from ._runtime import (
     counters,
     cpu_level,
@@ -101,10 +104,17 @@ from ._screened import ScreenedPoisson
 from ._sense_storage import tune_sense_storage
 from ._sequences import FSE, MRF, EPGSequence, SequenceModel
 from ._shape import Convolve, Extract, Permute, Reshape, Roll
+from ._signal_products import signal_derivatives
 from ._smooth import nmapg
+from ._solve_cost import SolveCosts
+from ._solve_plan import plan_solve
 from ._solvers import admm, cg, fista, max_eig, soft_threshold, solver_plan
 from ._stencil import build_stencils, use_stencils
+from ._stencil_operators import as_stencil
+from ._stencil_plan import plan_stencil_steps
+from ._stencil_steps import stencil_steps
 from ._stream import memory, pin, release, reserve
+from ._tiled_mix import plan_tiled_mix
 from ._torchop import TorchOp
 from ._transition import PulseShape
 from ._tune_adaptive import tune_adaptive_cg
@@ -142,6 +152,7 @@ __all__ = [
     "nets",
     "Denoiser",
     "Dictionary",
+    "RefinedDictionary",
     "tune_dictionary",
     "Unrolled",
     "design",
@@ -185,16 +196,26 @@ __all__ = [
     "cg",
     "gmres",
     "adaptive_cg",
+    "adaptive_echo_fit",
+    "adaptive_proximal",
     "cg_plan",
     "field_split",
     "cg_steps",
     "elastic_equilibrium",
     "build_stencils",
     "use_stencils",
+    "stencil_steps",
+    "as_stencil",
+    "plan_stencil_steps",
     "LeastSquares",
     "PeriodicPoisson",
     "ScreenedPoisson",
+    "fixed_point_response",
+    "calibration_response",
+    "ist_response",
     "solve",
+    "SolveCosts",
+    "plan_solve",
     "solve_many",
     "least_squares",
     "tune_adaptive_cg",
@@ -202,6 +223,7 @@ __all__ = [
     "tune_solve",
     "tune_sense_storage",
     "plan_precision",
+    "plan_tiled_mix",
     "plan_jacobian",
     "jacobian_step",
     "load_least_squares_plan",
@@ -243,6 +265,7 @@ __all__ = [
     "FSE",
     "MRF",
     "SignalModel",
+    "signal_derivatives",
     "LookLocker",
     "LookLockerT1",
     "MultiEcho",

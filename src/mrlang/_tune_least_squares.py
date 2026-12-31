@@ -201,6 +201,8 @@ def _signature(a):
             item.extend([op.axes, op.centered])
         elif type(op) is Mix:
             item.append(op.axis)
+            if op.packed:
+                item.append("packed")
         elif type(op) is NUFFT:
             item.extend(
                 [

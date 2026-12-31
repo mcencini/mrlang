@@ -25,7 +25,7 @@ def _scan():
     return i, j, y, mask
 
 
-def _consistency(ridge):
+def _calibrate(ridge):
     i, j, y, mask = _scan()
     offsets = [(a, b) for a in range(-1, 2) for b in range(-1, 2) if a or b]
     fit = (i.abs() < 3 / 16) & (j.abs() < 3 / 16)
@@ -51,6 +51,11 @@ def _consistency(ridge):
     defect = f @ mix @ f.H
     a = missing @ defect @ missing
     b = -missing(defect(y * mask))
+    return a, b, y, mask, w, offsets
+
+
+def _consistency(ridge):
+    a, b, y, mask, w, offsets = _calibrate(ridge)
     # Independent physical shifts. Compress the dense check to missing sites.
     free = (~mask).expand_as(y)
     eye = torch.eye(y.numel(), dtype=torch.complex128)[free.flatten()].reshape(

@@ -34,9 +34,11 @@ and closures into a percentage.
 
 For a requirement that also calls for hardware measurements, check the
 host work independently. Its numbered box still needs all evidence in
-the original scope. Keep the 65 baseline IDs fixed. **59 remain open**
-after completing 412.03, 290.01, 290.04 and 290.06–08. Of these, 47 are
-in phase 1 and 12 in phase 2.
+the original scope. Keep the 65 baseline IDs fixed. **33 remain open**
+after completing 173.02, 254.09, 254.11–12, 254.15, 259.01–10, 287.04, 287.06–07, 290.01–11,
+294.01, 294.03 and 412.03.
+Of these, 24 are in phase 1 and 9 in phase 2. The [CPU delivery review](solver-delivery.md)
+for #290 is complete. Its hardware requirements remain separate.
 
 These checks follow the original requirements. Checked examples apply
 only to the paths named. The open steps below can proceed on CPU.
@@ -61,8 +63,12 @@ only to the paths named. The open steps below can proceed on CPU.
   for CPU EPG launches with four, eight and sixteen lanes.
 - [x] (173.03 → 173.02) [Check static and stolen group assignments](formal-verification.md#cpu-epg-group-assignment-and-atomic-tickets)
   with Lean ticket bounds and a concurrent CPU runtime probe.
-- [ ] (173.03 → 173.02) Verify projected and derivative outputs, general launch marshalling,
-  concurrent writes and the upstream arithmetic.
+- [x] (173.03 → 173.02) [Verify projected forward profile writes](formal-verification.md#projected-cpu-epg-profile-writes)
+  and guard empty CPU bases before dispatch and steady-state sizing.
+- [x] (173.03 → 173.02) Verify [T1/T2 Jacobian writes](formal-verification.md#cpu-epg-jacobian-writes-for-t1-and-t2)
+  at three widths with and without projection. Check both host argument packers.
+- [ ] (173.03 → 173.02) Verify other derivative sets, physics and accumulation loops, reverse workers,
+  general marshalling, concurrent writes and upstream arithmetic.
 - [x] (412.04 → 412.05) [Compare the full reported set, executable ways and shortlists](scheduling-acceptance.md#cpu-coverage-at-equal-trial-budgets)
   on six CPU development grids at matched trial and workspace budgets
   (#915). Unavailable schedules have no assigned timing.
@@ -77,8 +83,14 @@ only to the paths named. The open steps below can proceed on CPU.
 - [x] (412.04 → 412.05) [Compare coil and pass ownership](scheduling-acceptance.md#cpu-work-distribution-on-matched-graphs)
   on the same transform graphs and recheck the four-worker result on
   new synthetic shapes (#941).
-- [ ] (412.04 → 412.05) Measure worker waits and intermediate traffic
-  separately. Compare additional transformations under matched memory,
+- [x] (412.04 → 412.05) [Measure worker waits and logical FFT traffic](scheduling-acceptance.md#worker-waits-and-fft-buffer-visits)
+  separately on matched CPU graphs with clean controls (#944).
+- [x] (412.04 → 412.05) [Separate FFT batching from worker ownership](scheduling-acceptance.md#fft-batching-and-ordered-cpu-writes)
+  and compare spinning, parking and serial traversal with fixed output order.
+- [x] (412.04 → 412.05) [Recheck serial traversal in complete CG solves](scheduling-acceptance.md#retained-cg-comparison)
+  with two right-hand sides and independent iterates.
+- [ ] (412.04 → 412.05) Test serial admission on fresh CPU shapes including
+  trial costs. Compare additional transformations under matched memory,
   build and binary costs.
 - [x] (290.06 → 259.07) [Check singular periodic systems and gradient fits](periodic-poisson.md)
   before automatic admission. Verify whole-component masks, range
@@ -93,8 +105,14 @@ only to the paths named. The open steps below can proceed on CPU.
   Fourier constraint to CG (#936).
 - [x] (290.09 → 259.07) [Bind one CPU program for restarted GMRES](square-mri-solvers.md#cpu-execution)
   and compare native execution with the previous loop and LSQR.
-- [ ] (290.09 → 259.07) Validate derivative contracts and costs before
-  considering automatic entry for square systems.
+- [x] (290.09 → 259.07) [Compare converged GMRES data derivatives](square-mri-solvers.md#converged-right-hand-side-derivatives)
+  with a direct inverse on fixed invertible CPU chains. The direct method
+  won every request on this family. Keep GMRES explicit.
+- [x] (290.09 → 259.07, 294.02) Differentiate converged CPU GMRES in
+  [trainable gains and mixing](square-mri-solvers.md#trainable-gains-and-mixing) and data. Compare joint Hessian
+  products and shared parameters with direct inverses and finite differences.
+- [x] (290.09) [Check finite PCG derivatives](solver-execution.md) including the initial iterate, preconditioner and replay after mutation.
+- [x] (259.07) Compare [additional square feedback systems](solver-planning.md#methods-kept-explicit). Keep GMRES explicit after iteration-limit and incompatible cases.
 - [x] (287.01 → 287.02) [Lower channel routes and shared coefficients](local-sparse-contract.md#channel-routes-and-shared-coefficients)
   and compare CPU boundaries and both adjoints independently (#919).
 - [x] (287.01 → 287.02) [Lower products of shifted fields](local-sparse-contract.md#products-of-two-local-samples)
@@ -105,8 +123,12 @@ only to the paths named. The open steps below can proceed on CPU.
   and independently check all factor pullbacks, including tied inputs (#936).
 - [x] (287.01 → 287.03) [Lower smooth robust responses](local-sparse-contract.md#smooth-robust-stencil-responses)
   on real and complex CPU stencil sums with checked boundary rules.
-- [ ] (287.01 → 287.02) Support mixed degrees, independent factor
-  channels and general nonlinear compositions.
+- [x] (287.01 → 287.02) [Mix polynomial degrees and route independent factor channels](local-sparse-contract.md#mixed-degrees-and-independent-factor-channels)
+  through the CPU IR, generated adjoints and prebuilt bundles.
+- [x] (287.01 → 287.02) Generate [bounded derivative bundles](local-sparse-contract.md#bounded-derivative-bundles)
+  for independently omitted terms. Measure library size and mixed derivative cost.
+- [ ] (287.01 → 287.02) Support general nonlinear compositions and check
+  their generated derivatives and deployment costs.
 
 The live observer merged in #737 after the first campaign judgment.
 Actual GPU execution, device memory peaks and asynchronous behavior need
@@ -120,17 +142,22 @@ The remaining implementation work can proceed in parallel. The completed A40 com
 
 ### Differentiation · [#294](https://github.com/mcencini/mrlang/issues/294) · [evidence](derivative-acceptance.md)
 
-- [ ] **294.01** M1. Compile requested nested JVPs, VJPs, Hessian products and mixed derivatives through supported compositions without default dense matrices.
-  - [ ] Reuse sparse structure, shared expressions, caches and derivative workspace in native passes with #289.
-  - [ ] Compose registered higher rules from #295 and reject missing rules with an actionable diagnostic.
+- [x] **294.01** M1. Compile requested nested JVPs, VJPs, Hessian products and mixed derivatives through supported compositions without default dense matrices.
+  - [x] [Share compiled CPU signal products](signal-products.md) across contrast partitions, joint tissue and encoding perturbations and Hessian products.
+  - [x] Reuse sparse structure, shared expressions, caches and derivative workspace in native passes with #289.
+  - [x] Compose registered higher rules from #295 and reject missing rules with an actionable diagnostic.
 - [ ] **294.02** M2. Distinguish finite-step derivatives from sensitivities of converged solutions throughout the solver stack.
+  - [x] [Verify CPU finite and stationary responses](solver-responses.md) for smooth contractions, group IST and relative-ridge calibration, alongside the CG and Gauss–Newton checks. Card products remain open.
+  - [x] [Differentiate converged CPU GMRES in the data](square-mri-solvers.md#converged-right-hand-side-derivatives) through fixed invertible products. Check the adjoint, tangent and quadratic Hessian against explicit Fourier solutions.
   - [x] [Differentiate non-Cartesian weights and bases](signal-equations.md#stationary-fits-with-non-cartesian-weights-and-bases) alongside trajectories and coil maps (#905).
   - [x] [Differentiate a stationary fit twice](signal-equations.md#mixed-second-responses-at-a-stationary-fit) and verify the detached product against independent 2D and 3D refits (#909).
   - [x] [Differentiate finite CPU SignalModel steps](gauss-newton-steps.md#finite-and-stationary-responses-with-non-cartesian-sense) in reverse mode through a trainable non-Cartesian acquisition (#914).
   - [ ] Generalize higher implicit products through nonlinear, calibration, proximal and fixed-point solves with residual curvature and parameter dependence.
   - [ ] Cover finite proximal and nonlinear iterations, checkpointing, recomputation and the declared treatment of line searches and adaptive steps on CPU and device.
   - [ ] Exercise refusal or explicit solution selection at rank loss, poor conditioning, changing active sets, nonunique roots and nonconvergence.
-- [ ] **294.03** M3. Carry the same derivative request through uncertainty, training, dynamics, partitioning, custom extensions, preconditioners and precision. Report coverage, assumptions, tolerances and fallback. Keep discrete, continuous and event sensitivities distinct.
+- [x] **294.03** M3. Carry the same derivative request through uncertainty, training, dynamics, partitioning, custom extensions, preconditioners and precision. Report coverage, assumptions, tolerances and fallback. Keep discrete, continuous and event sensitivities distinct.
+  - [x] [Verify predictor curvature, correlated noise, event times, preconditioning and precision on one CPU representation](signal-products.md). Supports fixed event topology and explicit smooth readout rules.
+  - [x] [Check reuse in training loss, uncertainty, discrete dynamics and preconditioned solves](signal-products.md).
 
 ### Precision · [#254](https://github.com/mcencini/mrlang/issues/254) · [evidence](precision-acceptance.md)
 
@@ -139,59 +166,85 @@ The remaining implementation work can proceed in parallel. The completed A40 com
 - [ ] **254.03** Rank general IR alternatives using measured setup, conversion, scaling, arithmetic, reuse, metadata, temporary lifetimes, memory and device capabilities.
 - [ ] **254.04** Expose all four precision roles, approximation sites, choice reasons and fallbacks in the compiler plan.
 - [ ] **254.05** Verify a bounded set of selected CPU and GPU AOT variants in a package that runs without the compiler.
+  - [x] [Verify installed CPU precision paths](precision-acceptance.md#compiler-free-cpu-precision-deployment) without JIT or a compiler. GPU deployment remains open.
 - [ ] **254.06** M1. Lower matching and dictionary priors through common passes. Preserve complex correlation, normalization, amplitude, phase, ties and active-set derivatives.
+  - [x] [Expose CPU refinement](dictionary-refined.md) through matching, projection, saved-label derivatives and accuracy-constrained automatic selection. General compiler lowering remains open.
 - [ ] **254.07** Compare exhaustive FP32, FP16, BF16 and scaled INT8 at fixed rank, including Tensor Core matching. Consider INT4 only with supporting evidence.
+  - [x] [Compare four CPU formats at common rank](dictionary-arithmetic.md) and decide on INT4. GPU Tensor Core checks remain open.
 - [ ] **254.08** Check hardware candidate selection and near-tie FP32 rescoring. Require conservative exclusion or exhaustive fallback for any exact guarantee. Measure approximate misses separately.
-- [ ] **254.09** Bound dictionary search and refinement including originals, packed tables, scales, candidates, calibration, regeneration and transfers. Verify peak use without a voxel-by-atom score array.
-- [ ] **254.11** M2. Fuse decoding and scaling into consumers. Compare FP16, BF16 and scaled INT8 with FP32, including heterogeneous ranges and group or block scales.
+  - [x] [Compare eight-way rescoring with exhaustive fallback](dictionary-arithmetic.md) on near ties, measuring omitted winners and changed reductions separately. CPU evidence only.
+- [x] **254.09** Bound dictionary search and refinement including originals, packed tables, scales, candidates, calibration, regeneration and transfers. Verify peak use without a voxel-by-atom score array.
+  - [x] [Tile reference calibration](dictionary-calibration.md) when ordinary storage cannot fit. Compare live storage, peak RSS and the uncapped control.
+  - [x] [Regenerate requested rows from borrowed atoms](dictionary-memory.md#refine-from-the-callers-atoms) and release rejected public dictionaries before trying compact storage. Verify all ten digests against the first driver.
+  - [x] [Count live CPU arrays](dictionary-memory.md) under wide and tight budgets, including original rows and second scans. Measure calibration separately and report the net cost of refinement.
+- [x] **254.11** M2. Fuse decoding and scaling into consumers. Compare FP16, BF16 and scaled INT8 with FP32, including heterogeneous ranges and group or block scales.
+  - [x] [Stream uneven panels, fuse INT8 scaling and compare four formats](tiled-mix.md). General cost ranking remains under 254.03.
   - [x] Check split Jacobian workspace against live buffers and per-worker scratch at one, two and four CPU workers in `test_jacobian_precision.py` (#936).
   - [x] [Reduce duplicate Jacobian storage under an explicit cap](jacobian-precision.md#regenerating-a-compact-matrix-in-tiles) and charge the live buffer (#904).
   - [x] [Stream tight-cap setup and measure conversion and peak tensor allocations](jacobian-precision.md#setup-and-execution-peaks) separately for setup and execution (#910).
   - [x] [Bound simultaneous copies for late tiling and exact BF16 references](jacobian-precision.md#encoding-costs-and-matrix-reuse) on eligible grids. Include Linux process high-water marks alongside tensor peaks (#913).
-  - [ ] Cover uneven tile sizes and incorporate setup, workspace and reuse into general cost ranking.
-- [ ] **254.12** Check forward, adjoint, normal and derivative consistency across formats, including Toeplitz error, Hermitian and positivity guards and fallback.
+  - [ ] Incorporate setup, workspace and reuse into general cost ranking.
+- [x] **254.12** Check forward, adjoint, normal and derivative consistency across formats, including Toeplitz error, Hermitian and positivity guards and fallback.
+  - [x] [Check the paired map, derivative and normal bounds](tiled-mix.md) and reject unsafe Toeplitz replacements on independent fixtures.
 - [ ] **254.14** M3. Compare justified native low-precision arithmetic with higher-precision reductions on dictionary, subspace, calibration or dense local work. Leave sensitive operations at adequate precision.
-- [ ] **254.15** Use conditioning, residuals and cost to adapt precision in eligible ADMM, FISTA and nonlinear steps. Preserve or explicitly renegotiate numerical and derivative contracts.
+  - [x] [Compare native BF16 accumulation into FP32](subspace-arithmetic.md) on three temporal subspaces. Retain FP32. Tensor Core measurements remain open.
+- [x] **254.15** Use conditioning, residuals and cost to adapt precision in eligible ADMM, FISTA and nonlinear steps. Preserve or explicitly renegotiate numerical and derivative contracts.
+  - [x] [Check adaptive proximal steps and Look-Locker fits](adaptive-stages.md), keeping stationary derivatives on the original equation.
 - [ ] **254.17** M4. Select storage, arithmetic and accumulation jointly with fusion, layout and scheduling under whole-program accuracy, memory and device constraints.
 - [ ] **254.18** Propagate error through supported compositions to requested outputs. Distinguish certified, empirical and unsupported estimates, including nonlinear bias and #230 sensitivities.
 - [ ] **254.19** Expose one accuracy policy and a report of legality, budget use, estimated errors, refusals and actual recovery for the complete program.
 
 ### Solver selection · [#259](https://github.com/mcencini/mrlang/issues/259) · [evidence](solver-acceptance.md)
 
-- [ ] **259.01** M0. Extend the opt-in problem description to supported objectives, constraints, priors, known and fitted parameters, derivative intent and certified structure. Preserve unknown properties.
-- [ ] **259.02** Lock formulation, algorithm, preconditioner, stopping, precision, partition and replay independently. Test explicit, custom and unrolled programs and refusal of invalid pins.
-- [ ] **259.03** M1. Infer valid diagonal, block, Cartesian alias and batch separations. Compare small direct and iterative solves including preprocessing. Reject coupled splits.
-- [ ] **259.04** Check variable projection and Schur elimination against coupled references, including invertibility, constraints, recovered variables and differentiation.
-- [ ] **259.05** Lower equivalent formulations through general normal, axis and packed rules. Preserve conditioning and solution correspondence without global dense normals.
-- [ ] **259.06** M2. Select among no preconditioner, diagonal, block, circulant and justified low-rank or coarse options using setup, memory, spectral evidence and original residuals.
+- [x] **259.01** M0. Extend the opt-in problem description to supported objectives, constraints, priors, known and fitted parameters, derivative intent and certified structure. Preserve unknown properties.
+  - [x] [Describe supported mathematics, parameters and unknowns](solver-planning.md#admission) before execution.
+- [x] **259.02** Lock formulation, algorithm, preconditioner, stopping, precision, partition and replay independently. Test explicit, custom and unrolled programs and refusal of invalid pins.
+  - [x] [Check explicit controls, exact panels and replay](solver-planning.md#control-and-replay), including derivatives and invalid requests.
+- [x] **259.03** M1. Infer valid diagonal, block, Cartesian alias and batch separations. Compare small direct and iterative solves including preprocessing. Reject coupled splits.
+  - [x] [Evidence](solver-decisions.md#structural-checks-and-reconstruction-error) — Compare diagonal, batched block and alias solves with CG, including factorization and memory. Refuse coupled splits.
+- [x] **259.04** Check variable projection and Schur elimination against coupled references, including invertibility, constraints, recovered variables and differentiation.
+  - [x] [Check amplitude recovery and coupled elimination](elimination-decisions.md) against complex128 and constrained solves. Keep unverified spatial reductions out of automatic selection.
+- [x] **259.05** Lower equivalent formulations through general normal, axis and packed rules. Preserve conditioning and solution correspondence without global dense normals.
+  - [x] [Lower packed Hermitian blocks](packed-solve.md) with arbitrary mixing axes, verified unitary factors, original residuals, implicit derivatives and bounded local expansion. Refuse divergent broadcast weights and global expansion.
+- [x] **259.06** M2. Select among no preconditioner, diagonal, block, circulant and justified low-rank or coarse options using setup, memory, spectral evidence and original residuals.
+  - [x] [Compare circulant selection with plain Krylov solves](preconditioner-selection.md), including setup, directional screening, residuals, losing cases and the decision on low rank.
   - [x] [Select plain or preconditioned CG for masked diffusion](screened-poisson.md#selection-and-cost) under a workspace cap and verify the residual after rounding (#930).
   - [x] [Compare plain CG, independent field splits and Schur elimination](field-split.md#selection-and-memory) on eligible fixed Cartesian mixtures, including trial cost, explicit pins and plan replay (#925).
-- [ ] **259.07** Admit only compatible direct, iterative, proximal, projection and coarse methods in auto mode. Require explicit choices for unsupported or ambiguous nonconvex semantics.
+- [x] **259.07** Admit only compatible direct, iterative, proximal, projection and coarse methods in auto mode. Require explicit choices for unsupported or ambiguous nonconvex semantics.
+  - [x] [Admit compatible methods and keep others explicit](solver-planning.md#methods-kept-explicit), including proximal, variable projection, finite and square programs.
   - [x] Admit only compatible direct Fourier solves for [fixed periodic gradient problems](periodic-poisson.md) and reject unsupported pins (#918).
-- [ ] **259.08** Price setup amortization, convergence uncertainty, derivative work, movement and total memory at matched accuracy. Bound and explain retries.
-- [ ] **259.09** M3. Provide a pre-execution recommendation, overrides and replay across primal and derivative plans. Report eliminations, assumptions, stopping status and fallback.
+- [x] **259.08** Price setup amortization, convergence uncertainty, derivative work, movement and total memory at matched accuracy. Bound and explain retries.
+  - [x] [Skip 56 likely failed single attempts](echo-selection.md#avoiding-repeated-precision-failures) without removing numerical checks. See [whole-process memory and movement pricing](solver-workload.md).
+- [x] **259.09** M3. Provide a pre-execution recommendation, overrides and replay across primal and derivative plans. Report eliminations, assumptions, stopping status and fallback.
+  - [x] [Inspect the proposed method and derivative panels](solver-planning.md) before solving. Check rejections, stopping and locked replay.
 
 ### Numerical methods · [#290](https://github.com/mcencini/mrlang/issues/290) · [evidence](solver-acceptance.md)
 
 - [x] **290.01** M0. Map remaining rectangular, deficient, indefinite, nonsymmetric and changing-preconditioner workloads to current solvers, tapes and independent references.
   - [x] [Audit MRI systems, tape semantics and references](square-mri-solvers.md#which-equation-is-being-solved) including fixed versus changing preconditioners (#936).
-- [ ] **290.02** Specify applicability, real and complex pairings, residual and constraint tests, fixed or flexible preconditioners and failure status. Require evidence for symmetry and definiteness.
+- [x] **290.02** Specify applicability, real and complex pairings, residual and constraint tests, fixed or flexible preconditioners and failure status. Require evidence for symmetry and definiteness.
+  - [x] [Evidence](solver-decisions.md#admission-and-failure) — Specify operator, pairing, positivity, preconditioner, stopping and failure contracts for the admitted equations.
 - [x] **290.04** M1. Decide from measured workloads whether MINRES and restarted GMRES or flexible GMRES are warranted. For admitted methods bound storage, enforce metric and preconditioner rules, test orthogonalization, breakdown and true residuals.
   - [x] [Bound explicit restarted CPU GMRES](square-mri-solvers.md#explicit-restarted-gmres) and check breakdown and true residuals. [Defer MINRES and flexible GMRES](square-mri-solvers.md#indefinite-hard-constraints) for these workloads based on reduction to CG and fixed preconditioning (#936).
-- [ ] **290.05** Use #258 topology and reduction profiles to decide whether pipelining is justified. If so, test stability and residual replacement as an explicit algorithm.
+- [x] **290.05** Use #258 topology and reduction profiles to decide whether pipelining is justified. If so, test stability and residual replacement as an explicit algorithm.
+  - [x] [Evidence](solver-decisions.md#communication-decision) — Decline pipelining for replicated image vectors after counting Gloo collectives. Revisit for distributed Krylov vectors.
 - [x] **290.06** M2. Expose null spaces, range compatibility and explicit mean-zero, minimum-norm or constrained gauges. Exercise singular and incompatible right-hand sides without silent projection.
   - [x] [Certify the null space from active axes and whole-component masks](periodic-poisson.md) for systems and rank-deficient gradient fits. Check range before inversion and the gauge and original residual on return (#918).
 - [x] **290.07** Implement bounded field-split and Schur preconditioners with checked coupling and recovery. Keep the fine objective intact.
   - [x] [Recover coupled fields](field-split.md#coupling-and-recovery) with bounded tiled setup, native CG and a residual check on the original damped problem (#925).
 - [x] **290.08** Evaluate mask- and boundary-aware transfer, smoothing and coarse correction on eligible problems. Verify convergence against the fine system.
   - [x] [Check connected aggregates and symmetric smoothing](screened-poisson.md) on fixed 2D face operators with positive shift and periodic or closed boundaries (#930).
-- [ ] **290.09** M3. Integrate native tapes, fused vectors, basis memory, precision and communication. Check converged and exposed finite-step derivatives including preconditioner dependence.
+- [x] **290.09** M3. Integrate native tapes, fused vectors, basis memory, precision and communication. Check converged and exposed finite-step derivatives including preconditioner dependence.
+  - [x] [Check native bindings, solver state and derivatives](solver-execution.md) including invalidation and two-rank reductions.
+  - [x] [Guard the implicit GMRES contract](square-mri-solvers.md#converged-right-hand-side-derivatives) with tiled rank checks, saved weight versions and independent convergence checks for each solve.
   - [x] [Run explicit restarted GMRES on one CPU operator program](square-mri-solvers.md#cpu-execution) with caller-owned basis storage and a checked residual on the returned iterate.
-- [ ] **290.10** Expose explicit methods and legal #259 choices, with #260 sharing where compatible. Report breakdown, restart, gauge, work, memory and refusal reasons.
+- [x] **290.10** Expose explicit methods and legal #259 choices, with #260 sharing where compatible. Report breakdown, restart, gauge, work, memory and refusal reasons.
+  - [x] [Project onto prior solutions on explicit request](mix-acquisitions.md#explicit-recycled-cg) and report the active preconditioner, basis actions, work, bytes and residuals. Preserve independent iterative pins.
 
 ### Stencils and mechanics · [#287](https://github.com/mcencini/mrlang/issues/287) · [evidence](mechanics-acceptance.md)
 
 - [ ] **287.01** M0. Complete the common local IR across differences, convolution, wavelets and learned priors. Encode offsets, channels, varying coefficients, boundaries, masks, spacing, nonlinear expressions and reach.
+  - [x] [Represent omitted factors and independent channels](local-sparse-contract.md#mixed-degrees-and-independent-factor-channels) in CPU stencil terms, including derivative masks and malformed IR refusal.
   - [x] [Route channels and share coefficient slots](local-sparse-contract.md#channel-routes-and-shared-coefficients) in static local terms (#919).
 - [ ] **287.02** M1. Generate CPU and GPU AOT passes for general 2D and 3D stencils, arbitrary offsets, derivatives and Laplacians. Reuse compatible libraries.
   - [x] [Generate strided CPU gathers](local-sparse-contract.md#decimated-cpu-stencils) on 2D and 3D grids and replay odd Haar bands with JIT disabled (#929).
@@ -201,16 +254,22 @@ The remaining implementation work can proceed in parallel. The completed A40 com
   - [x] [Check real and complex pseudo-Huber derivatives](local-sparse-contract.md#smooth-robust-stencil-responses), including prebuilt CPU bundles with JIT disabled.
   - [x] [Check four-field polynomials](local-sparse-contract.md#local-polynomial-expressions), tied cubic higher derivatives and JIT-off bundle replay (#936).
   - [x] Verify the decimated transpose with clamped and periodic preimages, routed products and coarse coefficients (#929).
-- [ ] **287.04** Integrate TV, TGV and other eligible priors and solver steps. Retain independent comparisons with existing implementations.
+- [x] **287.04** Integrate TV, TGV and other eligible priors and solver steps. Retain independent comparisons with existing implementations.
+  - [x] [Compare TV, packed TGV, wavelets and learned filters](stencil-adapters.md) and retain optimized defaults.
 - [ ] **287.05** M2. Propagate reach, fuse and tile with halos. Price overlap, layout, traffic, cache, shared memory and registers. Compare direct, separable and transform routes only for equivalent operators.
-- [ ] **287.06** Validate #258 halo exchange, ownership, synchronization and time blocking without changing the update order or treating coupled tiles as independent solves.
-- [ ] **287.07** Integrate memory, solver and derivative planning with reach, legality, tiling and fallback diagnostics and explicit scheduling controls.
+  - [x] [Plan repeated scalar CPU stencils and tiled energy](stencil-planning.md). Compare direct, separable and FFT routes. Broader native fusion remains open.
+- [x] **287.06** Validate #258 halo exchange, ownership, synchronization and time blocking without changing the update order or treating coupled tiles as independent solves.
+  - [x] [Exchange owned rows and transpose their communication](stencil-halos.md) for finite CPU Jacobi updates. Check blocking and preserve ordering.
+- [x] **287.07** Integrate memory, solver and derivative planning with reach, legality, tiling and fallback diagnostics and explicit scheduling controls.
+  - [x] [Expose reach, legal schedules, fallback, memory after solver reservations and derivative checks](stencil-planning.md).
 
 ### Compiler verification · [#173](https://github.com/mcencini/mrlang/issues/173) · [evidence](verification-acceptance.md)
 
 - [ ] **173.01** Extend exact rewrite correspondence outside the normal rules to remaining gather, scatter, basis, map, sparse and local passes with checked premises.
-- [ ] **173.02** Attach theorem identifiers and guard certificates to MLIR rewrites. Evaluate MLIR hooks, SMT for shape, alias and index checks and Alive2 for supported LLVM fragments. Document trust boundaries.
+- [x] **173.02** Attach theorem identifiers and guard certificates to MLIR rewrites. Evaluate MLIR hooks, SMT for shape, alias and index checks and Alive2 for supported LLVM fragments. Document trust boundaries.
+  - [x] [Replay theorem and guard certificates at the Gram pass](gram-certificates.md) and evaluate MLIR verification, Z3 and Alive2 with negative controls.
 - [ ] **173.03** Establish memory and concurrency correspondence for emitted programs and schedules.
+  - [x] [Bound projection rows and private scratch](formal-verification.md#projected-cpu-epg-profile-writes) for the phased CPU profile worker at three widths. Test public empty projections and zero Jacobians.
   - [x] [Prove disjoint atomic tickets](formal-verification.md#cpu-epg-group-assignment-and-atomic-tickets) under explicit team and counter assumptions. Check actual fork and dispatch with simultaneous workers.
   - [x] [Prove coverage and exclusive signal writes](formal-verification.md#cpu-epg-signal-writes-across-vector-widths) for three CPU vector widths and test 59 tail and full lengths with Clang.
   - [x] [Verify routing of 84 ABI words and the voxel count](formal-verification.md#cpu-epg-launch-arguments-and-b1-reads) and inspect concrete native and ctypes launch packets (#936).
@@ -239,6 +298,7 @@ The remaining implementation work can proceed in parallel. The completed A40 com
 - [ ] **412.04** S4. Enumerate legal fusion, ownership, reduction, tiling, storage, recomputation, specialization, vectorization and unrolling alternatives, including mixed slab execution. Deduplicate and test bounded search against exhaustive small spaces and resource cliffs.
   - [x] [Force and validate all 156 runnable choices](scheduling-acceptance.md#cpu-coverage-at-equal-trial-budgets) in 24 synthetic runs and distinguish screening from final choice loss (#915).
 - [ ] **412.05** S5. Compare calibrated, diverse and pruned portfolios at equal build, binary, startup, workspace and trial budgets. Perturb calibration and preserve a legal fallback.
+  - [x] [Separate FFT buffer visits and worker waits](scheduling-acceptance.md#worker-waits-and-fft-buffer-visits) across two compilers and two affinity settings (#944).
   - [x] [Measure work distribution](scheduling-acceptance.md#four-worker-recheck) on two CPU builds with full trial costs. Keep the formula choice after the unstable 2D result (#941).
   - [x] [Check the 1,000-solve forecast](scheduling-acceptance.md#measuring-1000-additional-solves) against measured totals on both CPU builds, separating wins with and without a changed plan (#938).
   - [x] [Test a reuse threshold on complete CG solves](scheduling-acceptance.md#trial-payback-in-repeated-cpu-solves) across two CPU builds. It did not improve aggregate cost at either measured horizon (#931).
@@ -259,13 +319,17 @@ negative results. Each item below links back by issue number to phase 1.
 - [ ] **254.13** M2. Check phase, quantitative outputs and model sensitivity on Cartesian, non-Cartesian, subspace and off-resonance compositions. Use known truth, multiple SNRs and raw data where available. Report bias, RMSE, complex errors, residuals and convergence.
 - [ ] **254.16** M3. Check implicit gradients and dictionary active sets. Verify deterministic recovery on divergence, cancellation, near-singularity, underflow, overflow and unsupported hardware.
 - [ ] **254.20** M4. Compare automatic precision against the best fixed alternatives at matched accuracy and measured peak memory on complete MRI programs including quantitative reconstruction. Identify whether any substantial workload improves in time or peak memory.
-- [ ] **259.10** M3. Compare manual, pinned, custom and automatic choices for regular Cartesian, realistic non-Cartesian or subspace quantitative, and eligible nonlinear joint fitting problems. Include poor conditioning and default wins. Verify solution recovery and gradients.
-- [ ] **290.03** M0. Prioritize a small set of methods from measured scientific benefit, established implementations, license compatibility and deployment cost. Record why alternatives were retained or declined.
-- [ ] **290.11** M3. Compare ill-conditioned rectangular, eligible indefinite or coupled block and masked elliptic cases against small FP64 direct or SVD references, trusted external solvers and the strongest current path. Report true residuals, application counts and ordinary CG or circulant wins.
+- [x] **259.10** M3. Compare manual, pinned, custom and automatic choices for regular Cartesian, realistic non-Cartesian or subspace quantitative, and eligible nonlinear joint fitting problems. Include poor conditioning and default wins. Verify solution recovery and gradients.
+  - [x] [Compare complete MRI programs](solver-planning.md#imaging-comparisons) and [84 joint fits](echo-selection.md) against independent references, including poor conditioning and faster custom choices.
+- [x] **290.03** M0. Prioritize a small set of methods from measured scientific benefit, established implementations, license compatibility and deployment cost. Record why alternatives were retained or declined.
+  - [x] [Evidence](solver-decisions.md#methods-retained-and-declined) — Record workload, library and deployment decisions for the retained and declined methods.
+- [x] **290.11** M3. Compare ill-conditioned rectangular, eligible indefinite or coupled block and masked elliptic cases against small FP64 direct or SVD references, trusted external solvers and the strongest current path. Report true residuals, application counts and ordinary CG or circulant wins.
+  - [x] [Evidence](solver-decisions.md#structural-checks-and-reconstruction-error) — Compare ill-conditioned SENSE, coupled fields, constrained recovery and masked diffusion with independent SVD, direct and SciPy solves.
 - [ ] **287.08** M3. Benchmark general local operators in realistic MRI applications against current primitives and optimized stencil or library paths. Vary grids, radii, coefficients, masks and compositions. Report programmability, halo and intermediate bytes, time and memory. Check manufactured solutions separately from discrete equivalence.
 - [ ] **173.04** Bound precision, reduction order, library and NUFFT error separately from exact proofs. Verify CPU and device sums, packed ranges, approximation guards and gradients at unchanged tolerances.
 - [ ] **173.05** Connect #230 estimator, tangent, adjoint, calibration and fixed-point identities to implementation, source partitioning and backend arithmetic. Check conditional assumptions and independent references.
 - [ ] **412.07** S7. Complete the independent #151 host and A40 evaluation under the agreed protocol.
+  - [x] [Replay one repaired-choice development start](scheduling-acceptance.md#repaired-choice-on-one-development-start). Count all 248 primary hits, 184 with zero allowance and 246 at 1% sensitivity. Keep the aggregate open.
   - [ ] Report correctness, adjoints, whole solves and measured peaks. Compare a tractable exhaustive subset, top-k coverage, median and tail losses, randomized repeated timings, spread, build, size and first use.
   - [x] Record the [independent campaign judgment](https://github.com/mcencini/mrlang/issues/412#issuecomment-8252435771). Candidate `e74adb02` failed acceptance with 238 of 248 hits. The result stands. No evaluation inputs or rows are used for CPU development.
 
@@ -281,7 +345,10 @@ negative results. Each item below links back by issue number to phase 1.
 - [x] (259.10, 290.11) [Compare two shifts on a noisy masked image](screened-poisson.md#cpu-development-comparison) including setup, fine products, planned bytes and the plain CG win (#930).
 - [x] (290.03, 290.11) [Compare fixed-point coil completion and hard Fourier constraints](square-mri-solvers.md) with complex128 and SciPy references. Report the LSQR time and memory win despite more products (#936).
 - [x] (290.11) [Compare native and prior GMRES, LSQR and LSMR](square-mri-solvers.md#nonsymmetric-coil-consistency) on the same two calibrated equations. Include GMRES's larger workspace.
-- [ ] (259.10, 290.03, 290.11) Complete CPU solver comparisons and record which methods earned inclusion.
+- [x] (294.04, 290.11) [Measure CPU GMRES primal, forward, reverse and Hessian requests](square-mri-solvers.md#converged-right-hand-side-derivatives) against a direct complex128 solve at two grid sizes.
+- [x] (294.04, 290.11) Check the joint Hessian product for [trainable gains and mixing](square-mri-solvers.md#trainable-gains-and-mixing) against complex128 on two grids, including solve counts and modeled state.
+- [x] (290.03, 290.11) [Decide which methods earned inclusion](solver-decisions.md#methods-retained-and-declined) and document the independent CPU comparisons.
+- [x] (259.10) Compare manual, pinned and automatic choices on complete CPU programs, including [nonlinear joint fitting and derivative costs](echo-selection.md).
 - [ ] (287.08) Measure CPU halo, intermediate storage and realistic application costs.
 - [ ] (173.04–05) Check CPU numerical and uncertainty bounds against the implementation.
 - [ ] (412.07) Record the independent host evaluation when released under the agreed protocol. Development replays cannot substitute for it.
@@ -306,8 +373,8 @@ results. Hardware observations remain separate.
 
 - [ ] CPU review for #294 differential products and solver semantics
 - [ ] CPU review for #254 storage, arithmetic and error budgets
-- [ ] CPU review for #259 selection, locks and replay
-- [ ] CPU review for #290 solver applicability and recovery
+- [x] CPU review for #259 [selection, locks and replay](solver-workload.md#cpu-selection-review)
+- [x] CPU review for #290 [solver applicability and recovery](solver-delivery.md), including installed execution and [matched peak measurements](solver-peaks.md).
 - [ ] CPU review for #287 local rules and deployment
 - [ ] CPU review for #173 proof coverage and runtime correspondence
 - [ ] CPU review for #412 host planning, resources and evaluation
@@ -320,6 +387,7 @@ results. Hardware observations remain separate.
 - [ ] Close [#254](https://github.com/mcencini/mrlang/issues/254) after composable storage and arithmetic policies have guarded accuracy and fallback plus measured benefit on substantial workloads.
 - [ ] Close [#259](https://github.com/mcencini/mrlang/issues/259) after opt-in selection shows a practical advantage and explicit choices, custom steps, locks and replay remain available.
 - [ ] Close [#290](https://github.com/mcencini/mrlang/issues/290) after validated methods broaden the supported systems and preserve user-specified mathematics and algorithms.
+  - [ ] Verify on-device behavior of the [native solver choices](https://github.com/mcencini/mrlang/pull/854) with synchronized A40 measurements and report multi-device coverage or limits.
 - [ ] Close [#287](https://github.com/mcencini/mrlang/issues/287) after reusable local rules deliver correct derivatives, compositional fusion, memory-aware execution and measured MRI benefit.
 - [ ] Close [#173](https://github.com/mcencini/mrlang/issues/173) after the agreed proof obligations, compiler correspondence, numerical boundaries and deployment checks are documented and verified.
 - [ ] Close [#412](https://github.com/mcencini/mrlang/issues/412) after S1–S7 have linked integration and independent acceptance evidence within the agreed hardware scope.

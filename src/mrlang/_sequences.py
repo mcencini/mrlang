@@ -879,6 +879,10 @@ class SequenceModel(NonlinearOperator):
         if J is None:
             shape = (self.rows, columns, count)
             J = torch.empty(shape, dtype=torch.complex64, device=x.device)
+        if not self.rows and x.device.type == "cpu":
+            # No coefficients to simulate. Steady-state sizing divides by
+            # the bytes per voxel and requires a nonempty projection.
+            return J
         more = {}
         if derivatives and k:
             more = dict(
@@ -937,7 +941,11 @@ class SequenceModel(NonlinearOperator):
         return y, self._jacobian(J)
 
     def _relinearize(self, x: torch.Tensor, J: LinearOperator | None):
-        if J is None or isinstance(J, TorchOp):
+        if (
+            J is None
+            or isinstance(J, TorchOp)
+            or (not self.rows and x.device.type == "cpu")
+        ):
             return self._evaluate_and_linearize(x)
         held = J._factors()[0].weights
         columns = held.reshape(self.rows, self.ishape[0], -1)
@@ -954,7 +962,12 @@ class SequenceModel(NonlinearOperator):
 
     def _stored(self, device: torch.device) -> bool:
         """Whether the derivative can be kept in ``storage``."""
-        if self._phase is not None or self._turns or self.storage is None:
+        if (
+            (not self.rows and device.type == "cpu")
+            or self._phase is not None
+            or self._turns
+            or self.storage is None
+        ):
             return False
         need = 2 * self.rows * math.prod(self.ishape)
         # The ranks that have kernels.
@@ -1037,6 +1050,10 @@ class SequenceModel(NonlinearOperator):
         return self._jacobian(self._simulate(x, True))
 
     def _jacobian(self, J: torch.Tensor) -> LinearOperator:
+        if not self.rows and J.device.type == "cpu":
+            from ._algebra import Zero
+
+            return Zero(self.oshape, self.ishape)
         mix = Mix(J.reshape(self.rows, *self.ishape), self.ishape, axis=0)
         return mix @ RealPart(self.ishape, len(self.unknown))
 

@@ -1,0 +1,7 @@
+%inc = add i32 %hi, 1
+%prod = mul i32 %hi, %inc
+%half = udiv i32 %prod, 2
+%index = add i32 %half, %lo
+=>
+%half = lshr i32 %prod, 1
+%index = add i32 %half, %lo

@@ -29,6 +29,8 @@ import MriVerification.ProfileFlowProducts
 import MriVerification.ProfileLaunchProducts
 import MriVerification.ProfileStoreProducts
 import MriVerification.ProfileShares
+import MriVerification.ProfileProjectionProducts
+import MriVerification.ProfileDerivativeProducts
 import MriVerification.PassBindings
 import MriVerification.PassScratch
 import MriVerification.PassBorrow
@@ -601,6 +603,10 @@ import MriVerification.StencilShift
 #guard_msgs in
 #print axioms MriVerification.ProfileLaunch.forwarded
 
+/-- info: 'MriVerification.ProfileLaunch.sizedWorker' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.ProfileLaunch.sizedWorker
+
 /-- info: 'MriVerification.ProfileLaunch.worker' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in
 #print axioms MriVerification.ProfileLaunch.worker
@@ -684,6 +690,42 @@ import MriVerification.StencilShift
 /-- info: 'MriVerification.ProfileShares.signal' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms MriVerification.ProfileShares.signal
+
+/-- info: 'MriVerification.ProfileProjection.scratch' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.ProfileProjection.scratch
+
+/-- info: 'MriVerification.ProfileProjection.boundaries' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.ProfileProjection.boundaries
+
+/-- info: 'MriVerification.ProfileProjection.factor' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.ProfileProjection.factor
+
+/-- info: 'MriVerification.ProfileProjection.rows' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.ProfileProjection.rows
+
+/-- info: 'MriVerification.ProfileProjection.projectedByte' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.ProfileProjection.projectedByte
+
+/-- info: 'MriVerification.ProfileDerivative.unique' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.ProfileDerivative.unique
+
+/-- info: 'MriVerification.ProfileDerivative.readout' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.ProfileDerivative.readout
+
+/-- info: 'MriVerification.ProfileDerivative.jacobianByte' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.ProfileDerivative.jacobianByte
+
+/-- info: 'MriVerification.ProfileDerivative.input' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.ProfileDerivative.input
 
 /-- info: 'MriVerification.ProfileGuards.shapeRow' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in

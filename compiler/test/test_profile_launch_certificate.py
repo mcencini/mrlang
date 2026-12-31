@@ -12,13 +12,13 @@ pytestmark = indirect.pytestmark
 CHECKED = (
     indirect.parallel.ROOT / "verification/MriVerification/ProfileLaunchProducts.lean"
 )
-STRUCT = "{ " + ", ".join(["ptr"] * 85) + " }"
 
 
-def function(text, header):
+def function(text, header, words=85):
+    record = "{ " + ", ".join(["ptr"] * words) + " }"
     if text.count(header) != 1:
         raise ValueError(f"expected exactly one {header}")
-    body = text.split(header)[1].split("\n}", 1)[0].replace(STRUCT, "record")
+    body = text.split(header)[1].split("\n}", 1)[0].replace(record, "record")
     return deque(
         line.partition(";")[0].strip() for line in body.splitlines() if line.strip()
     )
@@ -40,8 +40,19 @@ def field(lines, base, ordinal):
     return name
 
 
-def capture(text):
-    lines = function(text, "define void @mrlang_kernel(")
+def capture(text, *, derivative=False):
+    # The derivative worker appends amplitude real and imaginary vectors,
+    # chain matrix and complex Jacobian, flattened into rank-1/1/2/3 memrefs.
+    extra = ["ptr", "ptr", "i64", "i64", "i64"] * 2
+    for rank in (2, 3):
+        extra += ["ptr", "ptr"] + ["i64"] * (1 + 2 * rank)
+    baseline = indirect.fixture("profile.ll").splitlines()[0]
+    if derivative:
+        more = ", ".join(f"{ty} %{i+86}" for i, ty in enumerate(extra))
+        baseline = baseline.removesuffix(") {") + ", " + more + ") {"
+    words_count = 111 if derivative else 85
+    integers = 77 if derivative else 59
+    lines = function(text, "define void @mrlang_kernel(", words_count)
     (signature,) = match(r"(.*)\) \{", lines.popleft())
     # Every width must have the exact same descriptor argument types.
     types = [arg.split()[0] for arg in signature.split(", ")]
@@ -50,36 +61,36 @@ def capture(text):
     header = "define internal void @mrlang_kernel_voxels(" + ", ".join(worker) + ") {"
     if (
         signature != ", ".join(args)
-        or len(args) != 84
-        or header != indirect.fixture("profile.ll").splitlines()[0]
+        or len(args) != words_count - 1
+        or header != baseline
         or header not in text
     ):
         raise ValueError("unexpected entry packet")
     expect(lines, "%structArg = alloca record, align 8")
     allocated = set()
-    for _ in range(59):
+    for _ in range(integers):
         (temp,) = match(r"(%\.reloaded\d*) = alloca i64, align 8", lines.popleft())
         allocated.add(temp)
     expect(lines, "br label %entry")
     expect(lines, "entry:")
-    width, shift = match(r"%85 = lshr i64 %(\d+), (\d+)", lines.popleft())
+    width, shift = match(rf"%{words_count} = lshr i64 %(\d+), (\d+)", lines.popleft())
     expect(
         lines,
         "%omp_global_thread_num = call i32 @__kmpc_global_thread_num(ptr nonnull @1)",
     )
     words = {f"%{i}": i + 1 for i, kind in enumerate(types) if kind == "ptr"}
-    for _ in range(59):
+    for _ in range(integers):
         source, temp = match(
             r"store i64 %(\d+), ptr (%\.reloaded\d*), align 4", lines.popleft()
         )
         if temp not in allocated:
             raise ValueError("missing or duplicate integer temporary")
         allocated.remove(temp)
-        words[temp] = 0 if source == "85" else int(source) + 1
+        words[temp] = 0 if int(source) == words_count else int(source) + 1
     expect(lines, "br label %omp_parallel")
     expect(lines, "omp_parallel:")
     slots = []
-    for i in range(85):
+    for i in range(words_count):
         target = field(lines, "%structArg", i)
         (src,) = match(
             rf"store ptr (%[.\w]+), ptr {re.escape(target)}, align 8", lines.popleft()
@@ -100,21 +111,21 @@ def extract(text):
     return route(text, 4)
 
 
-def route(text, lanes):
+def route(text, lanes, *, derivative=False):
     if lanes not in (4, 8, 16):
         raise ValueError("unexpected EPG vector width")
-    width, shift, slots, types = capture(text)
-    lines = function(text, "define internal void @mrlang_kernel..omp_par(")
+    width, shift, slots, types = capture(text, derivative=derivative)
+    lines = function(text, "define internal void @mrlang_kernel..omp_par(", len(slots))
     expect(lines, "ptr noalias %tid.addr, ptr noalias %zero.addr, ptr %0) #0 {")
     expect(lines, "omp.par.entry:")
     sources = {}
-    for i in range(85):
+    for i in range(len(slots)):
         address = field(lines, "%0", i)
         (name,) = match(
             rf"(%[.\w]+) = load ptr, ptr {re.escape(address)}, align 8", lines.popleft()
         )
         sources[name] = i
-    for _ in range(59):
+    for _ in range(types.count("i64") + 1):
         name, pointer = match(
             r"(%\d+) = load i64, ptr (%[.\w]+), align 4", lines.popleft()
         )
@@ -129,9 +140,17 @@ def route(text, lanes):
     loop = loop.replace("$SMALL", str(lanes + 1)).replace(
         "$SHIFT", str(lanes.bit_length() - 1)
     )
+    if derivative:
+        # Eighteen more integer reloads precede the same static loop.
+        loop = re.sub(
+            r"%(\d+)", lambda m: f"%{int(m[1])+18}" if int(m[1]) >= 60 else m[0], loop
+        )
+    start = 88 if derivative else 70
     if list(lines) != loop.replace("$WORKER", calls[0]).splitlines():
         raise ValueError("unexpected group schedule or worker call site")
-    (given,) = match(r"call void @mrlang_kernel_voxels\(i64 %70, (.*)\) #0", calls[0])
+    (given,) = match(
+        rf"call void @mrlang_kernel_voxels\(i64 %{start}, (.*)\) #0", calls[0]
+    )
     reloads = []
     for arg, kind in zip(given.split(", "), ["i64", *types], strict=True):
         (name,) = match(rf"{kind} (%[.\w]+)", arg)

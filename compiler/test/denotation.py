@@ -953,6 +953,9 @@ class Meaning:
         clamp = step.attrs.get("clamp", [False] * rank)
 
         routes = step.attrs.get("routes")
+        channels = step.attrs.get("factor_channels")
+        active = step.attrs.get("active_terms")
+        terms = len(offsets) // rank
         domain, codomain = ends(step.types[0])
         strides = step.attrs.get("strides", [1] * rank)
         grid = (given.shape if step.attrs.get("by_weights") else domain)[-rank:]
@@ -971,7 +974,9 @@ class Meaning:
         def apply(x, weights, adjoint):
             out = np.zeros(domain if adjoint else codomain, dtype=x.dtype)
             for p in np.ndindex(*codomain[-rank:]):
-                for t in range(len(offsets) // rank):
+                for t in range(terms):
+                    if active is not None and not active[t]:
+                        continue
                     if routes is None:
                         target, source, slot = p, (), t
                     else:
@@ -982,8 +987,14 @@ class Meaning:
                         continue
                     w = weights[slot] if weights.ndim == 1 else weights[(slot, *p)]
                     for j, factor in enumerate(factors):
+                        chosen = source
+                        if channels is not None:
+                            c = channels[j * terms + t]
+                            if c == -1:
+                                continue
+                            chosen = (c,) if routes is not None else ()
                         shifts = step.attrs["factor_offsets"][j * len(offsets) :]
-                        r = index(grid, p, source, shifts, t)
+                        r = index(grid, p, chosen, shifts, t)
                         if r is None:
                             break
                         w = w * factor[r]

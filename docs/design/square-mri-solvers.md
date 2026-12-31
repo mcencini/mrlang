@@ -55,9 +55,11 @@ if not r.converged:
     raise RuntimeError((r.status, r.residual))
 ```
 
-The operator must map a space to itself and pass the fixed CPU
-`least_squares` checks. Supply complex64 data. No arbitrary callbacks,
-trainable tensors, preconditioning, transforms or implicit gradients.
+Supply a square operator and complex64 CPU data. The default requires
+fixed inputs satisfying the `least_squares` checks. Opt in to derivatives
+for [right-hand sides](#converged-right-hand-side-derivatives) and
+[trainable gains and mixing](#trainable-gains-and-mixing). Arbitrary
+callbacks, preconditioning and external torch.func transforms are unsupported.
 Use the ordinary complex Euclidean pairing. The loop starts from zero
 and never forms a normal. The caller specifies a total Arnoldi step cap
 and restart interval from 1 through 128. Matrix-free products use existing
@@ -114,6 +116,158 @@ The single-precision CPU `solvers` module includes the header directly.
 `tools/build_modules.py` recompiles this translation unit when building
 the module, and the wheel packages the existing module. No dedicated
 kernel or new library is needed.
+
+### Converged right-hand-side derivatives
+
+Use `implicit=True` to differentiate the solution of `A x = b` in b
+with A fixed and nonsingular. The same GMRES settings apply to every
+solve. This contract concerns the unique solution. There is no gradient
+through the restart count, Arnoldi steps or stopping test.
+
+```python
+b = b.detach().requires_grad_()
+x = mr.gmres(a, b, restart=2, iters=20, tol=1e-5, implicit=True).x
+energy = x.abs().square().sum()
+grad = torch.autograd.grad(energy, b, create_graph=True)[0]
+direction = torch.ones_like(b)
+hvp = torch.autograd.grad(grad, b, direction)[0]
+```
+
+With the complex Euclidean pairing, linearization and its transpose give
+
+```text
+A dx   = db             forward-mode tangent
+A.H db_bar = x_bar      reverse-mode cotangent
+H db   = 2 A^-H A^-1 db for energy = ||x||².
+```
+
+The backward solve therefore uses the adjoint operator even for
+nonsymmetric A. The fixed-data autograd wrapper records weight versions
+and identities. It retains neither the Arnoldi basis nor intermediate
+iterates. In-place changes and replaced sources fail on backward. A
+failed true-residual test raises in this mode for the primal, tangent or
+adjoint, including when a zero-load primal has already converged.
+A small residual does not bound forward error independently of conditioning.
+
+Only products of individually invertible factors are admitted, including
+their adjoints. Unitary FFTs need no numerical check. Diagonal weights
+must be finite and nonzero. Each dense k by k Mix matrix must be finite
+and its smallest singular value must exceed
+`k * eps(float32) * largest singular value`, using a complex128 SVD.
+This is a numerical guard. It does not certify the conditioning of a
+long product. Zero masks, unmatched rectangular factors and unverified
+encodings are rejected, even if a particular load admits a solution.
+The masked system below therefore remains outside this derivative
+contract. Ordinary PyTorch reverse mode and
+`torch.autograd.forward_ad` are covered.
+
+For a Mix weight tensor with rank d, reserve `64 (k²+k+d)` bytes per
+site for gathered and widened blocks, short factors and coordinates.
+The solver peak is the larger of the Arnoldi estimate and one site of
+the largest Mix check. Process up to 1024 sites within that peak and
+check broadcast copies once. Validation finishes before basis allocation.
+Each derivative replays the original state limit and checks the current
+enclosing memory budget. Peak solver state is per solve, excluding
+caller inputs, retained outputs, operator storage and library scratch.
+
+#### Calibration cost
+
+`test_gmres_grad.py` constructs a two-receiver Cartesian calibration
+`A = F W F.H D`. W varies over the image and couples the two channels
+asymmetrically. D is a nonzero complex gain in sample space. On a
+4 by 4 grid the test assembles an independent complex128 Fourier matrix
+and compares primal, JVP, VJP and a quadratic-loss Hessian product.
+It also checks the complex adjoint identity and centered perturbations
+of size 0.25, 0.125 and 0.0625. The same test exercises the Python
+fallback.
+
+This family has a particularly strong direct baseline. Apply
+`D^-1 F W^-1 F.H` using PyTorch FFTs and batched two-channel solves
+in complex128. Differentiate that reference directly. The table compares
+complete calls, including the primal for each derivative. GMRES uses
+restart 5, at most 60 steps and relative tolerance 2e-6. All individual
+relative residuals were below 6.45e-7. The relative errors compare the
+returned quantity with the direct reference.
+
+| Grid | Request | GMRES products | Relative error | GMRES wall / CPU ms | Direct wall / CPU ms |
+|---|---|---:|---:|---:|---:|
+| 8² | Primal | 12 | 2.85e-7 | 3.520 / 3.523 | 0.100 / 0.100 |
+| 8² | JVP | 24 | 3.04e-7 | 10.628 / 10.631 | 0.316 / 0.318 |
+| 8² | VJP | 24 | 3.40e-7 | 7.877 / 7.882 | 0.599 / 0.598 |
+| 8² | HVP | 48 | 5.11e-7 | 15.608 / 15.602 | 0.997 / 0.999 |
+| 32² | Primal | 12 | 6.76e-7 | 6.195 / 6.196 | 0.250 / 0.251 |
+| 32² | JVP | 24 | 6.91e-7 | 11.814 / 11.818 | 0.560 / 0.562 |
+| 32² | VJP | 24 | 6.39e-7 | 12.777 / 12.780 | 0.730 / 0.732 |
+| 32² | HVP | 48 | 1.07e-6 | 25.891 / 25.895 | 3.604 / 3.607 |
+
+The modeled GMRES state was 37,120 bytes at 8² and 559,360 bytes at
+32². Times are medians of seven warmed calls pinned to a single CPU,
+including factor checks and operator binding. Concurrent work used
+about 2.40 other CPUs and the cgroup experienced 12 throttled periods
+during the process. A prior run during heavy compilation saw 339 such
+periods and the 32² GMRES HVP took 80.73 ms wall time. The direct
+reference used less process CPU time for every request in both runs.
+These results support retaining explicit GMRES selection on this
+separable family.
+
+### Trainable gains and mixing
+
+The same `implicit=True` contract supports simultaneous changes in b
+and full-precision float32 or complex64 CPU weights. For example, take
+data of shape `(2, n, n)`, dense receiver matrices of shape `(2, 2, n, n)`
+and nonzero gains of shape `(n, n)` shared by both channels.
+
+```python
+b, matrix, gain = [v.detach().requires_grad_() for v in (b, matrix, gain)]
+f = mr.FFT(b.shape, axes=(1, 2))
+a = f @ mr.Mix(matrix, b.shape) @ f.H @ mr.Diagonal(gain, b.shape)
+x = mr.gmres(a, b, restart=5, iters=60, tol=2e-6, implicit=True).x
+loss = torch.view_as_real(x).square().sum()
+grad = torch.autograd.grad(loss, (b, matrix, gain), create_graph=True)
+```
+
+With parameter vector w, output cotangent g and the real part of the
+complex Euclidean pairing, use
+
+```text
+A dx  = db - dA[dw] x
+A.H y = g
+grad_b = y
+Re <grad_w, dw> = -Re <y, dA[dw] x>.
+```
+
+Rebuild the numerical operator from current weight sources on each
+call. The weight partial holds x fixed while differentiating the
+residual. Keep x and y connected for subsequent derivatives, including
+the dependence of the adjoint solution on w. Repeated occurrences of a
+weight contribute to the same gradient. Ordinary backward saves the
+solution and source tensors for each solve. The per-solve state limit
+above excludes those retained outputs, operator copies, gradients and
+the PyTorch differentiation graph. A source change before backward
+invalidates that solve.
+
+Admit square FFT, Diagonal, dense Mix and fixed Sampling factors and
+their adjoints subject to the same nonsingularity checks. Use Diagonal
+for continuous gains. Trainable sampling masks, packed or rounded
+weights and rectangular intermediates are outside this contract.
+
+`test_gmres_parameters.py` compares joint derivatives on the 4 by 4
+calibration against a dense complex128 solve. Centered differences of
+the reference gradients at offsets ±2e-5 check reverse over reverse,
+forward over reverse and reverse over forward Hessian products. The
+test covers native and Python GMRES, real and complex gains, shared
+weights, rejected factors and convergence failures.
+
+Run `python src/tests/test_gmres_parameters.py` with a native CPU build
+to compare a full joint Hessian product with the direct FFT and small
+matrix solves above. Each product took four GMRES solves of 12 products
+each, excluding residual partials. Each solve reached relative residual
+below 6.57e-7. The maximum relative errors over b, matrix and gain stayed
+below 7.10e-7 at 8² and 1.38e-6 at 32². Median wall times over seven
+warm trials were 81.6 and 127.6 ms for GMRES versus 4.1 and 10.6 ms
+for the direct reference. These are development diagnostics with an
+unoptimized solver library. The process was pinned to one CPU with
+concurrent work using 3.63 other CPUs and 422 throttling periods.
 
 ## Nonsymmetric coil consistency
 
@@ -207,7 +361,8 @@ inverse to the basis combination can give a wrong answer even when
 each inverse is positive diagonal. Neither measured problem requires
 that extra basis. Defer FGMRES pending a measured use case.
 The projected solver still calls PyTorch.
-No GPU execution, standalone AOT or derivative claims are made here.
+GPU execution, standalone AOT and finite-step derivatives remain outside
+this scope.
 
 ### Reproduce
 
@@ -218,7 +373,8 @@ SciPy 1.17 or a compatible version.
 export PYTHONPATH=$PWD:$PWD/src:$PWD/src/tests
 export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
 export CUDA_VISIBLE_DEVICES='' MRLANG_WISDOM=0
-python -m pytest -q src/tests/test_{gmres,square_mri}.py
+python -m pytest -q src/tests/test_{gmres,gmres_grad,square_mri}.py
 # Choose an available core. The reported timings used core 4.
+taskset -c 4 python src/tests/test_gmres_grad.py
 for run in 1 2 3; do taskset -c 4 python src/tests/test_square_mri.py; done
 ```

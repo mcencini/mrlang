@@ -19,6 +19,11 @@ refer to `src/tests/test_<name>.py` unless qualified.
   lowering and both generated adjoints (`stencil_routes`).
 - [x] [Multiply two shifted field samples](local-sparse-contract.md#products-of-two-local-samples)
   and support quadratic expressions with tied fields (`stencil_products`).
+- [x] [Mix polynomial degrees and channel counts](local-sparse-contract.md#mixed-degrees-and-independent-factor-channels)
+  in one local sum. Check omitted factors, partial derivatives, decimated
+  boundaries and bundles (`stencil_mixed`).
+- [x] Generate [bounded derivative bundles](local-sparse-contract.md#bounded-derivative-bundles) for mixed
+  degrees and replay higher derivatives without JIT (`stencil_bundle_masks`).
 - [x] [Apply real and complex smooth penalties and gradients](local-sparse-contract.md#smooth-robust-stencil-responses)
   to stencil sums. Check nested derivatives and JIT-off replay (`stencil_smooth`).
 - [x] [Generate local polynomial terms](local-sparse-contract.md#local-polynomial-expressions)
@@ -98,7 +103,7 @@ restriction and transposes. Variable coefficients generally break invariance.
   multiplicities. Nonlinear JVPs and VJPs compose around them. Gradient
   stacks and flux arrays remain materialized. General parallel reductions
   and race freedom need validation.
-- [ ] Integration with existing priors. `smooth_tv` exercises reconstruction
+- [x] [Integrate TV, TGV, wavelets and learned priors](stencil-adapters.md). `smooth_tv` exercises reconstruction
   and implicit gradients. `differences` and `vector_differences` compare
   TV and TGV components. Existing optimized implementations remain.
   General substitution and performance parity are open.
@@ -109,15 +114,16 @@ restriction and transposes. Variable coefficients generally break invariance.
   (#627, #637). See `elastic_steps` and `elastic_equilibrium`.
   [Finite strain](grid-finite-strain.md) adds `mr.elastic_equilibrium`
   with supports and reactions (`elastic_equilibrium_api`).
-- [ ] Propagate reach, fuse and tile. Region analysis alone gives no
-  chosen halo, traffic estimate, cache model or fused execution.
-- [ ] Coordinate partitioning with #258. The bounded two-step reference
-  checks ownership. No distributed exchange, overlap or iteration blocking
-  is established. Never solve halo-coupled tiles independently.
-- [ ] Generic planning and controls. Explicit discretizations and iteration
-  limits bind these examples. No general custom derivative or schedule
-  interface, memory-aware selection or plan diagnostics for stencil fusion.
-  Do not change method, step, precision, grid or tolerance to fit.
+- [ ] Propagate reach, fuse and tile. [Scalar CPU plans](stencil-planning.md)
+  price repeated stencil halos and tiled energy. General mixed fusion remains open.
+- [x] Coordinate partitioning with #258. [Synchronous CPU halos](stencil-halos.md)
+  use balanced ownership, blocking Gloo exchanges and a shrinking valid
+  region for each Jacobi block. Check remote adjoints and one-sided sends.
+  No asynchronous overlap, independent tile solves or GPU claim.
+- [x] [Generic solver and derivative planning controls](stencil-planning.md)
+  for supported scalar recurrences. Account for reserved solver vectors,
+  select a legal representation under memory pressure and refuse stale
+  weights or infeasible pins. The solver and update order stay fixed.
 
 ## M3 — Applications
 
@@ -148,7 +154,7 @@ the repository root. Check for skipped compiler tests.
 export PYTHONPATH="$PWD/src:$PWD/src/tests" MRLANG_JIT=1
 export MRLANG_OPT="$PWD/build/compiler/mrlang-opt" CUDA_VISIBLE_DEVICES=''
 python -m pytest -q src/tests/test_{face_applications,dirichlet_poisson,mixed_poisson}.py
-python -m pytest -q src/tests/test_{stencil,stencil_routes,stencil_products,stencil_polynomials,stencil_smooth,stencil_strides,differences,vector_differences,face_flux,smooth_tv}.py
+python -m pytest -q src/tests/test_{stencil,stencil_routes,stencil_products,stencil_polynomials,stencil_mixed,stencil_smooth,stencil_strides,differences,vector_differences,face_flux,smooth_tv}.py
 python -m pytest -q src/tests/test_{elastic_steps,elastic_equilibrium,elastic_equilibrium_api}.py
 python -m pytest -q compiler/test/test_{local_stencil,stencil_lowering}.py
 MRLANG_LOCAL_SEED=287 python compiler/test/test_local_operator_contract.py -v

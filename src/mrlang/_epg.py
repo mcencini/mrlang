@@ -32,7 +32,7 @@ import torch
 
 from ._autograd import plain
 from ._call import call
-from ._epg_profile import ARRAY, _check_profile
+from ._epg_profile import ARRAY, _check_derivatives, _check_profile
 from ._links import (
     BY_DELAY,
     BY_EFFICIENCY,
@@ -1112,6 +1112,22 @@ def simulate(
     voxels = signal.shape[-1]
     if voxels == 0:
         return
+    if device.type == "cpu" and basis is not None:
+        # The projected worker divides the output row count by the number
+        # of coefficients and uses the quotient to index part boundaries.
+        if (
+            basis.ndim != 2
+            or tables.parts < 1
+            or not basis.shape[0]
+            or basis.shape[0] * tables.parts != tables.samples
+            or signal.shape != (basis.shape[1] * tables.parts, voxels)
+        ):
+            raise ValueError("invalid CPU EPG projection basis, parts or output rows")
+        if not basis.shape[1]:
+            return
+    if wrt and device.type == "cpu" and tables.profile is not None:
+        rows = tables.samples if basis is None else basis.shape[1] * tables.parts
+        _check_derivatives(signal, jacobian, chain, amplitude, rows, len(wrt), voxels)
     given = (basis, wrt, amplitude, chain, jacobian)
     if tables.profile is not None and not REPEATED:
         if simulated(tables, tissue, signal, *given):

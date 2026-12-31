@@ -400,15 +400,35 @@ LogicalResult StencilOp::verify() {
     return emitOpError("needs complete nonempty offset vectors");
   if (!getFactor().empty() != getFactorOffsets().has_value())
     return emitOpError("needs factor and factor_offsets together");
+  size_t terms = getOffsets().size() / rank;
+  if (auto active = getActiveTerms(); active && active->size() != terms)
+    return emitOpError("needs one active flag per term");
+  auto channels = getFactorChannels();
+  if (channels && (getFactor().empty() || channels->size() % terms ||
+                   channels->size() / terms != getFactor().size()))
+    return emitOpError("needs one channel per factor and term");
   if (auto offsets = getFactorOffsets()) {
     if (offsets->size() % getOffsets().size() ||
         offsets->size() / getOffsets().size() != getFactor().size())
       return emitOpError("each factor needs one offset per term");
-    for (Value z : getFactor())
-      if (z.getType() != field)
-        return emitOpError("each factor needs the field type");
+    for (auto [j, z] : llvm::enumerate(getFactor())) {
+      auto type = cast<RankedTensorType>(z.getType());
+      if (!channels || !routes) {
+        if (type != field)
+          return emitOpError("each factor needs the field type");
+      } else if (type.getRank() != field.getRank() ||
+                 type.getDimSize(0) <= 0 || type.getElementType() != elem ||
+                 type.getShape().drop_front() != field.getShape().drop_front()) {
+        return emitOpError("each routed factor needs the field grid and element type");
+      }
+      if (channels) {
+        int64_t extent = routes ? type.getDimSize(0) : 1;
+        for (auto c : channels->slice(j * terms, terms))
+          if (c < -1 || c >= extent)
+            return emitOpError("factor channel outside its declared extent");
+      }
+    }
   }
-  size_t terms = getOffsets().size() / rank;
   if (!weights.getRank() || weights.getDimSize(0) <= 0 ||
       (weights.getRank() != 1 &&
        weights.getShape().drop_front() != grid.getShape().drop_front(leading)))

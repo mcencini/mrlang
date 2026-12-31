@@ -21,14 +21,14 @@ STORE = Template(Path(__file__).with_name("profile-store.ll.in").read_text())
 
 
 @functools.cache
-def compiled(lanes):
+def compiled(lanes, projected=False):
     from mrlang._epg import epg_form
 
-    form = epg_form((), True, True, False, 0, "profile")
+    form = epg_form((), True, True, projected, 0, "profile")
     return indirect.compile_cpu(form, f"--mri-lower-epg=lanes={lanes}")
 
 
-def extract(text, lanes):
+def extract(text, lanes, *, projected=False):
     # This is the packet accepted in ProfileLaunchProducts. The other
     # widths change only the group size in the static loop.
     if launch.route(text, lanes) != launch.extract(compiled(4)):
@@ -47,15 +47,16 @@ def extract(text, lanes):
             r"(?m)(?<=%)(1\d{3})\b|^1\d{3}(?=:)", lambda m: str(int(m[0]) + delta), s
         )
 
-    for line in (
-        "%1241 = mul i64 %1238, %21",
-        "%1242 = getelementptr i32, ptr %17, i64 %1241",
-        "%1391 = getelementptr i32, ptr %1242, i64 2",
-        "%1392 = load i32, ptr %1391, align 4",
-        "%1393 = sext i32 %1392 to i64",
-    ):
-        if lift(line) not in worker:
-            raise ValueError("unexpected sample-row address")
+    if not projected:
+        for line in (
+            "%1241 = mul i64 %1238, %21",
+            "%1242 = getelementptr i32, ptr %17, i64 %1241",
+            "%1391 = getelementptr i32, ptr %1242, i64 2",
+            "%1392 = load i32, ptr %1391, align 4",
+            "%1393 = sext i32 %1392 to i64",
+        ):
+            if lift(line) not in worker:
+                raise ValueError("unexpected sample-row address")
 
     first = next(i for i, line in enumerate(worker) if line.startswith(f"%{base} ="))
     end = worker.index(lift("1435:"))
@@ -88,6 +89,9 @@ def extract(text, lanes):
         TAIL=tail,
         MASK=", ".join(f"i32 {n}" for n in mask),
     )
+    if projected:
+        # The projection certificate checks the coefficient/part row definition.
+        expected = expected.replace("%1393,", "%1410,")
     if body != lift(expected).splitlines():
         raise ValueError("unexpected signal store")
     terms = [lanes, lanes.bit_length() - 1, start, threshold, tail]
