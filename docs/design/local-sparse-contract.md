@@ -189,8 +189,8 @@ The C++ checks also cover composition across a periodic seam and signed
 
 ## Weighted finite offsets in the MRI dialect
 
-The internal `mri.stencil` linear operator maps one real or complex field
-on a fixed grid to another of the same type. This example sums two
+The scalar form of `mri.stencil` maps one real or complex field on a
+fixed grid to another of the same type. This example sums two
 weighted neighbours, one row above and one column to the right. The first
 axis has zero exterior and the second wraps.
 
@@ -223,8 +223,9 @@ vectors, one explicit boundary flag per axis, and f32 or f64 components.
 Weights match either the field or its real component. Both directions use
 the same bounded displacement calculation as tile analysis. Each application
 generates one parallel Linalg gather with the term list expanded in its body.
-Code size therefore grows with the number of terms and axes. This lowering
-does not yet handle channel mixing or dynamic shapes.
+Code size therefore grows with the number of terms and axes. The
+[routed form](#channel-routes-and-shared-coefficients) adds channel
+mixing. Dynamic shapes remain unsupported.
 
 Run `pytest compiler/test/test_stencil_lowering.py` with the compiler built.
 The CPU test compares generated forward, adjoint and normal products to
@@ -252,7 +253,7 @@ the real part under the real inner product. Zero-exterior terms outside
 the grid contribute zero. Clamped axes use the forward clamped coordinate
 of the fixed field. A spatial coefficient receives its own value
 at each point. A shared coefficient sums across all grid axes. Duplicate
-offsets still represent distinct parameters.
+offsets still represent distinct parameters in the scalar form.
 
 The coefficient adjoint uses a Linalg loop over terms and grid points.
 Only shared weights require reduction. The implementation uses the same
@@ -299,6 +300,55 @@ outside the public namespace and the solver planner.
 Run `pytest src/tests/test_stencil.py` with the compiler available. The
 tests enable JIT in an isolated cache, compare the emitted CPU loops to
 differentiable pointwise sums, and check first and second derivatives.
+
+## Channel routes and shared coefficients
+
+The optional `routes` attribute on `mri.stencil` encodes one triple of
+zero-based indices per displacement in the order used by
+[`LocalStencil.h`](../../compiler/include/mrlang/Dialect/MRI/LocalStencil.h).
+Each triple names an output channel, an input channel and a coefficient
+slot. The verifier checks the channel and slot ranges. The leading
+channel axis has no displacement or exterior rule. The input and output
+may have different channel counts on the same spatial grid.
+
+For example, the following divergence-like sum takes two forward
+differences with the same pair of coefficients. The row extension
+clamps to its endpoint and the column extension wraps.
+
+```python
+import torch
+from mrlang._stencil import stencil
+
+x = torch.randn(2, 3, 5, dtype=torch.complex64)
+w = torch.tensor([-1., 1.], requires_grad=True)
+rule = dict(
+    offsets=[(0, 0), (1, 0), (0, 0), (0, 1)],
+    periodic=[False, True], clamp=[True, False],
+    channels=(2, 1),
+    routes=[(0, 0, 0), (0, 0, 1), (0, 1, 0), (0, 1, 1)],
+)
+y = stencil(x, w, **rule)
+back = stencil(y, w, adjoint=True, **rule)
+(dw,) = torch.autograd.grad(y.abs().square().sum(), w)
+```
+
+A single generated gather owns each destination element. For the field
+adjoint it matches the input channel, visits all boundary preimages and
+reads the conjugated coefficient at each original output point. For the
+coefficient adjoint it matches the slot and sums all uses. A sitewise
+slot has one result per point. A spatially shared slot also reduces over
+the grid. Duplicate contributions remain distinct and unused destinations
+are zero. No channel scatter or intermediate stack of shifted fields is
+needed. The implementation expands terms in the loop body and tests their
+channel or slot, so large filter banks still need performance evaluation.
+
+Run `python -m pytest -q src/tests/test_stencil_routes.py` with the CPU
+compiler. Independent scalar sums and their PyTorch pullbacks cover
+2D and 3D mixed boundaries, unequal channel counts, repeated slots,
+joint JVPs and real or complex weights. A prebuilt bundle replays both
+adjoints with JIT disabled. `compiler/test/test_stencil_lowering.py`
+also checks forward, adjoint and normal products in both domains against
+an independent NumPy scatter and basis probes under AddressSanitizer.
 
 ## Differentiable finite differences
 

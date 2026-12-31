@@ -952,12 +952,21 @@ class Meaning:
         rank = len(periodic)
         clamp = step.attrs.get("clamp", [False] * rank)
 
+        routes = step.attrs.get("routes")
+        domain, codomain = ends(step.types[0])
+
         def apply(x, weights, adjoint):
-            out = np.zeros_like(x)
-            for p in np.ndindex(x.shape):
-                for t in range(len(weights)):
+            out = np.zeros(domain if adjoint else codomain, dtype=x.dtype)
+            grid = x.shape[-rank:]
+            for p in np.ndindex(grid):
+                for t in range(len(offsets) // rank):
+                    if routes is None:
+                        target, source, slot = p, (), t
+                    else:
+                        o, i, slot = routes[3 * t : 3 * t + 3]
+                        target, source = (o, *p), (i,)
                     q = []
-                    for a, n in enumerate(x.shape):
+                    for a, n in enumerate(grid):
                         i = p[a] + offsets[t * rank + a]
                         if clamp[a]:
                             i = max(0, min(i, n - 1))
@@ -965,11 +974,12 @@ class Meaning:
                             break
                         q.append(i % n)
                     else:
-                        w = weights[t] if weights.ndim == 1 else weights[(t, *p)]
+                        w = weights[slot] if weights.ndim == 1 else weights[(slot, *p)]
+                        index = (*source, *q)
                         if adjoint:
-                            out[tuple(q)] += w.conjugate() * x[p]
+                            out[index] += w.conjugate() * x[target]
                         else:
-                            out[p] += w * x[tuple(q)]
+                            out[target] += w * x[index]
             return out
 
         if not step.attrs.get("by_weights"):
