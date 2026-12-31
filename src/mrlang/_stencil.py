@@ -5,8 +5,9 @@ from __future__ import annotations
 import contextlib
 import ctypes
 import functools
+import itertools
 import operator
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextvars import ContextVar
 from pathlib import Path
 from typing import NamedTuple
@@ -493,7 +494,7 @@ def _form(spec, missing):
 
 
 # Restrict the override to stencil calls in the current execution context.
-_bundle: ContextVar[ctypes.CDLL | set[_Spec] | None] = ContextVar(
+_bundle: ContextVar[Callable | set[_Spec] | None] = ContextVar(
     "stencil_bundle", default=None
 )
 
@@ -505,15 +506,111 @@ def _path(directory):
     return Path(directory).resolve() / f"stencils_cpu{target.suffix}"
 
 
+def _bits(flags):
+    return sum(int(flag) << t for t, flag in enumerate(flags))
+
+
+def _masked(spec, mask):
+    active = tuple(bool(mask & (1 << t)) for t in range(len(spec.offsets)))
+    return spec._replace(active_terms=() if all(active) else active)
+
+
+def _runs(spec):
+    """Contiguous terms with the same factor presence stay together."""
+    start = 0
+    previous = None
+    for t, channels in enumerate(zip(*spec.factor_channels, strict=True)):
+        signature = tuple(c >= 0 for c in channels)
+        if previous is not None and signature != previous:
+            yield (1 << t) - (1 << start)
+            start = t
+        previous = signature
+    if previous is not None:
+        yield (1 << len(spec.offsets)) - (1 << start)
+
+
+def _bundle_masks(spec):
+    """Enumerate exact partials only while cheaper than disjoint runs."""
+    full = (1 << len(spec.offsets)) - 1
+    supports = tuple(_bits(c >= 0 for c in row) for row in spec.factor_channels)
+    rows = set(supports) - {0, full}
+    direct = {full, *rows}
+    if len(rows) < 2:
+        return direct
+    # Every mixed partial outside direct is a subset of a pairwise
+    # intersection outside direct. Take the first intersection in its
+    # construction that leaves direct. Only those terms need split forms.
+    required = 0
+    for left, right in itertools.combinations(rows, 2):
+        meet = left & right
+        if meet not in direct:
+            required |= meet
+    if not required:
+        return direct
+    split = direct | {run for run in _runs(spec) if run & required}
+
+    def cost(mask):
+        # Three base slots and the factor transposes valid on every term.
+        return 3 + sum(mask & row == mask for row in supports)
+
+    budget = sum(cost(mask) for mask in split)
+    exact = {full}
+    spent = cost(full)
+    for row in rows:
+        for mask in tuple(exact):
+            meet = row & mask
+            if meet and meet not in exact:
+                spent += cost(meet)
+                if spent > budget:
+                    return split
+                exact.add(meet)
+    return exact
+
+
+def _bundle_forms(specs, limit):
+    forms = set()
+
+    def add(spec, slot):
+        forms.add((_form(spec, slot), False))
+        if limit is not None and len(forms) > limit:
+            raise ValueError(f"stencil bundle exceeds max_forms={limit}")
+
+    # Traced derivative calls are already covered by the original sum.
+    for base in {s._replace(response=None, active_terms=()) for s in specs}:
+        for mask in _bundle_masks(base):
+            variant = _masked(base, mask)
+            for slot in range(3 + len(base.factor_offsets)):
+                # A transpose in an omitted factor already belongs to a
+                # smaller intersection, or is zero.
+                if _partial(variant, slot) is variant:
+                    add(variant, slot)
+    for spec in specs:
+        if spec.response is not None:
+            responses = {spec.response, "influence"}
+            if spec.dtype not in _REAL:
+                responses.add("curvature")
+            for response in responses:
+                add(spec._replace(response=response), 2)
+    return sorted(forms)
+
+
 @contextlib.contextmanager
-def build_stencils(directory):
+def build_stencils(directory, *, max_forms=None):
     """Run representative CPU calls and compile a bundle into a new directory.
 
     Use on the build host with JIT enabled. Each observed form includes
     all adjoints even if the example only evaluates the forward map.
+    Mixed partials may replay as sums of contiguous term groups.
+    Set max_forms to reject an oversized library before creating its
+    directory. This limit excludes JIT calls during example evaluation.
     """
     if _bundle.get() is not None:
         raise RuntimeError("cannot nest stencil bundles")
+    if max_forms is not None:
+        limit = operator.index(max_forms)
+        if isinstance(max_forms, bool) or limit < 1:
+            raise ValueError("max_forms must be a positive integer")
+        max_forms = limit
     path = _path(directory)
     specs = set()
     token = _bundle.set(specs)
@@ -523,25 +620,9 @@ def build_stencils(directory):
         _bundle.reset(token)
     if not specs:
         raise ValueError("no CPU stencils observed")
-    forms = set()
-    for spec in specs:
-        base = spec._replace(response=None)
-        # Higher derivatives may intersect several masks. Compile each
-        # distinct intersection once, with its possible transposes.
-        variants = {base}
-        for slot in range(3, 3 + len(spec.factor_channels)):
-            variants |= {_partial(v, slot) for v in variants}
-        for v in variants:
-            for slot in range(3 + len(spec.factor_offsets)):
-                forms.add((_form(_partial(v, slot), slot), False))
-        if spec.response is not None:
-            responses = {spec.response, "influence"}
-            if spec.dtype not in _REAL:
-                responses.add("curvature")
-            for response in responses:
-                forms.add((_form(spec._replace(response=response), 2), False))
+    forms = _bundle_forms(specs, max_forms)
     path.parent.mkdir(parents=True, exist_ok=False)
-    _compile.build_library(sorted(forms), "cpu", path, levels=(_runtime.cpu_level(),))
+    _compile.build_library(forms, "cpu", path, levels=(_runtime.cpu_level(),))
 
 
 @contextlib.contextmanager
@@ -554,23 +635,36 @@ def use_stencils(directory):
         raise RuntimeError("cannot nest stencil bundles")
     path = _compile.leveled(_path(directory), _runtime.cpu_level())
     _runtime.runtime("cpu")
-    token = _bundle.set(ctypes.CDLL(str(path)))
+    # Keep resolved split plans local to this library and its lifetime.
+    lookup = functools.partial(_resolve, ctypes.CDLL(str(path)))
+    token = _bundle.set(functools.lru_cache(maxsize=256)(lookup))
     try:
         yield
     finally:
         _bundle.reset(token)
 
 
+def _resolve(library, spec, missing):
+    name = _compile.symbol(_form(spec, missing), False)
+    fn = getattr(library, name, None)
+    if fn is None and spec.active_terms:
+        # Partial masks are intersections of whole runs. Resolve all
+        # symbols before executing. No part may fall through to JIT.
+        mask = _bits(spec.active_terms)
+        runs = [r for r in _runs(spec) if mask & r]
+        if len(runs) > 1 and sum(runs) == mask:
+            return tuple(_resolve(library, _masked(spec, r), missing) for r in runs)
+    if fn is None:
+        raise RuntimeError(f"stencil bundle has no {name} for {spec}")
+    fn.restype = None
+    return fn
+
+
 def _kernel(spec, missing):
-    text = _form(spec, missing)
     bundle = _bundle.get()
-    if isinstance(bundle, ctypes.CDLL):
-        name = _compile.symbol(text, False)
-        fn = getattr(bundle, name, None)
-        if fn is None:
-            raise RuntimeError(f"stencil bundle has no {name} for {spec}")
-        fn.restype = None
-        return fn
+    if callable(bundle):
+        return bundle(spec, missing)
+    text = _form(spec, missing)
     fn = _runtime.kernel(
         text, False, "cpu", spec.dtype in (torch.float64, torch.complex128)
     )
@@ -589,6 +683,17 @@ class _Apply(torch.autograd.Function):
     @staticmethod
     def forward(spec, x, w, y, *factor):
         missing = (x, w, y, *factor).index(None)
+        shape, dtype = (
+            (spec.weight_shape, spec.weight_dtype)
+            if w is None
+            else (spec.output_shape if y is None else spec.shape, spec.dtype)
+        )
+        if missing >= 3:
+            shape = spec.factor_shapes[missing - 3]
+        if spec.response is not None:
+            dtype = _response_dtype(spec)
+        if spec.active_terms and not any(spec.active_terms):
+            return torch.zeros(shape, dtype=dtype, device="cpu")
         fn = _kernel(spec, missing)
         source = x if y is None else y
         fixed = x if w is None else w
@@ -605,17 +710,15 @@ class _Apply(torch.autograd.Function):
             if any(torch._C._overlaps(z, v) for v in args):
                 z = z.clone()
             args.append(z)
-        shape, dtype = (
-            (spec.weight_shape, spec.weight_dtype)
-            if w is None
-            else (spec.output_shape if y is None else spec.shape, spec.dtype)
-        )
-        if missing >= 3:
-            shape = spec.factor_shapes[missing - 3]
-        if spec.response is not None:
-            dtype = _response_dtype(spec)
         out = torch.empty(shape, dtype=dtype, device="cpu")
-        call(fn, *args, out, kind="cpu")
+        if isinstance(fn, tuple):
+            call(fn[0], *args, out, kind="cpu")
+            scratch = torch.empty_like(out)
+            for part in fn[1:]:
+                call(part, *args, scratch, kind="cpu")
+                out.add_(scratch)
+        else:
+            call(fn, *args, out, kind="cpu")
         return out
 
     @staticmethod

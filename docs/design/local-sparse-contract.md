@@ -509,15 +509,89 @@ The compiler uses a static `active_terms` mask so that coefficient slot
 numbers and shared uses survive this restriction. A factor transpose
 exchanges the primary and factor shapes, routes and offsets. Mixed
 partials intersect their masks, including when a later derivative
-targets a coefficient. The bundle builder precompiles distinct
-intersections for JIT-off higher derivatives. Many independent omission
-patterns can grow the number of compiled forms exponentially.
+targets a coefficient. [Bounded derivative bundles](#bounded-derivative-bundles)
+cover these intersections with JIT disabled.
 
 Run `python -m pytest -q src/tests/test_stencil_mixed.py` for direct
 2D and 3D sums, mixed boundaries, decimation, coefficient and field
 derivatives, JVPs, pullbacks and JIT-off replay of tied channels and
-higher derivatives of a robust response. `compiler/test/test_stencil_lowering.py` checks the CPU
-kernels against independent NumPy sums, scatters and basis probes.
+higher derivatives of a robust response. The CPU kernels are checked
+against independent NumPy sums, scatters and basis probes in
+`compiler/test/test_stencil_lowering.py`.
+
+## Bounded derivative bundles
+
+Each factor has a mask of the terms that use it. A mixed derivative
+keeps the intersection of its factors' masks. Compiling a separate
+kernel for every such intersection can require exponentially many
+forms, even for one fixed grid.
+
+The CPU bundle builder keeps the original gather and every nonempty
+first partial directly available. Empty partials return zero. For
+higher derivatives it compares two plans by counting the applicable
+forward and transpose forms before deduplication.
+
+1. Compile the distinct nonempty intersections. Stop enumerating as
+   soon as this costs more forms than the second plan.
+2. Keep the direct masks. Partition the terms into contiguous runs
+   whose participating factors are identical. Compile only runs needed
+   to cover intersections missing from the direct masks.
+
+Every intersection is a union of whole runs. To find the necessary
+runs, consider the first step of an intersection that leaves the set
+of direct masks. That step intersects two direct masks. Every later
+step can only remove terms. The planner therefore only needs runs
+inside those pairwise intersections. A transpose for a factor is
+included only when the factor participates in every retained term.
+
+With `F` additional factors and `T` terms, the second plan uses at
+most `1 + F + T` masks, each with at most `3 + F` forms. That bounds
+the number of polynomial forms per base stencil for either plan.
+Smooth responses add at most three forms. Identical forms are shared
+across the recorded examples, including explicit derivative calls.
+
+To cap the full library, pass a positive integer as `max_forms` in
+`with mr.build_stencils(directory, max_forms=128):`. After the example
+runs, exceeding the limit raises `ValueError` before the builder
+creates the bundle directory. The cap counts distinct generated forms.
+It does not bound library bytes, compiler memory or JIT work performed
+while recording examples.
+
+If a mixed derivative uses several compiled runs, replay resolves
+all of them from the loaded bundle. It accumulates the results in
+term order with one extra output-sized buffer. This can add launches,
+array additions and floating-point rounding differences. The original
+sum and each individual first partial still use their direct forms.
+
+### CPU form counts
+
+The synthetic example in `src/tests/test_stencil_bundle_masks.py` has
+`F + 1` terms. Term `i` omits just factor `i`, and the last uses every
+factor. Distinct shifts separate the factor transposes. The previous
+exhaustive count for this family is `(3 + F/2) * 2**F`.
+
+| Factors | Exhaustive forms | Bounded forms |
+| ---: | ---: | ---: |
+| 2 | 16 | 16 |
+| 4 | 80 | 50 |
+| 8 | 1,792 | 126 |
+| 12 | 36,864 | 234 |
+
+On a seven-point f64 grid, the four-factor shared libraries measured
+128,944 and 75,696 bytes respectively on Linux x86-64-v4 with LLVM 18.
+The mixed partial in the first two factors used one native call
+with the exhaustive library and three with the bounded library.
+On this small example, warm replay of that partial took 639 and 813
+microseconds of calling-thread CPU time respectively. These are
+medians over ten alternating batches of 100 calls per library on
+one thread, including Python dispatch and accumulation. Forward
+replay used one native call in both cases. Sizes and times depend
+on the compiler, target and workload.
+
+Run `python -m pytest -q src/tests/test_stencil_bundle_masks.py` to
+check the counts, coverage of random mask intersections, the hard
+limit and replay against explicit products through two nested JVPs
+and four successive reverse derivatives with JIT disabled.
 
 ## Smooth robust stencil responses
 
@@ -701,7 +775,8 @@ with mr.build_stencils("bar"):
 This executes the example and then builds one shared library for the
 selected CPU instruction level. Each distinct stencil contributes the
 forward, field adjoint and weight adjoint forms, plus the adjoint
-for each additional factor. It reuses the ordinary
+for each participating factor. Mixed degrees and smooth responses can
+add derivative forms as described above. The builder reuses the ordinary
 MLIR lowering, symbol naming and CPU calling convention. Example field
 and weight values are absent from the library.
 
