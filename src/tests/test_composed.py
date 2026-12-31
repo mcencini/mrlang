@@ -2,7 +2,6 @@
 against every factor written out in double precision."""
 
 import collections
-import contextlib
 import ctypes
 import functools
 import itertools
@@ -1047,18 +1046,21 @@ def test_conjugate_gradients_leave_their_sums_to_the_passes(n, monkeypatch):
     op = _Compose([maps.H, F.H, W, F, maps], simple=True)
     normal, b = _composed.composed(op, torch.device("cuda", 0)), cplx(*grid)
     assert isinstance(normal, _composed.Composed)
-    done, asked = [], _native.lines_ends
+    programs, struct = [], _native.Program.struct
 
-    @contextlib.contextmanager
-    def seen(ends):
-        with asked(ends):
-            yield
-        done.append(ends is not None and bool(ends.done))
+    def seen(self):
+        programs.append(self)
+        return struct(self)
 
-    monkeypatch.setattr(_native, "lines_ends", seen)
+    def without(self):
+        self.ends = None
+        return struct(self)
+
+    monkeypatch.setattr(_native.Program, "struct", seen)
     got = _loops.cg(normal, b, 0.1, None, 6, 0.0, 1)
-    assert sum(done) == 6
-    monkeypatch.setattr(_native, "lines_ends", lambda ends: asked(None))
+    (program,) = programs
+    assert program.native and program.ends.done  # of the last product
+    monkeypatch.setattr(_native.Program, "struct", without)
     want = _loops.cg(normal, b, 0.1, None, 6, 0.0, 1)
     assert (got - want).norm() < 1e-5 * want.norm()
 
