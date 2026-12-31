@@ -250,8 +250,7 @@ int mrlang_cuda_nufft_apply(void *handle, const MrlangTransform *how) {
 }
 
 // For a kernel of the compiler's that holds the transforms itself: who spreads and reads
-// off the samples, and on which grid.  0: not these samples (cuFINUFFT's own kernels, or no
-// volume).  With `touched` the parts of the grid they touch are found, where `known` is 0.
+// off the samples, and on which grid.  0: not these samples (cuFINUFFT's own kernels).  With `touched` the parts of the grid they touch are found, where `known` is 0.
 // The handle and its plan must outlive the kernel's launch.
 static int gathered(void *self, const void *weights, const void *row, int64_t each,
                     const void *grid, void *samples, int add, void *stream) {

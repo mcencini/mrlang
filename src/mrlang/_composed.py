@@ -39,8 +39,8 @@ from ._linop import (
 #: ``Factor::Kind`` of compose.h.
 WEIGHTS, MATRIX, TRANSFORM, RESIZE, REAL, VIEW = range(6)
 ORDER, SCALE, TERMS, END, ROLL, GATHER, RAMP = range(6, 13)
-CENTRED, CORNER, PACKED, BLENDED, CHANGES, GATHERS, EXPANDED, FIRST = (
-    1 << k for k in range(8)
+CENTRED, CORNER, PACKED, BLENDED, CHANGES, GATHERS, EXPANDED, FIRST, CALLED = (
+    1 << k for k in range(9)
 )
 #: ``Number`` of compose.h.
 NUMBERS = {torch.complex64: 0, torch.float32: 2, torch.bfloat16: 3}
@@ -121,6 +121,7 @@ def _records(f: LinearOperator, device, held: list) -> list[list[int]] | None:
     from ._algebra import Identity, _Block, _Scale
     from ._coils import Served
     from ._lattice import Fold
+    from ._nufft import NUFFT
     from ._sampled import Sampled
     from ._shape import Permute, Reshape, Roll
 
@@ -254,6 +255,8 @@ def _records(f: LinearOperator, device, held: list) -> list[list[int]] | None:
         return [rolled]
     if type(f) is Sampled:
         return _gathered(f, device, held, adjoint)
+    if type(f) is NUFFT:
+        return _off_grid(f, device, held, adjoint)
     if type(f) is Fold:
         return _folded(f, device, held, adjoint)
     if type(f) is _Scale:
@@ -481,6 +484,95 @@ def _folded(f, device, held: list, adjoint: bool) -> list[list[int]] | None:
     return out[::-1] if adjoint else out
 
 
+def _sorts(f) -> bool:
+    """Whether these are samples off the grid that a card keeps in order."""
+    points = getattr(f, "_points", None)
+    return points is not None and points.kind == "cuda"
+
+
+def _off_grid(f, device, held: list, adjoint: bool) -> list[list[int]] | None:
+    """Samples off the grid: the image over the kernel's transform, filled up with zeros
+    to a finer grid and transformed, an axis after the other, and only then what is no
+    other factor, reading the samples from there (``Factor::GATHER``, ``CALLED``).  Then
+    a basis as in ``_gathered``, and the weights of the samples."""
+    from ._autograd import live
+    from ._gridded import correction
+
+    adjoint ^= f.adjoint
+    if (
+        live(f)
+        or f._points.kind != device.type
+        or not f._points.count
+        or f._points.centred() is None
+    ):
+        return None
+    count, basis, made = f._points.count, f.basis, f.samples or (1,)
+    if len(made) > 3:  # all in one, or the parts that a basis has, and what is in them
+        parts = 1 if basis is None else math.prod(basis.shape[1:])
+        made = (parts, count // parts)
+    some = () if basis is None else (basis.shape[0],)
+    lead, front = (*f.batch, *some), len(f.batch) + len(some)
+    axes = max(len(f.spatial), len(made))
+    if front + axes > 7:
+        return None
+    points = f._points.centred()
+    made = (*[1] * (axes - len(made)), *made)
+    ones = [1] * (axes - len(f.spatial))
+    small, fine = (*lead, *ones, *f.spatial), (*lead, *ones, *points.fine)
+    scale = f._scale if f.weights is None else 1.0
+    around = correction(points.kernel, f.spatial, points.fine, scale)
+    out = [_record(RESIZE, adjoint, small, fine)]
+    for behind, line in zip(range(len(around))[::-1], around, strict=True):
+        # On the whole grid, of which only the part of the image is read.
+        a = len(fine) - 1 - behind
+        whole, at = line.new_zeros(fine[a]), fine[a] // 2 - len(line) // 2
+        whole[at : at + len(line)] = line
+        held.append(whole.reshape(-1, *[1] * behind))
+        weights = _laid(held[-1], fine)
+        out.append(_record(WEIGHTS, adjoint, fine, fine, weights=weights))
+        along = [int(b == a) for b in range(len(fine))]
+        given = {"flags": CENTRED, "axes": along}
+        out.append(_record(TRANSFORM, adjoint, fine, fine, **given))
+    held += [f, points]
+    given = {"flags": CALLED, "weights": (ctypes.addressof(points.told), axes, [])}
+    shapes, shape = (fine, (*lead, *made)), (*f.batch, *made)
+    out.append(_record(GATHER, adjoint, *shapes, **given, axis=front))
+    if basis is not None:
+        each = basis.detach().resolve_conj()
+        if len(f.samples) <= 3:
+            each = each.reshape(*some, *[1] * (axes - len(f.samples)), *each.shape[1:])
+            each = each.reshape(*each.shape, *[1] * (axes + 1 - each.dim()))
+        else:
+            each = each.reshape(*some, *[1] * (axes - 2), -1, 1)
+        if device.type == "cuda":  # what reads the samples puts it on itself
+            each = each.to(torch.complex64)
+        held.append(each.reshape(*some, *[1] * len(f.batch), *each.shape[1:]))
+        _basis(out, held, adjoint, len(f.batch), shape)
+    if f.weights is not None:
+        held.append(f.weights.reshape(made))
+        weights = _laid(held[-1], shape)
+        out.append(_record(WEIGHTS, adjoint, shape, shape, weights=weights))
+    return out[::-1] if adjoint else out
+
+
+def _basis(out: list, held: list, adjoint: bool, batch: int, shape) -> None:
+    """The sum over coefficients, which lie behind ``batch`` axes, each times the last
+    of ``held``: its basis, with that axis in front of ``shape``."""
+    some = held[-1].shape[:1]
+    turned, images = (*some, *shape), (*shape[:batch], *some, *shape[batch:])
+    first = (batch, *range(batch), *range(batch + 1, len(images)))
+    if adjoint:
+        order = sorted(range(len(first)), key=first.__getitem__)
+        out.append(_record(ORDER, False, turned, images, axes=order))
+    else:
+        out.append(_record(ORDER, False, images, turned, axes=first))
+    # The other way about the numbers would be conjugates: they are said to be, but are
+    # not.
+    at, number, strides = _laid(held[-1], turned)
+    weights = at, 1 if number == 0 else number, strides
+    out.append(_record(WEIGHTS, not adjoint, shape, turned, weights=weights))
+
+
 def _gathered(f, device, held: list, adjoint: bool) -> list[list[int]] | None:
     """Samples from places of the grid: the frames of the table and what is in them lie
     on two of its axes, or all on one.  A basis is a weight for every coefficient, and
@@ -523,7 +615,7 @@ def _gathered(f, device, held: list, adjoint: bool) -> list[list[int]] | None:
     out = [_record(GATHER, adjoint, *shapes, weights=given, axis=front)]
     ones, shape = [1] * back, (*batch, *made)
     if basis is not None:
-        each = basis.T.conj().resolve_conj()
+        each = basis.T.resolve_conj()
         if axes == 1:
             each = each[:, :, None].expand(-1, -1, count // frames)
             each = each.reshape(*some, *[1] * len(batch), count, *ones)
@@ -531,17 +623,8 @@ def _gathered(f, device, held: list, adjoint: bool) -> list[list[int]] | None:
             at = 0 if laid == f._entries else axes - 2  # the axis of the frames
             lead = [1] * (len(batch) + at)
             each = each.reshape(*some, *lead, frames, *[1] * (axes - 1 - at), *ones)
-        each = each.contiguous()
-        held.append(each)
-        turned = (*some, *shape)
-        first = (len(batch), *range(len(batch)), *range(front, front + len(made)))
-        if adjoint:
-            order = sorted(range(len(first)), key=first.__getitem__)
-            out.append(_record(ORDER, False, turned, shapes[1], axes=order))
-        else:
-            out.append(_record(ORDER, False, shapes[1], turned, axes=first))
-        weights = _laid(each, turned)
-        out.append(_record(WEIGHTS, not adjoint, shape, turned, weights=weights))
+        held.append(each.contiguous())
+        _basis(out, held, adjoint, len(batch), shape)
     if w is not None:
         w = w.reshape(*laid, *ones)
         held.append(w)
@@ -631,6 +714,8 @@ class Composed(LinearOperator):
         self.op, self.ishape, self.oshape = bare(op), op.ishape, op.oshape
         self._passes, self._lib, self._held = _Passes(lib, passes[0]), lib, held
         self.parts, self.passes, self.work, self.launches, self.moved = passes[1:]
+        #: Samples off the grid that a card sorts again before a run where it has to.
+        self._sorts = [f for f in held if _sorts(f)]
         if ramps := [_rows(f) for f in held if isinstance(f, Ramp)]:
             self.given(torch.cat([n.cpu() for n in ramps]))
 
@@ -744,7 +829,7 @@ class Composed(LinearOperator):
         (``_runtime._Lines``), and as in ``called`` its numbers and the output's place.
         """
         step = getattr(self._lib, "mrlang_lines_any_step", None)
-        if step is None:
+        if step is None or self._sorts:
             return None
         if "loop" not in self._kept:
             self._kept["loop"] = _runtime._lines_of([(self._lib, step)])
@@ -762,7 +847,7 @@ class Composed(LinearOperator):
     def launch_of(self, device: torch.device):
         """The passes as ``_call.launch`` packs kernels: a call without the planner.
         Without it a call took 50 to 80 us more on an A40's machine (issue 412)."""
-        if _call.extension() is None:
+        if _call.extension() is None or self._sorts:
             return None
         if "launch" not in self._kept and self.called is None:  # a card's
             given = self._lib, self._passes, self.ishape, self.oshape, device
@@ -785,6 +870,9 @@ class Composed(LinearOperator):
         if x.is_cuda:
             stream = torch.cuda.current_stream(x.device).cuda_stream
             self._lib.mrlang_lines_stream(stream)
+            for f in self._sorts:
+                f._take_turn()
+                f._points.ready(stream)
             if _runtime.passes_end(self._lib):
                 _runtime.LINE_CALLS["fused"] += 1  # the one kernel that runs
         else:
@@ -1544,6 +1632,11 @@ def _told_of(op: LinearOperator, device: torch.device):
             return f"{f._name()} is no factor of passes"
         for record in found:
             words += record
+    turns = {id(f._points): f for f in held if _sorts(f)}
+    if len(turns) > 1 and any(
+        f._group is not None and not f._group["resident"] for f in turns.values()
+    ):
+        return "samples whose plans take turns on the card"
     given = (ctypes.c_int64 * len(words))(*words)
     return lib, given, ctypes.c_int64(len(words) // WORDS), held
 

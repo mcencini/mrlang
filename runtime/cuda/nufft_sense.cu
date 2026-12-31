@@ -307,11 +307,11 @@ struct mrlang_sense {
 
   static int volume(const Plan &p, const MrlangPlaces &at, int64_t size[3], unsigned *touched,
                     cudaStream_t s) {
-    if (p.dim != 3 || !ours(p, false) || !ours(p, true))
+    if (!ours(p, false) || !ours(p, true))
       return 0;
     for (int d = 0; d < 3; ++d)
-      size[d] = p.nf123[2 - d];
-    if (touched) {
+      size[d] = 2 - d < p.dim ? p.nf123[2 - d] : 1;
+    if (touched && p.dim == 3) {
       const size_t bytes = mrlang_points::touched_bytes(p.nf123[0], p.nf123[1], p.nf123[2]);
       if (cudaMemsetAsync(touched, 0, bytes, s) != cudaSuccess ||
           !mrlang_points::touch(points(p, at), touched, s))
