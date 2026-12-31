@@ -1,0 +1,161 @@
+# CPU owner count and slab choices (#412 S4–S6)
+
+## Trial cost on fresh grids
+
+Keep the existing production policy. For these short workloads direct
+binding of fewer owners was promising. Timing two extra candidates seldom
+paid for itself. The [collector](../../bench/schedule_cpu_admission.py)
+uses fresh synthetic grids and the real CPU runtime. The
+[private controls](../../bench/schedule_cpu_admission.patch) extend the
+[previous comparison](scheduling-acceptance.md#fft-batching-and-ordered-cpu-writes)
+in temporary copies of the runtime only.
+
+The fallback is the formula's ordered parallel coil traversal. Cross
+one, two and four owners with one multidimensional FFT or separate
+axis FFTs in reverse axis order. The grid, mask, maps, ordered additions
+and named transform graph stay fixed. All six modes must be eligible.
+All were forced on 48 × 80, 8 × 20 × 24, 96 × 144 and 12 × 32 × 36,
+four and eight coils, in two process orders per build. Every application
+used a retained public SENSE normal in an eight-step CG solve with
+regularization 0.05, alternating two right-hand sides. Recheck the
+selected name, retained handle, step count and input immutability.
+All 3,072 solves agreed with independent centered complex128 FFT and CG
+iterates within 2.06e−7 relative L2 error.
+
+[Raw solves](data/cpu-admission.jsonl) include setup on the first solve
+of each candidate. Four useful fallback solves and one discovery are
+common. In each three-name comparison charge four extra solves for each
+of the other two names. Only the median of solves 2–4 votes, with
+fallback first on ties. Compare the next twelve separately measured
+solves of the winner to the same twelve of the fallback. Charged cost
+includes discovery, binding, the useful prefix and every rival trial.
+The extra column for process startup includes imports, runtime and
+library initialization once per side, as if starting a fresh job for
+that case. The order of all six methods is shuffled each round.
+These are matched replays of measured calls. They omit the Python
+replay arithmetic and cannot reproduce cache interactions of running
+just three names.
+
+| Portfolio beside four owners | Median extra trial ms | Twelve-solve ratio | Charged ratio | With startup | Charged wins |
+|---|---:|---:|---:|---:|---:|
+| Two owners and four axiswise | 308.23 | 0.902 | 1.304 | 1.028 | 2/32 |
+| Two owners and serial | 207.26 | 0.795 | 1.197 | 1.014 | 8/32 |
+| Two axiswise and serial | 233.18 | 0.867 | 1.196 | 1.016 | 7/32 |
+
+Ratios are medians of paired times relative to the formula. Below one
+is faster. Without any rival trials, directly forcing serial won 26/32
+paired totals at median 0.823 and two owners won 25/32 at 0.808.
+Using serial only up to the earlier 4,096-voxel observation won 14/16
+changed pairs. That direct rule was tested at only one smaller volume,
+3,840, and one larger volume, 13,824. Other builds shared the host.
+Startup took 9.670 and 3.462 s for Clang and 8.773 and 4.898 s for GCC.
+Median discovery was 50.45 ms. The high variability and CPU contention
+make a fixed crossover unsafe to infer.
+
+### Matched resource and search budgets
+
+Each compiler's comparisons share one library, initialization, metadata
+and discovery per problem. Concurrent private builds including copying
+the temporary tree took 163.76 s for Clang 18.1.8 (700,632 bytes)
+and 223.96 s for GCC 14.2 (1,236,424 bytes). These are whole-library
+costs. No smaller library was credited to a pruned set. Each portfolio
+gets the same transient workspace cap of four complex64 grids. The
+reported need is exactly one, two or four grids by ownership. At one
+byte below each threshold the replay excludes the corresponding two
+methods. At each threshold the fallback becomes serial, two or four
+owners respectively. Below one grid the restricted family refuses.
+This tests reported workspace and excludes unrelated runtime allocations.
+
+Exhaust all ten distinct three-name sets retaining the fallback.
+Also model previous six-call timings by averaging the old four-CPU
+ratios across compilers, interpolating two owners halfway to serial,
+and multiplying by the axiswise factor where applicable. Keep the two
+lowest estimates beside the fallback. Perturb the serial and axiswise
+factors independently by −25%, zero and +25% and repeat the same vote.
+The calibrated screening scores are simulations. The costs below
+come from replay on hardware. The best exhaustive set is retrospective.
+
+| Eight pairs each | Admit serial and two | Calibration range | Best of ten |
+|---|---:|---:|---:|
+| Clang 2D | 1.131 | 1.131–1.357 | 1.131 |
+| Clang 3D | 1.144 | 1.090–1.317 | 1.064 |
+| GCC 2D | 1.266 | 1.212–1.312 | 1.212 |
+| GCC 3D | 1.363 | 1.278–1.392 | 1.265 |
+
+## Mixing passes and kernels by slab
+
+The [second probe](../../bench/schedule_cpu_slabs.py) uses the ordinary
+installed CPU runtime and a different family of SENSE normals. The
+sampling weight is shared across every through-plane frequency. It
+commutes with the through-plane Fourier transform, so the adjacent
+inverse and forward through-plane transforms cancel in the normal.
+Sensitivity multiplication lies outside that pair and stays local.
+This allows exact independent spatial slabs. The search accepts a
+two-dimensional mask only. A mask varying along the third axis, a
+forward encoding or a coupled regularizer would need a separate proof.
+
+For each of two slabs independently choose a named in-plane pass (P)
+or kernels of the factors (K). Also choose whether to retain the
+complex64 maps and forced handle (uppercase) or recompute maps from a
+shared coil field times a spatial modulation and rebind (lowercase).
+The [archive](data/cpu-slabs.jsonl) covers all 16 combinations for each
+grid, including unequal slab widths. The operands are fixed for the
+experiment. Each application checks the forced decision and bound handle.
+The separate-kernel path has a null composed handle. All 224 outputs
+matched a full 3D complex128 centered Fourier reference within 2.17e−7
+relative infinity error. A probe of depth five lacked a unique matching pair of
+pass and kernel routes and was excluded before timing a full comparison.
+
+Price the resident expanded maps, largest transient slab maps, local
+output and reported workspace, with transient costs added within a slab
+before taking the maximum. Caller arrays, final output, compiler and
+opaque native storage are excluded. Compare every distinct price and
+one byte below it. From fitting ways retain one per P/K sequence,
+favoring more retained map bytes. After the first call, three calls
+vote by median and a separate three evaluate. Setup is recorded
+separately. Equal costs can still represent different slab schedules.
+
+| Grid | PP bytes | pp bytes | PP setup ms | PP warm ms | pp warm ms | Unrestricted vote | Best warm |
+|---|---:|---:|---:|---:|---:|---|---|
+| 3 × 20 × 24 | 61440 | 46080 | 46.224 | 0.131 | 32.925 | PK | PP |
+| 4 × 24 × 32 | 122880 | 73728 | 14.105 | 0.139 | 219.852 | PP | PP |
+
+Reconstruction includes operator creation and binding on every call.
+It reduces modeled peak but is very costly here. At the smallest fitting
+budget only pp survives. At the largest budget the mixed selection on
+the smaller grid cost 2.48 times the best. This is a bounded host search
+over existing native plans. Production integration, internal pass-level
+recomputation, coupled slabs and device execution remain open.
+
+## Reproduce
+
+Use the CPU source and test paths, an installed x86-64-v4 kernel tree
+in MRLANG_KERNELS and the matching runtime source revision. The private
+builder checks its inputs before patching. Select four available CPU
+IDs for the team and one for the independent single-thread probe.
+
+```bash
+set -e
+export CUDA_VISIBLE_DEVICES='' MRLANG_WISDOM=0 MRLANG_JIT=0 OMP_WAIT_POLICY=PASSIVE
+export OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 OPENBLAS_NUM_THREADS=1
+work=$(mktemp -d)
+for cxx in clang++ g++; do
+  python -m bench.schedule_cpu_admission_build "$work/$cxx" --compiler "$cxx" &
+done
+wait
+for repeat in 0 1; do
+  for cxx in clang++ g++; do
+    MRLANG_KERNELS="$work/$cxx" taskset -c 0-3 python -m bench.schedule_cpu_admission \
+      --compiler "$cxx" --repeat "$repeat" > "$work/$cxx-$repeat.jsonl"
+  done
+done
+cat "$work"/*.jsonl > "$work/archive"
+python -m bench.schedule_cpu_admission --archive "$work/archive"
+OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 taskset -c 4 python -m bench.schedule_cpu_slabs --collect
+python -m bench.schedule_cpu_slabs
+python -m pytest -q bench/test_schedule_cpu_{admission,slabs,batch,distribution,waits,coverage}.py
+```
+
+With no arguments both replay programs read the checked-in development
+rows. The original slab probe overlapped the second GCC process, on a
+separate CPU under a shared quota. Expect timing differences.
