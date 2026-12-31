@@ -112,6 +112,14 @@ void times(const cplx* x, const char* w, size_t s, cplx* y, size_t n, float h)
 template <bool ADDS>
 void times(const cplx* x, const char* w, size_t s, unsigned kind, cplx* y, size_t n, float h = 1.f)
 {
+	if (kind >= compose::REAL_FIRST) {	/* of the first images of a group alone */
+
+		const bool has = (ptrdiff_t)w < 0;
+
+		kind = !has ? (unsigned)compose::AS_IT_IS : (compose::REAL_FIRST == kind) ? (unsigned)compose::REAL_PART : kind - compose::COMPLEX_FIRST;
+		w = reinterpret_cast<const char*>(first_of(w));
+	}
+
 	switch (kind) {
 	case 0: times<0, ADDS>(x, w, s, y, n, h); return;
 	case 1: times<1, ADDS>(x, w, s, y, n, h); return;
@@ -1499,6 +1507,16 @@ static bool listed(const std::vector<compose::Weight>& w, const compose::Triple&
 
 			if (!told(given, &data))
 				return false;
+
+			if (0 != one.first) {	/* of the first images alone */
+#ifdef MRLANG_LINES_LIBRARY
+				*all[l->n++] = Listed{ counted(data, one.first), (ptrdiff_t)1 << compose::COUNTED, (unsigned)one.s[0], (unsigned)one.s[1], (unsigned)one.s[2],
+					compose::first_kind(one.number) };
+				continue;
+#else
+				return false;
+#endif
+			}
 
 			*all[l->n++] = Listed{ data, (ptrdiff_t)one.step, (unsigned)one.s[0], (unsigned)one.s[1], (unsigned)one.s[2], one.number };
 			continue;
@@ -5365,6 +5383,7 @@ static compose::Limits limits_of(void)
 	compose::Limits all = { MRLANG_ANY_MOST, MRLANG_LISTED, takes_length, takes_group, cut, !MRLANG_ANY_TABLES, !MRLANG_ANY_TABLES, MRLANG_ANY_TABLES, MRLANG_ANY_TABLES, true };
 
 	all.groups = all.listed = all.halves = all.orders = MRLANG_ANY_TABLES;
+	all.firsts = !MRLANG_ANY_TABLES;	/* asked for at every value, they cost all kernels of a card registers */
 	return all;
 }
 

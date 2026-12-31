@@ -39,7 +39,9 @@ from ._linop import (
 #: ``Factor::Kind`` of compose.h.
 WEIGHTS, MATRIX, TRANSFORM, RESIZE, REAL, VIEW = range(6)
 ORDER, SCALE, TERMS, END, ROLL, GATHER, RAMP = range(6, 13)
-CENTRED, CORNER, PACKED, BLENDED, CHANGES, GATHERS, EXPANDED = 1, 2, 4, 8, 16, 32, 64
+CENTRED, CORNER, PACKED, BLENDED, CHANGES, GATHERS, EXPANDED, FIRST = (
+    1 << k for k in range(8)
+)
 #: ``Number`` of compose.h.
 NUMBERS = {torch.complex64: 0, torch.float32: 2, torch.bfloat16: 3}
 PAIRS = 4
@@ -233,11 +235,12 @@ def _records(f: LinearOperator, device, held: list) -> list[list[int]] | None:
     if type(f) is RealPart:
         steps = [_record(REAL, adjoint, *shapes, axis=f.count)]
         if f.scale is not None:
-            if f.count != f.ishape[0] or not _there(f.scale, device):
+            if not _there(f.scale, device):
                 return None
             held.append(f.scale)
-            weights = _laid(f.scale, f.oshape)
-            steps.append(_record(WEIGHTS, adjoint, *shapes, weights=weights))
+            given = {"weights": _laid(f.scale, f.oshape), "axis": f.count}
+            given["flags"] = FIRST if f.count != f.ishape[0] else 0
+            steps.append(_record(WEIGHTS, adjoint, *shapes, **given))
         return steps[::-1] if adjoint else steps
     if type(f) in (Reshape, Identity):
         return [_record(VIEW, adjoint, *shapes)]
@@ -1388,6 +1391,8 @@ def chosen(op: LinearOperator, device: torch.device, dtype) -> Composed | None:
 
     if _apply.at_waists(op, device, dtype) is not None:
         return None  # each part as passes
+    if op._kept.get(("staged", device)):
+        return None  # a kernel holds less than passes through all of it
     if len(op._factors()) < 2 or os.environ.get("MRLANG_COMPOSED") == "0":
         return None
     key = "composed", device
