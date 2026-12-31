@@ -34,9 +34,9 @@ and closures into a percentage.
 
 For a requirement that also calls for hardware measurements, check the
 host work independently. Its numbered box still needs all evidence in
-the original scope. Keep the 65 baseline IDs fixed. **43 remain open**
-after completing 254.09, 259.01–07, 259.09–10, 290.01–11 and 412.03.
-Of these, 34 are in phase 1 and 9 in phase 2. The [CPU delivery review](solver-delivery.md)
+the original scope. Keep the 65 baseline IDs fixed. **42 remain open**
+after completing 254.09, 259.01–10, 290.01–11 and 412.03.
+Of these, 33 are in phase 1 and 9 in phase 2. The [CPU delivery review](solver-delivery.md)
 for #290 is complete. Its hardware requirements remain separate.
 
 These checks follow the original requirements. Checked examples apply
@@ -201,8 +201,8 @@ The remaining implementation work can proceed in parallel. The completed A40 com
 - [x] **259.07** Admit only compatible direct, iterative, proximal, projection and coarse methods in auto mode. Require explicit choices for unsupported or ambiguous nonconvex semantics.
   - [x] [Admit compatible methods and keep others explicit](solver-planning.md#methods-kept-explicit), including proximal, variable projection, finite and square programs.
   - [x] Admit only compatible direct Fourier solves for [fixed periodic gradient problems](periodic-poisson.md) and reject unsupported pins (#918).
-- [ ] **259.08** Price setup amortization, convergence uncertainty, derivative work, movement and total memory at matched accuracy. Bound and explain retries.
-  - [x] [Skip 56 likely failed single attempts](echo-selection.md#avoiding-repeated-precision-failures) without removing numerical checks. Full memory and movement pricing remains open.
+- [x] **259.08** Price setup amortization, convergence uncertainty, derivative work, movement and total memory at matched accuracy. Bound and explain retries.
+  - [x] [Skip 56 likely failed single attempts](echo-selection.md#avoiding-repeated-precision-failures) without removing numerical checks. See [whole-process memory and movement pricing](solver-workload.md).
 - [x] **259.09** M3. Provide a pre-execution recommendation, overrides and replay across primal and derivative plans. Report eliminations, assumptions, stopping status and fallback.
   - [x] [Inspect the proposed method and derivative panels](solver-planning.md) before solving. Check rejections, stopping and locked replay.
 
@@ -356,7 +356,7 @@ results. Hardware observations remain separate.
 
 - [ ] CPU review for #294 differential products and solver semantics
 - [ ] CPU review for #254 storage, arithmetic and error budgets
-- [ ] CPU review for #259 selection, locks and replay
+- [x] CPU review for #259 [selection, locks and replay](solver-workload.md#cpu-selection-review)
 - [x] CPU review for #290 [solver applicability and recovery](solver-delivery.md), including installed execution and [matched peak measurements](solver-peaks.md).
 - [ ] CPU review for #287 local rules and deployment
 - [ ] CPU review for #173 proof coverage and runtime correspondence
