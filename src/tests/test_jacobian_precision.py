@@ -410,12 +410,13 @@ def test_checked_step_budget_and_fallback():
     model, _, x, _, dy, encoding, _ = acquisition()
     ref = mr.plan_jacobian(model, x, encoding=encoding)
     low = mr.plan_jacobian(model, x, encoding=encoding, max_error=0.04)
-    work = max(ref.workspace_bytes, low.workspace_bytes)
+    work = 3 * math.prod(model.oshape) * 8
+    assert work < min(ref.workspace_bytes, low.workspace_bytes)
     # Only the reduced matrix and coil maps are new. The binary mask
     # and centered transform phase tables are shared with the reference.
     added = low.matrix.retained_bytes + low.encoding.weights[-1].retained_bytes
     cap = ref.retained_bytes + added + work + 7 * x.nbytes
-    minimum = ref.retained_bytes + ref.workspace_bytes + 6 * x.nbytes
+    minimum = ref.retained_bytes + work + 6 * x.nbytes
 
     def solve(budget, **opts):
         return mr.jacobian_step(
@@ -439,22 +440,22 @@ def test_checked_step_budget_and_fallback():
     assert out.relative_residual <= 2e-6 < out.compact_residuals[-1]
     # A larger standalone plan can cost less when the original matrix
     # or the original maps stay shared. Test every boundary and its neighbor.
-    assert (cap, minimum) == (9180, 7560)
+    assert (cap, minimum) == (8580, 6960)
     for budget, total, extra in (
-        (9179, 8700, 1140),
-        (8700, 8700, 1140),
-        (8699, 8520, 960),
-        (8520, 8520, 960),
-        (8519, 8220, 180),
-        (8220, 8220, 180),
-        (8219, 7740, 180),
-        (7740, 7740, 180),
+        (8579, 8100, 1140),
+        (8100, 8100, 1140),
+        (8099, 7920, 960),
+        (7920, 7920, 960),
+        (7919, 7620, 180),
+        (7620, 7620, 180),
+        (7619, 7140, 180),
+        (7140, 7140, 180),
     ):
         fit = solve(budget, tol=2e-5)
         assert fit.total_bytes == total <= budget
         assert fit.compact_bytes == extra
         assert fit.relative_residual == fit.compact_residuals[-1] <= 2e-5
-    for budget in (7739, minimum):
+    for budget in (7139, minimum):
         full = solve(budget, tol=2e-6)
         assert not full.compact_residuals
         assert full.total_bytes == minimum
@@ -568,6 +569,7 @@ def test_shared_snapshot_storage(limit):
                 p._back,
                 p.encoding.operator,
                 p._encoding_back,
+                p._encoding_normal,
             )
             for t in _composed._arrays(op._held, "cpu")
         }
@@ -578,6 +580,9 @@ def test_shared_snapshot_storage(limit):
     assert shared == ref.encoding.retained_bytes - (maps.nbytes if limit == 0.04 else 0)
     assert shared > 0
     before = ref.normal(dx), compact.normal(dx)
+    for plan, actual in zip((ref, compact), before, strict=True):
+        assert plan._encoding_normal is not None
+        torch.testing.assert_close(actual, plan.vjp(plan.jvp(dx)))
     maps.zero_()
     assert torch.equal(before[0], ref.normal(dx))
     assert torch.equal(before[1], compact.normal(dx))
@@ -623,7 +628,7 @@ def test_correction_consumes_residual_and_replays_rhs(monkeypatch, fallback):
         checks.clear()
         normal = mr.jacobian_step(model, x, dy, **how)
         assert checks == [False] and len(targets) == 1
-        tight = mr.jacobian_step(model, x, dy, max_bytes=8700, **how)
+        tight = mr.jacobian_step(model, x, dy, max_bytes=8100, **how)
         assert checks == [False, True] and len(targets) == 3
         assert tight.state_bytes == 6 * x.nbytes
         assert normal.total_bytes - tight.total_bytes == x.nbytes
@@ -729,3 +734,69 @@ def test_shared_step_budget_and_missing_broadcast_pass(monkeypatch):
     assert len(calls) == 1
     assert dense.reference_bytes == 15 * reference.reference_bytes
     torch.testing.assert_close(dense.step, tight.step)
+
+
+@pytest.mark.parametrize("reason", ["missing", "scratch", "storage", "strides"])
+def test_checked_step_retains_split_workspace_when_needed(monkeypatch, reason):
+    from mrlang import _composed
+
+    model, _, x, _, dy, encoding, _ = acquisition()
+    opts = dict(encoding=encoding, lam=1.0, max_error=0.04, tol=2e-5)
+    fused = mr.jacobian_step(model, x, dy, **opts)
+    compose = _composed.composed
+    attempts = []
+
+    def limit(op, device):
+        if op.ishape != model.oshape or op.oshape != model.oshape:
+            return compose(op, device)
+        attempts.append(op)
+        if reason == "missing":
+            return "no encoding normal"
+        paired = compose(op, device)
+        if reason == "scratch":
+            paired.work += dy.numel()
+        else:
+            paired._held.append(torch.ones(1))
+        return paired
+
+    if reason == "strides":
+        dy = dy.mT.contiguous().mT
+        assert not dy.is_contiguous()
+    monkeypatch.setattr(_composed, "composed", limit)
+    split = mr.jacobian_step(model, x, dy, **opts)
+    assert bool(attempts) == (reason != "strides")
+    assert split.workspace_bytes == 2040 > fused.workspace_bytes
+    assert split.compact_bytes == fused.compact_bytes
+    torch.testing.assert_close(split.step, fused.step)
+    # This cap fits even the fused reference, but not the split reference.
+    minimum = fused.reference_bytes + fused.workspace_bytes + 6 * x.nbytes
+    with pytest.raises(MemoryError):
+        mr.jacobian_step(model, x, dy, max_bytes=minimum, **opts)
+
+
+def test_step_skips_full_coil_stack_even_with_weighted_mask(monkeypatch):
+    from mrlang import _composed
+
+    model, _, x, _, dy, _, maps = acquisition()
+    mask = torch.linspace(0.1, 0.9, math.prod(model.oshape)).reshape(model.oshape)
+    encoding = mr.Sense(maps, image_shape=model.oshape, mask=mask)
+    reference = mr.plan_jacobian(model, x, encoding=encoding)
+    target = reference.vjp(dy)
+    apply = _composed.Composed._apply_native
+    outputs = []
+
+    def observe(self, *args, **kwargs):
+        outputs.append(self.oshape)
+        return apply(self, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_composed.Composed, "_apply_native", observe)
+        result = mr.jacobian_step(
+            model, x, dy, encoding=encoding, lam=1, max_error=0.04, tol=2e-5
+        )
+    assert model.oshape in outputs and encoding.oshape not in outputs
+    assert (
+        result.compact_residuals and result.workspace_bytes < reference.workspace_bytes
+    )
+    residual = target - reference.normal(result.step) - result.step
+    assert residual.norm() <= 2e-5 * target.norm()
