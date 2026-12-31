@@ -30,6 +30,7 @@ SUITES = (
     "square_mri",
     "solve_policy",
     "solve_plan",
+    "solve_cost",
 )
 
 

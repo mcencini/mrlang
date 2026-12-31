@@ -15,11 +15,8 @@ decisions and outstanding delivery evidence.
 
 [Solver planning](solver-planning.md) covers 259.01–02, 259.07, 259.09
 and 259.10 for the supported problem classes. [Preconditioner
-selection](preconditioner-selection.md) covers 259.06. The open
-cost requirement 259.08 needs a way to include operator and library
-storage and data movement in the choice under a total budget.
-The [measured peaks](solver-peaks.md) show why a solver-array cap alone
-is insufficient. Device checks remain separate.
+selection](preconditioner-selection.md) covers 259.06. [Deployment costs](solver-workload.md)
+cover 259.08 for measured CPU workloads. Device checks remain separate.
 
 | Requirement | Implementation and check | Limit |
 |---|---|---|
@@ -32,7 +29,7 @@ is insufficient. Device checks remain separate.
 | M1.3 Structure | [Shifted reductions](shifted-choice.md), `shifted` and `shifted_fft` check axes, unitary factors and compact weights against the original system. | [Packed Hermitian blocks](packed-solve.md) now support the same unitary reductions on verified local axes. Trainable or indexed triangles and global expansion are excluded. |
 | M2.1 Preconditioning | [CPU comparison](preconditioner-selection.md) includes none, diagonal, independent and Schur field splits, circulant and two-level scaling. | Keep recycling explicit. Scaling can lose despite fewer iterations. |
 | M2.2 Methods | `_tune_solve.py` compares eligible direct, CG, LSQR and LSMR solves. `tune_toeplitz` checks optional convolution with direct residuals. [PeriodicPoisson](periodic-poisson.md) restricts automatic selection to eligible direct Fourier solves with a supplied gauge. | No automatic swap of proximal algorithms, nonlinear fits or unrolled steps. |
-| M2.3 Cost | `tune_solve` checks sample coverage, refusal and estimated payback. `problem_grad` checks adjoint budgets. | Empirical CPU trials include setup, optionally a data gradient. They do not predict convergence on new data or account for total device memory. |
+| M2.3 Cost | `tune_solve` checks sample coverage, refusal and estimated payback. `problem_grad` checks adjoint budgets. | Empirical CPU trials include setup, optionally a data gradient. [Deployment selection](solver-workload.md) includes measured peak RSS and extra movement. Convergence on new data remains uncertain. |
 | M3.1 Planning | [Inspection](solver-planning.md) exposes candidates, reasons, locked choices and workspace for primal and sensitivity solves. Compare the returned decision and residual to the proposal. | Numerical admission remains conditional on actual execution. Only converged sensitivities are selectable. |
 | M3.2 Replay | [Versioned JSON](solve-policy.md) and `solve_policy` check pinning across equivalent CPU encodings without timing. `least_squares_policy` covers the separate lower-level tuner. | Fixed sources and CPU context. No bitwise, timing or execution schedule guarantee. |
 | M3.3 Workloads | [Automatic, pinned and manual MRI programs](solver-planning.md#imaging-comparisons) and a [joint stationary fit](echo-selection.md) check estimates and derivatives. | A custom mixed fit wins. The nonlinear objective and search remain explicit. |
