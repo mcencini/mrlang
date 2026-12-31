@@ -30,11 +30,12 @@
    "refused_by_the_line_kernels_alone": [
     13
    ],
+   "doubled_grid_on_a_card": 224,
    "fine_grid": 144,
    "fine_grid_of_the_convolution": 270,
-   "bound_bytes": {
+   "estimate_bytes": {
     "core": {
-     "most": 5239064960,
+     "most": 5776787840,
      "case": "off the grid, a volume, N, 10 coils"
     },
     "composition": {
@@ -42,7 +43,7 @@
      "case": "['basis', 0, 104, 5, 40, 5, 12], A, 5 coils"
     }
    },
-   "fits": true
+   "estimate_below_the_card": true
   },
   "112": {
    "products": 714,
@@ -68,9 +69,10 @@
    ],
    "of_them_odd_slices_of_a_stack": [],
    "refused_by_the_line_kernels_alone": [],
+   "doubled_grid_on_a_card": 224,
    "fine_grid": 144,
    "fine_grid_of_the_convolution": 288,
-   "bound_bytes": {
+   "estimate_bytes": {
     "core": {
      "most": 5878338560,
      "case": "off the grid, a volume, N, 10 coils"
@@ -80,7 +82,7 @@
      "case": "['basis', 0, 112, 5, 40, 5, 12], A, 5 coils"
     }
    },
-   "fits": true
+   "estimate_below_the_card": true
   },
   "136": {
    "products": 714,
@@ -111,9 +113,10 @@
    "refused_by_the_line_kernels_alone": [
     17
    ],
+   "doubled_grid_on_a_card": 288,
    "fine_grid": 180,
    "fine_grid_of_the_convolution": 360,
-   "bound_bytes": {
+   "estimate_bytes": {
     "core": {
      "most": 9869172224,
      "case": "off the grid, a volume, N, 10 coils"
@@ -123,7 +126,7 @@
      "case": "['basis', 0, 136, 5, 40, 5, 12], A, 5 coils"
     }
    },
-   "fits": true
+   "estimate_below_the_card": true
   },
   "152": {
    "products": 714,
@@ -154,9 +157,10 @@
    "refused_by_the_line_kernels_alone": [
     19
    ],
+   "doubled_grid_on_a_card": 320,
    "fine_grid": 192,
    "fine_grid_of_the_convolution": 384,
-   "bound_bytes": {
+   "estimate_bytes": {
     "core": {
      "most": 12480553472,
      "case": "off the grid, a volume, N, 10 coils"
@@ -166,7 +170,7 @@
      "case": "['basis', 0, 152, 5, 40, 5, 12], A, 5 coils"
     }
    },
-   "fits": true
+   "estimate_below_the_card": true
   },
   "184": {
    "products": 1254,
@@ -197,9 +201,10 @@
    "refused_by_the_line_kernels_alone": [
     23
    ],
+   "doubled_grid_on_a_card": 384,
    "fine_grid": 240,
    "fine_grid_of_the_convolution": 480,
-   "bound_bytes": {
+   "estimate_bytes": {
     "core": {
      "most": 20478917120,
      "case": "off the grid, a volume, N, 10 coils"
@@ -209,7 +214,7 @@
      "case": "['basis', 1, 184, 10, 40, 5, 12, 16], A, 10 coils"
     }
    },
-   "fits": true
+   "estimate_below_the_card": true
   },
   "208": {
    "products": 1254,
@@ -235,19 +240,20 @@
    ],
    "of_them_odd_slices_of_a_stack": [],
    "refused_by_the_line_kernels_alone": [],
+   "doubled_grid_on_a_card": 448,
    "fine_grid": 270,
    "fine_grid_of_the_convolution": 540,
-   "bound_bytes": {
+   "estimate_bytes": {
     "core": {
-     "most": 12951716352,
-     "case": "alike, last, basis of 4, N, 10 coils"
+     "most": 30492404480,
+     "case": "off the grid, a volume, N, 10 coils"
     },
     "composition": {
      "most": 12255081408,
      "case": "['basis', 1, 208, 10, 40, 5, 12, 16], A, 10 coils"
     }
    },
-   "fits": true
+   "estimate_below_the_card": true
   },
   "232": {
    "products": 1254,
@@ -278,9 +284,10 @@
    "refused_by_the_line_kernels_alone": [
     29
    ],
+   "doubled_grid_on_a_card": 512,
    "fine_grid": 300,
    "fine_grid_of_the_convolution": 600,
-   "bound_bytes": {
+   "estimate_bytes": {
     "core": {
      "most": 43654911488,
      "case": "off the grid, a volume, N, 10 coils"
@@ -290,9 +297,27 @@
      "case": "['basis', 1, 232, 10, 40, 5, 12, 16], A, 10 coils"
     }
    },
-   "fits": true
+   "estimate_below_the_card": true
   }
  },
+ "over_the_card_with_4_times": [
+  {
+   "case": "off the grid, a volume, N, 9 coils",
+   "size": 232,
+   "times_4_bytes": 49565465088,
+   "times_3_bytes": 39901788672,
+   "largest_between_bytes": 9663676416,
+   "most_scratch_listed_bytes": 9663676416
+  },
+  {
+   "case": "off the grid, a volume, N, 10 coils",
+   "size": 232,
+   "times_4_bytes": 54392329728,
+   "times_3_bytes": 43654911488,
+   "largest_between_bytes": 10737418240,
+   "most_scratch_listed_bytes": 10737418240
+  }
+ ],
  "products_without_passes": {
   "off the grid, a plane, A: NUFFT is no factor of passes": 42,
   "off the grid, a plane, AH: NUFFT.H is no factor of passes": 42,
@@ -302,13 +327,13 @@
   "off the grid, a volume, N: NUFFT is no factor of passes": 6
  },
  "a_length_refused": 0,
- "bound_against_round_1": {
+ "estimate_against_round_1": {
   "rows": 248,
   "exceeded": 0,
   "nearest": {
    "id": "c11-07",
    "peak_bytes": 12490899456,
-   "share_of_bound": 0.7214076829070387
+   "share_of_estimate": 0.7214076829070387
   }
  }
 }
