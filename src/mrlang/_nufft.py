@@ -764,7 +764,15 @@ class _SetWalk(LinearOperator):
         if self not in kept[1]:
             terms = []
             for i, make in enumerate(self.makers):
-                term = make(slots[i % len(slots)])
+                slot = slots[i % len(slots)]
+                term = make(slot)
+                # Another unit is in the slot by the time the kernels run, or none yet:
+                # nothing may be decided by the values that are there now.
+                for f in term._factors():
+                    f = f.op if isinstance(f, _Adjoint) else f
+                    w = vars(f).get("weights")
+                    if torch.is_tensor(w) and w.data_ptr() == slot.data_ptr():
+                        f._refilled = True
                 if self.around is not None:
                     term = self.around[0] @ term @ self.around[1]
                 terms.append((1.0, term))
