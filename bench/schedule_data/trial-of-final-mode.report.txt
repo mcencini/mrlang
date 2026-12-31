@@ -1,0 +1,20 @@
+Trial of the runner's final mode, 31 December 2026, 01:20 to 01:21 Rome time.
+Development's cases under a made-up freeze: nothing drawn, no evidence. Stopped by us after 2 rows.
+
+Command, in the frozen folder of e74adb02 (V: the runner's folder at 7351fb31, T: these two files, LOCK: the card's lock):
+  export PYTHONPATH=src:. PYTHONFAULTHANDLER=1 PYTHONDONTWRITEBYTECODE=1 OMP_NUM_THREADS=8 TMPDIR=<the job's folder>
+  python -u V/runner.py TRIAL.jsonl --manifest T/trial-of-final-mode.manifest.json --frozen T/trial-of-final-mode.freeze.json --lock LOCK --service llama-server --public --no-retirement --starts 3
+
+The real one is the same with other names for TRIAL.jsonl and for the two files.
+
+Started without "not what was frozen": yes
+runner.py  e65bf6b31a43da02024ced23385bd16aca194b6c3d4e53e3c30c3f337e031334
+manifest   2010239598f36ce28b0fbca4f9a3b81d27c0e34f423c276633200a113f0b7416
+freeze     bc4a63cc9fc670b21b84526ad9ace2e58c3abc0f799e580cbd1b602dfefa8978
+
+Row 1: c11-10, status ok, C/B 1.000, not contaminated, 39 s
+Row 2: c10-01, status ok, C/B 1.000, not contaminated, 5 s
+Both rows: freeze_sha256 and manifest_sha256 as above. The rows have no field "mode".
+run.json: mode "final", commit e74adb02, starts 3, protocol 2, manifest_sha256 as above. It has no field "freeze_sha256".
+Stopped with SIGTERM (status 143); so run.json has no hashes behind the run, as expected.
+Afterwards: no process of the runner left, 0 MiB held on the card, the 52 libraries of the frozen folder whole.
