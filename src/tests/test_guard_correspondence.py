@@ -3,10 +3,11 @@
 import math
 from dataclasses import replace
 
-import mrlang as mr
 import pytest
 import torch
 from test_stencil import compiler  # noqa: F401
+
+import mrlang as mr
 
 
 @pytest.mark.usefixtures("compiler")
@@ -17,9 +18,13 @@ def test_partitioned_energy_against_matrix_differential(edges):
     shape = (11, 5)
     shifts = [(0, 0), (-2, 1), (1, -1), (-1, 2)]
     x = torch.randn(*shape[::-1], generator=gen, dtype=torch.cdouble).T.requires_grad_()
-    w = (torch.randn(len(shifts), *shape, generator=gen, dtype=torch.double) / 3).requires_grad_()
+    w = (
+        torch.randn(len(shifts), *shape, generator=gen, dtype=torch.double) / 3
+    ).requires_grad_()
     dw = torch.randn(w.shape, generator=gen, dtype=w.dtype)
-    plan = mr.plan_stencil_steps(x, w, shifts, boundary=edges, parts=3, block=3, steps=5, reduction="energy")
+    plan = mr.plan_stencil_steps(
+        x, w, shifts, boundary=edges, parts=3, block=3, steps=5, reduction="energy"
+    )
     assert plan.chosen.halo_bytes > 0
     energy = plan(x)
     gx, gw = torch.autograd.grad(energy, (x, w), create_graph=True)
@@ -43,12 +48,15 @@ def test_partitioned_energy_against_matrix_differential(edges):
     da = (dw.reshape(len(shifts), n, 1) * gather).sum(0)
     powers = [torch.linalg.matrix_power(a, i) for i in range(6)]
     b = powers[-1]
-    db = sum(powers[i] @ da @ powers[4-i] for i in range(5))
+    db = sum(powers[i] @ da @ powers[4 - i] for i in range(5))
     y = b @ x.detach().flatten()
     dy = db @ x.detach().flatten()
-    for got, want in [(energy, y.abs().square().sum() / 2), (gx.flatten(), b.mH @ y),
-                      ((gw * dw).sum(), torch.vdot(y, dy).real),
-                      (mixed.flatten(), db.mH @ y + b.mH @ dy)]:
+    for got, want in [
+        (energy, y.abs().square().sum() / 2),
+        (gx.flatten(), b.mH @ y),
+        ((gw * dw).sum(), torch.vdot(y, dy).real),
+        (mixed.flatten(), db.mH @ y + b.mH @ dy),
+    ]:
         torch.testing.assert_close(got, want, rtol=2e-11, atol=2e-11)
 
 
@@ -58,7 +66,10 @@ def test_component_compatibility_and_pinned_methods():
     x = torch.randint(-5, 6, shape, generator=gen).cfloat()
     x.imag = torch.randint(-4, 5, shape, generator=gen).float()
     grad = mr.Gradient(shape, axes=(2, 1, 0, 0), scales=(-2, 0, 1, 0.5))
-    rhs = sum(k * (2*x - x.roll(1, axis) - x.roll(-1, axis)) for axis, k in [(2, 4), (0, 1.25)])
+    rhs = sum(
+        k * (2 * x - x.roll(1, axis) - x.roll(-1, axis))
+        for axis, k in [(2, 4), (0, 1.25)]
+    )
     p = mr.PeriodicPoisson(grad, rhs, gauge="mean", mean=x.mean((0, 2)))
     d = mr.solve(p)
     assert d.result.nullity == 3
@@ -124,9 +135,11 @@ def test_rectangular_sampled_block_recovery():
     # Assemble rows indexed by coil and sampled frequency directly.
     y, x = torch.meshgrid(torch.arange(-1, 2), torch.arange(-2, 3), indexing="ij")
     y, x = y.flatten().double(), x.flatten().double()
-    phase = torch.outer(y,y)/3 + torch.outer(x,x)/5
-    fourier = torch.exp(-2j*torch.pi*phase) / math.sqrt(15)
-    dense = torch.einsum("ru,uv,rfv->rufv", mask.cdouble().flatten(1), fourier, w.cdouble().flatten(2)).reshape(60, 30)
+    phase = torch.outer(y, y) / 3 + torch.outer(x, x) / 5
+    fourier = torch.exp(-2j * torch.pi * phase) / math.sqrt(15)
+    dense = torch.einsum(
+        "ru,uv,rfv->rufv", mask.cdouble().flatten(1), fourier, w.cdouble().flatten(2)
+    ).reshape(60, 30)
     h = dense.mH @ dense + task.damp**2 * torch.eye(30)
     rhs = dense.mH @ data.flatten().cdouble()
     expected = torch.linalg.solve(h, rhs)
@@ -136,3 +149,23 @@ def test_rectangular_sampled_block_recovery():
         assert (h @ recovered - rhs).norm() < 1e-5 * rhs.norm()
         assert (recovered - expected).norm() < 1e-4 * expected.norm()
 
+
+def test_tight_complex_storage_bound():
+    gen = torch.Generator().manual_seed(173075)
+    d = torch.randn(7, 5, generator=gen, dtype=torch.cfloat).T
+    op = mr.Diagonal(d)
+    from mrlang._operator_precision import _choices, _stage
+
+    # Inspect the complete candidate set before kernel binding. In particular
+    # a tight storage cap must never reintroduce a numerically illegal choice.
+    groups, _ = _stage(op, None)
+    rounded = torch.view_as_complex(torch.view_as_real(d).bfloat16().float())
+    difference = (d.cdouble() - rounded.cdouble()).abs().max().item()
+    narrow, full = list(_choices(groups, 1, d.nbytes, None))
+    flags, bound = narrow
+    assert flags == (True,) and 0 < difference <= bound
+    assert full == ((False,), 0.0)
+    tight = math.nextafter(bound, 0)
+    assert list(_choices(groups, tight, d.nbytes, None)) == [full]
+    assert list(_choices(groups, tight, d.nbytes // 2, None)) == []
+    assert list(_choices(groups, bound, d.nbytes // 2, None)) == [narrow]
