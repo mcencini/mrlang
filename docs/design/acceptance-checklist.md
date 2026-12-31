@@ -34,11 +34,11 @@ and closures into a percentage.
 
 For a requirement that also calls for hardware measurements, check the
 host work independently. Its numbered box still needs all evidence in
-the original scope. Keep the 65 baseline IDs fixed. **19 remain open**
+the original scope. Keep the 65 baseline IDs fixed. **18 remain open**
 after completing 173.01–02, 254.01–04, 254.06, 254.09, 254.11–12, 254.15–19,
-259.01–10, 287.01, 287.03–04, 287.06–07, 290.01–11,
+259.01–10, 287.01, 287.03–04, 287.06–08, 290.01–11,
 294.01, 294.03, 412.03–05.
-Of these, 11 are in phase 1 and 8 in phase 2. The [CPU delivery review](solver-delivery.md)
+Of these, 11 are in phase 1 and 7 in phase 2. The [CPU delivery review](solver-delivery.md)
 for #290 is complete. Its hardware requirements remain separate.
 
 These checks follow the original requirements. Checked examples apply
@@ -383,7 +383,8 @@ negative results. Each item below links back by issue number to phase 1.
   - [x] [Evidence](solver-decisions.md#methods-retained-and-declined) — Record workload, library and deployment decisions for the retained and declined methods.
 - [x] **290.11** M3. Compare ill-conditioned rectangular, eligible indefinite or coupled block and masked elliptic cases against small FP64 direct or SVD references, trusted external solvers and the strongest current path. Report true residuals, application counts and ordinary CG or circulant wins.
   - [x] [Evidence](solver-decisions.md#structural-checks-and-reconstruction-error) — Compare ill-conditioned SENSE, coupled fields, constrained recovery and masked diffusion with independent SVD, direct and SciPy solves.
-- [ ] **287.08** M3. Benchmark general local operators in realistic MRI applications against current primitives and optimized stencil or library paths. Vary grids, radii, coefficients, masks and compositions. Report programmability, halo and intermediate bytes, time and memory. Check manufactured solutions separately from discrete equivalence.
+- [x] **287.08** M3. Benchmark general local operators in realistic MRI applications against current primitives and optimized stencil or library paths. Vary grids, radii, coefficients, masks and compositions. Report programmability, halo and intermediate bytes, time and memory. Check manufactured solutions separately from discrete equivalence.
+  - [x] [Compare 21 full CPU reconstructions](stencil-mri.md) including library convolution, FFT, tiled and automatic choices.
 - [ ] **173.04** Bound precision, reduction order, library and NUFFT error separately from exact proofs. Verify CPU and device sums, packed ranges, approximation guards and gradients at unchanged tolerances.
 - [ ] **173.05** Connect #230 estimator, tangent, adjoint, calibration and fixed-point identities to implementation, source partitioning and backend arithmetic. Check conditional assumptions and independent references.
 - [ ] **412.07** S7. Complete the independent #151 host and A40 evaluation under the agreed protocol.
@@ -407,7 +408,7 @@ negative results. Each item below links back by issue number to phase 1.
 - [x] (294.04, 290.11) Check the joint Hessian product for [trainable gains and mixing](square-mri-solvers.md#trainable-gains-and-mixing) against complex128 on two grids, including solve counts and modeled state.
 - [x] (290.03, 290.11) [Decide which methods earned inclusion](solver-decisions.md#methods-retained-and-declined) and document the independent CPU comparisons.
 - [x] (259.10) Compare manual, pinned and automatic choices on complete CPU programs, including [nonlinear joint fitting and derivative costs](echo-selection.md).
-- [ ] (287.08) Measure CPU halo, intermediate storage and realistic application costs.
+- [x] (287.08) [Measure halo, intermediate storage and process peaks](stencil-mri.md) in masked CPU reconstructions, with separate continuum convergence tests.
 - [ ] (173.04–05) Check CPU numerical and uncertainty bounds against the implementation.
 - [ ] (412.07) Record the independent host evaluation when released under the agreed protocol. Development replays cannot substitute for it.
 
