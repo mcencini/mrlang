@@ -44,15 +44,17 @@ compares the same products after early common subexpression elimination,
 control flow simplification and dead code elimination. A [vector check](formal-verification.md#vectorized-pair-products)
 covers BF16 and FP16 pair products with 32–35 columns under forced
 LLVM 18 vectorization. It checks the handoff to scalar tails and the
-full scalar fallback. Masked vectors, the full production pipeline and
-machine code remain open.
+full scalar fallback. A separate [masked check](formal-verification.md#masked-vector-tails)
+verifies enabled lanes and byte bounds on six LLVM 18 workers with
+33–35 columns. It assumes the LLVM contract for inactive lanes. Gathers,
+scatters, the full production pipeline and machine code remain open.
 
 From the repository root with `build/compiler/mrlang-opt`, LLVM 18's
 `mlir-translate` and `opt`, a CPU C++
 toolchain and the [pinned Lean environment](formal-verification.md#reproducing-proof-checks), run
 
 ```sh
-python -m pytest -q compiler/test/test_{formal_subspace_gram,parallel_certificate,lowered_certificate,translated_certificate,optimized_certificate,vector_certificate,precision_types}.py
+python -m pytest -q compiler/test/test_{formal_subspace_gram,parallel_certificate,lowered_certificate,translated_certificate,optimized_certificate,vector_certificate,masked_certificate,precision_types}.py
 python -m pytest -q compiler/test/test_{solver_liveness,scratch_sizes,cpu_reduction_numerics,packed_map_numerics}.py
-(cd verification && lake build MriVerification.LoweredProducts MriVerification.TranslatedProducts MriVerification.OptimizedProducts MriVerification.VectorProducts)
+(cd verification && lake build MriVerification.LoweredProducts MriVerification.TranslatedProducts MriVerification.OptimizedProducts MriVerification.VectorProducts MriVerification.MaskedProducts)
 ```

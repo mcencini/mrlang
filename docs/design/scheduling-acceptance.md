@@ -328,6 +328,8 @@ is unknown. Exact replay rejects such a record.
 With one and four CPU workers, each synthetic 16³ four-coil call screened
 six candidates, compared four and reloaded the same trial ID after a
 restart. The replay matched the separate kernels with one worker and a
-pass plan with four. This checks provenance, without claiming repeatable
-speed or reconstructing the missing final lists from the historical
-development archive. The producer stays outside the campaign baseline.
+pass plan with four. With the updated draft at 0c1b86f8, which filters
+unavailable candidates before recording the shortlist, another run
+matched the separate kernels with both worker counts. Each replay
+matched its own original trial. The runs establish provenance only.
+They cannot recover the missing lists from historical records. The producer stays outside the campaign baseline.
