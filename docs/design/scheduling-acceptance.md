@@ -12,7 +12,7 @@ Test names below refer to `bench/test_schedule_*.py`.
 | Stage | Reproducible evidence | Missing evidence |
 |---|---|---|
 | S0 Loss attribution | `regret` checks losses, exclusions and ties. The producer and independent evaluation are recorded in #431 and #436. | Continue checking actual identity at each call in #618. |
-| S1 Planner trace | `trace` checks wisdom records. [Reference replay](schedule-history.md#enumeration-and-execution-checks) checks #332, #372 and #402 through native enumeration, named restoration and CPU execution. [Draft #737](https://github.com/mcencini/mrlang/pull/737) adds shortlist and per-launch resources. [Cache reconciliation](#which-trial-supplied-a-cache-hit) checks archived measurements offline. [Device replay](#public-launch-resources-on-the-development-archive) matches public plans and observed resources. | Verify the live observer and compiled stack evidence. Integrate provenance with production decisions and audit transformations and refusals. |
+| S1 Planner trace | `trace` checks wisdom records. [Reference replay](schedule-history.md#enumeration-and-execution-checks) checks #332, #372 and #402 through native enumeration, named restoration and CPU execution. [Draft #737](https://github.com/mcencini/mrlang/pull/737) adds shortlist and per-launch resources. [Cache reconciliation](#which-trial-supplied-a-cache-hit) checks archived measurements offline. [Device replay](#public-launch-resources-on-the-development-archive) matches public plans and observed resources. [Decision replay](#replay-of-refusals-and-trial-choices) checks exclusions, shortlists and choices. | Verify the live observer and compiled stack evidence. Integrate provenance with production decisions and record the final ordered comparison after screening. |
 | S2 Target facts | `cpu_target` checks CPU topology and ISA. `resources` distinguishes measured and unknown facts. | Complete target queries, cost integration and cache invalidation across architectures, flags and drivers. See #590 for AMD and Metal. |
 | S3 Compiler diagnostics | `resources` tests CUDA assembler facts and limits. #414 and #417 describe comparisons. | Complete versioned fixtures and launch limits across toolchains. Static spill counts do not measure traffic. |
 | S4 Search | `runtime/common/compose.h` enumerates named ways. `search` checks small offline spaces and retention. | Cover combinations by slab, storage versus recomputation and general legality and coverage of new transformations. |
@@ -250,3 +250,53 @@ example, 24 `strung_kernel` launches reported 40 registers in starts
 1 and 2 and 36 in start 3. The records alone cannot identify the cause.
 Keep the start in the observation key even when the plan agrees.
 These observations do not validate the live observer in draft #737.
+
+## Replay of refusals and trial choices
+
+Use the three unpacked development starts [above](#reproduce-the-development-replay)
+with the matching CPU extension. The [replay](../../bench/schedule_decisions.py)
+checks their combined digest before reading any decisions. No device or
+timing run is required.
+
+```sh
+PYTHONPATH=src MRLANG_WISDOM=0 python -m bench.schedule_decisions "$dir"
+python -m pytest -q bench/test_schedule_decisions.py
+```
+
+Of 744 records, 141 had no pass decision. Eighteen shot records had trial
+times but no recorded shortlist or workspace limit. The runner read the
+shot decision separately, bypassing the lookup that supplied those fields.
+These rows contribute only to the winner comparison below.
+
+For the other 585, match the planner's given and short forms to the
+separate enumeration. Check the names, movements, workspace, nominal
+launch counts and structural refusal reasons. Then run
+[`leading`](../../src/mrlang/_choices.py) on the raw predictions within
+the pass workspace limit. Use the planner's adjusted predictions in
+recorded shortlist order for [`near`](../../runtime/common/machines.h).
+
+| Observation across 585 records | Count |
+|---|---:|
+| Matching structural refusal reasons | 16,266 |
+| Passes excluded by workspace | 6,726 |
+| Remaining passes excluded by ranking | 4,344 |
+| Extra runnable names with identical short-form plan fingerprints and costs in bytes | 132 |
+| Shortlisted candidates excluded by `near` | 24 |
+| Matches for pass shortlist and initial trial order | 585 |
+
+The separate kernels can acquire a private workspace charge after the
+pass limit is set. In all three starts of `c10-29` and `c10-30`, that
+charge brought the kernels above the recorded pass limit. Both calls
+selected a pass. This comparison concerns estimated work buffers.
+The hard device limit and measured peak have different scopes.
+
+For all 603 measured decisions, apply [`taken`](../../runtime/common/machines.h)
+to the complete recorded time table with each candidate's trial workspace.
+Every result agreed with the stored choice. Fourteen chose a leaner
+candidate over the fastest time. In 378 decisions the table held more
+than four entries. The preliminary screen can leave entries in that
+table even when they never reach the final comparison. Its overwrite of
+the original times makes the exact finalist list unrecoverable from
+these records. A future trace should retain both the preliminary samples
+and the final ordered names from `_in_turns`. The comparison establishes
+agreement on these inputs only.
