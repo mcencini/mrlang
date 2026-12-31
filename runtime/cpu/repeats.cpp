@@ -2,6 +2,7 @@
 // See ../repeats.h.
 
 #include "../repeats.h"
+#include "epg_profile.h"
 
 #include <algorithm>
 #include <vector>
@@ -11,26 +12,7 @@ using mrlang::LANES;
 
 namespace {
 
-struct Host {
-  /// The knots beside a place, which becomes the way from one to the other, and
-  /// whether it was in the table.
-  static Lanes gather(const float *table, int64_t knots, Lanes &place, Lanes *near, Lanes *slope0,
-                      Lanes *far, Lanes *slope1) {
-    Lanes inside;
-    Lanes *to[4] = {near, slope0, far, slope1};
-    const float last = static_cast<float>(knots - 1);
-    for (int i = 0; i < LANES; ++i) {
-      inside[i] = place[i] <= last ? 1.0f : 0.0f;
-      const float at = std::max(0.0f, std::min(place[i], last));
-      const int64_t knot = std::min<int64_t>(static_cast<int64_t>(at), knots - 2);
-      place[i] = at - static_cast<float>(knot);
-      for (int part = 0; part < 4; ++part)
-        for (int c = 0; c < 4; ++c)
-          to[part][c][i] = table[8 * knot + 4 * part + c];
-    }
-    return inside;
-  }
-};
+using Host = mrlang::Profile;
 
 /// The mean over the positions stays in the cache until it is whole.
 template <int D, int SAMPLES, bool MAPPED> void run(const Problem &p) {
@@ -96,4 +78,37 @@ struct Body {
 
 extern "C" __attribute__((visibility("default"))) int64_t mrlang_cpu_repeats(const Problem *p) {
   return dispatch(*p, Body{*p}) ? 0 : 1;
+}
+
+// A repeated train can take less time than separate tensor reductions over
+// its short pulse columns. After checking descriptors, run their value checks
+// together once, before precomputing rotations or entering the voxel loop.
+extern "C" __attribute__((visibility("default"))) int32_t
+mrlang_cpu_repeats_inputs(const int32_t *ids, const float *values, const float *b1,
+                          int64_t rows, int64_t intWidth, int64_t valueWidth, int64_t shapes,
+                          int64_t voxels) {
+  constexpr int32_t array = 64; // ARRAY in epg_adjoint.h
+  double flip = 1, scale = 1;
+  for (int64_t i = 0; i < rows; ++i) {
+    const auto *pulse = ids + i * intWidth;
+    const auto *v = values + i * valueWidth;
+    if (pulse[0] & array)
+      return 1;
+    if (pulse[5] < 0 || pulse[5] >= shapes)
+      return 2;
+    if (!(v[8] > 0) || !std::isfinite(v[8]) || !std::isfinite(v[1]))
+      return 3;
+    flip = std::max(flip, std::abs(double(v[1])));
+    scale = std::max(scale, double(v[8]));
+  }
+  const double bound = flip * scale;
+  if (bound > 0x1p127)
+    return 3;
+  if (b1) {
+    const double limit = 0x1p127 / bound;
+    for (int64_t i = 0; i < voxels; ++i)
+      if (!(std::abs(b1[i]) <= limit))
+        return 3;
+  }
+  return 0;
 }

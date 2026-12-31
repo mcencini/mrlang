@@ -10,6 +10,7 @@ import ctypes
 
 import torch
 
+from ._epg_profile import _check_profile, _profile_input, _profile_pulses
 from ._runtime import repeats_library
 
 #: Flags of a row that change what it does (LowerEPG.cpp); the others say that
@@ -55,6 +56,8 @@ def _period(tables) -> tuple[int, int, int, int] | None:
     """The first row of what repeats, how many rows it has, how often it comes
     and how many samples it has; None where that is not most of the train."""
     ints, values = tables.pulse_ints, tables.pulse_values
+    if tables.profile is not None:
+        _profile_pulses((ints, values))
     counts = ints[:, 2] - ints[:, 4]
     acts = torch.stack([ints[:, 0] & _ACTS, ints[:, 1], counts], 1)
     acts = torch.cat([acts, ints[:, 5:]], 1)
@@ -86,11 +89,10 @@ def _period(tables) -> tuple[int, int, int, int] | None:
     return best[1:]
 
 
-def _rotations(tables, last: int) -> torch.Tensor:
+def _rotations(ints, values, profile) -> torch.Tensor:
     """``(positions, last, 9)``: the rotation of (Mx, My, Mz) by each row's
     pulse, from the pairs in ``tables.profile`` as epg_adjoint.h reads them."""
-    ints, values = tables.pulse_ints[:last].long(), tables.pulse_values[:last].double()
-    profile = tables.profile.double()
+    ints, values, profile = ints.long(), values.double(), profile.double()
     place = (values[:, 1] * values[:, 8]).clamp(0, profile.shape[2] - 1)
     knot = place.floor().clamp(max=profile.shape[2] - 2).long()
     u, step = place - knot, 1 / values[:, 8]
@@ -121,18 +123,40 @@ def period_of(tables) -> tuple[int, int, int, int] | None:
     return kept["period"]
 
 
-def _made(tables, device, basis):
-    """What the kernel reads of a train, and its period, kept with it; None
-    where it has none."""
-    if period_of(tables) is None:
-        return None
+def _made(tables, device, basis, b1, voxels, check=None):
+    """Check inputs before either Python interpolation or C++ lookup."""
     kept = tables.__dict__["_repeats"]
-    if device not in kept:
-        # Every row has its place, though a period is read once.
-        last = tables.pulse_ints.shape[0]
+    fixed = tables.on(device, basis)
+    if device.type == "cpu":
+        profile = (
+            kept[device][1] if device in kept else tables.profile_on(device, whole=True)
+        )
+        _check_profile(
+            fixed,
+            profile,
+            b1,
+            voxels,
+            None,
+            False,
+            whole=True,
+            native=True,
+            repeat_check=check,
+        )
+        start, period, repeats, _ = kept["period"]
+        rows = fixed[0].shape[0]
+        if start < 0 or period < 1 or repeats < 1 or start + period * repeats > rows:
+            raise ValueError("EPG period outside pulse rows")
+        if device not in kept:
+            kept[device] = _rotations(*fixed[:2], profile), profile
+        if b1 is None:
+            rotations = _profile_input(kept[device][0], 3, torch.float32, "rotations")
+            if rotations.shape != (profile.shape[0], rows, 9):
+                raise ValueError("EPG rotations do not match profile and pulse count")
+    elif device not in kept:
         profile = tables.profile.to(device, torch.float32).contiguous()
-        kept[device] = _rotations(tables, last).to(device), profile
-    return kept["period"], *kept[device], tables.on(device, basis)
+        r = _rotations(tables.pulse_ints, tables.pulse_values, tables.profile)
+        kept[device] = r.to(device), profile
+    return kept["period"], *kept[device], fixed
 
 
 def outputs(fixed: tuple) -> tuple:
@@ -169,17 +193,18 @@ def simulated(tables, tissue, signal, basis, wrt, amplitude, chain, jacobian) ->
     if not set(wrt) <= given.keys() <= set(_TISSUE):
         return False
     library = repeats_library(signal.device.type)
-    found = None if library is None else _made(tables, signal.device, basis)
-    if found is None:
+    if library is None or period_of(tables) is None:
         return False
-    (start, period, repeats, sampled), rotations, profile, fixed = found
-    fixed, projected = (fixed, False) if basis is None else outputs(fixed)
     voxels, device = signal.shape[-1], signal.device
-    if device.type == "cuda" and fixed[4].shape[1] > COEFFICIENTS:
-        return False
     keep = [
         given[n].to(torch.float32).contiguous() if n in given else None for n in _TISSUE
     ]
+    check = library.profile_check if device.type == "cpu" else None
+    found = _made(tables, device, basis, keep[_TISSUE.index("B1")], voxels, check)
+    (start, period, repeats, sampled), rotations, profile, fixed = found
+    fixed, projected = (fixed, False) if basis is None else outputs(fixed)
+    if device.type == "cuda" and fixed[4].shape[1] > COEFFICIENTS:
+        return False
     keep.append(None if amplitude is None else amplitude.resolve_conj().contiguous())
     keep.append(chain.to(torch.float32).contiguous() if wrt else None)
     at = [

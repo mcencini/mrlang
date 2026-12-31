@@ -639,7 +639,14 @@ def series_library(kind: str) -> ctypes.CDLL | None:
 
 def repeats_library(kind: str) -> ctypes.CDLL | None:
     """Balanced trains whose pulses repeat (runtime/repeats.h)."""
-    return _module("repeats", kind, [ctypes.c_void_p])
+    lib = _module("repeats", kind, [ctypes.c_void_p])
+    if kind == "cpu" and lib is not None and "profile_check" not in vars(lib):
+        check = getattr(lib, "mrlang_cpu_repeats_inputs", None)
+        if check is not None:
+            check.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_int64] * 5
+            check.restype = ctypes.c_int32
+        lib.profile_check = check
+    return lib
 
 
 def similar_library(kind: str) -> ctypes.CDLL | None:

@@ -33,7 +33,6 @@ from ._epg import (
     POOLED,
     PROPERTIES,
     Tables,
-    _check_profile,
     _complete,
     _launches,
     driven_rows,
@@ -43,6 +42,7 @@ from ._epg import (
     simulate,
     simulation_kind,
 )
+from ._epg_profile import _check_profile, _profile_input
 from ._links import PER_ROW, PER_SAMPLE, Links
 from ._pools import (
     POOL_PROPERTIES,
@@ -204,23 +204,51 @@ def _sweep(tables, tissue, cotangent, direction, change, pools=None):
     p.cotangent_direction = None if dv is None else dv.data_ptr()
     p.by_tissue = by_tissue.data_ptr()
     p.rows, p.samples, p.coefficients, p.outputs = rows, samples, 1, samples
-    if tables.profile is not None:
-        shapes = tables.profile_on(device)
-        p.profile, p.knots = shapes.data_ptr(), shapes.shape[1]
     p.states, p.voxels, p.sets = states, voxels, 1 + tables.phased
-    p.int_width, p.value_width, p.sample_width = pi.shape[1], pv.shape[1], si.shape[1]
     p.time_width, p.winding = st.shape[1], tables.winding
     p.washout = tables.washout
+    shims = None
     if DRIVEN[0] in tissue:
         shims, alone = driven_rows(tissue), tissue[DRIVEN[0]].shape[1]
         p.driven = shims.shape[0] // 3
         by_shims = torch.zeros((parts, 3 * p.driven, voxels), device=device)
         p.shims, p.by_shims = shims.data_ptr(), by_shims.data_ptr()
+    if tables.profile is not None:
+        shapes = tables.profile_on(device)
+        if device.type == "cpu":
+            _check_profile(
+                (pi, pv),
+                shapes,
+                held.get("B1"),
+                voxels,
+                shims,
+                pools is not None,
+                native=True,
+            )
+            if "B1" in moved:
+                tangent = _profile_input(moved["B1"], 1, torch.float32, "B1 tangent")
+                if tangent.numel() != voxels:
+                    raise ValueError("EPG B1 tangent size must match voxel count")
+        p.profile, p.knots = shapes.data_ptr(), shapes.shape[1]
+    elif pools is not None and device.type == "cpu":
+        raise ValueError("EPG adjoint with pools requires a profile")
+    p.int_width, p.value_width, p.sample_width = pi.shape[1], pv.shape[1], si.shape[1]
     numbers = 3 * p.sets
     if pools is not None:
         p.pools, p.semisolid, value, slope, by_exchange, lines = pools
         if lines is not None:
             lines = [None if t is None else t.contiguous() for t in lines]
+            if device.type == "cpu":
+                # absorbed() uses two successive rows for each shape.
+                for line in lines:
+                    if line is None:
+                        continue
+                    _profile_input(line, 2, torch.float32, "absorption")
+                    if (
+                        line.shape != (2 * shapes.shape[0], voxels)
+                        or line.shape[0] >= 2**31
+                    ):
+                        raise ValueError("EPG absorption table does not match profile")
             p.lines = lines[0].data_ptr()
             p.lines_direction = None if lines[1] is None else lines[1].data_ptr()
         p.exchange, p.by_exchange = value.data_ptr(), by_exchange.data_ptr()

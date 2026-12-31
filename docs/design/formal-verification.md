@@ -1353,8 +1353,8 @@ measurements used a single state, hard-pulse profiles and spatially
 varying B1. Outputs agreed bitwise. Short launches pay a visible fixed
 cost. These checks assume valid PyTorch storage and no concurrent
 mutation. The proof covers gather addresses for the four-lane fixture.
-Other EPG accesses, handwritten shortcuts, device kernels and a formal
-proof of the host checks remain open.
+Other EPG accesses, device kernels and a formal proof of the host checks
+remain open.
 
 The [synthetic backend test](../../compiler/test/indirect-move.mlir.in)
 lowers MLIR `vector.gather` and `vector.scatter` together. The extractor
@@ -1376,4 +1376,54 @@ Twenty further mutations fail extraction.
 ```sh
 python -m pytest -q compiler/test/test_indirect_certificate.py src/tests/test_epg_profile.py
 (cd verification && lake build MriVerification.IndirectProducts)
+```
+
+### Handwritten CPU profile gathers
+
+The [repeated train](../../src/mrlang/_repeats.py) and the
+[sequence adjoint](../../src/mrlang/_adjoint.py) now use the same
+[descriptor and input checks](../../src/mrlang/_epg_profile.py) as
+generated CPU launches. They require contiguous native arrays, signed
+32-bit row widths and enough room for every referenced shape. The
+repeat path checks the period and guards the pulse indices before
+computing rotations in Python. It checks cached rotation dimensions
+when B1 is absent. The adjoint checks array shims, B1 tangents and
+the two absorption rows per profile shape when supplied.
+
+The two modules share [one C++ gather](../../runtime/cpu/epg_profile.h).
+The [Clang 18 test](../../compiler/test/test_native_profile_certificate.py)
+compiles that helper on Linux x86-64 at `-O1`, retaining the nested loops.
+It matches the [four-lane function](../../compiler/test/native-profile.ll.in)
+and extracts the upper knot cap, two shifts and both loop bounds.
+[NativeProfileProducts](../../verification/MriVerification/NativeProfileProducts.lean)
+checks those five constants in Lean and refuses one mutation of each.
+Six further changes fail extraction.
+[IndirectAccess.nativeProfileByte](../../verification/MriVerification/IndirectAccess.lean)
+bounds every field byte within the selected shape and position given
+the checked dimensions and indices and a defined, nonnegative conversion.
+This covers the shared address calculation. The C++ callers, the guards
+themselves, other optimized binaries, concurrent changes and the numerical
+freshness of precomputed rotations remain outside the proof.
+
+New repeat modules check the pulse columns in a single native pass.
+Older modules use tensor reductions. For the two-position, twelve-pulse
+fixture in [the CPU tests](../../src/tests/test_epg_profile.py), varying
+B1 from 0.7 to 1.3, the following median process times include a warm
+call to `simulated`. Each of 100 rounds rotated the order of three
+variants on one thread. The unchecked comparison bypassed the profile
+check locally while retaining the period check.
+
+| Voxels | Without profile check | Tensor check | Native check |
+|---:|---:|---:|---:|
+| 17 | 20 µs | 72 µs | 36 µs |
+| 16,384 | 998 µs | 1,212 µs | 1,060 µs |
+
+The local results show a remaining fixed cost for small calls.
+The CPU tests compare both native paths with generated kernels, including
+multiple positions and a final partial vector. To include native execution,
+install the CPU repeats and epg_adjoint modules before running the tests.
+
+```sh
+python -m pytest -q compiler/test/test_native_profile_certificate.py src/tests/test_epg_profile.py
+(cd verification && lake build MriVerification.NativeProfileProducts)
 ```
