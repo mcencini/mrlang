@@ -468,6 +468,67 @@ cubic bundle replay with first and second derivatives.
 `compiler/test/test_stencil_lowering.py` checks decimated routed cubic
 maps against independent NumPy sums, scatters and coefficient probes.
 
+## Smooth robust stencil responses
+
+The CPU frontend accepts a smooth response on the complete real or
+complex stencil sum `u` at each output channel and site. For example, a
+pseudo-Huber penalty of a forward difference behaves quadratically
+near zero and grows linearly for large jumps. A clamped endpoint
+has zero difference.
+
+```python
+import torch
+from mrlang._stencil import stencil
+
+x = torch.tensor([0., 0.1, 0.2, 4.], dtype=torch.float64, requires_grad=True)
+w = x.new_tensor([-1., 1.], requires_grad=True)
+rule = dict(offsets=[(0,), (1,)], periodic=[False], clamp=[True])
+penalty = stencil(x, w, **rule, response="pseudo_huber")
+dx, dw = torch.autograd.grad(penalty.sum(), (x, w))
+influence = stencil(x, w, **rule, response="influence")
+torch.testing.assert_close(dx, stencil(influence, w, **rule, adjoint=True))
+```
+
+With `h = hypot(1, abs(u))`, the real penalty is `h - 1`, its bounded
+influence is `u / h` and its radial curvature is `1 / h³`. The influence
+preserves the input phase. To set a positive threshold
+`delta`, divide the weights by `delta` and multiply the penalty by
+`delta**2`. These operations can carry derivatives of the threshold.
+
+All boundary, routing, stride and factor rules apply before the response.
+For a sum `S` and penalty gradient `g = S / h`, the penalty JVP is
+`Re(conj(g) * J_S v)`. The pullback sends `g * y` into the existing
+field, factor and coefficient adjoints, retaining all preimages of
+clamped endpoints. For complex data the influence Jacobian is symmetric
+in the real pairing. Its eigenvalues are `1 / h³` along the radius and
+`1 / h` in the perpendicular direction. At zero it is the identity.
+The nonlinear composition has no global linear adjoint. Use a pullback
+at the chosen inputs. The explicit `adjoint=True` option requires
+an ordinary stencil without a response.
+
+The frontend emits the existing linear `mri.stencil` application and
+a pointwise Linalg consumer. For finite sums it scales the hypotenuse
+by the largest of one and the absolute component values before squaring.
+It sums `a * (a / (h + 1))` over the real components `a` of the sum
+to avoid cancellation. This leaves the precision of the original
+stencil accumulation unchanged. CPU bundles include compiled forms
+for the requested response, influence, ordinary sum and adjoints.
+Real bundles also include the scalar curvature. Slope evaluation
+recomputes the sum to avoid saving another full grid in the forward
+pass. Differentiation can still allocate output-sized temporaries for
+slopes and products.
+The complex influence Jacobian and third derivative of the real
+penalty use PyTorch operations on the compiled sum.
+
+Run `python -m pytest -q src/tests/test_stencil_smooth.py`. Independent
+2D and 3D sums check routed products, mixed boundaries, decimation,
+tangents, pullbacks and mixed second derivatives. Additional tests
+cover tiny and large finite sums, complex radial derivatives and
+JIT-off bundle replay with both real and complex inputs. On the tested
+real 2D difference the generated LLVM for each response and curvature
+has one parallel region and no runtime scratch allocation. Fusion for
+every possible layout and arbitrary response graphs remain open.
+
 ## Decimated CPU stencils
 
 The optional `strides` attribute on `mri.stencil` gives one positive
