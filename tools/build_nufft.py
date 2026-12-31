@@ -136,7 +136,7 @@ def foreign(target: Target, out: pathlib.Path, work: pathlib.Path) -> None:
         system = ["-DCMAKE_SYSTEM_NAME=Darwin", "-DCMAKE_SYSTEM_PROCESSOR=arm64"]
     for level in target.levels:
         build = work / level
-        arch = " ".join(_level_flags(level, zig=target.name == "macos-arm64"))
+        arch = _level_flags(level, zig=target.name == "macos-arm64")
         run(
             ["cmake", "-S", src, "-B", build, "-G", "Ninja", *system]
             + [
@@ -153,7 +153,7 @@ def foreign(target: Target, out: pathlib.Path, work: pathlib.Path) -> None:
                 "-DFINUFFT_USE_DUCC0=ON",
                 "-DFINUFFT_STATIC_LINKING=ON",
                 "-DFINUFFT_USE_OPENMP=ON",
-                f"-DFINUFFT_ARCH_FLAGS={arch}",
+                f"-DFINUFFT_ARCH_FLAGS={';'.join(arch)}",  # a list to CMake
                 "-DFINUFFT_ENABLE_INSTALL=OFF",
                 f"-DCPM_SOURCE_CACHE={cpm.as_posix()}",
             ],
@@ -169,7 +169,7 @@ def foreign(target: Target, out: pathlib.Path, work: pathlib.Path) -> None:
         ]
         ducc = next(cpm.glob("ducc0/*/src"))
         obj = build / "mrlang_nufft.o"
-        compile_flags = ["-O3", "-std=c++17", "-fvisibility=hidden", *arch.split()]
+        compile_flags = ["-O3", "-std=c++17", "-fvisibility=hidden", *arch]
         compile_flags += ["-DMRLANG_FOREIGN_OPENMP", *omp.split()]
         run(
             [tools["c++"], *compile_flags, f"-I{src / 'include'}", f"-I{ducc}"]
@@ -319,7 +319,7 @@ def main() -> None:
                 "-DFINUFFT_USE_DUCC0=ON",
                 "-DFINUFFT_STATIC_LINKING=ON",
                 "-DFINUFFT_USE_OPENMP=ON",
-                f"-DFINUFFT_ARCH_FLAGS={' '.join(_level_flags(level))}",
+                f"-DFINUFFT_ARCH_FLAGS={';'.join(_level_flags(level))}",
                 "-DFINUFFT_ENABLE_INSTALL=OFF",
                 f"-DCPM_SOURCE_CACHE={work / 'cpm'}",
             ],
