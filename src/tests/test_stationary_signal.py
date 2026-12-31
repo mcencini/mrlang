@@ -662,105 +662,129 @@ def test_basis_guards_and_refresh():
         jvp(db)
 
 
-@pytest.mark.parametrize("shape,subspace", [((3, 4), False), ((2, 3, 2), True)])
-def test_trajectory_response(shape, subspace):
+@pytest.mark.parametrize(
+    "shape,weight_shape,basis_shape,dtype",
+    [
+        ((3, 4), (4, 1), None, torch.complex64),
+        ((2, 3, 2), (4, 1), (3, 4), torch.complex64),
+        ((3, 4), (3,), (3, 4, 3), torch.float32),
+        ((3, 4), (), (3, 4), torch.float32),
+    ],
+)
+def test_trajectory_response(shape, weight_shape, basis_shape, dtype):
     gen = torch.Generator().manual_seed(898)
     x0 = 0.4 + 0.5 * torch.rand(*shape, 2, generator=gen)
     maps = torch.randn(2, *shape, dtype=torch.complex64, generator=gen)
     traj = torch.rand(4, 3, len(shape), generator=gen) * 1.6 - 0.8
-    weights = torch.randn(4, 1, dtype=torch.complex64, generator=gen) * 0.7
-    basis = (
-        torch.randn(3, 4, dtype=torch.complex64, generator=gen) if subspace else None
-    )
-    dk = torch.randn(traj.shape, generator=gen)
-    dm = torch.randn(maps.shape, dtype=maps.dtype, generator=gen)
-    k, coils = traj.double(), maps.cdouble()
+    weights = torch.randn(weight_shape, dtype=dtype, generator=gen) * 0.7
+    if weight_shape:
+        weights[0] = 0
+    basis = None
+    if basis_shape:
+        basis = torch.randn(basis_shape, dtype=dtype, generator=gen)
+        basis[:, -1] = 0
+
+    def double(x):
+        return x.cdouble() if x.is_complex() else x.double()
+
+    domains = [
+        (maps, "dmaps", "map_cotangent"),
+        (weights, "dweights", "weight_cotangent"),
+    ]
+    if basis is not None:
+        domains.append((basis, "dbasis", "basis_cotangent"))
+    domains.append((traj, "dtraj", "traj_cotangent"))
+    values, names, flags = zip(*domains, strict=True)
+    params = [double(v) for v in values]
+    changes = [torch.randn(v.shape, dtype=v.dtype, generator=gen) for v in values]
     axes = [(torch.arange(n, dtype=torch.double) - n // 2) / n for n in shape]
     grid = torch.cartesian_prod(*axes).flip(-1)
 
-    def encode(images, points, sens):
+    def encode(images, args):
         # Independent direct sum in grid units. kx is the last spatial axis.
+        sens, scale, *rows, points = args
         phase = torch.exp(-2j * torch.pi * (points @ grid.T))
         z = (sens[:, None] * images[None]).flatten(2)
         samples = torch.einsum("ckn,ftn->ckft", z, phase) / len(grid) ** 0.5
-        if basis is not None:
-            samples = (samples * basis[..., None]).sum(1)
-        return samples * weights
+        if rows:
+            samples = (samples * rows[0].reshape(3, 4, -1)).sum(1)
+        return samples * scale
 
-    y0 = encode(_model(x0.double()).movedim(-1, 0), k, coils)
+    y0 = encode(_model(x0.double()).movedim(-1, 0), params)
     y = y0.cfloat() + 0.2 * torch.randn(y0.shape, dtype=torch.complex64, generator=gen)
     lam = 6.0
-    fit = _refit(x0, y.cdouble(), x0.double(), lam, lambda a: encode(a, k, coils))
+    fit = _refit(x0, y.cdouble(), x0.double(), lam, lambda a: encode(a, params))
     m = mr.SignalModel(_model)
     w = torch.randn(x0.shape, generator=gen)
     opts = dict(solution=fit.float(), lam=lam)
-    args = dict(
-        image_shape=(3, *shape),
-        weights=weights,
-        basis=basis,
-        tolerance=1e-6,
-        upsampling=2,
-        toeplitz=True,
+    args = dict(image_shape=(3, *shape), tolerance=1e-6, upsampling=2, toeplitz=True)
+    fixed = mr.Sense(maps, traj=traj, weights=weights, basis=basis, **args)
+    individual = [
+        m.stationary_vjp(y, x0, w, encoding=fixed, **{flag: True}, **opts)[-1]
+        for flag in flags
+    ]
+    trained = [v.detach().requires_grad_() for v in values]
+    op = mr.Sense(
+        trained[0],
+        traj=trained[-1],
+        weights=trained[1],
+        basis=trained[2] if basis_shape else None,
+        **args,
     )
-    fixed = mr.Sense(maps, traj=traj, **args)
-    _, _, _, gk = m.stationary_vjp(
-        y, x0, w, encoding=fixed, traj_cotangent=True, **opts
+    _, _, _, *grads = m.stationary_vjp(
+        y, x0, w, encoding=op, **dict.fromkeys(flags, True), **opts
     )
-    _, _, _, map_only = m.stationary_vjp(
-        y, x0, w, encoding=fixed, map_cotangent=True, **opts
-    )
-    op = mr.Sense(maps.requires_grad_(), traj=traj.requires_grad_(), **args)
-    _, _, _, gm, grad = m.stationary_vjp(
-        y, x0, w, encoding=op, map_cotangent=True, traj_cotangent=True, **opts
-    )
-    assert grad.shape == traj.shape and grad.dtype == torch.float32
-    assert not grad.requires_grad and maps.grad is None and traj.grad is None
-    torch.testing.assert_close(grad, gk)
-    torch.testing.assert_close(gm, map_only)
-    for joint in (False, True):
+    for v, grad, single in zip(trained, grads, individual, strict=True):
+        assert grad.shape == v.shape and grad.dtype == v.dtype
+        assert not grad.requires_grad and v.grad is None
+        torch.testing.assert_close(grad, single)
+
+    # Each isolated direction, as well as a joint acquisition perturbation.
+    for index in [*range(len(params)), None]:
+        active = [i for i in range(len(params)) if index is None or i == index]
+        directions = {names[i]: changes[i] for i in active}
         dx = m.stationary_jvp(
             y,
             x0,
             torch.zeros_like(y),
-            encoding=op if joint else fixed,
-            dmaps=dm if joint else None,
-            dtraj=dk,
+            encoding=op if index is None else fixed,
+            **directions,
             **opts,
         )
 
-        def refit(s, joint=joint):
-            sens = coils + s * dm.cdouble() if joint else coils
+        def refit(s, active=active):
+            varied = list(params)
+            for i in active:
+                varied[i] = params[i] + s * double(changes[i])
             return _refit(
-                fit,
-                y.cdouble(),
-                x0.double(),
-                lam,
-                lambda a: encode(a, k + s * dk.double(), sens),
+                fit, y.cdouble(), x0.double(), lam, lambda a: encode(a, varied)
             )
 
         h = 1e-4
         expected = (refit(h) - refit(-h)) / (2 * h)
         torch.testing.assert_close(dx.double(), expected, rtol=1e-4, atol=5e-6)
-        pair = (gk * dk).sum()
-        if joint:
-            pair += (gm.conj() * dm).real.sum()
+        pair = sum((grads[i].conj() * changes[i]).real.sum() for i in active)
         torch.testing.assert_close(
             pair.double(), (expected * w).sum(), rtol=1e-4, atol=5e-6
         )
 
-    def objective(x, points, sens):
-        error = encode(_model(x).movedim(-1, 0), points, sens) - y
+    def objective(x):
+        error = encode(_model(x).movedim(-1, 0), params) - y
         return error.abs().square().sum() + lam * (x - x0).square().sum()
 
-    hessian = torch.autograd.functional.hessian(lambda x: objective(x, k, coils), fit)
+    hessian = torch.autograd.functional.hessian(objective, fit)
     v = torch.linalg.solve(hessian.reshape(fit.numel(), -1), w.double().flatten())
     point = fit.requires_grad_()
-    k.requires_grad_()
-    coils.requires_grad_()
-    (g,) = torch.autograd.grad(objective(point, k, coils), point, create_graph=True)
-    want_k, want_m = torch.autograd.grad(-g.flatten().dot(v), (k, coils))
-    torch.testing.assert_close(gk.double(), want_k, rtol=1e-4, atol=5e-6)
-    torch.testing.assert_close(gm.cdouble(), want_m, rtol=1e-4, atol=5e-6)
+    for parameter in params:
+        parameter.requires_grad_()
+    (g,) = torch.autograd.grad(objective(point), point, create_graph=True)
+    want = torch.autograd.grad(-g.flatten().dot(v), params)
+    if weight_shape:
+        assert want[1][0].norm() > 1e-5
+    if basis_shape:
+        assert want[2][:, -1].norm() > 1e-5
+    for actual, expected in zip(grads, want, strict=True):
+        torch.testing.assert_close(double(actual), expected, rtol=1e-4, atol=5e-6)
 
 
 def test_trajectory_guards_and_refresh():
@@ -800,7 +824,7 @@ def test_trajectory_guards_and_refresh():
         jvp(dk, mr.Sense(maps, image_shape=signal.shape))
     with pytest.raises(ValueError, match="fixed NUFFT"):
         jvp(dk, mr.Sense(maps, **args, weights=torch.ones(6, requires_grad=True)))
-    with pytest.raises(ValueError, match="fixed NUFFT"):
+    with pytest.raises(ValueError, match="weight_cotangent"):
         m.stationary_vjp(y, x, x, encoding=op, mask_cotangent=True, **opts)
     with torch.no_grad():
         k.mul_(0.85)
@@ -809,3 +833,62 @@ def test_trajectory_guards_and_refresh():
     fresh = mr.Sense(maps, **dict(args, traj=k.detach()))
     y = fresh(signal)
     torch.testing.assert_close(jvp(dk), jvp(dk, fresh))
+
+
+def test_nufft_weight_and_basis_guards_and_refresh():
+    gen = torch.Generator().manual_seed(903)
+    m = mr.SignalModel(_model)
+    x = torch.rand(3, 4, 2, generator=gen)
+    signal = m(x)
+    maps = torch.randn(2, 3, 4, dtype=torch.complex64, generator=gen)
+    k = torch.rand(4, 3, 2, generator=gen)
+    args = dict(
+        image_shape=signal.shape, traj=k, tolerance=1e-6, upsampling=2, toeplitz=False
+    )
+    weights = torch.rand(4, 1, generator=gen, requires_grad=True)
+    basis = torch.randn(3, 4, dtype=torch.complex64, generator=gen, requires_grad=True)
+    op = mr.Sense(maps, weights=weights, basis=basis, **args)
+    y = op(signal).detach()
+    dw, db = torch.ones_like(weights), torch.ones_like(basis)
+    opts = dict(solution=x, lam=8.0)
+
+    def jvp(w=dw, b=db, encoding=op):
+        return m.stationary_jvp(
+            y, x, torch.zeros_like(y), encoding=encoding, dweights=w, dbasis=b, **opts
+        )
+
+    assert torch.isfinite(jvp()).all()
+    with pytest.raises(ValueError, match="shape"):
+        jvp(dw.expand(4, 3))
+    with pytest.raises(ValueError, match="shape"):
+        jvp(b=db.T)
+    with pytest.raises(ValueError, match="finite detached"):
+        jvp(w=weights)
+    with pytest.raises(ValueError, match="finite detached"):
+        jvp(b=db * torch.nan)
+    with pytest.raises(TypeError, match="float32"):
+        jvp(w=dw.cfloat())
+    with pytest.raises(TypeError, match="complex64"):
+        jvp(b=db.real)
+    with pytest.raises(TypeError, match="tensor"):
+        jvp(w=True)
+    with pytest.raises(TypeError, match="weight_cotangent"):
+        m.stationary_vjp(y, x, x, encoding=op, weight_cotangent=1, **opts)
+    with pytest.raises(ValueError, match="explicit NUFFT sample weights"):
+        jvp(encoding=mr.Sense(maps, basis=basis, **args))
+    with pytest.raises(ValueError, match="explicit NUFFT basis"):
+        jvp(encoding=mr.Sense(maps, weights=weights, **args))
+    with pytest.raises(ValueError, match="full-precision NUFFT sample weights"):
+        jvp(encoding=mr.Sense(maps, weights=dw.bfloat16(), basis=db, **args))
+    with pytest.raises(ValueError, match="full-precision NUFFT basis"):
+        jvp(encoding=mr.Sense(maps, weights=dw, basis=db.real.bfloat16(), **args))
+    with pytest.raises(ValueError, match="non-Cartesian SENSE"):
+        jvp(encoding=mr.Sense(maps, basis=db))
+    for value in (weights, basis):
+        with torch.no_grad():
+            value.mul_(0.85)
+        with pytest.raises(RuntimeError, match="stationarity"):
+            jvp()
+        fresh = mr.Sense(maps, weights=weights.detach(), basis=basis.detach(), **args)
+        y = fresh(signal)
+        torch.testing.assert_close(jvp(), jvp(encoding=fresh))

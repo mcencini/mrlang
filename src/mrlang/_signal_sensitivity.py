@@ -52,10 +52,11 @@ class _Acquisition(NamedTuple):
     encoding: LinearOperator
     transform: LinearOperator
     unmasked: LinearOperator | None
-    mask_shape: tuple | None
+    sample_shape: tuple | None
     pre_basis: LinearOperator | None
     sampling: LinearOperator | None
     basis_dtype: torch.dtype | None
+    sample_dtype: torch.dtype | None = torch.float32
 
 
 def _shared_coils(encoding, coils, dmaps):
@@ -79,8 +80,10 @@ def _shared_coils(encoding, coils, dmaps):
     )
 
 
-def _noncartesian(encoding, transform, coils, dmaps, dtraj):
-    """E = weighted NUFFT @ Coils. Keep the weights and any basis fixed."""
+def _noncartesian(
+    encoding, transform, coils, dmaps, dtraj, dweights, vary_weights, dbasis, vary_basis
+):
+    """E = weighted NUFFT @ Coils. Basis rows act on leading sample axes."""
     if (
         transform.adjoint
         or transform.spatial != encoding.ishape[1:]
@@ -96,20 +99,55 @@ def _noncartesian(encoding, transform, coils, dmaps, dtraj):
         _check(dtraj, traj.shape, torch.float32)
     if given is not None:
         _, weights, basis = given
-        if tracked(weights) or tracked(basis):
-            raise ValueError("need fixed NUFFT weights and basis")
+        if tracked(weights) and not vary_weights:
+            raise ValueError("need fixed NUFFT weights or request a weight product")
+        if tracked(basis) and not vary_basis:
+            raise ValueError("need fixed NUFFT basis or request a basis product")
         transform = NUFFT(
             traj,
             transform.ishape,
-            weights=weights,
-            basis=basis,
+            weights=None if weights is None else weights.detach(),
+            basis=None if basis is None else basis.detach(),
             toeplitz=False,
             tolerance=transform.tolerance,
             upsampling=transform.upsampling,
         )
     if live(encoding):
         encoding = _Compose([transform, coils], simple=True)
-    return encoding, transform
+    unweighted = sample_shape = sample_dtype = None
+    if vary_weights:
+        if transform._sample_parameter is None:
+            raise ValueError("need explicit NUFFT sample weights")
+        sample_shape, sample_dtype = transform._sample_parameter
+        if sample_dtype not in (torch.float32, torch.complex64):
+            raise ValueError("need full-precision NUFFT sample weights")
+        _check(transform.weights, transform.samples, torch.complex64)
+        if dweights is not None:
+            _check(dweights, sample_shape, sample_dtype)
+        # Reuse the point plan without dividing through zero weights.
+        bare = transform._turned()._turned()
+        bare.weights = None
+        bare._scale = 1.0 / math.sqrt(math.prod(bare.spatial))
+        unweighted = _Compose([bare, coils], simple=True)
+    if vary_basis:
+        if transform.basis is None:
+            raise ValueError("need an explicit NUFFT basis")
+        if transform._basis_dtype not in (torch.float32, torch.complex64):
+            raise ValueError("need a full-precision NUFFT basis")
+        shape = transform.basis.shape
+        _check(transform.basis, shape, transform._basis_dtype)
+        if dbasis is not None:
+            _check(dbasis, shape, transform._basis_dtype)
+    return _Acquisition(
+        encoding,
+        transform,
+        unweighted,
+        sample_shape,
+        coils,
+        None,
+        transform._basis_dtype,
+        sample_dtype,
+    )
 
 
 def _cartesian(encoding, dmaps, dmask, vary_mask, dbasis, vary_basis):
@@ -185,6 +223,53 @@ def _cartesian(encoding, dmaps, dmask, vary_mask, dbasis, vary_basis):
     )
 
 
+def _basis_change(acq, dbasis):
+    if type(acq.transform) is NUFFT:
+        delta = acq.transform._turned()._turned()
+        delta.basis = dbasis.resolve_conj().resolve_neg()
+        return _Compose([delta, acq.pre_basis], simple=True)
+    delta = Mix(dbasis.T, acq.pre_basis.oshape, axis=1)
+    factors = [delta, acq.pre_basis]
+    if acq.sampling is not None:
+        factors.insert(0, acq.sampling)
+    return _Compose(factors, simple=True)
+
+
+def _basis_pullback(acq, jv, error, signal, data):
+    if type(acq.transform) is NUFFT:
+        # Keep just one coefficient in sample space. Weights already
+        # include the NUFFT normalization and apply on both terms.
+        op = acq.transform
+        basis = torch.empty_like(op.basis)
+        row = (*basis.shape[1:], *(1,) * (len(op.samples) - basis.ndim + 1))
+        maps = as_given(acq.pre_basis)[:, 0]
+
+        def contract(images, samples):
+            freq = op._transform((maps * images).contiguous())
+            term = freq.conj() * samples
+            if acq.basis_dtype == torch.float32:
+                term = term.real
+            return term.sum_to_size(row).reshape(basis.shape[1:])
+
+        for i in range(len(basis)):
+            basis[i] = -contract(jv[i], error) - contract(signal[i], data)
+        return basis
+
+    # E = P Mix(B.T) U. Sum over coils and space, preserving coefficient
+    # and frame. Both occurrences of B contribute.
+    pull = acq.sampling.H if acq.sampling is not None else None
+
+    def contract(images, samples):
+        return torch.einsum(
+            "ck...,cf...->kf",
+            _apply(acq.pre_basis, images).conj(),
+            _apply(pull, samples),
+        )
+
+    basis = -contract(jv, error) - contract(signal, data)
+    return basis.real.contiguous() if acq.basis_dtype == torch.float32 else basis
+
+
 def _lower_bound(hessian, x):
     # Every voxel owns its own real symmetric block. Stream columns of
     # every block together, keeping only the diagonal and absolute sums.
@@ -216,10 +301,12 @@ def response(
     adjoint=False,
     dmaps=None,
     dmask=None,
+    dweights=None,
     dbasis=None,
     dtraj=None,
     map_cotangent=False,
     mask_cotangent=False,
+    weight_cotangent=False,
     basis_cotangent=False,
     traj_cotangent=False,
     dx0=None,
@@ -257,11 +344,21 @@ def response(
         raise TypeError("traj_cotangent must be a bool")
     if dtraj is not None and not isinstance(dtraj, torch.Tensor):
         raise TypeError("dtraj must be a tensor")
+    if not isinstance(weight_cotangent, bool):
+        raise TypeError("weight_cotangent must be a bool")
+    if dweights is not None and not isinstance(dweights, torch.Tensor):
+        raise TypeError("dweights must be a tensor")
+    vary_weights = dweights is not None or weight_cotangent
     vary_traj = dtraj is not None or traj_cotangent
     vary_mask = dmask is not None or mask_cotangent
     vary_basis = dbasis is not None or basis_cotangent
     vary_encoding = (
-        dmaps is not None or map_cotangent or vary_mask or vary_basis or vary_traj
+        dmaps is not None
+        or map_cotangent
+        or vary_mask
+        or vary_basis
+        or vary_traj
+        or vary_weights
     )
     if vary_encoding and encoding is None:
         raise ValueError(
@@ -277,17 +374,32 @@ def response(
         if vary_encoding:
             parts = encoding._factors()
             if tuple(map(type, parts)) == (NUFFT, Coils):
-                if vary_mask or vary_basis:
-                    raise ValueError("need fixed NUFFT weights and basis")
-                encoding, transform = _noncartesian(encoding, *parts, dmaps, dtraj)
+                if vary_mask:
+                    raise ValueError(
+                        "use dweights or weight_cotangent for NUFFT sampling"
+                    )
+                acq = _noncartesian(
+                    encoding,
+                    *parts,
+                    dmaps,
+                    dtraj,
+                    dweights,
+                    vary_weights,
+                    dbasis,
+                    vary_basis,
+                )
             else:
+                if vary_weights:
+                    raise ValueError(
+                        "sample weight sensitivity requires non-Cartesian SENSE"
+                    )
                 if vary_traj:
                     raise ValueError(
                         "trajectory sensitivity requires non-Cartesian SENSE"
                     )
                 acq = _cartesian(encoding, dmaps, dmask, vary_mask, dbasis, vary_basis)
-                encoding, transform = acq.encoding, acq.transform
-                unmasked, mask_shape = acq.unmasked, acq.mask_shape
+            encoding, transform = acq.encoding, acq.transform
+            unmasked = acq.unmasked
         elif live(encoding):
             raise ValueError("stationary sensitivities require a fixed encoding")
         shape, back, norm = encoding.oshape, encoding.H, _global_norm
@@ -351,30 +463,20 @@ def response(
             if not torch.isfinite(maps).all():
                 raise RuntimeError("nonfinite stationary map cotangent")
             result += (maps,)
-        if mask_cotangent:
-            # E = mask * U. Use U directly, even where mask is zero.
-            mask = -(_apply(unmasked, jv).conj() * error).real.sum_to_size(mask_shape)
-            mask -= (_apply(unmasked, signal).conj() * data).real.sum_to_size(
-                mask_shape
-            )
-            if not torch.isfinite(mask).all():
-                raise RuntimeError("nonfinite stationary mask cotangent")
-            result += (mask,)
-        if basis_cotangent:
-            # E = P Mix(B.T) U. Sum over coils and space, preserving
-            # coefficient and frame. Both occurrences of B contribute.
-            pull = acq.sampling.H if acq.sampling is not None else None
-
+        if mask_cotangent or weight_cotangent:
+            # E = w * U. Use U directly, even where w is zero.
             def contract(images, samples):
-                return torch.einsum(
-                    "ck...,cf...->kf",
-                    _apply(acq.pre_basis, images).conj(),
-                    _apply(pull, samples),
-                )
+                term = _apply(unmasked, images).conj() * samples
+                if acq.sample_dtype == torch.float32:
+                    term = term.real
+                return term.sum_to_size(acq.sample_shape)
 
-            basis = -contract(jv, error) - contract(signal, data)
-            if acq.basis_dtype == torch.float32:
-                basis = basis.real.contiguous()
+            weights = -contract(jv, error) - contract(signal, data)
+            if not torch.isfinite(weights).all():
+                raise RuntimeError("nonfinite stationary sampling cotangent")
+            result += (weights,)
+        if basis_cotangent:
+            basis = _basis_pullback(acq, jv, error, signal, data)
             if not torch.isfinite(basis).all():
                 raise RuntimeError("nonfinite stationary basis cotangent")
             result += (basis,)
@@ -398,14 +500,11 @@ def response(
     if dmaps is not None:
         change = dmaps[:, None]
         direction = direction - _apply(transform, change * signal)
-    if dmask is not None:
-        direction = direction - dmask * _apply(unmasked, signal)
+    dw = dmask if dweights is None else dweights
+    if dw is not None:
+        direction = direction - dw * _apply(unmasked, signal)
     if dbasis is not None:
-        delta = Mix(dbasis.T, acq.pre_basis.oshape, axis=1)
-        factors = [delta, acq.pre_basis]
-        if acq.sampling is not None:
-            factors.insert(0, acq.sampling)
-        change_basis = _Compose(factors, simple=True)
+        change_basis = _basis_change(acq, dbasis)
         direction = direction - _apply(change_basis, signal)
     if dtraj is not None:
         for d, delta in enumerate(dtraj.unbind(-1)):
@@ -416,8 +515,8 @@ def response(
     # Also vary the adjoint acting on the nonzero data residual.
     if dmaps is not None:
         pulled = pulled - (change.conj() * _apply(transform.H, error)).sum(0)
-    if dmask is not None:
-        pulled = pulled - _apply(unmasked.H, dmask * error)
+    if dw is not None:
+        pulled = pulled - _apply(unmasked.H, dw.conj() * error)
     if dbasis is not None:
         pulled = pulled - _apply(change_basis.H, error)
     if dtraj is not None:

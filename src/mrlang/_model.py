@@ -211,6 +211,7 @@ class SignalModel(NonlinearOperator):
         encoding: LinearOperator | None = None,
         dmaps: torch.Tensor | None = None,
         dmask: torch.Tensor | None = None,
+        dweights: torch.Tensor | None = None,
         dbasis: torch.Tensor | None = None,
         dtraj: torch.Tensor | None = None,
         dx0: torch.Tensor | None = None,
@@ -228,9 +229,10 @@ class SignalModel(NonlinearOperator):
         For Cartesian SENSE pass a float32 ``dmask`` with the original
         sampling shape to vary continuous real sampling weights. For
         a dense temporal basis, pass ``dbasis`` with the same dtype and
-        (coefficients, frames) shape. For non-Cartesian SENSE pass
-        ``dtraj`` in grid units with the float32 trajectory shape, holding
-        weights and any basis fixed. Either case permits joint map changes.
+        (coefficients, frames) shape. Non-Cartesian SENSE also accepts
+        a basis over leading sample axes, ``dweights`` matching the original
+        sample weights and ``dtraj`` in grid units with the float32 trajectory
+        shape. Directions may be combined.
 
         Uses the full Hessian including residual
         curvature. Checks stationarity, a conservative positive curvature
@@ -256,6 +258,7 @@ class SignalModel(NonlinearOperator):
             encoding=encoding,
             dmaps=dmaps,
             dmask=dmask,
+            dweights=dweights,
             dbasis=dbasis,
             dtraj=dtraj,
             dx0=dx0,
@@ -274,6 +277,7 @@ class SignalModel(NonlinearOperator):
         encoding: LinearOperator | None = None,
         map_cotangent: bool = False,
         mask_cotangent: bool = False,
+        weight_cotangent: bool = False,
         basis_cotangent: bool = False,
         traj_cotangent: bool = False,
         iters: int = 50,
@@ -284,6 +288,15 @@ class SignalModel(NonlinearOperator):
         | tuple[
             torch.Tensor, torch.Tensor, float, torch.Tensor, torch.Tensor, torch.Tensor
         ]
+        | tuple[
+            torch.Tensor,
+            torch.Tensor,
+            float,
+            torch.Tensor,
+            torch.Tensor,
+            torch.Tensor,
+            torch.Tensor,
+        ]
     ):
         """Real adjoint of stationary_jvp with the same checks and scope.
 
@@ -291,11 +304,11 @@ class SignalModel(NonlinearOperator):
         Returns cotangents for the complex data, real prior and scalar
         penalty, in that order. For SENSE, ``map_cotangent=True``
         appends the complex map cotangent summed over contrasts.
-        ``mask_cotangent=True`` appends the real sampling cotangent in
-        the original mask shape. ``basis_cotangent=True`` appends the dense
-        temporal basis cotangent last, in (coefficients, frames) order.
+        Next, ``mask_cotangent=True`` (Cartesian) or ``weight_cotangent=True``
+        (non-Cartesian) appends a sampling cotangent in the original shape.
+        ``basis_cotangent=True`` appends the temporal basis cotangent.
         For non-Cartesian SENSE, ``traj_cotangent=True`` appends the real
-        trajectory cotangent after any map cotangent, in trajectory order.
+        trajectory cotangent last, in trajectory order.
         Complex pairings take the real part of the conjugate inner product.
         """
         from ._signal_sensitivity import response
@@ -312,6 +325,7 @@ class SignalModel(NonlinearOperator):
             adjoint=True,
             map_cotangent=map_cotangent,
             mask_cotangent=mask_cotangent,
+            weight_cotangent=weight_cotangent,
             basis_cotangent=basis_cotangent,
             traj_cotangent=traj_cotangent,
         )
