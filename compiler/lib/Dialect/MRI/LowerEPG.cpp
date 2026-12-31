@@ -656,7 +656,8 @@ private:
   Value absorb;     // cells: what the semisolid pool keeps, by B1, by B0; with
                     // dipolar order each the entries 00, 01 and 11 of a matrix
   // On the way back.
-  // Cells, while on the tape; in the order written, for `either` to be the same at each build.
+  // Cells, while on the tape, in the order they were written: `either` goes through
+  // them, and two builds of one form must give the same code.
   llvm::MapVector<std::pair<Value, int64_t>, Value> written;
   DenseMap<int64_t, Value> columns;                   // of the row on the tape
   struct Read {

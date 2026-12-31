@@ -283,7 +283,9 @@ class _Points:
                 if lines is None:
                     lines = _LINES[same] = []
                     for axis, n in enumerate(self.given[1]):
-                        line = torch.empty(n // 2 + 1)
+                        # The native kernel writes float* in host memory.
+                        half = n // 2 + 1
+                        line = torch.empty(half, dtype=torch.float32, device="cpu")
                         at = ctypes.c_void_p(line.data_ptr())
                         if self.lib.mrlang_cuda_nufft_kernel(self.handle, 2 - axis, at):
                             del _LINES[same]
@@ -1498,7 +1500,9 @@ class NUFFT(LinearOperator):
         psf_points = _LaterPoints(lambda: self._points_on(big))
         device = self.traj.device
         if self.weights is None:
-            energy = torch.full((self._points.count,), self._scale**2, device=device)
+            # Like explicit weights below, the native samples use complex64.
+            how = {"dtype": torch.float32, "device": device}
+            energy = torch.full((self._points.count,), self._scale**2, **how)
         else:
             energy = (self.weights.abs() ** 2).to(torch.float32).reshape(-1)
 

@@ -7,6 +7,7 @@ share a voxel are then the lanes of a vector."""
 import math
 import os
 import pathlib
+import subprocess
 import sys
 
 import pytest
@@ -16,7 +17,7 @@ SRC = pathlib.Path(__file__).parents[2] / "src"
 sys.path[:0] = [str(SRC), str(SRC / "tests")]
 
 import mrlang as mr  # noqa: E402
-from mrlang import _adjoint, _compile, _epg  # noqa: E402
+from mrlang import _compile, _epg  # noqa: E402
 from mrlang._runtime import kernel  # noqa: E402
 from test_models import (  # noqa: E402
     off_the_textbook,
@@ -439,15 +440,31 @@ def test_ill_formed_simulations_are_refused(tmp_path):
         run(without.replace("array<i64: 1>", "array<i64: 2>"))
 
 
-@pytest.mark.parametrize("kind", ["cpu", "cuda"])
-def test_a_gradient_is_the_same_code_at_each_build(kind, tmp_path):
-    """The code of a library follows from its source, not from where the compiler's
-    values happened to lie: else no checksum tells which commit it was built from."""
-    text, even = _adjoint.catalog(kind)[0]
-    target, level = _compile.host_target(), "x86-64-v3" if kind == "cpu" else None
-    made = set()
-    for i in range(6):
-        (tmp_path / str(i)).mkdir()
-        ir = _compile._ir(text, even, kind, tmp_path / str(i), target, level)
-        made.add(ir.read_text())
-    assert len(made) == 1
+def test_a_form_becomes_the_same_code_every_time(tmp_path):
+    """Remembered choices go by the bytes of a library.  Cells of the tape were once
+    gone through by address, which differs from one process to the next."""
+    args = {
+        "pi": "?x?xi32", "pv": "?x?xf32", "si": "?x?xi32", "st": "?x?xf32",
+        "f": "?x?x?xf32", "t1": "?xf32", "t2": "?xf32", "b1": "?xf32", "n": None,
+        "y": "?x?xf32", "ar": "?xf32", "ai": "?xf32", "ch": "?x?xf32",
+        "j": "?x?x?xf32", "to": "?x?xf64", "bt": "?x?xf32", "ke": "?x?xf32",
+        "le": None,
+    }  # fmt: skip
+    types = [f"memref<{t}>" if t else "index" for t in args.values()]
+    taken = ", ".join(f"%{a}: {t}" for a, t in zip(args, types, strict=True))
+    form = tmp_path / "form.mlir"
+    form.write_text(
+        f"func.func @back({taken}) {{\n"
+        "  mri.epg pulses(%pi, %pv) samples(%si, %st, %f) tissue(%t1, %t2, %b1)"
+        " states(%n) signal(%y) jacobian(%ar, %ai, %ch, %j) back(%to, %bt, %ke, %le)"
+        f" {{wrt = array<i64: 0, 1>, capacity = 0 : i64}} : {', '.join(types)}\n"
+        "  return\n}\n"
+    )
+    opt = _compile.tool(
+        "MRLANG_OPT", str(SRC.parent / "build" / "compiler" / "mrlang-opt")
+    )
+    run = [opt, str(form), "--mri-lower-epg=lanes=8"]
+    found = {
+        subprocess.run(run, capture_output=True, check=True).stdout for _ in range(4)
+    }
+    assert len(found) == 1

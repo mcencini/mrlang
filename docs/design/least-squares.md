@@ -44,6 +44,8 @@ breakdown and at the iteration cap, recompute
 r = A x − b and g = Aᴴ r + d² x from the original programs. Only these
 decide. The result
 reports both norms and requires ||g|| ≤ tol ||Aᴴ b|| for convergence.
+CG and direct solves are measured by the same code around them (`measure` in
+`runtime/least_squares.h`), with one array of samples beside the data.
 A stationary zero start returns immediately. Each check costs another
 forward and adjoint pair. Nonconverged results remain explicit.
 
@@ -273,12 +275,18 @@ coordinates. Binary masks skip these scaling steps. A nonzero
 offset uses R phase values. The result reason reports phase correction.
 With all offsets zero the phase operations are skipped.
 
+The right side of the whole problem, Aᴴb, already holds QᴴMᴴv, a copy per entry.
+The solve starts from it, without a second FFT of the samples or an array of coil
+images. It is in single precision, whose rounding K⁻¹ amplifies by up to 1/d² instead
+of 1/d. Where d² is at most 2⁻¹¹·⁵ of the largest diagonal entry of a site's Gram, all
+sites start from the coil images v instead.
+
 Positive damping makes K invertible even with repeated columns.
 The solver of the small systems (`runtime/small.h`) uses complex128 Cholesky
 or, for a weak shift, singular values, including the divisor R in both paths.
 It finds the maps, data and image of a group by their addresses, copying none. Both directions check the
 original equation after rounding. Besides the usual residual checks,
-the forward reduction applies FᴴDᴴ to the data and the reverse applies
+the forward reduction with a weak shift applies FᴴDᴴ to the data and the reverse applies
 DF to a full coil buffer. Solver vector counts exclude these temporaries. Any state cap excludes direct.
 
 `test_least_squares_aliases.py` compares solutions, gradients and

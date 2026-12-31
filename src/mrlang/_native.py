@@ -475,15 +475,15 @@ class Program:
                 tune = self._tune and ctypes.cast(self._tune, ctypes.c_void_p)
                 self.steps[-1].tune = tune
                 return
+            if loop := getattr(op, "in_loop", None):  # passes on a card
+                lines, words, slot = loop
+                self.call(ctypes.addressof(lines), words, slot, x, y, keep=(op, lines))
+                self.steps[-1].kind = LINES
+                if (x, y) == (INPUT, OUTPUT):
+                    self.ends = Ends()  # the last one may have a solver's sums
+                return
             if getattr(op, "_into", False):  # writes where the loop wants it
                 self.direct.add(len(self.steps))
-            alone = (x, y) == (INPUT, OUTPUT) and self.pool.dtype == torch.complex64
-            if (
-                alone
-                and self.device.type == "cuda"
-                and isinstance(op, _composed.Composed)
-            ):
-                self.ends = Ends()  # the last pass may have a solver's sums
             self._host(op._apply_native, x, y, repr(op), op)
         else:
             self._kernel(step, x, y)

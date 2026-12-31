@@ -87,3 +87,24 @@ An A40 (b73309ed), ms / MiB; `pairs before`: the kernels for pairs that this one
 | two filters and weights | 5.31 / 94 | 13.10 / 376 | 12.10 / 376 | 11.32 / 377 |
 
 The results agree to 7e-7.
+
+## Native lowering (#151)
+
+The interface exports an ordered list of transform directions and real
+or complex weights. The native binder assigns image and frequency slots
+and cancels empty transform pairs. It declines unmatched transforms,
+complex image weights and more than four active functions. Python binds
+tensor views and checks Hermitian symmetry where two filters meet.
+
+`runtime/common/real_filter.h` emits the sweeps for the local tile. A CPU
+worker owns a plane, a GPU block owns rows. Adjacent inverse, weight and
+forward operations stay local. The packed row and the paired DC/Nyquist
+column still use the existing specialized implementations. This change
+does not qualify those kernels for removal. Only trailing axes of equal
+centering and an even innermost length are supported.
+
+The launches of a card and their order are as before, and so is the
+machine code of every kernel (sm_86, CUDA 12.6, all 21 compared, names
+aside), so the table above still holds. After a change of a kernel run
+`python src/tests/bench_real_filter.py cuda 128,128,128 192,192,192 256,256,256`
+and compare time and peak memory at each size.
