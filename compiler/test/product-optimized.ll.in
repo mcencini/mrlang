@@ -1,0 +1,86 @@
+source_filename = "LLVMDialectModule"
+%struct.ident_t = type { i32, i32, i32, i32, ptr }
+@0 = private unnamed_addr constant [23 x i8] c";unknown;unknown;0;0;;\00", align 1
+@1 = private unnamed_addr constant %struct.ident_t { i32 0, i32 2, i32 0, i32 22, ptr @0 }, align 8
+@2 = private unnamed_addr constant %struct.ident_t { i32 0, i32 66, i32 0, i32 22, ptr @0 }, align 8
+define void @product($ARGS) {
+entry:
+%structArg = alloca { ptr, ptr, ptr }, align 8
+%.reloaded = alloca $I, align 8
+%.reloaded$SLOT1 = alloca $W, align 8
+%.reloaded$SLOT2 = alloca $O, align 8
+$DESCRIPTORS
+%omp_global_thread_num = call i32 @__kmpc_global_thread_num(ptr @1)
+store $I $INPUT, ptr %.reloaded, align 8
+store $W $WEIGHTS, ptr %.reloaded$SLOT1, align 8
+store $O $OUTPUT, ptr %.reloaded$SLOT2, align 8
+store ptr %.reloaded, ptr %structArg, align 8
+%gep_.reloaded$SLOT1 = getelementptr { ptr, ptr, ptr }, ptr %structArg, i32 0, i32 1
+store ptr %.reloaded$SLOT1, ptr %gep_.reloaded$SLOT1, align 8
+%gep_.reloaded$SLOT2 = getelementptr { ptr, ptr, ptr }, ptr %structArg, i32 0, i32 2
+store ptr %.reloaded$SLOT2, ptr %gep_.reloaded$SLOT2, align 8
+call void (ptr, i32, ptr, ...) @__kmpc_fork_call(ptr @1, i32 1, ptr @product..omp_par, ptr %structArg)
+ret void
+}
+define internal void @product..omp_par(ptr noalias %tid.addr, ptr noalias %zero.addr, ptr %0) #0 {
+omp.par.entry:
+%loadgep_.reloaded = load ptr, ptr %0, align 8
+%gep_.reloaded$SLOT1 = getelementptr { ptr, ptr, ptr }, ptr %0, i32 0, i32 1
+%loadgep_.reloaded$SLOT1 = load ptr, ptr %gep_.reloaded$SLOT1, align 8
+%gep_.reloaded$SLOT2 = getelementptr { ptr, ptr, ptr }, ptr %0, i32 0, i32 2
+%loadgep_.reloaded$SLOT2 = load ptr, ptr %gep_.reloaded$SLOT2, align 8
+%tid.addr.local = alloca i32, align 4
+%1 = load i32, ptr %tid.addr, align 4
+store i32 %1, ptr %tid.addr.local, align 4
+%2 = load $I, ptr %loadgep_.reloaded, align 8
+%3 = load $W, ptr %loadgep_.reloaded$SLOT1, align 8
+%4 = load $O, ptr %loadgep_.reloaded$SLOT2, align 8
+%p.lastiter = alloca i32, align 4
+%p.lowerbound = alloca i64, align 8
+%p.upperbound = alloca i64, align 8
+%p.stride = alloca i64, align 8
+store i64 0, ptr %p.lowerbound, align 4
+store i64 $LAST, ptr %p.upperbound, align 4
+store i64 1, ptr %p.stride, align 4
+%omp_global_thread_num$T0 = call i32 @__kmpc_global_thread_num(ptr @1)
+call void @__kmpc_for_static_init_8u(ptr @1, i32 %omp_global_thread_num$T0, i32 34, ptr %p.lastiter, ptr %p.lowerbound, ptr %p.upperbound, ptr %p.stride, i64 1, i64 0)
+%5 = load i64, ptr %p.lowerbound, align 4
+%6 = load i64, ptr %p.upperbound, align 4
+%7 = sub i64 %6, %5
+%8 = add i64 %7, 1
+br label %omp_loop.header
+omp_loop.header:
+%omp_loop.iv = phi i64 [ 0, %omp.par.entry ], [ %omp_loop.next, %omp_loop.inc ]
+%omp_loop.cmp = icmp ult i64 %omp_loop.iv, %8
+br i1 %omp_loop.cmp, label %omp_loop.body, label %omp_loop.exit
+omp_loop.exit:
+call void @__kmpc_for_static_fini(ptr @1, i32 %omp_global_thread_num$T0)
+%omp_global_thread_num$T1 = call i32 @__kmpc_global_thread_num(ptr @1)
+call void @__kmpc_barrier(ptr @2, i32 %omp_global_thread_num$T1)
+ret void
+omp_loop.body:
+%9 = add i64 %omp_loop.iv, %5
+br label %omp.wsloop.region3
+omp.wsloop.region3:
+%10 = phi i64 [ $BACK, %omp.wsloop.region$LATCH ], [ 0, %omp_loop.body ]
+%11 = icmp slt i64 %10, $COLS
+br i1 %11, label %omp.wsloop.region$START, label %omp_loop.inc
+omp_loop.inc:
+%omp_loop.next = add nuw i64 %omp_loop.iv, 1
+br label %omp_loop.header
+${INNER}omp.wsloop.region$BODYBLOCK:
+$BODY
+$NEXT = add i64 $IV, 1
+br label %omp.wsloop.region$HEAD
+}
+declare i32 @__kmpc_global_thread_num(ptr) #0
+declare void @__kmpc_for_static_init_8u(ptr, i32, i32, ptr, ptr, ptr, ptr, i64, i64) #0
+declare void @__kmpc_for_static_fini(ptr, i32) #0
+declare void @__kmpc_barrier(ptr, i32) #1
+declare !callback !1 void @__kmpc_fork_call(ptr, i32, ptr, ...) #0
+attributes #0 = { nounwind }
+attributes #1 = { convergent nounwind }
+!llvm.module.flags = !{!0}
+!0 = !{i32 2, !"Debug Info Version", i32 3}
+!1 = !{!2}
+!2 = !{i64 2, i64 -1, i64 -1, i1 true}
