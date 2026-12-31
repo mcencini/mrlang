@@ -279,9 +279,13 @@ class LinearOperator:
         """How this operator runs on a device: the kernels, and whether the
         whole operator is one fused kernel or a sequence of smaller ones."""
         from ._apply import describe
+        from ._stream import _device
 
-        text = describe(self, torch.device(device))
-        if torch.device(device).type == "cpu" and "FFT" in text:
+        place = torch.device(device)
+        if torch.cuda.is_available():  # a trial on the way starts kernels on one card
+            place = _device(place)
+        text = describe(self, place)
+        if place.type == "cpu" and "FFT" in text:
             from . import _fft
 
             head, *rest = text.split("\n")

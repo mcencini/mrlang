@@ -26,6 +26,7 @@ import torch
 from mrlang import _composed
 from mrlang._lattice import Fold
 from mrlang._linop import FFT, Multiply, _Compose
+from mrlang._sampled import Sampled
 from test_composed import (
     REFUSED,
     _alike_along,
@@ -130,6 +131,26 @@ def bases(d: Draw) -> list:
     return A if r.random() < 0.3 else [f.H for f in reversed(A)]
 
 
+def padded(d: Draw) -> list:
+    """Samples of a few coefficients each, some of them padding, of several coils: a
+    launch may end the samples of one coil and begin those of the next."""
+    r = d.r
+    grid, few = d.some((4, 6, 8), (6, 8, 12)), r.choice([2, 3, 3, 5])
+    coils, frames, shots = (
+        r.choice([2, 3, 4, 6]),
+        r.choice([2, 5, 16]),
+        r.choice([3, 24]),
+    )
+    at = [torch.randint(n, (frames, shots), generator=d.g) for n in grid]
+    at = torch.stack(at, -1)
+    at[torch.rand(frames, shots, generator=d.g) < 0.3] = -1
+    weights = d.cplx(frames, shots) if r.random() < 0.5 else None
+    S = Sampled(at, (coils, few, *grid), 2, weights, d.cplx(few, frames))
+    F = d.transform(S.ishape, (2, 3), False) if r.random() < 0.3 else []
+    A = [*F, S]
+    return A if r.random() < 0.7 else [f.H for f in reversed(A)]
+
+
 FAMILIES = {
     "small": lambda d: drawn(d.r.randrange(1 << 40), 24, odd=d.r.random() < 0.3),
     "folds": lambda d: _coils_that_fold(d.r.randrange(1 << 40), 24),
@@ -142,6 +163,7 @@ FAMILIES = {
     "lattice": lattice,
     "uneven": uneven,
     "bases": bases,
+    "padded": padded,
     **KINDS,
     "kernels": kernels,
     "expanded": expanded,
