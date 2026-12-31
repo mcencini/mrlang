@@ -105,3 +105,28 @@ def test_real_packed_nonleading_axis():
     expected = torch.linalg.solve(h @ h + 0.25 * torch.eye(2), h @ b.cdouble())
     assert out.result.method == "direct"
     torch.testing.assert_close(out.x.cdouble(), expected, rtol=2e-5, atol=2e-6)
+
+
+def test_packed_multiple_acquisitions():
+    w, op, b = problem()
+    data = torch.stack([b, b * 1e-4j, -b.conj(), torch.zeros_like(b)])
+    task = mr.LeastSquares(op, data, 1.0)
+    # Acquisitions share only the original local factors. The extra axis
+    # must not reinterpret a packed triangle as a rectangular matrix.
+    decisions = mr.solve_many(task, precision="double")
+    m = w.cdouble().movedim(-1, 0)
+    x = torch.linalg.solve(
+        m.mH @ m + torch.eye(3), m.mH @ data.cdouble().permute(2, 1, 0)
+    )
+    torch.testing.assert_close(
+        torch.stack([d.x for d in decisions]),
+        x.permute(2, 1, 0).cfloat(),
+        rtol=3e-5,
+        atol=1e-7,
+    )
+    assert all("shared Mix" in d.result.reason for d in decisions)
+    _, single, y = problem(sites=1)
+    global_task = mr.LeastSquares(single, torch.stack([y, y]), 1.0)
+    with pytest.raises(ValueError, match="independent local"):
+        mr.solve_many(global_task, method="direct")
+    assert all(d.result.method != "direct" for d in mr.solve_many(global_task, check=1))

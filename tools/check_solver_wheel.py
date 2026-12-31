@@ -25,6 +25,7 @@ SUITES = (
     "field_split",
     "recycled_cg",
     "many_solve",
+    "problem_packed",
     "rectangular_mri",
     "square_mri",
     "solve_policy",
