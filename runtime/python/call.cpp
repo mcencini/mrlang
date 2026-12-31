@@ -939,6 +939,8 @@ PyMethodDef functions[] = {
                                           "pieces that have a kernel"),
     answers<mrlang::pieces::waists>("waists", "waists(between, ends): where a product is cut "
                                     "so that no more than its ends lies in between"),
+    answers<mrlang::pieces::stages>("stages", "stages(between, mixes): where a matrix over images "
+                                    "at an end of a product ends as a stage of its own"),
     answers<mrlang::cost::accepted>("accepted", "accepted(held, reference, budget)"),
     answers<mrlang::cost::columned>("columned", "columned(coils, image, card): whether a few places of the "
                                                 "readout go through all coils"),

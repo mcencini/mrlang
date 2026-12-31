@@ -71,6 +71,41 @@ inline std::vector<int64_t> waists(const std::vector<int64_t> &between, int64_t 
   return found;
 }
 
+/// The same where a matrix over images stands at an end of a product, such as the equations
+/// of a signal, before images grow many: `mixes` says which factors are one.  It ties all
+/// images, so as one piece no coil could go by itself.  Its stage ends at the narrowest place
+/// between it and the widest, at both ends alike.  Whether that holds less is for the caller.
+inline std::vector<int64_t> stages(const std::vector<int64_t> &between, const std::vector<int64_t> &mixes) {
+  const std::size_t n = between.size();
+  if (mixes.size() != n + 1)
+    throw std::invalid_argument("each factor mixes images or does not");
+  std::size_t first = 0, last = 0; // of the widest places
+  for (std::size_t i = 0; i < n; ++i) {
+    first = between[i] > between[first] ? i : first;
+    last = between[i] >= between[last] ? i : last;
+  }
+  std::vector<int64_t> found;
+  std::size_t at = first;
+  for (std::size_t i = first; i-- > 0;) { // place i lies behind factor i
+    at = between[i] <= between[at] ? i : at;
+    if (mixes[i]) {
+      if (between[at] < between[first])
+        found.push_back(int64_t(at) + 1);
+      break;
+    }
+  }
+  at = last;
+  for (std::size_t i = last + 1; i < n; ++i) { // and before factor i + 1
+    at = between[i] < between[at] ? i : at;
+    if (mixes[i + 1]) {
+      if (between[at] < between[last])
+        found.push_back(int64_t(at) + 1);
+      break;
+    }
+  }
+  return found;
+}
+
 } // namespace mrlang::pieces
 
 #endif

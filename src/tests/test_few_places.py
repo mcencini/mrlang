@@ -93,7 +93,8 @@ def test_a_solve_takes_a_few_places_after_others(size, monkeypatch):
 def test_a_prior_along_the_places_keeps_them_together(monkeypatch):
     monkeypatch.setenv("MRLANG_PLACES", "2")
     N, b = _phased()
-    assert _places.plan(N, [mr.priors.TotalVariation((0, 1, 2), 0.1)], b, CPU, 12, 4) is None
+    prior = mr.priors.TotalVariation((0, 1, 2), 0.1)
+    assert _places.plan(N, [prior], b, CPU, 12, 4) is None
     assert _places.plan(N, [], b, CPU, 12, 4, [Gradient(b.shape, (2,))]) is None
     assert _places.plan(N, [], b, CPU, 12, 4, [Gradient(b.shape, (0, 1))]) is not None
 

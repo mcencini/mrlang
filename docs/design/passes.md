@@ -397,6 +397,14 @@ takes it (`_apply.at_waists`). It is legal for every product, as the parts are t
 factors. Each part then is a product of its own with ways of its own, and a solver holds one array
 between any number of them.
 
+A matrix over images at an end, such as the equations of a signal before the coils, ties all images
+together: as one set of passes no coil could go by itself. It is a **stage** of its own
+(`pieces::stages`), up to the narrowest place between it and the widest one, if the stages hold less
+than passes through all. Where a kernel is still listed for the whole it does the product, as it
+holds no array between. On a processor (4 threads, 12 echoes, 8 coils, 192 x 180, the normal
+operator) passes through all took 48 ms in 28.5 MiB, the stages 5.6 ms in 7.5 MiB, the listed kernel
+7.1 ms.
+
 ## Which way runs
 
 The first call of a product chooses, and wisdom keeps the name (`_composed._taken`). The

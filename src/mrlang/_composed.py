@@ -1375,6 +1375,8 @@ def chosen(op: LinearOperator, device: torch.device, dtype) -> Composed | None:
 
     if _apply.at_waists(op, device, dtype) is not None:
         return None  # each part as passes
+    if op._kept.get(("staged", device)):
+        return None  # a kernel holds less than passes through all of it
     if len(op._factors()) < 2 or os.environ.get("MRLANG_COMPOSED") == "0":
         return None
     key = "composed", device
