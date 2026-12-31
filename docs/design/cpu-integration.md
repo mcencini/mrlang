@@ -1,9 +1,11 @@
 # CPU integration and acceptance plan
 
-The first milestone is a working path through the public APIs for each
-supported MRI problem. The next is evidence from complete applications.
-The checkboxes below describe scoped capabilities. Each linked issue
-tracks the full requirements, including deployment targets beyond CPU.
+Use the [three-phase completion checklist](acceptance-checklist.md) for all
+remaining work and closure decisions. Each numbered box there comes from
+one of seven parent issues. This page records the narrower CPU examples
+and how to reproduce them. Passing one example establishes its stated
+scope only. The former 13/16 count mixed these examples with issue closure
+and is retired.
 
 ## 1. Connect the existing implementations
 
@@ -28,6 +30,8 @@ tracks the full requirements, including deployment targets beyond CPU.
     across leading sample axes and test both uniform and varying rates.
   - [x] [Avoid the full coil stack](jacobian-precision.md#avoiding-the-intermediate-coil-stack)
     in eligible CPU solves with spatially varying derivatives.
+  - [x] [Regenerate BF16 matrix tiles](jacobian-precision.md#regenerating-a-compact-matrix-in-tiles)
+    under an explicit memory cap and check the actual rounded values.
 - [x] [Differentiation](https://github.com/mcencini/mrlang/issues/294).
   Document [supported derivatives and guard coverage](derivative-coverage.md).
   Include the cost of the data pullback in measured CPU solve selection.
@@ -43,6 +47,8 @@ tracks the full requirements, including deployment targets beyond CPU.
     with the sampling weights and coil maps. Check zero frames and refits.
   - [x] [Vary non-Cartesian trajectories and shared maps](signal-equations.md#stationary-fits-with-a-trainable-trajectory)
     together and compare with independent 2D and 3D Fourier refits.
+  - [x] [Vary non-Cartesian sample weights and bases](signal-equations.md#stationary-fits-with-non-cartesian-weights-and-bases)
+    including real, complex, zero and broadcast parameters.
 - [x] [Mechanics](https://github.com/mcencini/mrlang/issues/287).
   Expose shifted StVK and neo-Hookean [equilibria](grid-finite-strain.md)
   and reaction sensitivities through `mr.elastic_equilibrium`.
@@ -64,6 +70,8 @@ tracks the full requirements, including deployment targets beyond CPU.
     for 585 recorded pass shortlists and check 603 recorded timing tables.
   - [x] [Check the ordered finalists after screening](scheduling-acceptance.md#replay-the-actual-finalists)
     on one and four CPU workers using the draft producer and fresh processes.
+  - [x] [Check CUDA 12.6 block dimensions](scheduling-acceptance.md#cuda-126-block-dimensions)
+    on an offline fixture for exact, maximum and unreported limits.
 - [x] Exercise [trainable Cartesian coil maps](adaptive-cg.md#joint-training-policy),
   adaptive arithmetic, precision-aware setup and preconditioning together.
   Record unsupported combinations.
@@ -83,6 +91,8 @@ tracks the full requirements, including deployment targets beyond CPU.
     for one, two and three trailing columns in both formats.
   - [x] [Check masked vector tails](formal-verification.md#masked-vector-tails)
     for both formats under LLVM 18 masked load and store semantics.
+  - [x] [Check EPG profile gathers and a disjoint scatter fixture](formal-verification.md#indirect-gathers-and-scatters)
+    through the CPU backend with explicit index and allocation assumptions.
 
 ## 2. Compare complete programs
 
@@ -106,18 +116,18 @@ system. Separate planning measurements from execution measurements.
 
 ### Remaining requirements
 
-After #898–#901, all seven parents remain open. The linked reviews
+After #903–#906, all seven parents remain open. The linked reviews
 list individual acceptance tests and gaps. Completing this inventory
 does not discharge the requirements.
 
 | Tracker | Checked CPU scope | What still blocks closure |
 |---|---|---|
-| [#294](derivative-acceptance.md) | [Native mixed products](signal-equations.md#mixed-second-products-on-cpu) and stationary sensitivities for smooth fits with fixed acquisitions, shared trainable Cartesian maps, continuous sampling weights, dense temporal bases and non-Cartesian trajectories and maps | Extend nonlinear sensitivities to other acquisition parameters including non-Cartesian weights and bases. Keep finite and converged semantics explicit. Extend guards, reuse and independent application evidence. |
-| [#254](precision-acceptance.md) | [Joint Jacobian and encoding planning](jacobian-precision.md) with repeated-block sharing, combined encoding normals and six- or seven-vector checked corrections at a fixed iterate | Propagate accuracy and storage through whole programs, account for calibration and peak memory, and measure realistic volumes and device arithmetic. |
+| [#294](derivative-acceptance.md) | [Native mixed products](signal-equations.md#mixed-second-products-on-cpu) and stationary sensitivities for smooth fits with fixed acquisitions, shared trainable Cartesian maps, continuous sampling weights, dense temporal bases and non-Cartesian trajectories, maps, weights and bases | Extend higher products through nonlinear and implicit solves. Keep finite and converged semantics explicit. Extend guards, reuse and independent application evidence. |
+| [#254](precision-acceptance.md) | [Joint Jacobian and encoding planning](jacobian-precision.md) with repeated-block sharing, combined encoding normals, tiled BF16 refills and six- or seven-vector checked corrections at a fixed iterate | Propagate accuracy and storage through whole programs, account for calibration and peak memory, and measure realistic volumes and device arithmetic. |
 | [#259](solver-acceptance.md) | [Method locks and calibration image checks](solve-policy.md) for damped least squares | Extend verified reductions, preconditioner selection, cost and diagnostic coverage across derivative and execution plans. |
 | [#290](solver-acceptance.md) | Matrix-free CPU LSQR and LSMR with independent residuals | Validate explicit gauges, coupled and multilevel methods, and document workload evidence before adding indefinite, general or pipelined variants. |
 | [#287](mechanics-acceptance.md) | [Prebuilt CPU stencils and both adjoints](local-sparse-contract.md#prebuilt-cpu-stencil-bundles) | General lowering and device deployment, fusion, halo exchange, memory planning and realistic application comparisons. |
-| [#173](verification-acceptance.md) | Loop bounds, exclusivity and coverage for selected products, with relative byte checks through three LLVM 18 passes and vectorized rows of 32–35 columns in two formats | Extend correspondence through full optimization, gathers and scatters, machine code and device lowering. Cover asynchronous execution and floating-point implementation. Extend uncertainty correspondence. |
+| [#173](verification-acceptance.md) | Loop bounds, exclusivity and coverage for selected products, with relative byte checks through three LLVM 18 passes and vectorized rows of 32–35 columns in two formats, EPG profile gathers and a disjoint scatter fixture | Extend correspondence through full optimization, runtime index validation, conflicting writes, machine code and device lowering. Cover asynchronous execution and floating-point implementation. Extend uncertainty correspondence. |
 | [#412](scheduling-acceptance.md) | [All three development starts](scheduling-acceptance.md#reproduce-the-development-replay) replayed offline with public launch resources and trial choices | Integrate live trial provenance including the ordered finalists and check stack use and other missing resource data. Complete S2–S7 resource, integration, search and evaluation obligations. |
 
 **Scope decisions.** [#412 S7](https://github.com/mcencini/mrlang/issues/412)
