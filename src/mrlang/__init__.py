@@ -79,6 +79,7 @@ from ._nufft import NUFFT
 from ._operator_precision import plan_precision
 from ._partial_fourier import RealImage
 from ._pocs import POCSBlock, pocs
+from ._poisson import PeriodicPoisson
 from ._precision_solve import LeastSquares, solve
 from ._precond import Circulant, Voxelwise, cg_plan
 from ._pridu import PRIDUBlock, pridu
@@ -186,6 +187,7 @@ __all__ = [
     "build_stencils",
     "use_stencils",
     "LeastSquares",
+    "PeriodicPoisson",
     "solve",
     "solve_many",
     "least_squares",
