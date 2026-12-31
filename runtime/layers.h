@@ -62,16 +62,24 @@ template <class F> void summed(const Counted &o, void **buffers, F f) {
   }
 }
 
-/// A sum in which A x, that nobody else reads, is a term and need not be an array.
-template <int N> struct Fused {
+/// A sum in which A x, that nobody else reads, is a term and need not be an array, and the
+/// proximal step of an entry behind it (common/pointwise.h).
+template <int N, class F> struct Fused {
   static constexpr int In = 0, Out = 0;
   const cx *made;
   real c;
   Sum<N> rest;
   cx *out;
+  F then;
   template <class S> MRLANG_HD void operator()(int64_t i, S *) const {
-    out[i] = rest(i) + c * made[i];
+    out[i] = then(rest(i) + c * made[i]);
   }
+};
+/// Such a step of a sum.
+template <class W, class F> struct StepOf {
+  W w;
+  F then;
+  MRLANG_HD cx operator()(int64_t i) const { return then(w(i)); }
 };
 
 inline Leap leaping(const Op &o, void *const *buffers) {
@@ -89,10 +97,22 @@ inline Leap leaping(const Op &o, void *const *buffers) {
           real(o.c[1])};
 }
 
-/// The product `o` and the sum behind it as one, where the backend can.
-template <class V> bool fused(V &v, const Op &o, const Op &next, void **buffers) {
-  auto make = [&](auto n) {
-    Fused<decltype(n)::value> s{};
+/// Whether `next` is a proximal step that takes each entry of what the sum `o` made by
+/// itself, in place; and which.
+inline bool stepped(const Op &o, const Op &next, mrlang_point::Any<real> &one) {
+  return next.kind == STEP && o.kind == SUM && o.dual < 0 && next.out == o.out &&
+         next.size == o.size && next.prox->kind != PROX_HOST &&
+         pointwise(*next.prox, next.t, o.size, one);
+}
+
+/// The product `o` and the sum behind it as one, where the backend can, with the step `then`
+/// of what they make.
+template <class V>
+bool fused(V &v, const Op &o, const Op &next, void **buffers,
+           const mrlang_point::Any<real> &then) {
+  auto make_with = [&](auto n, auto then) {
+    Fused<decltype(n)::value, decltype(then)> s{};
+    s.then = then;
     s.out = static_cast<cx *>(buffers[next.out]);
     // A backend may put the product there, whose array nobody else has meanwhile.
     s.made = static_cast<const cx *>(buffers[o.out]);
@@ -106,6 +126,7 @@ template <class V> bool fused(V &v, const Op &o, const Op &next, void **buffers)
     }
     return v.through(*o.program, o.in[0], s, &decltype(s)::made, next.size);
   };
+  auto make = [&](auto n) { return v.with(then, [&](auto one) { return make_with(n, one); }); };
   if (o.size != next.size)
     return false;
   if (next.kind == LEAP) {
@@ -667,6 +688,15 @@ template <class V> int64_t layer(V &v, Layer &f, Rooms &rooms, bool ahead = fals
   };
   Op spare;             // an operation with fewer terms than the list has
   int64_t altered = -1; // which one
+  // Whether the operation behind the sum `i` is one of its entries: then it goes with it.
+  mrlang_point::Any<real> then = {};
+  auto steps = [&](int64_t i) {
+    then = {};
+    if (i + 1 < f.count && due(f.ops[i + 1]) && stepped(f.ops[i], f.ops[i + 1], then))
+      return true;
+    then = {};
+    return false;
+  };
   auto solves = [](int32_t kind) { return kind == SOLVE || kind == SETTLE; };
   if (f.shares > 1)
     v.flush();
@@ -702,10 +732,11 @@ template <class V> int64_t layer(V &v, Layer &f, Rooms &rooms, bool ahead = fals
       product.out = -1;
       const int64_t next = i + o.part;
       const bool first = rooms.meets(product, buffers), second = rooms.meets(f.ops[next], buffers);
-      if (first || second)
+      const bool step = steps(next), third = step && rooms.meets(f.ops[next + 1], buffers);
+      if (first || second || third)
         v.flush();
-      if (fused(v, o, f.ops[next], buffers)) {
-        i = next;
+      if (fused(v, o, f.ops[next], buffers, then)) {
+        i = next + step;
         continue;
       }
     }
@@ -722,7 +753,15 @@ template <class V> int64_t layer(V &v, Layer &f, Rooms &rooms, bool ahead = fals
       else if (dual)
         summed(Counted(o), buffers,
                [&, s = Counted(o)](auto w) { v.both(w, s.d, out, dual, o.size); });
-      else if (const Counted s(o); s.terms > 1 || s.c[0] != 1 || s.in[0] != o.out)
+      else if (steps(i)) {
+        if (rooms.meets(f.ops[++i], buffers))
+          v.flush();
+        summed(Counted(o), buffers, [&](auto w) {
+          v.with(then, [&](auto one) {
+            v.assign(StepOf<decltype(w), decltype(one)>{w, one}, out, o.size);
+          });
+        });
+      } else if (const Counted s(o); s.terms > 1 || s.c[0] != 1 || s.in[0] != o.out)
         summed(s, buffers, [&](auto s) { v.assign(s, out, o.size); });
       break;
     case SHRINK:

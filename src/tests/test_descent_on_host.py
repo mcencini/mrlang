@@ -107,6 +107,24 @@ def test_the_step_is_written_over_the_image(case, monkeypatch):
     done, out = asked(x)
     assert done == 1 and _rel(x, want) < 1e-6
     assert torch.equal(out, torch.full_like(x, 7))  # the answer goes nowhere
+    # With a proximal step of an entry behind it (runtime/common/pointwise.h).
+    size = want.abs()
+    real, imag = want.real, want.imag
+    steps = [
+        ({"then": 1, "by": 0.8}, want * (1 - 0.8 / size.clamp(min=0.8))),
+        ({"then": 2, "by": 0.25}, 0.25 * want),
+        ({"then": 3}, torch.complex(real.clamp(min=0), imag.clamp(min=0))),
+        ({"then": 4, "by": 0.1}, torch.complex(real.clamp(min=0.1), 0 * imag)),
+        (
+            {"then": 5, "by": -0.5, "high": 0.7},
+            torch.complex(real.clamp(-0.5, 0.7), imag.clamp(-0.5, 0.7)),
+        ),
+    ]
+    for more, stepped in steps:
+        x.copy_(kept)
+        done, out = asked(x, **more)
+        assert done == 1 and _rel(x, stepped) < 1e-6
+        assert torch.equal(out, torch.full_like(x, 7))
     # Of another image or size, or added to an array: the product alone.
     for more in ({"p": b.data_ptr()}, {"entries": 3}):
         x.copy_(kept)
@@ -215,7 +233,14 @@ class Solver:
         monkeypatch.setattr(_native, "solver_library", lambda *_: card)
         monkeypatch.setattr(_native, "_program", self.program)
         self.asks = self.kernel.lines.ways[0].ends
-        self.silent = ctypes.CFUNCTYPE(None, ctypes.c_void_p)(lambda ends: None)
+        tell = ctypes.CFUNCTYPE(None, ctypes.c_void_p)
+        self.silent, self.steps, asks = tell(lambda ends: None), [], tell(self.asks)
+
+        def heard(ends):  # and which proximal step it is asked for
+            self.steps.append(_native.Ends.from_address(ends).then)
+            asks(ends)
+
+        self.listens = tell(heard)
 
     def on_card(self, fn):
         return lambda f, _threads: fn(f, self.room.data_ptr(), None)
@@ -240,8 +265,9 @@ class Solver:
 
     def tells(self, yes: bool) -> None:
         """Whether the kernel hears what the solver asks for."""
-        silent = ctypes.cast(self.silent, ctypes.c_void_p).value
-        self.kernel.lines.ways[0].ends = self.asks if yes else silent
+        way = self.kernel.lines.ways[0]
+        told = self.listens if yes else self.silent
+        way.ends = ctypes.cast(told, ctypes.c_void_p).value
 
 
 @pytest.fixture
@@ -251,13 +277,23 @@ def solver(case, solvers, monkeypatch):
     return Solver(case, solvers, monkeypatch)
 
 
+PRIORS = {
+    "size": lambda: mr.priors.L1(1.0),
+    "energy": lambda: mr.priors.L2(2.0),
+    "signs": lambda: mr.priors.NonNegative(),
+    "real": lambda: mr.priors.RealAbove(0.1),
+    "box": lambda: mr.priors.Box(-0.3, 0.4),
+}
+
+
+@pytest.mark.parametrize("prior", PRIORS)
 @pytest.mark.parametrize("tol", [0.0, 1e-9], ids=["", "looks at the residual"])
-def test_a_whole_solve(solver, tol):
-    """With the step in the kernel, and with the pass behind it: the same images."""
+def test_a_whole_solve(solver, tol, prior):
+    """With the steps in the kernel, and with the pass behind it: the same images."""
 
     def solve():
         steps, pqr = [(solver.step, 0.01 * solver.step)] * 3, (1.0, 1.0, 4.0)
-        given = solver.b, mr.priors.L1(1.0), solver.x0
+        given = solver.b, PRIORS[prior](), solver.x0
         x, _ = _loops.fista(None, *given, steps, tol, 2, pqr, None)
         return x.clone(), solver.pool.buffers[_loops.G]
 
@@ -270,6 +306,8 @@ def test_a_whole_solve(solver, tol):
         solver.tells(True)
         got, answers = solve()
     assert bool(answers.eq(7).all()) is (tol == 0)  # no answer was written
+    kinds = [1 + list(PRIORS).index(prior)] * 3
+    assert solver.steps == kinds if tol == 0 else set(solver.steps) <= {*kinds}
     assert _rel(got, want) < 1e-6 and _rel(got, solver.x0) > 1e-2
 
 

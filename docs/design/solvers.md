@@ -591,6 +591,13 @@ waits for the host 1 to 2 % of the time. The vector passes move their arrays at 
 Together 5 to 6 % of a FISTA step, for a change in every line kernel and in the wavelets.
 Not built.
 
+Built since: the gradient step, in the kernels that write their answer once, and with it a
+proximal step that takes each entry by itself (`runtime/common/pointwise.h`: soft
+thresholding of single entries, L2, non-negativity, bounds), an array less to read and one
+less to write, 0.48 ms at 256^3 by count. Where the kernel has no such store, that is one
+pass with the sum before it. On a processor, whose passes share their trips through the
+cache, nothing is gained but for a volume of one coil (2.0 to 1.8 ms). Not timed on a card.
+
 With products by planes the same ADMM is about 46 ms an iteration: products 37, conjugate
 gradients 6.2, the prior 2.3. A step of conjugate gradients moves 11 to 12 images at 0.10
 ms each. Joining any two of its passes, or the prior's with the first of them, saves 1 to

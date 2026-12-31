@@ -31,6 +31,7 @@
 #include "common/lines.h"
 #include "common/ops.h"
 #include "common/passes.h"
+#include "common/pointwise.h"
 #include "common/search.h"
 #include "parts.h"
 
@@ -92,7 +93,8 @@ using Host = int (*)(void *context, int32_t step, int32_t in, int32_t out);
 /// What the kernel that applies a normal operator may do in its last store,
 /// to spare the pass behind it (runtime/cuda/lines/lines.cuh, the same
 /// struct): q = K p + lam p and the parts of <p, q>.  With `b` instead
-/// p = of_p p + of_answer K p + of_b b, and q nowhere.
+/// p = of_p p + of_answer K p + of_b b, and q nowhere; of that sum the step `then`
+/// (common/pointwise.h).
 struct Ends {
   const void *p;
   double *parts;
@@ -105,6 +107,8 @@ struct Ends {
   double rho;
   const Grid *grid; // null, or q = K p + lam p + rho G^H G p
   int32_t knows;    // the kernel was compiled with the last two
+  int32_t then;     // `mrlang_point::Kind`, with
+  double by, high;
 };
 
 struct Program {
@@ -535,6 +539,35 @@ inline void works_in(Prox &g, int64_t buffer) {
 template <class V>
 int prox_back(V &v, void **buffers, Prox &g, void *z, void *point, double step, int64_t turn,
               int slot);
+
+/// `g` with this step length, where it takes each of the `n` entries of an image by itself:
+/// true, and what it does to one.
+inline bool pointwise(const Prox &g, double step, int64_t n, mrlang_point::Any<real> &one) {
+  if (g.size != n || g.from || g.point)
+    return false;
+  const Layout &l = g.layout;
+  const double t = g.weight * step;
+  switch (g.kind) {
+  case PROX_SOFT:
+    one = {t > 0 ? mrlang_point::SOFT : mrlang_point::NONE, real(t), 0};
+    return l.kept[0] * l.kept[1] == n && l.joint[0] * l.joint[1] == 1 && !l.pairs && !l.where &&
+           (t <= 0 || one.by > 0);
+  case PROX_SCALE:
+    one = {mrlang_point::SCALE, real(1.0 / (1.0 + t)), 0};
+    return true;
+  case PROX_CLAMP:
+    one = {mrlang_point::CLAMP, 0, 0};
+    return true;
+  case PROX_ABOVE:
+    one = {mrlang_point::ABOVE, real(g.weight), 0};
+    return true;
+  case PROX_BOX:
+    one = {mrlang_point::BOX, real(g.weight), real(g.high)};
+    return true;
+  default:
+    return false;
+  }
+}
 
 /// The buffer z becomes prox(z).
 template <class V> int prox(V &v, void **buffers, Prox &g, int32_t z, double step, int64_t turn) {
