@@ -1,24 +1,21 @@
-# Exact storage by default
+# Storage in half precision, and how to have none
 
-Automatic lossy storage now needs an explicit choice. This changes memory
-and sometimes speed for existing callers. The contract starts at the
-operator's declared dtype (normally FP32 components). It does not extend
-the native ABI to double precision, remove ordinary floating point
-roundoff, or claim that a numerical inverse or NUFFT is exact.
+Large real functions and coefficients are kept in bfloat16 unless told
+otherwise, as decided on 26 December 2026. Sums and transforms stay in FP32.
+`MRLANG_HALVES=0`, set before models are made or solvers
+run, keeps everything in full; an explicit dtype always wins.
 
-| Site | Default | How to request less storage |
+| Site | With `MRLANG_HALVES=0` | What the default or an explicit choice may do |
 |---|---|---|
-| Complex maps, including Cartesian slice solves | Read as supplied | Pass BF16 storage or allow the legacy per-slice rounding policy. Explicit complex64 pins still win. |
-| Real Jacobian in Joint | Use the complex64 ABI with zero imaginary part | Supply BF16 data or enable the legacy policy. |
-| Convolution with a Toeplitz function | Keep FP32 even above the size threshold | Explicit BF16 storage, low-memory mode, or the legacy policy for eligible large functions. An explicit FP32 pin wins over every automatic choice. |
-| Gauss–Newton derivatives, framed coil and sequence solves | Use the model's ordinary linearization | Enable the legacy policy for models with a compact approximation. |
-| Solver duals, tapes and optimizer state | Full storage | Enable the legacy policy where the existing size, iteration and derivative guards allow it. |
-| Denoiser convolutions | Keep network dtype | Pass an explicit dtype or request `dtype="auto"` to select by matrix capabilities. |
-| Folding a sum of BF16 weights | Keep the computed sum wide | The legacy policy permits another rounding when every factor is narrow. |
+| Complex maps, including Cartesian slice solves | Read as supplied | Pass BF16 storage or the default per-slice rounding policy. Explicit complex64 pins still win. |
+| Real Jacobian in Joint | Use the complex64 ABI with zero imaginary part | Supply BF16 data or the default policy. |
+| Convolution with a Toeplitz function | Keep FP32 even above the size threshold | Explicit BF16 storage, low-memory mode, or the default policy for eligible large functions. An explicit FP32 pin wins over every automatic choice. |
+| Gauss–Newton derivatives, framed coil and sequence solves | Use the model's ordinary linearization | The default policy, for models with a compact approximation. |
+| Solver duals, tapes and optimizer state | Full storage | The default policy, where the existing size, iteration and derivative guards allow it. |
+| Denoiser convolutions | Not touched by the switch: `dtype="auto"`, the default, selects by matrix capabilities | `dtype=None` keeps the network's, an explicit dtype wins. |
+| Folding a sum of BF16 weights | Keep the computed sum wide | The default policy permits another rounding when every factor is narrow. |
 
-Set `MRLANG_HALVES=1` before constructing models or running solvers to
-enable the empirical legacy policy. A missing value, zero or any other
-string leaves it off. This switch gives no numerical error bound. Do
+Only the value `0` turns it off. The default gives no numerical error bound. Do
 not change environment variables mid-solve. Use an explicit bounded
 [operator plan](operator-precision.md) when a coefficient budget matters.
 No policy here changes the rank, solver tolerance, NUFFT tolerance or
@@ -33,7 +30,7 @@ The native and Python nonlinear paths share the same linearization
 choice. Run `src/tests/test_precision_defaults.py` and the rounded-map
 test in `src/tests/test_columns_on_host.py` for policy and cache checks.
 The [codec audit](solver-half-storage-numerics.md) describes the
-opt-in arithmetic. A CPU check of a device decision does not measure
+arithmetic. A CPU check of a device decision does not measure
 the device kernel.
 
 An explicit complex64 coil storage request survives both coefficient

@@ -370,9 +370,9 @@ def test_only_a_solve_with_a_prior_rounds_the_maps(monkeypatch):
         assert (op is not N) == ("{rounded}" in mr._linop.form(op)[0])
         return op is not N
 
-    monkeypatch.delenv("MRLANG_HALVES", raising=False)
+    monkeypatch.setenv("MRLANG_HALVES", "0")
     assert not rounds([wavelet])
-    monkeypatch.setenv("MRLANG_HALVES", "1")
+    monkeypatch.delenv("MRLANG_HALVES")
     assert rounds([wavelet]) and rounds([mr.priors.NonNegative(), wavelet])
     assert not rounds([]) and not rounds([mr.priors.NonNegative()])
     assert not rounds([mr.priors.Wavelet((0, 1, 2), 0.0)])

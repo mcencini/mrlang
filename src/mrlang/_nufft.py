@@ -1069,7 +1069,7 @@ class NUFFT(LinearOperator):
         CUDA only: the Toeplitz function in 16 bits and only where samples
         reach.
     storage : ``torch.float32`` or ``torch.bfloat16``, optional
-        With ``MRLANG_HALVES=1``, a real function above 16 MiB is
+        Unless ``MRLANG_HALVES=0``, a real function above 16 MiB is
         rounded to bfloat16: on a card always, on a processor with a basis.  That
         halves its memory, and an iteration takes about a tenth less.  ``A.N``
         stays symmetric, but long solves amplify the rounding.  On an A40, radial,
@@ -1411,7 +1411,7 @@ class NUFFT(LinearOperator):
             pass
 
     def _narrow(self, places: int):
-        """The type a real function is kept in: bfloat16 on opt-in, once it is
+        """The type a real function is kept in: bfloat16 unless asked, once it is
         large enough to matter; on a processor only the one across coefficients.  A
         function asked for tighter than the defaults is not rounded: that alone moves
         A^H A by 1e-3.  4 cores, 6 coils of 96 x 128 x 160, rank 4, A.N with its plan,

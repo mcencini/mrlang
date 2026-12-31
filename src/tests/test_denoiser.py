@@ -997,7 +997,7 @@ def test_a_processor_with_matrix_units_uses_them(monkeypatch):
     results = []
     for there in (False, True):
         monkeypatch.setattr(_denoiser, "_matrix_units", lambda there=there: there)
-        assert mr.Denoiser(net, 8, device="cpu").dtype is None
+        assert mr.Denoiser(net, 8, device="cpu", dtype=None).dtype is None
         D = mr.Denoiser(net, 8, device="cpu", seed=2, dtype="auto")
         assert D.dtype == (torch.bfloat16 if there else None)
         assert ("channels last" in D.plan(x)) == there

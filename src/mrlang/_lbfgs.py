@@ -57,7 +57,7 @@ def lbfgs(
     ``cg`` does, with more memory.
 
     The memory is that of ``x``, a direction, a gradient, and ``2 memory`` arrays of
-    what is remembered. With ``MRLANG_HALVES=1``, half precision is used for
+    what is remembered. Half precision is used for
     a complex image of 32 MiB or
     more (``MRLANG_HALVES=0`` keeps them in full).  The result is not differentiable.
     """
