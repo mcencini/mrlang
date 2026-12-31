@@ -967,27 +967,6 @@ __attribute__((always_inline)) inline void ask_for(const void* from, size_t byte
 		__builtin_prefetch((const void*)at, 0, 3);
 }
 
-/* An array that a thread works in, from the border of a cache line on.  A register as wide
- * as a line would else be read from two of them, every time. */
-template <class T>
-struct AtBorder {
-
-	typedef T value_type;
-
-	AtBorder(void) = default;
-	template <class U>
-	AtBorder(const AtBorder<U>&) {}
-
-	T* allocate(size_t n) { return static_cast<T*>(::operator new(n * sizeof(T), std::align_val_t(64))); }
-	void deallocate(T* p, size_t) { ::operator delete(p, std::align_val_t(64)); }
-
-	bool operator==(const AtBorder&) const { return true; }
-	bool operator!=(const AtBorder&) const { return false; }
-};
-
-template <class T>
-using Working = std::vector<T, AtBorder<T>>;
-
 /* Tiles of a volume, shared out one by one: `f` runs once on a thread, makes what it works
  * in, and asks for the next tile until there is none.  `over_threads` calls its function
  * for every eighth of a share, and with the few tiles of a readout that is every tile. */
