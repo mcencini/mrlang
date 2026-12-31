@@ -95,7 +95,7 @@ def _check_profile(
     if int(first) < 0 or int(last) >= shapes:
         raise ValueError("EPG pulse shape index outside profile")
 
-    # The ordered clamps in readShape cannot remove NaN before fptosi.
+    # Reject invalid products even when the kernel clamps NaN to knot zero.
     # Bound every partial product, leaving room for f32 rounding. Reduce
     # each input once, never a voxel-by-pulse array or a cached verdict.
     def magnitude(x):
