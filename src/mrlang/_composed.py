@@ -601,6 +601,10 @@ def _entries(lib):
     if hasattr(lib, "mrlang_lines_any_cut"):
         lib.mrlang_lines_any_cut.argtypes = [place] * 8
         lib.mrlang_lines_any_cut.restype = place
+    if hasattr(lib, "mrlang_lines_any_few"):
+        lib.mrlang_lines_any_few.argtypes = [place, count, count, place, place]
+        lib.mrlang_lines_any_few.restype = place
+        lib.mrlang_lines_any_at.argtypes = [place, count]
     return lib
 
 
@@ -789,6 +793,37 @@ class Composed(LinearOperator):
         if code:
             raise RuntimeError(f"the passes of {self.op!r} did not run ({code})")
         return out
+
+
+class Few(Composed):
+    """The passes for ``size`` neighbours along ``axis`` of the image, where no factor
+    of ``whole`` looks from one to another: those from ``at(first)`` on, of which the
+    weights are read where they lie.  One of them goes without its axis."""
+
+    def __init__(self, whole: Composed, axis: int, size: int, passes) -> None:
+        some = (size,) if size > 1 else ()
+        shape = *whole.ishape[:axis], *some, *whole.ishape[axis + 1 :]
+        self.op, self.ishape, self.oshape = whole.op, shape, shape
+        self._passes, self._lib = _Passes(whole._lib, passes[0]), whole._lib
+        self._held = [whole]
+        self.parts, self.passes, self.work, self.launches, self.moved = passes[1:]
+
+    def at(self, first: int) -> Few:
+        self._lib.mrlang_lines_any_at(self._passes.at, first)
+        return self
+
+    def by_places(self):
+        return None  # its arrays are told already
+
+
+def few(passes: Composed, axis: int, size: int) -> Few | None:
+    """The rule is runtime/common/cut.h."""
+    ask = getattr(passes._lib, "mrlang_lines_any_few", None)
+    if ask is None or passes.oshape != passes.ishape:
+        return None
+    found, why = (ctypes.c_int64 * 5)(), ctypes.c_char_p()
+    made = ask(passes._passes.at, axis, size, found, ctypes.byref(why))
+    return Few(passes, axis, size, (made, *found)) if made else None
 
 
 #: As many arrays may move with a place (``MRLANG_ANY_MOVES`` of any.cu).
