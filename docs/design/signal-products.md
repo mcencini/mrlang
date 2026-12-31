@@ -60,10 +60,57 @@ equation. Both must describe the same map. Nonsmooth opcodes, unsupported
 traces, missing generated passes and incompatible shapes raise. There is
 no dense or approximate fallback.
 
+## Composed readouts and explicit higher rules
+
+Use the optional `readout` for smooth complex64 maps after the acquisition.
+This example composes an explicit square with an automatic real-linear
+readout. The square could be an opaque function without usable AD.
+
+```python
+shape = (2, 3, 3)
+square = mr.TorchFunction(
+    lambda z: z.square(), shape, shape,
+    jvp=lambda z, v: 2 * z * v,
+    vjp=lambda z, y: 2 * z.conj() * y,
+)
+pair = (lambda z, d, v: 2 * d * v, lambda z, d, y: 2 * d.conj() * y)
+mirror = mr.TorchFunction(lambda z: z.conj(), shape, shape)
+products = mr.signal_derivatives(
+    model, x, d, readout=mirror @ square + 0.1j * square,
+    mixed_rules={square: pair},
+)
+products.loss(torch.zeros(shape, dtype=torch.complex64))
+```
+
+The [readout pass](../../src/mrlang/_signal_readout.py) visits the ordinary
+nonlinear operator algebra of sums, complex scaling and chains. It shares a
+stage reached with the same input, adds its cotangents before transposing
+and conjugates the scalar coefficients. The variation of a stage product
+R′v is R′dv + R″[d,v], where d includes the acquisition change. The
+variation of a pullback R′ᵀy is R′ᵀdy + R″[d,·]ᵀy. A user rule pair supplies
+the second terms in this order. A stage with a manual derivative requires
+both first products and both mixed rules, even for zero curvature. Unused
+rules, unsupported stages and mismatched shapes or dtypes raise.
+
+The plan reports stage names and rules, storage for the generated linear
+passes, their largest scratch space and unique backing bytes for saved
+readout activations and directions. Intermediate linear values need only
+survive when another nonlinear stage needs their point. Captures, temporary
+products, AD scratch and predictor storage are outside these counts.
+Readout linear passes use the same zero rounding budget as E. Pure
+`TorchFunction` stages without manual rules use nested `torch.func`
+transforms and stay in PyTorch. They must be smooth through both orders
+including all operations on the path. Strict first JVPs reject entirely
+disconnected outputs. Partial detaches, hidden state and invalid custom
+gradients cannot generally be detected. Use explicit rules for opaque
+functions. The caller must guarantee pure callbacks, fixed captures and
+correct manual products for the plan's lifetime.
+
 ## Requests
 
 Write J = E F′ and L = E F″[d, ·] + dE F′. The same two operator pairs
-serve all consumers.
+serve all consumers. With a readout R, substitute R(E F) for the value
+and propagate J and L through all stages by the chain rules above.
 
 | Call | Result |
 |---|---|
@@ -71,16 +118,27 @@ serve all consumers.
 | `jvp(v)`, `vjp(y)` | J v and Jᵀ y |
 | `mixed(v)`, `mixed_vjp(y)` | L v and Lᵀ y |
 | `loss(target)` | Half squared error, tissue gradient and its change. For residual r, gradient curvature includes both Jᵀ dr and Lᵀ r. |
-| `variance(noise, probe, dstd=...)` | Linearized variance of the real pairing with the probe and its directional change, including the optional change in independent tissue standard deviations. |
+| `training_loss(target, predict, parameters, tangents)` | Loss, gradients of the predictor parameters, and their change including the curvature of the predictor. |
+| `variance(noise, probe, dstd=...)` | Linearized variance of the real pairing with the probe and its directional change, including the optional change in tissue standard deviations. |
 | `normal_response(b, lam=...)` | Solution z of (JᵀJ + λ I) z = b and the response with right side −(LᵀJ + JᵀL) z. |
 
-The variance is the squared norm of std times Jᵀ probe. This request is
-deterministic. It supports independent real `Noisy` inputs at x. It excludes
-cross-channel covariance and changing the width of a zero-noise coordinate.
+For training, supply a smooth deterministic PyTorch predictor of x with
+explicit detached parameter and tangent tuples. Its forward value and JVP
+must match the point and direction exactly. Use
+`x, d = torch.func.jvp(predict, parameters, tangents)` when building the
+plan. The prediction is replayed for the nested parameter pullback.
+No optimizer or step count is selected. Use the returned tuples directly
+and rebind after any update.
+
+For real `Noisy` inputs with standard deviations D and fixed channel
+covariance C = B Bᵀ, variance is the squared norm of Bᵀ D Jᵀ probe.
+The calculation uses the stored Cholesky factor along the declared axis
+and is deterministic. Without a covariance use B = I. Changing the width
+of a zero-noise coordinate or varying C is outside the contract.
 The normal solve holds the positive shift and right side fixed. Optional
 positive inverse diagonal preconditioning uses symmetric scaling. CG checks
 the scaled equations and both original residuals relative to their right
-sides, globally for encoded data and per voxel for unencoded data. The
+sides, globally with an encoding or readout and otherwise per voxel. The
 defaults are 100 iterations per solve and tolerance 1e-5. A residual check
 alone does not bound image error independently of conditioning. Explicit
 finite iterations have [a separate contract](solver-responses.md).
@@ -100,10 +158,19 @@ rules and failed CG residuals.
 A four-pulse example differentiates prescribed RF rotations and Euler
 recovery in rate and pulse interval. The mixed response agrees with the
 closed discrete recurrence and differs from continuous exponential
-recovery. No implicit event location or change of event ordering is
-differentiated. Opaque foreign rules, arbitrary program partitions,
-general training graph capture, continuous adjoints, and accelerator
-execution remain outside this CPU scope.
+recovery. Another example varies the prescribed time of a nonlinear reset
+in Euler and explicit midpoint programs. Independent augmented-matrix
+powers check pre/post observations, controls, stage times and mixed
+derivatives of the two discretizations, with fixed step counts. The
+caller must keep the event interior and the ordering and counts fixed.
+
+A shared explicit square, generated diagonal and automatic cross-voxel
+readout with a complex skip connection exercise mixed products, loss
+curvature, correlated noise and a normal response against complex128
+dense references. A sigmoid tissue predictor checks parameter gradients
+and curvature against double reverse AD. Implicit event location,
+changing topology, arbitrary program partitions, general training graph
+capture, continuous adjoints and accelerators remain outside this scope.
 
 ```sh
 export PYTHONPATH=src OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
