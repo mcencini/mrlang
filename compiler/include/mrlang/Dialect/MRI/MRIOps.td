@@ -217,10 +217,15 @@ def MRI_StencilOp : MRI_Op<"stencil", [Pure]> {
     grid) and slots may repeat. Offsets and boundaries remain spatial.
 
     Each fixed factor z[j] multiplies the term by z[j][s*p + e[j,t]]
-    on the same input channel with the same grid extension. Store
-    factor_offsets in factor, term, axis order. For fixed weights and
-    factors the map stays linear in x. Exchanging a factor and its
-    offsets with x and its offsets gives the derivative in that factor.
+    with the same grid extension. Store factor_offsets in factor, term,
+    axis order. Optional factor_channels selects one input channel per
+    factor and term, defaulting to the primary field channel. A -1 entry
+    omits the factor entirely, even at a zero boundary. A scalar field
+    has channel 0. Optional active_terms drops whole terms, preserving
+    weight slots when differentiating w.r.t. an omitted factor.
+    For fixed weights and factors the map stays linear in x. Exchanging
+    an active factor, its channels and its offsets with x and those of x
+    gives the derivative in that factor.
 
     With by_weights the given operand is the fixed field x. The domain
     is now the weight tensor. The forward map is the same sum applied
@@ -232,6 +237,8 @@ def MRI_StencilOp : MRI_Op<"stencil", [Pure]> {
                        DenseI64ArrayAttr:$offsets,
                        OptionalAttr<DenseI64ArrayAttr>:$strides,
                        OptionalAttr<DenseI64ArrayAttr>:$factor_offsets,
+                       OptionalAttr<DenseI64ArrayAttr>:$factor_channels,
+                       OptionalAttr<DenseBoolArrayAttr>:$active_terms,
                        DenseBoolArrayAttr:$periodic,
                        OptionalAttr<DenseBoolArrayAttr>:$clamp,
                        OptionalAttr<DenseI64ArrayAttr>:$routes, UnitAttr:$by_weights);

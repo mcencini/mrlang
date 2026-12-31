@@ -213,6 +213,7 @@ def test_invalid_stencil_route(route, reason, by_weights):
 
 class Routed(Form):
     factor_shifts = ()
+    mixed = False
     decimate = False
 
     def written(self):
@@ -229,11 +230,16 @@ class Routed(Form):
             by += "strides = array<i64: 2, 3>, "
         arg = self.argument(self.noise(given), self.tensor(given))
         if self.factor_shifts:
+            shapes = [field] * len(self.factor_shifts)
+            if self.mixed:
+                shapes = [(3, 3, 5), (1, 3, 5)]
+                by += "factor_channels = array<i64: -1, 2, 0, -1, -1, 0>, "
+                if self.seed >= 6:
+                    by += "active_terms = array<i1: false, true, true>, "
             operands = [
-                self.argument(self.noise(field), self.tensor(field))
-                for _ in self.factor_shifts
+                self.argument(self.noise(shape), self.tensor(shape)) for shape in shapes
             ]
-            types = ", ".join(self.tensor(field) for _ in operands)
+            types = ", ".join(self.tensor(shape) for shape in shapes)
             arg += f" factor {', '.join(operands)} : {types}"
             by += f"factor_offsets = array<i64: {', '.join(self.factor_shifts)}>, "
         text = (
@@ -337,6 +343,39 @@ def test_invalid_later_factor(factor, shifts, reason):
         {{offsets = array<i64: 0>, periodic = array<i1: false>,
          factor_offsets = array<i64: {shifts}>}}
         : tensor<1xf32> as !mri.linop<tensor<5xf32> -> tensor<5xf32>>
+      return
+    }}
+    """
+    parsed = subprocess.run([OPT, "-"], input=text, capture_output=True, text=True)
+    assert parsed.returncode != 0 and reason in parsed.stderr, parsed.stderr
+
+
+class Mixed(Polynomial):
+    mixed = True
+
+
+def test_decimated_mixed_stencil():
+    assert not differences([Mixed(i) for i in range(12)], _levels()[-1])
+
+
+@pytest.mark.parametrize(
+    "factor, attrs, reason",
+    [
+        ("3x5xf32", "factor_channels = array<i64: 3>", "factor channel outside"),
+        ("3x5xf32", "factor_channels = array<i64: -2>", "factor channel outside"),
+        ("3x5xf32", "factor_channels = array<i64: 0, 0>", "one channel per"),
+        ("3x6xf32", "factor_channels = array<i64: 0>", "field grid"),
+        ("3x5xf64", "factor_channels = array<i64: 0>", "field grid"),
+        ("3x5xf32", "active_terms = array<i1: true, false>", "one active flag"),
+    ],
+)
+def test_bad_factor_channel(factor, attrs, reason):
+    text = f"""
+    func.func @check(%w: tensor<1xf32>, %z: tensor<{factor}>) {{
+      %a = mri.stencil %w factor %z : tensor<{factor}>
+        {{offsets = array<i64: 0>, periodic = array<i1: false>,
+         factor_offsets = array<i64: 0>, routes = array<i64: 0, 1, 0>, {attrs}}}
+        : tensor<1xf32> as !mri.linop<tensor<2x5xf32> -> tensor<1x5xf32>>
       return
     }}
     """

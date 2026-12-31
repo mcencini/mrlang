@@ -1324,6 +1324,13 @@ Data emitStencilWeights(OpBuilder &b, Location loc, StencilOp op, Data y) {
 Value stencilFactor(OpBuilder &b, Location l, StencilOp op, size_t j,
                     size_t t, int64_t channel, ValueRange point, Value &valid) {
   bool routed = op.getRoutes().has_value();
+  if (auto channels = op.getFactorChannels()) {
+    size_t terms = op.getOffsets().size() / point.size();
+    channel = (*channels)[j * terms + t];
+    // An omitted factor contributes one, with no validity test or read.
+    if (channel == -1)
+      return {};
+  }
   size_t start = j * op.getOffsets().size() + t * point.size();
   auto offset = op.getFactorOffsets()->slice(start, point.size());
   SmallVector<Value> from;
@@ -1372,6 +1379,8 @@ Data emitTermWeights(OpBuilder &b, Location loc, StencilOp op, Data y) {
         }
         Value sum = emitZero(nb, l, elem);
         for (size_t t = 0; t < op.getOffsets().size() / rank; ++t) {
+          if (auto active = op.getActiveTerms(); active && !(*active)[t])
+            continue;
           auto route = stencilTerm(op, t);
           auto accumulate = [&](OpBuilder &body, Location where, ValueRange ivs,
                                 ValueRange acc) -> scf::ValueVector {
@@ -1398,7 +1407,8 @@ Data emitTermWeights(OpBuilder &b, Location loc, StencilOp op, Data y) {
             for (size_t j = 0; j < op.getFactor().size(); ++j) {
               Value z = stencilFactor(body, where, op, j, t, route.input,
                                       at, valid);
-              x = emitProduct(body, where, x, z, grid.getElementType(), false);
+              if (z)
+                x = emitProduct(body, where, x, z, grid.getElementType(), false);
             }
             Value dy = body.create<tensor::ExtractOp>(where, y.value, out);
             Value term =
@@ -1428,7 +1438,8 @@ Data emitStencil(OpBuilder &b, Location loc, StencilOp op, Data x, bool adjoint)
   x = settle(b, loc, x);
   bool routed = op.getRoutes().has_value();
   if (op.getByWeights() && adjoint)
-    return (routed || !op.getFactor().empty() || op.getStrides())
+    return (routed || !op.getFactor().empty() || op.getStrides() ||
+            op.getActiveTerms())
                ? emitTermWeights(b, loc, op, x)
                : emitStencilWeights(b, loc, op, x);
   auto grid = op.getType().getCodomain();
@@ -1458,6 +1469,8 @@ Data emitStencil(OpBuilder &b, Location loc, StencilOp op, Data x, bool adjoint)
           point.push_back(nb.create<linalg::IndexOp>(l, a + routed));
         Value sum = emitZero(nb, l, elem);
         for (size_t t = 0; t < offsets.size() / rank; ++t) {
+          if (auto active = op.getActiveTerms(); active && !(*active)[t])
+            continue;
           auto route = stencilTerm(op, t);
           SmallVector<Value> from(point), lower, upper, steps;
           SmallVector<unsigned> axes;
@@ -1515,7 +1528,8 @@ Data emitStencil(OpBuilder &b, Location loc, StencilOp op, Data x, bool adjoint)
             for (size_t j = 0; j < op.getFactor().size(); ++j) {
               Value z = stencilFactor(body, where, op, j, t, route.input,
                                       adjoint ? from : point, present);
-              w = emitProduct(body, where, w, z, elem, false);
+              if (z)
+                w = emitProduct(body, where, w, z, elem, false);
             }
             SmallVector<Value> source;
             if (routed)

@@ -41,6 +41,9 @@ class _Spec(NamedTuple):
     factor_offsets: tuple[tuple[tuple[int, ...], ...], ...]
     strides: tuple[int, ...]
     response: str | None = None
+    factor_shapes: tuple[tuple[int, ...], ...] = ()
+    factor_channels: tuple[tuple[int, ...], ...] = ()
+    active_terms: tuple[bool, ...] = ()
 
 
 def _offset(d):
@@ -64,6 +67,7 @@ def stencil(
     factor: torch.Tensor | None = None,
     factor_offsets: Sequence[Sequence[int]] | None = None,
     factors: Sequence[tuple[torch.Tensor, Sequence[Sequence[int]]]] = (),
+    factor_channels: Sequence[Sequence[int | None]] | None = None,
     strides: Sequence[int] | None = None,
     input_spatial: Sequence[int] | None = None,
     adjoint: bool = False,
@@ -81,8 +85,12 @@ def stencil(
     sample on the same input channel. Pass field as factor to express
     a quadratic rule. Each (tensor, offsets) in factors multiplies
     every term by another shifted sample, supporting higher powers
-    and cross terms. adjoint transposes only the first field with
-    the factors fixed. Autograd differentiates all supplied tensors.
+    and cross terms. Optional factor_channels gives one row per
+    factor (starting with factor, if supplied) and one channel per
+    term. None omits the factor in that term. With explicit rows,
+    routed factors may have different numbers of channels. Scalar
+    grids have just channel 0. adjoint transposes only the first
+    field with the factors fixed. Autograd differentiates all inputs.
     With positive spatial strides, sample at strides*p + offset.
     Sitewise weights use the decimated grid. The decimated adjoint
     needs the original input_spatial extents without channels.
@@ -159,16 +167,38 @@ def stencil(
         if factor is None or factor_offsets is None:
             raise ValueError("supply factor and factor_offsets together")
         factors = ((factor, factor_offsets), *factors)
-    fields, blocks = [], []
-    for z, displacements in factors:
+    if factor_channels is not None and (
+        not factors or len(factor_channels) != len(factors)
+    ):
+        raise ValueError("give one factor_channels row per factor")
+    fields, blocks, channels_by_factor = [], [], []
+    for j, (z, displacements) in enumerate(factors):
         if (
             not isinstance(z, torch.Tensor)
             or z.device.type != "cpu"
             or z.layout != torch.strided
             or z.dtype != field.dtype
-            or z.shape != shape
+            or z.ndim != len(shape)
+            or not z.numel()
+            or z.shape[-rank:] != fine
+            or (factor_channels is None and z.shape != shape)
         ):
-            raise ValueError("factor must match the forward input field")
+            raise ValueError("factor must match the forward input grid and dtype")
+        if factor_channels is not None:
+            row = factor_channels[j]
+            if len(row) != len(shifts):
+                raise ValueError("give one factor channel per term")
+            extent = z.shape[0] if mapping else 1
+            selected = []
+            for c in row:
+                if c is None:
+                    selected.append(-1)
+                else:
+                    c = _offset(c)
+                    if not 0 <= c < extent:
+                        raise ValueError("factor channel outside its declared extent")
+                    selected.append(c)
+            channels_by_factor.append(tuple(selected))
         extra = tuple(tuple(_offset(d) for d in row) for row in displacements)
         if len(extra) != len(shifts) or any(len(row) != rank for row in extra):
             raise ValueError("give one spatial factor offset per term")
@@ -187,6 +217,8 @@ def stencil(
         tuple(blocks),
         steps if any(s != 1 for s in steps) else (),
         response,
+        tuple(tuple(z.shape) for z in fields),
+        tuple(channels_by_factor),
     )
     slots = (None, weights, field) if adjoint else (field, weights, None)
     slots = (*slots, *fields)
@@ -247,6 +279,18 @@ def _response_action(spec, slots, d, *, transpose):
     return (-3 * (u * inv) * inv.pow(4)) * d
 
 
+def _partial(spec, slot):
+    # A missing factor has value one and derivative zero. Preserve the
+    # intersection across repeated partials, even when the next call
+    # transposes a different field or the coefficient slots.
+    if slot < 3 or not spec.factor_channels:
+        return spec
+    channels = spec.factor_channels[slot - 3]
+    active = spec.active_terms or (True,) * len(channels)
+    keep = tuple(a and c >= 0 for a, c in zip(active, channels, strict=True))
+    return spec if keep == active else spec._replace(active_terms=keep)
+
+
 def _tangent(spec, slots, tangents):
     if spec.response is not None:
         direction = _tangent(spec._replace(response=None), slots, tangents)
@@ -258,7 +302,7 @@ def _tangent(spec, slots, tangents):
         if d is not None:
             args = list(slots)
             args[i] = d
-            term = _Apply.apply(spec, *args)
+            term = _Apply.apply(_partial(spec, i), *args)
             result = term if result is None else result + term
     return result
 
@@ -345,16 +389,33 @@ def _response(spec, grid, output):
 
 @functools.lru_cache(maxsize=256)
 def _form(spec, missing):
-    field = _type(spec.shape, spec.dtype)
+    # A factor transpose exchanges its buffer, shape, offsets and
+    # channel choices with the primary field. Omitted terms have already
+    # been disabled by _partial and get a valid dummy route.
+    shape, shapes = spec.shape, list(spec.factor_shapes)
+    offsets, extra = spec.offsets, list(spec.factor_offsets)
+    mapping, selected = spec.routes, list(spec.factor_channels)
+    if missing >= 3:
+        j = missing - 3
+        offsets, extra[j] = extra[j], offsets
+        shape, shapes[j] = shapes[j], shape
+        if selected:
+            selected[j], channels = (
+                tuple(route[1] for route in mapping)
+                if mapping
+                else (0,) * len(offsets),
+                selected[j],
+            )
+            if mapping:
+                mapping = tuple(
+                    (o, max(0, c), s)
+                    for (o, _, s), c in zip(mapping, channels, strict=True)
+                )
+    field = _type(shape, spec.dtype)
     grid = _type(spec.output_shape, spec.dtype)
     weights = _type(spec.weight_shape, spec.weight_dtype)
     domain, fixed = (weights, field) if missing == 1 else (field, weights)
     by = "by_weights, " if missing == 1 else ""
-    # Transpose any factor by swapping its offsets and buffer with the
-    # primary field. All other factors retain their original positions.
-    offsets, extra = spec.offsets, list(spec.factor_offsets)
-    if missing >= 3:
-        offsets, extra[missing - 3] = extra[missing - 3], offsets
     shifts = ", ".join(str(d) for row in offsets for d in row)
     flags = ", ".join(str(p).lower() for p in spec.periodic)
     clamp = ""
@@ -362,8 +423,8 @@ def _form(spec, missing):
         edges = ", ".join(str(p).lower() for p in spec.clamp)
         clamp = f", clamp = array<i1: {edges}>"
     routes = ""
-    if spec.routes:
-        entries = ", ".join(str(i) for route in spec.routes for i in route)
+    if mapping:
+        entries = ", ".join(str(i) for route in mapping for i in route)
         routes = f", routes = array<i64: {entries}>"
     strides = ""
     if spec.strides:
@@ -378,22 +439,30 @@ def _form(spec, missing):
         out = output.replace("tensor", "memref")
     operand = factor = attr = ""
     if extra:
-        memref = field.replace("tensor", "memref")
+        types = [_type(dims, spec.dtype) for dims in shapes]
+        memrefs = [t.replace("tensor", "memref") for t in types]
         # Keep the original symbol for a single factor.
         suffixes = [""] + [str(i) for i in range(1, len(extra))]
-        operand = "".join(f", %c{i}: {memref}" for i in suffixes)
+        operand = "".join(
+            f", %c{i}: {memref}" for i, memref in zip(suffixes, memrefs, strict=True)
+        )
         tensors = ", ".join(f"%z{i}" for i in suffixes)
-        types = ", ".join(field for _ in extra)
-        factor = f" factor {tensors} : {types}"
+        factor = f" factor {tensors} : {', '.join(types)}"
         entries = ", ".join(str(d) for block in extra for row in block for d in row)
         attr = f", factor_offsets = array<i64: {entries}>"
+        if selected:
+            entries = ", ".join(str(c) for row in selected for c in row)
+            attr += f", factor_channels = array<i64: {entries}>"
+        if spec.active_terms:
+            entries = ", ".join(str(a).lower() for a in spec.active_terms)
+            attr += f", active_terms = array<i1: {entries}>"
     lines = [
         f"func.func @mrlang_kernel(%a: {tin}, %b: {given}{operand}, %out: {out}) {{",
         f"  %x = bufferization.to_tensor %a restrict : {tin}",
         f"  %v = bufferization.to_tensor %b restrict : {given}",
     ]
     if extra:
-        for i in suffixes:
+        for i, memref in zip(suffixes, memrefs, strict=True):
             lines.append(f"  %z{i} = bufferization.to_tensor %c{i} restrict : {memref}")
     lines += [
         f"  %s = mri.stencil %v{factor} {{{by}offsets = array<i64: {shifts}>, "
@@ -455,8 +524,14 @@ def build_stencils(directory):
     forms = set()
     for spec in specs:
         base = spec._replace(response=None)
-        for slot in range(3 + len(spec.factor_offsets)):
-            forms.add((_form(base, slot), False))
+        # Higher derivatives may intersect several masks. Compile each
+        # distinct intersection once, with its possible transposes.
+        variants = {base}
+        for slot in range(3, 3 + len(spec.factor_channels)):
+            variants |= {_partial(v, slot) for v in variants}
+        for v in variants:
+            for slot in range(3 + len(spec.factor_offsets)):
+                forms.add((_form(_partial(v, slot), slot), False))
         if spec.response is not None:
             responses = {spec.response, "influence"}
             if spec.dtype not in _REAL:
@@ -533,6 +608,8 @@ class _Apply(torch.autograd.Function):
             if w is None
             else (spec.output_shape if y is None else spec.shape, spec.dtype)
         )
+        if missing >= 3:
+            shape = spec.factor_shapes[missing - 3]
         if spec.response is not None:
             dtype = _response_dtype(spec)
         out = torch.empty(shape, dtype=dtype, device="cpu")
@@ -562,7 +639,7 @@ class _Apply(torch.autograd.Function):
             if needed:
                 args = slots.copy()
                 args[i] = None
-                result[i + 1] = _Apply.apply(spec, *args)
+                result[i + 1] = _Apply.apply(_partial(spec, i), *args)
         return tuple(result)
 
     @staticmethod
