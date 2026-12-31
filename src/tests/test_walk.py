@@ -4,9 +4,10 @@ puts off everything and then does it in any order that the events allow."""
 import ctypes
 import random
 
-import mrlang as mr
 import pytest
 import torch
+
+import mrlang as mr
 from mrlang import _call
 
 C = ctypes.CFUNCTYPE
@@ -71,6 +72,8 @@ def test_slabs_are_right_in_any_order_the_events_allow(two, summed, given, host)
     answer goes there."""
     if summed and host:
         pytest.skip("a sum is made on the card")
+    from mrlang._stream import _stage_mark
+
     count, slab = 11, 2
     slabs = -(-count // slab)
     for seed in range(40):
@@ -81,6 +84,7 @@ def test_slabs_are_right_in_any_order_the_events_allow(two, summed, given, host)
             slabs, slab, count, True, COPIES if two else None, card.driver
         )
         buffers = 2 if two else 1
+        kept = {"versions": None, "mark": 0}
         places = tuple(
             tuple(
                 torch.full((slab, 3), float("nan"), dtype=torch.complex64)
@@ -118,7 +122,7 @@ def test_slabs_are_right_in_any_order_the_events_allow(two, summed, given, host)
                 places,
                 [None] * slabs,
                 run,
-                turn // 2,
+                _stage_mark(kept, (w,)),
                 MAIN,
             )
             card.until(lambda: not card.streams[MAIN])  # noqa: B023
@@ -131,6 +135,81 @@ def test_slabs_are_right_in_any_order_the_events_allow(two, summed, given, host)
                 saved = (buffers * slab - (1 if two else 1)) * 24
                 again = card.copied - before
                 assert again == w.nbytes - (saved if turn == 1 else 0)
+
+
+def test_generation_with_a_mixture_of_staged_weights():
+    from mrlang._stream import _stage_mark
+
+    kept = {"versions": None, "mark": 0}
+    tracked = torch.ones(3)
+    assert _stage_mark(kept, (tracked,)) == 1
+    assert _stage_mark(kept, (tracked,)) == 1
+    tracked[1:].mul_(2)
+    assert _stage_mark(kept, (tracked,)) == 2
+
+    with torch.inference_mode():
+        untracked = torch.ones(3)
+        assert _stage_mark(kept, (tracked, untracked)) == 3
+        assert _stage_mark(kept, (tracked, untracked)) == 4
+        untracked.add_(1)
+        assert _stage_mark(kept, (tracked, untracked)) == 5
+    assert _stage_mark(kept, ()) == 6
+    assert _stage_mark(kept, ()) == 6
+
+
+@pytest.mark.skipif(_call.extension() is None, reason="without the extension")
+@pytest.mark.parametrize("two", [True, False])
+def test_unversioned_staged_weights_cross_again(two):
+    """Inference tensors have no counter, even when written through a view."""
+    from mrlang._stream import _stage_mark
+
+    count, slab = 7, 2
+    slabs, buffers = -(-count // slab), 2 if two else 1
+    for seed in range(5):
+        card = Card(seed)
+        walk = _call.extension().Walk(
+            slabs, slab, count, True, COPIES if two else None, card.driver
+        )
+        kept = {"versions": None, "mark": 0}
+        # A non-contiguous view of a host basis/map bank. The driver has to
+        # materialize the correct values at every new generation.
+        with torch.inference_mode():
+            base = torch.arange(count * 6, dtype=torch.float32).reshape(count, 6)
+            weights = base[:, ::2]
+            assert weights.is_inference()
+            places = tuple(
+                (torch.empty((slab, 3), dtype=weights.dtype),) for _ in range(buffers)
+            )
+            x = torch.ones_like(weights).contiguous()
+
+            def run(k, xin, out, add, card=card, places=places, buffers=buffers):
+                assert not add
+                here = places[k % buffers][0][: len(xin)]
+                card.streams[MAIN].append((None, lambda: out.copy_(here * xin)))
+                return out
+
+            for turn in range(4):
+                if turn in (1, 3):
+                    base[::2, ::2].add_(turn + 1)
+                before = card.copied
+                out = torch.empty_like(x)
+                answer = walk.run(
+                    x,
+                    out,
+                    None,
+                    None,
+                    False,
+                    (weights,),
+                    places,
+                    [None] * slabs,
+                    run,
+                    _stage_mark(kept, (weights,)),
+                    MAIN,
+                )
+                assert answer is out
+                torch.testing.assert_close(answer, weights * x)
+                assert card.copied - before == weights.nbytes
+                assert kept["mark"] == turn + 1
 
 
 def test_what_a_slab_says_is_what_is_raised():
