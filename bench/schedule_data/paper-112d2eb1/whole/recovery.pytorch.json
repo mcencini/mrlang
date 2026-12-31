@@ -1,0 +1,54 @@
+{
+ "schemaVersion": 1,
+ "case": "recovery",
+ "stage": "pytorch",
+ "revision": "112d2eb1",
+ "scope": "development",
+ "configuration": {
+  "title": "T1, Look-Locker, wavelets",
+  "shape": [
+   256,
+   256
+  ],
+  "coils": 8,
+  "more": [
+   40
+  ],
+  "iterations": {
+   "iters": 6,
+   "cg_iters": 40,
+   "alpha": 1.0,
+   "alpha_min": 0.001
+  },
+  "device": "cuda",
+  "threads": 16,
+  "torch": "2.14.1+cu130",
+  "processor": "NVIDIA A40"
+ },
+ "status": "ok",
+ "input_sha256": "19c698c0088d997ba9e57404043ea5f8f1c89632ae07e2c8237cd8c7a2086680",
+ "first_ms": 5174.422993004555,
+ "from_truth": 0.14293676614761353,
+ "from_pytorch": 0.0,
+ "setup_peak_bytes": 1472425472,
+ "solving_bytes": 1472425472,
+ "solve_ms": [
+  [
+   3879.1922550008167,
+   3829.633910994744
+  ],
+  [
+   3863.972705992637,
+   3853.7776739976835
+  ],
+  [
+   3851.8469739938155,
+   3853.189626010135
+  ]
+ ],
+ "median_ms": 3854.4130829977803,
+ "range_ms": [
+  3852.518300001975,
+  3858.8751899951603
+ ]
+}

@@ -1,0 +1,55 @@
+{
+ "schemaVersion": 1,
+ "case": "wavelet",
+ "stage": "pytorch",
+ "revision": "112d2eb1",
+ "scope": "development",
+ "configuration": {
+  "title": "FISTA, 3-D wavelets",
+  "shape": [
+   192,
+   192,
+   192
+  ],
+  "coils": 8,
+  "more": [
+   1,
+   1,
+   true
+  ],
+  "iterations": 30,
+  "device": "cuda",
+  "threads": 16,
+  "torch": "2.14.1+cu130",
+  "processor": "NVIDIA A40"
+ },
+ "status": "ok",
+ "input_sha256": "efbef1e5bed3742c90842da5cd60cb869a736c981488b67a8222d462d47ee228",
+ "first_ms": 2042.9776519886218,
+ "from_truth": 0.009816360659897327,
+ "from_pytorch": 0.0,
+ "setup_peak_bytes": 2831155200,
+ "solving_bytes": 2831155200,
+ "solve_ms": [
+  [
+   1969.7348819754552,
+   1969.7540710039902,
+   1969.052290020045
+  ],
+  [
+   1970.9844359895214,
+   1971.8611320131458,
+   1971.205685986206
+  ],
+  [
+   1969.948378013214,
+   1970.2008070016745,
+   1969.479892984964
+  ]
+ ],
+ "median_ms": 1969.948378013214,
+ "range_ms": [
+  1969.7348819754552,
+  1971.205685986206
+ ]
+}

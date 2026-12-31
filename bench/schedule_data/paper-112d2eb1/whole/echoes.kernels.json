@@ -1,0 +1,61 @@
+{
+ "schemaVersion": 1,
+ "case": "echoes",
+ "stage": "kernels",
+ "revision": "112d2eb1",
+ "scope": "development",
+ "configuration": {
+  "title": "R2* and field, multi-echo",
+  "shape": [
+   64,
+   192,
+   192
+  ],
+  "coils": 8,
+  "more": [
+   8
+  ],
+  "iterations": {
+   "iters": 6,
+   "cg_iters": 10,
+   "alpha": 1.0,
+   "alpha_min": 0.001
+  },
+  "device": "cuda",
+  "threads": 16,
+  "torch": "2.14.1+cu130",
+  "processor": "NVIDIA A40"
+ },
+ "status": "ok",
+ "input_sha256": "fb28bea27f3f8f3674ce53983fe09b1c0f5572712de33ac878f123ae658abf87",
+ "first_ms": 2217.1939379768446,
+ "from_truth": 0.22128871083259583,
+ "from_pytorch": 2.0464409544729278e-07,
+ "setup_peak_bytes": 1793982464,
+ "solving_bytes": 1793982464,
+ "solve_ms": [
+  [
+   1277.2705250245053,
+   1277.679316001013,
+   1277.0214069751091,
+   1276.868179003941
+  ],
+  [
+   1277.5163740152493,
+   1277.4658859998453,
+   1277.599980996456,
+   1275.8161099918652
+  ],
+  [
+   1278.0406470119487,
+   1276.3689610001165,
+   1277.9636880150065,
+   1277.6061469921842
+  ]
+ ],
+ "median_ms": 1277.4911300075473,
+ "range_ms": [
+  1277.1459659998072,
+  1277.7849175035954
+ ]
+}

@@ -1,0 +1,55 @@
+{
+ "schemaVersion": 1,
+ "case": "planes",
+ "stage": "pytorch",
+ "revision": "112d2eb1",
+ "scope": "development",
+ "configuration": {
+  "title": "FISTA, wavelets in planes",
+  "shape": [
+   192,
+   192,
+   192
+  ],
+  "coils": 8,
+  "more": [
+   1,
+   1,
+   true
+  ],
+  "iterations": 30,
+  "device": "cuda",
+  "threads": 16,
+  "torch": "2.14.1+cu130",
+  "processor": "NVIDIA A40"
+ },
+ "status": "ok",
+ "input_sha256": "efbef1e5bed3742c90842da5cd60cb869a736c981488b67a8222d462d47ee228",
+ "first_ms": 1913.319412007695,
+ "from_truth": 0.010968660935759544,
+ "from_pytorch": 0.0,
+ "setup_peak_bytes": 2831155200,
+ "solving_bytes": 2831155200,
+ "solve_ms": [
+  [
+   1839.9113450141158,
+   1839.8812939994968,
+   1839.7678350156639
+  ],
+  [
+   1839.9910570005886,
+   1839.982504985528,
+   1839.0865710098296
+  ],
+  [
+   1840.0899879925419,
+   1840.3532640077174,
+   1839.9271499947645
+  ]
+ ],
+ "median_ms": 1839.982504985528,
+ "range_ms": [
+  1839.8812939994968,
+  1840.0899879925419
+ ]
+}
