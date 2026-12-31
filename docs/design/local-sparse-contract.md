@@ -347,3 +347,66 @@ Run `pytest src/tests/test_differences.py` with the CPU compiler and
 runtime available. Checks include physical polynomial derivatives, joint
 field, spacing and coefficient gradients, and comparison of periodic
 forward differences with `Gradient` and isotropic `TotalVariation`.
+
+## Prebuilt CPU stencil bundles
+
+A developer with LLVM 18, `mrlang-opt` and `MRLANG_JIT=1` can package
+the scalar stencils used by a fixed application. Run representative
+calls in a build process. Give the context a **new directory**.
+
+```python
+import mrlang as mr
+import torch
+
+with mr.build_stencils("bar"):
+    mr.elastic_equilibrium(
+        torch.tensor([[0.01, 0.02, -0.01, 0.03]], dtype=torch.double),
+        material="neo_hookean", axes=(0,), boundary=("clamp",),
+        scheme="forward", spacing=(1.,), shift=torch.tensor(3., dtype=torch.double),
+        lam=torch.tensor(0.5, dtype=torch.double), mu=torch.tensor(0.7, dtype=torch.double),
+        iters=6, cg_iters=30, tol=1e-10,
+    )
+```
+
+This executes the example and then builds one shared library for the
+selected CPU instruction level. Each distinct stencil contributes the
+forward, field adjoint and weight adjoint forms. It reuses the ordinary
+MLIR lowering, symbol naming and CPU calling convention. Example field
+and weight values are absent from the library.
+
+Deploy the trusted directory with the matching MRLang build, CPU runtime,
+platform and instruction level. In a separate process with
+`MRLANG_JIT=0`, no compiler or build cache is needed for those forms.
+
+```python
+import mrlang as mr
+import torch
+
+load = torch.tensor([[0.01, 0.02, -0.01, 0.03]], dtype=torch.double,
+                    requires_grad=True)
+with mr.use_stencils("bar"):
+    u = mr.elastic_equilibrium(
+        load, material="neo_hookean", axes=(0,), boundary=("clamp",),
+        scheme="forward", spacing=(1.25,), shift=load.new_tensor(3.),
+        lam=load.new_tensor(0.5), mu=load.new_tensor(0.7),
+        iters=6, cg_iters=30, tol=1e-10,
+    )
+    (sensitivity,) = torch.autograd.grad(u.sum(), load)
+```
+
+Use the same Python execution context for all calls, including backward.
+Do not nest bundle contexts or replace loaded libraries at the same path.
+Only CPU stencil dispatch changes. Other operators still need their own
+runtime support. Include every branch that uses different grid or weight
+shapes, types, offsets or boundary flags. The active bundle rejects missing
+forms even with JIT enabled. Spacing can change the weights while leaving
+the form unchanged. These helpers were tested on Linux x86-64.
+Windows import libraries are unsupported.
+
+Run `python -m pytest -q src/tests/test_stencil_bundle.py` on the build
+host. A fresh process with JIT off, an empty executable search path and
+an absent compiler checks a complex spatially weighted stencil, its JVP,
+both pullbacks, a manufactured neo-Hookean bar and the derivative of
+total displacement. The consumer compiled zero forms. The two example
+stencils produced six exported kernels in one 18,360-byte x86-64-v4
+library in the development run. Size depends on the toolchain.

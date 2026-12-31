@@ -1735,3 +1735,124 @@ def test_linearity_scalar_range(device, monkeypatch, scale, ratio, mode, step):
         program, (), outputs, (), (), [nominal], maps, (nominal,), step
     )
     assert found[0] == pytest.approx(expected, rel=3e-5, abs=1e-12)
+
+
+@pytest.mark.parametrize("scale", [1.0, 2e38, -2e38])
+@pytest.mark.parametrize("way", ["gradients", "probes"])
+def test_a_large_constant_output_has_no_noise(device, scale, way):
+    y = Noisy(torch.zeros(8, device=device), 0.1)
+    found = covariance(
+        lambda a: (a, torch.full_like(a, scale)), y, method=way, probes=4
+    )
+    assert found.linearity[1] == 0
+    assert torch.count_nonzero(found.variance(1)) == 0
+
+
+def test_a_large_bend_is_not_discarded(device):
+    nominal = torch.full((8,), 3e38, device=device)
+    expected = float(torch.linalg.vector_norm(2 * nominal.cpu().double()))
+    found = uncertainty._diagnostic_bend(-nominal, -nominal, nominal)
+    assert found == pytest.approx(expected, rel=1e-12)
+
+
+@pytest.mark.parametrize("scale", [1.0, 2e38, -2e38, 3e38, -3e38])
+@pytest.mark.parametrize("step", [1.0, 0.125])
+@pytest.mark.parametrize("mode", ["cancel", "different", "subtract"])
+def test_linearity_odd_range(device, scale, step, mode):
+    up = torch.full((8,), scale, device=device)
+    down = torch.zeros_like(up) if mode == "subtract" else -up
+    at = up if mode == "cancel" else -up if mode == "subtract" else torch.zeros_like(up)
+    expected = float(
+        torch.linalg.vector_norm(
+            (up.cpu().double() - down.cpu().double()) / (2 * step) - at.cpu().double()
+        )
+    )
+    found = uncertainty._diagnostic_odd(up, down, at, step)
+    assert found == pytest.approx(expected, rel=3e-6, abs=1e-12)
+
+
+def test_scalar_gradient_variance_small_products(device):
+    y = Noisy(torch.zeros(1024, dtype=torch.float32, device=device))
+    weight = y.data.new_tensor(1e-23)
+    found = covariance(
+        lambda a: (a * weight).sum(), y, space=0, method="gradients", check=False
+    )
+    expected = (1024 * weight.double().square()).float()
+    assert expected > 0
+    torch.testing.assert_close(found.variance(0), expected, atol=0, rtol=0)
+
+
+def test_scalar_gradient_variance_rounds_after_all_sources(device):
+    a = Noisy(torch.zeros(1, dtype=torch.float32, device=device))
+    b = Noisy(torch.zeros_like(a.data))
+    weight = a.data.new_tensor(2e-23)
+    found = covariance(
+        lambda x, y: ((x + y) * weight).sum(),
+        a,
+        b,
+        space=0,
+        method="gradients",
+        check=False,
+    )
+    expected = (2 * weight.double().square()).float()
+    assert weight.square() == 0
+    assert expected > 0
+    torch.testing.assert_close(found.variance(0), expected, atol=0, rtol=0)
+
+
+def test_scalar_products_cancel_before_rounding(device):
+    a = torch.tensor([2e20, 2e20], dtype=torch.float32, device=device)
+    b = torch.tensor([2e20, -2e20], dtype=torch.float32, device=device)
+    assert uncertainty._total(a, b) == 0.0
+
+
+def test_voxel_gradient_variance_small_products(device):
+    y = Noisy(torch.zeros(1024, 2, dtype=torch.float32, device=device))
+    weight = y.data.new_tensor(1e-23)
+    found = covariance(
+        lambda a: (a * weight).sum(dim=0),
+        y,
+        space=1,
+        method="gradients",
+        check=False,
+    )
+    expected = (1024 * weight.double().square()).float().expand(2)
+    assert bool((expected > 0).all())
+    torch.testing.assert_close(found.variance(0), expected, atol=0, rtol=0)
+
+
+def test_voxel_gradient_variance_rounds_after_all_sources(device):
+    a = Noisy(torch.zeros(2, dtype=torch.float32, device=device))
+    b = Noisy(torch.zeros_like(a.data))
+    weight = a.data.new_tensor(2e-23)
+    found = covariance(
+        lambda x, y: (x + y) * weight,
+        a,
+        b,
+        space=1,
+        method="gradients",
+        check=False,
+    )
+    expected = (2 * weight.double().square()).float().expand(2)
+    assert bool((expected > 0).all())
+    torch.testing.assert_close(found.variance(0), expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("kind", [torch.float32, torch.complex64])
+def test_voxel_products_cancel_before_rounding(device, kind):
+    a = torch.full((2, 5), 2e20, dtype=kind, device=device)
+    b = a.clone()
+    b[1].neg_()
+    out = torch.zeros(5, device=device)
+    uncertainty._sum_voxel_products(out, [a], [b])
+    assert torch.count_nonzero(out) == 0
+
+
+@pytest.mark.parametrize("kind", [torch.float32, torch.complex64])
+def test_voxel_products_row_and_voxel_tile_edges(device, kind):
+    a = torch.full((17, (1 << 15) + 1), 1e-23, dtype=kind, device=device)
+    out = torch.zeros(a.shape[1], device=device)
+    uncertainty._sum_voxel_products(out, [a], [a])
+    expected = (17 * a[0, 0].real.double().square()).float().expand_as(out)
+    assert bool((expected > 0).all())
+    torch.testing.assert_close(out, expected, atol=0, rtol=0)

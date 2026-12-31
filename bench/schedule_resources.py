@@ -53,7 +53,7 @@ _RESIDENCY = {
     "group_bandwidth": "bytes/s/device",
 }
 _CONTEXT = {
-    "cpu": {"simd_bytes": "bytes/vector"},
+    "cpu": {"simd_bytes": "bytes/vector", "logical_cpus": "logical CPUs/affinity mask"},
     "cuda": {
         "subgroup": "threads/warp",
         "spill_stores": "static bytes/thread",
@@ -89,6 +89,7 @@ def check_limits(backend, facts):
         "threads",
         "subgroup",
         "simd_bytes",
+        "logical_cpus",
         "memory_bandwidth",
         "group_bandwidth",
         "cache_bandwidth",

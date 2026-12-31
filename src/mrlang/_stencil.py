@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import contextlib
+import ctypes
 import functools
 import operator
 from collections.abc import Sequence
+from contextvars import ContextVar
+from pathlib import Path
 from typing import NamedTuple
 
 import torch
 import torch.autograd.forward_ad as fw
 
-from . import _runtime
+from . import _compile, _runtime
 from ._call import call
 
 _ELEMENT = {
@@ -56,7 +60,7 @@ def stencil(
 
     Nonperiodic axes use zero exterior unless their clamp flag is true.
     Give one weight per term, or one per term and output point.
-    Uses the CPU compiler with MRLANG_JIT=1.
+    Uses a prebuilt CPU bundle or the CPU compiler with MRLANG_JIT=1.
     Both arguments support PyTorch derivatives.
     """
     for x in (field, weights):
@@ -170,6 +174,81 @@ def _form(spec, missing):
     return "\n".join(lines)
 
 
+# Restrict the override to stencil calls in the current execution context.
+_bundle: ContextVar[ctypes.CDLL | set[_Spec] | None] = ContextVar(
+    "stencil_bundle", default=None
+)
+
+
+def _path(directory):
+    target = _compile.host_target()
+    if target.suffix == ".dll":
+        raise NotImplementedError("stencil bundles need dynamic runtime binding")
+    return Path(directory).resolve() / f"stencils_cpu{target.suffix}"
+
+
+@contextlib.contextmanager
+def build_stencils(directory):
+    """Run representative CPU calls and compile a bundle into a new directory.
+
+    Use on the build host with JIT enabled. Each observed form includes
+    both adjoints even if the example only evaluates the forward map.
+    """
+    if _bundle.get() is not None:
+        raise RuntimeError("cannot nest stencil bundles")
+    path = _path(directory)
+    specs = set()
+    token = _bundle.set(specs)
+    try:
+        yield
+    finally:
+        _bundle.reset(token)
+    if not specs:
+        raise ValueError("no CPU stencils observed")
+    forms = sorted((_form(spec, slot), False) for spec in specs for slot in range(3))
+    path.parent.mkdir(parents=True, exist_ok=False)
+    _compile.build_library(forms, "cpu", path, levels=(_runtime.cpu_level(),))
+
+
+@contextlib.contextmanager
+def use_stencils(directory):
+    """Load a trusted matching CPU bundle. Enclose backward calls as well.
+
+    No stencil may fall back to JIT or the normal kernel catalog here.
+    """
+    if _bundle.get() is not None:
+        raise RuntimeError("cannot nest stencil bundles")
+    path = _compile.leveled(_path(directory), _runtime.cpu_level())
+    _runtime.runtime("cpu")
+    token = _bundle.set(ctypes.CDLL(str(path)))
+    try:
+        yield
+    finally:
+        _bundle.reset(token)
+
+
+def _kernel(spec, missing):
+    text = _form(spec, missing)
+    bundle = _bundle.get()
+    if isinstance(bundle, ctypes.CDLL):
+        name = _compile.symbol(text, False)
+        fn = getattr(bundle, name, None)
+        if fn is None:
+            raise RuntimeError(f"stencil bundle has no {name} for {spec}")
+        fn.restype = None
+        return fn
+    fn = _runtime.kernel(
+        text, False, "cpu", spec.dtype in (torch.float64, torch.complex128)
+    )
+    if fn is None:
+        raise RuntimeError(
+            "stencil needs a bundle or MRLANG_JIT=1 and a built compiler"
+        )
+    if bundle is not None:
+        bundle.add(spec)
+    return fn
+
+
 class _Apply(torch.autograd.Function):
     """Fill the missing slot of Re <y, A(w)x>. Its three partial gradients
     are the field adjoint, coefficient adjoint and forward map respectively.
@@ -178,14 +257,7 @@ class _Apply(torch.autograd.Function):
     @staticmethod
     def forward(spec, x, w, y):
         missing = (x, w, y).index(None)
-        fn = _runtime.kernel(
-            _form(spec, missing),
-            False,
-            "cpu",
-            spec.dtype in (torch.float64, torch.complex128),
-        )
-        if fn is None:
-            raise RuntimeError("stencil needs MRLANG_JIT=1 and a built compiler")
+        fn = _kernel(spec, missing)
         source = x if y is None else y
         fixed = x if w is None else w
         source = source.resolve_conj().resolve_neg().contiguous()

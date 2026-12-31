@@ -67,6 +67,13 @@ def fat_signal(
 
 def _numbers(v: torch.Tensor):
     """The entries as numbers, or as tensors where one of them is learned."""
+    # Tensor-to-list conversion loses forward tangents under no_grad,
+    # and transformed tensors need not have accessible storage.
+    if v.device.type == "cpu" and (
+        torch.autograd.forward_ad._current_level >= 0
+        or torch._C._are_functorch_transforms_active()
+    ):
+        return v
     return v if torch.is_grad_enabled() and tracked(v) else v.tolist()
 
 
@@ -92,6 +99,10 @@ class MultiEcho(NonlinearOperator):
 
     ``basis`` ``(K, times)`` projects the echoes: another problem, and yours to
     choose.
+
+    On CPU with smooth=None, calling the model on differentiable maps
+    records the signal expression for higher derivatives, including at
+    fixed echo times. Use linearize(x) for a reusable first derivative.
     """
 
     def __init__(
@@ -224,6 +235,23 @@ class MultiEcho(NonlinearOperator):
             if fat is not None:
                 add(w[:, r + 1], scale[r + 1] * other, t)
         return y, p
+
+    def __call__(self, x: torch.Tensor) -> torch.Tensor:
+        # Keep the signal expression live for input curvature even when
+        # the acquisition is fixed. Forward AD also tracks model parameters
+        # under no_grad, where the generic path only sees input tangents.
+        if (
+            x.device.type == "cpu"
+            and self._smooth is None
+            and (
+                (torch.is_grad_enabled() and x.requires_grad)
+                or torch.autograd.forward_ad._current_level >= 0
+                or torch._C._are_functorch_transforms_active()
+            )
+        ):
+            self._check(x)
+            return self._recorded(x)
+        return super().__call__(x)
 
     def _evaluate(self, x: torch.Tensor) -> torch.Tensor:
         return self._run(x, None, False)[0]

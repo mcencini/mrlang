@@ -22,6 +22,7 @@ from . import _call, _counts, _runtime, _stream
 from ._linop import (
     FFT,
     Blend,
+    Later,
     LinearOperator,
     Mix,
     Multiply,
@@ -653,9 +654,20 @@ class Composed(LinearOperator):
         """``out`` from ``x``, of which either may be images that lie apart, such as the
         lines of one shot in every coil's among those of all shots: nothing is copied.
         False, and nothing done, where these passes want them together."""
+        if (ends := self._ends_apart(x, out)) is None:
+            return False
+        self.between(*ends, ())
+        try:
+            self._apply_native(ends[0][0], ends[1][0])
+        finally:
+            self.between(None, None, ())
+        return True
+
+    def _ends_apart(self, x: torch.Tensor, out: torch.Tensor) -> list | None:
+        """The images of ``x`` and of ``out`` for ``runs_apart``, or None."""
         many = (ctypes.c_int64 * 2)()
         if not self._lib.mrlang_lines_any_apart(self._passes.at, many):
-            return False
+            return None
         ends = []
         for t, n in zip((x, out), many, strict=True):
             if t.is_contiguous():
@@ -663,13 +675,8 @@ class Composed(LinearOperator):
             elif t.shape[0] == n and t[0].is_contiguous():
                 ends.append(list(t))
             else:
-                return False
-        self.between(*ends, ())
-        try:
-            self._apply_native(ends[0][0], ends[1][0])
-        finally:
-            self.between(None, None, ())
-        return True
+                return None
+        return ends
 
     def counted(self) -> list[_counts.Pass] | None:
         """What each launch on a card reads, writes and transforms, and how much of
@@ -1066,18 +1073,36 @@ def _taken(
     case, among = (case_of(op), plan), ("ways", parts is not None)
     if as_called is not None:
         case = *case, "as called"
+
+    @functools.cache
+    def declines() -> bool:
+        """Whether the kernel of a shot does not take it, such as an odd number of
+        lines on a card.  Only a launch tells: of what it reads the compiler knows the
+        form and not the lengths."""
+        if as_called is None:
+            return False
+        beside = out + parts[1]
+        x = _choices.example(op.ishape, torch.complex64, device, beside)
+        no = x is not None and as_called(x)(None) is None
+        _choices._give_back(device)
+        return no
+
     if (name := _choices.remembered("passes", case, among, device)) is not None:
         winner, origin = name
         found = None if winner == PARTS else _way_of(op, device, winner)
         # There may be less room than when it was timed.
         work = works_in(found) if isinstance(found, Composed) else 0
-        if parts is not None and card is not None and most < work <= room // 4:
+        more = parts is not None and card is not None and most < work <= room // 4
+        if more and not declines():
             most = limit(_own_of(parts, op, device))
         fits = work <= most
         if fits and not isinstance(found, str) and (found or parts) is not None:
             told.update(selected=winner, decision="wisdom", most=most, origin=origin)
             return found
 
+    if parts is not None and _choices.tries() and declines():
+        parts = None  # the passes are what there is
+        most = limit(0)
     lined = op.__dict__.get("_in_lines")  # by places that are listed, or turned
     ahead = device.type == "cuda" or (
         lined and ("_given" in op.__dict__ or _runtime.compiled(op, device))
@@ -1152,9 +1177,11 @@ def _taken(
         x = _choices.example(op.ishape, torch.complex64, device, beside)
         if x is None:
             return None
-        if as_called is not None and (run := as_called(x)) is not None:
-            names = (*fits, PARTS) if parts is not None else tuple(fits)
-            return {n: functools.partial(run, fits.get(n)) for n in names}
+        if as_called is not None:
+            names, run = (*fits, PARTS) if parts is not None else (*fits,), as_called(x)
+            found = {n: run(fits.get(n)) for n in names}
+            _choices._give_back(device)
+            return {n: go for n, go in found.items() if go is not None} or None
         given = {n: functools.partial(w._apply_native, x) for n, w in fits.items()}
         if parts is not None:
             given[PARTS] = lambda: _apply._run(parts[0], x)
@@ -1206,6 +1233,103 @@ def _known_of(way: Composed | None, held: int, seconds: float | None) -> dict:
     }
 
 
+def _arrays(v, kind: str) -> list[torch.Tensor]:
+    """The arrays on a ``kind`` of device in a value that an operator keeps."""
+    if isinstance(v, torch.Tensor):
+        return [v] if _there(v, torch.device(kind)) else []
+    if isinstance(v, dict | list | tuple):
+        return [
+            t
+            for x in (v.values() if isinstance(v, dict) else v)
+            for t in _arrays(x, kind)
+        ]
+    return []
+
+
+def _keepers(op: LinearOperator) -> tuple[list[dict], list, list]:
+    """Every dictionary in which ``op`` and what it is made of keep what they make at
+    first use, and the plans and the passes in them."""
+    from . import _apply
+
+    out, plans, passes, seen, left = [], [], [], set(), [op]
+    while left:
+        v = left.pop()
+        if id(v) in seen:
+            continue
+        seen.add(id(v))
+        if isinstance(v, Composed):
+            passes.append(v)
+        if isinstance(v, LinearOperator):
+            left += [v.__dict__, v._kept]
+        elif isinstance(v, Later):
+            left.append(vars(v))
+        elif isinstance(v, _apply.Plan):
+            plans.append(v)
+            left += [s.op for s in v.steps]
+        elif isinstance(v, dict):
+            out.append(v)
+            left += v.values()
+        elif isinstance(v, list | tuple):
+            left += v
+    return out, plans, passes
+
+
+def _leave(before: list[tuple[dict, dict]], op, taken: Composed | None, device) -> None:
+    """Drops the arrays that ``op`` and its parts made since ``before``, copies of what
+    ``_keepers`` found, but those that ``taken`` runs with.  Trials write out weights
+    and tables for every way, and each is kept for the next call of its own way, which
+    there will not be: 270 MiB for ten volumes at 192^3 whose kernels had lost.  Who
+    needs one after all makes it again.
+
+    A plan, or passes through a part, that run with a dropped array go with it, and how
+    they were called.  One that is not found keeps the array (``_apply.Step.made``):
+    that costs memory, and never reads what is gone.  Where the kernels of the parts won
+    (``taken`` is None) all of them stay, with what they run with."""
+    from . import _apply, _choices
+
+    kind = device.type
+    keepers, plans, passes = _keepers(op)
+    dropped: set[int] = set()
+
+    def places(v) -> set[int]:
+        if isinstance(v, Composed):
+            v = v._held
+        elif isinstance(v, _apply.Plan):
+            v = v.held
+        return {t.untyped_storage().data_ptr() for t in _arrays(v, kind)}
+
+    used = set().union(*map(places, [*plans, *passes] if taken is None else [taken]))
+
+    def idle(v) -> bool:
+        made = places(v)
+        if not made or made & used:
+            return False
+        dropped.update(made)
+        return True
+
+    for now, then in before:
+        for k, v in list(now.items()):
+            if k in then and v is then[k] or k in ("again", "ready"):
+                continue
+            if isinstance(v, dict) and k not in then:  # tables by device, by kind
+                for n in [n for n, t in v.items() if idle(t)]:
+                    del v[n]
+            elif idle(v):
+                if k in then:
+                    now[k] = then[k]
+                else:
+                    del now[k]
+    if not dropped:
+        return
+    for now in keepers:
+        for k, v in list(now.items()):
+            runs = v[-1] if k in ("again", "ready") else v
+            if isinstance(v, _apply.Plan | Composed) or runs is not v:
+                if places(runs) & dropped:
+                    del now[k]
+    _choices._give_back(device)
+
+
 def chosen(op: LinearOperator, device: torch.device, dtype) -> Composed | None:
     """``op`` as passes wherever there are any and a trial does not show its kernels to
     be faster (``_taken``)."""
@@ -1221,10 +1345,12 @@ def chosen(op: LinearOperator, device: torch.device, dtype) -> Composed | None:
     key = "composed", device
     if key not in op._kept:
         op._kept[key] = None
+        before = [(kept, dict(kept)) for kept in _keepers(op)[0]]
         for written in _forms(op, device).values():
             if isinstance(found := composed(written, device), Composed):
                 op._kept[key] = _taken(op, found, device)
                 break
+        _leave(before, op, op._kept[key], device)
     return op._kept[key]
 
 

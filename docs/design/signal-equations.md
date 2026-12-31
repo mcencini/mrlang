@@ -182,3 +182,332 @@ unknown, contrast and voxel, 1.9 GiB for IVIM and 11 GiB for the tensor.
 | working out the derivatives, held only | 153 / 4482 | 563 / 25299 | 610 / 12339 |
 | normal operator with 8 coils, equation | 94.9 / 864 | 336 / 1107 | 197 / 945 |
 | normal operator with 8 coils, held | 275 / 676 | 1418 / 1594 | 562 / 972 |
+
+## Mixed second products on CPU
+
+For a smooth voxel equation, `SignalModel.second_order(x, d)` returns
+a reusable linear operator B. Applying it to a real direction v gives
+D²F(x)[d,v]. Its real adjoint `B.H(w)` gives the Hessian of the real
+pairing with a fixed complex image w, applied to d. For example, the
+exact Hessian of half the squared error includes the residual term.
+
+```python
+import mrlang as mr
+import torch
+
+t = torch.tensor([0.1, 0.3, 0.75, 1.25])
+model = mr.SignalModel(lambda p: p[..., :1] * torch.exp(-t * p[..., 1:]))
+x = torch.ones(8, 8, 2)
+d = torch.full_like(x, 0.25)
+data = torch.ones(4, 8, 8, dtype=torch.complex64)
+J = model.linearize(x)
+B = model.second_order(x, d)
+hessian_d = J.H(J(d)) + B.H(model(x) - data)
+```
+
+The default path traces a PyTorch JVP on fake tensors with FX and
+reads the resulting tangent equation. Alternatively pass
+`jvp=lambda p, v: ...` with contrasts last, providing the actual
+directional derivative of the model. This is required for models
+that declare their own Jacobian or derivative products. The caller
+is responsible for the rule's correctness. Both paths bind d as a
+known voxel map. The existing native formula writer differentiates
+the tangent equation with respect to the point and schedules forward
+and adjoint products. Replaying B requires no dense derivative and no
+further calls to the Python equation.
+
+Use detached float32 CPU arrays shaped `(*spatial, channels)` with
+one to four spatial axes. The operator copies the point and direction.
+Keep other captured arrays fixed. Supply a pure, deterministic equation
+on a smooth domain. The reader rejects unsupported operations such as
+branch selection and table lookups. It cannot certify smoothness or
+finite arithmetic at the supplied values. FX operator decompositions
+vary by PyTorch version. If the traced tangent cannot be lowered, an
+explicit smooth JVP can still work. This API computes fixed-direction
+products and makes no guarantee about differentiating the operator
+construction, learned captures or higher derivatives of solver programs.
+
+Run `python -m pytest -q src/tests/test_signal_curvature.py` with the
+CPU formula library. The tests compare complex mixed products against
+four-corner differences and the full least-squares Hessian product
+against double-precision reverse differentiation.
+
+## Stationary fit sensitivity
+
+For a smooth unencoded signal equation, a detached solution of
+`||F(x) - y||² + λ ||x - x0||²` defines a local response to changes
+in data, prior and positive regularization weight. For example, using
+the exponential model, data and parameter array above, vary the data
+along their current value and keep the prior and penalty fixed.
+
+```python
+fit = mr.gauss_newton(model, data, x, lam=3.0, damping=0, iters=15)
+dx = model.stationary_jvp(data, x, data, solution=fit, lam=3.0)
+w = torch.ones_like(fit)
+gy, gx0, glam = model.stationary_vjp(data, x, w, solution=fit, lam=3.0)
+```
+
+With `r = F(x) - y` at the candidate, the method solves
+
+```text
+H v  = J.H(J(v)) + second_order(x, v).H(r) + λ v
+H dx = J.H(dy) + λ dx0 - dλ (x - x0)
+```
+
+Pass optional changes as `dx0=` and `dlam=`. For a real solution
+cotangent w, `stationary_vjp` solves `H v = w` once and returns
+`J(v)`, `λ v` and the Python scalar `⟨x0 - x, v⟩`. Pair the data
+cotangent with a perturbation using `(gy.conj() * dy).real.sum()`.
+
+The derivation assumes the same stationary branch persists.
+CG reuses the native primal and
+tangent equations, updating a private direction map before each
+synchronous product. No Jacobian or Hessian matrix is stored.
+
+The method checks each voxel independently. One Hessian application per
+parameter channel gives a Gershgorin lower bound m for each symmetric
+block by accumulating absolute row sums. It must exceed 64 float32
+epsilons times the block infinity norm. This conservative numerical
+test can reject a positive definite block. The norm of the gradient of
+half the objective must be at most `2e-5 m (1 + ||x||)`, limiting
+the size of a Newton correction. The right hand sides are normalized
+per voxel before CG. After rescaling, the recomputed residual norm
+must be at most `2e-5` times the local right hand side norm. Failure
+raises. Increasing `iters` from its default of 50 changes the CG budget.
+
+Use detached CPU complex64 data and directions with contrasts first,
+float32 prior and solution arrays with channels last, and Python real
+scalars for the penalty and its change. The method requires automatic
+tangent lowering. It returns an explicit first derivative of the local
+solution, with no training through captured arrays, solver history or
+the sensitivity solve. It leaves the existing Gauss–Newton backward
+rule unchanged.
+
+`src/tests/test_stationary_signal.py` compares a complex signal fit
+with independent double-precision Newton refits in both directions
+for each cotangent. It also checks a scalar case where dropping
+residual curvature changes the sensitivity by more than five percent.
+
+### Stationary fits with a fixed acquisition
+
+For data in acquisition space, give both products the same fixed
+linear operator E used for the fit. For example, with a CPU SENSE
+encoding whose input matches the contrast-first signal, use
+
+```python
+fit = mr.gauss_newton(model, E, data, x, lam=3.0, damping=0, iters=15)
+options = dict(encoding=E, solution=fit, lam=3.0)
+dx = model.stationary_jvp(data, x, data, **options)
+gy, gx0, glam = model.stationary_vjp(data, x, torch.ones_like(fit), **options)
+```
+
+With `J = DF(x)` at the candidate, the equations become
+
+```text
+r    = E.H(E(F(x)) - y)
+C v  = second_order(x, v).H(r) + λ v
+H v  = C v + J.H(E.H(E(J(v))))
+H dx = J.H(E.H(dy)) + λ dx0 - dλ (x - x0)
+```
+
+The data pullback is `E(J(v))` for `H v = w`. The prior and penalty
+pullbacks are unchanged. E and its real adjoint must stay fixed and
+act on complex64 CPU arrays. The implementation applies each direction
+explicitly, so a specialized approximate normal cannot change the
+stationary equation. For coil map, sampling or temporal basis changes,
+request the explicit products below.
+
+Spatial coupling invalidates independent voxel normalization. The
+stationarity and residual tests above therefore use global norms and
+CG uses one scale for the entire right hand side. Only C is guaranteed
+to be voxel-local. Its smallest Gershgorin lower bound over all voxels
+also bounds H from below because the remaining term has quadratic form
+`||E(J(v))||²`. This check can reject a positive definite H when C alone
+fails the test. The response solve always includes both terms.
+
+`test_encoded_against_refits` in `src/tests/test_stationary_signal.py`
+uses a weighted two-coil acquisition on a 3 × 3 grid. It checks both
+products against independent Newton refits with an explicit centered
+complex128 DFT and checks each pullback direction separately.
+
+### Stationary fits with trainable coil maps
+
+For Cartesian SENSE with one set of complex64 CPU maps shared by all
+contrasts, pass a map perturbation shaped `(coils, *spatial)`. Using
+the preceding fit, hold the data fixed and vary the maps along `dm`.
+
+```python
+dm = torch.randn_like(maps)
+dx = model.stationary_jvp(data, x, torch.zeros_like(data), dmaps=dm, **options)
+w = torch.ones_like(fit)
+gy, gx0, glam, gm = model.stationary_vjp(data, x, w, map_cotangent=True, **options)
+torch.testing.assert_close((dx * w).sum(), (gm.conj() * dm).real.sum(),
+                           rtol=5e-5, atol=5e-6)
+```
+
+The VJP adds a fourth result only on request. The map products read
+the current maps of `E`, which may require gradients. They return
+detached responses and leave `maps.grad` alone. After changing maps,
+refit before asking for the next local sensitivity. Use a detached
+solution, data, prior, directions and cotangent.
+
+Write `E(s) = T(maps * s)` for the spatial FFT followed by an optional
+temporal basis and optional real sampling. At `s = F(x)`, let `e = E(s) - y` and
+`D(s) = T(dm * s)`. Differentiating both occurrences of E in the
+stationarity equation changes the response right hand side to
+
+```text
+H dx = J.H(E.H(dy - D(s)) - D.H(e)) + λ dx0 - dλ (x - x0)
+```
+
+The adjoint contribution `D.H(e)` matters even with data held fixed.
+For the same solution `H v = w` used for the other cotangents, sum
+over contrasts only, keeping each coil separate.
+
+```text
+gm = -sum_contrasts(conj(J(v)) * T.H(e) + conj(s) * T.H(E(J(v))))
+```
+
+This path requires full-precision shared maps on a 2-D or 3-D grid.
+It excludes rounded maps and multiple map sets. For changes to sampling
+or a temporal basis, use the additional products below. `test_map_response`
+checks full sampling and weighted contrast-specific masks against
+complex128 Newton refits. It checks
+every map cotangent against a dense mixed derivative of the independently
+written objective.
+The volume test uses a quadratic signal with a scalar closed-form
+solution for each voxel's response under a unitary transform.
+
+### Stationary fits with trainable sampling weights
+
+For a Cartesian fit with an explicit float32 `mask`, use `dmask` with
+the same shape. This varies continuous real multipliers on measured
+k-space. It assumes fixed sample locations. A change to which data were
+acquired is discrete and lies outside this derivative. If the measured
+data are also reweighted, include that change in `dy`.
+
+For example, vary sampling weights and coil maps together, holding the
+data fixed. Use the preceding fit at the current weights and maps.
+
+```python
+dp = torch.randn_like(mask)
+dx = model.stationary_jvp(
+    data, x, torch.zeros_like(data), dmaps=dm, dmask=dp, **options
+)
+gy, gx0, glam, gm, gp = model.stationary_vjp(
+    data, x, w, map_cotangent=True, mask_cotangent=True, **options
+)
+pair = (gm.conj() * dm).real.sum() + (gp * dp).sum()
+torch.testing.assert_close((dx * w).sum(), pair, rtol=5e-5, atol=5e-6)
+```
+
+With only `mask_cotangent=True`, the fourth result is `gp`. With both
+flags it follows the map cotangent. It sums over all broadcast axes
+and restores the original mask shape, including singleton dimensions.
+The same shared-map and CPU restrictions apply as above. Request a
+weight product when the sampling weights require gradients. The
+products are detached and do not write to `mask.grad`.
+
+Let U be the unmasked coil encoding and E = mask · U. Add
+`dp * U(s)` to the acquisition perturbation `D(s)` above and
+`U.H(dp * e)` to its adjoint on the residual. With `H v = w`, the
+sampling cotangent before broadcast reduction is
+
+```text
+-Re(conj(U(J(v))) * e + conj(U(s)) * E(J(v)))
+```
+
+At zero-weight sites the first term can still be nonzero. The
+implementation applies U directly. `test_sampling_response` checks
+these sites, joint and separate perturbations, and four broadcast
+patterns against independent complex128 refits and dense derivatives.
+`test_sampling_volume` checks a 3D fit with a shared scalar weight.
+
+### Stationary fits with a trainable temporal basis
+
+For Cartesian SENSE with a dense `basis` of shape
+`(coefficients, frames)`, the signal model supplies one image per
+coefficient. The basis combines these into frames before sampling.
+Pass a detached `dbasis` matching the basis shape and dtype (float32
+or complex64). For example, with fixed maps and a fixed mask, use
+
+```python
+E = mr.Sense(maps, basis=basis, mask=mask)
+fit = mr.gauss_newton(model, E, data, x, lam=3.0, damping=0, iters=15)
+options = dict(encoding=E, solution=fit.detach(), lam=3.0)
+db = torch.randn_like(basis)
+dx = model.stationary_jvp(data, x, torch.zeros_like(data), dbasis=db, **options)
+gy, gx0, glam, gb = model.stationary_vjp(
+    data, x, torch.ones_like(fit), basis_cotangent=True, **options
+)
+torch.testing.assert_close(dx.sum(), (gb.conj() * db).real.sum(),
+                           rtol=5e-5, atol=5e-6)
+```
+
+Combine directions in one call. Requested cotangents follow the penalty
+in map, mask, basis order. Request a basis product when the basis requires
+gradients. The products read current weights and leave `basis.grad` alone.
+Refit after a weight update.
+
+Let U be the coil multiplication and spatial FFT, and P the optional
+sampling. The basis adds `D = P @ Mix(db.T) @ U` to the acquisition
+perturbation. The cotangent at coefficient k and frame f sums over
+coils and spatial positions.
+
+```text
+gb[k,f] = -sum(conj(U(J(v))[:,k]) * P.H(e)[:,f]
+               + conj(U(s)[:,k]) * P.H(E(J(v)))[:,f])
+```
+
+Take the real part for a real basis. `test_basis_response` checks isolated
+and joint changes against independent complex128 refits and each basis
+entry against a dense mixed derivative. One frame has a zero basis column
+and a nonzero residual, isolating the first term.
+
+### Stationary fits with a trainable trajectory
+
+For non-Cartesian SENSE, pass `dtraj` with the shape and grid units of
+the float32 CPU trajectory. Coordinates are ordered `kx, ky[, kz]`.
+The first coordinate corresponds to the last spatial axis. Keep the
+sample weights and any temporal basis fixed. If the measured data also
+change with the trajectory, include their derivative in `dy`.
+
+For example, vary the trajectory with the measured data held fixed.
+Use explicit NUFFT products and tight accuracy when fitting so that
+the stationarity check uses the same acquisition as the fit.
+
+```python
+E = mr.Sense(maps, image_shape=model(x).shape, traj=traj, weights=weights,
+             toeplitz=False, tolerance=1e-6, upsampling=2)
+fit = mr.gauss_newton(model, E, data, x, lam=6.0, damping=0, iters=15)
+options = dict(encoding=E, solution=fit.detach(), lam=6.0)
+dk = torch.randn_like(traj)
+dx = model.stationary_jvp(data, x, torch.zeros_like(data), dtraj=dk, **options)
+gy, gx0, glam, gk = model.stationary_vjp(
+    data, x, torch.ones_like(fit), traj_cotangent=True, **options
+)
+torch.testing.assert_close(dx.sum(), (gk * dk).sum(), rtol=1e-4, atol=5e-6)
+```
+
+Include `dmaps` to vary shared complex64 maps at the same time. With
+both flags enabled, the map cotangent precedes the trajectory
+cotangent. Products read the current maps and trajectory and leave
+their gradients alone. Refit after updating either.
+
+For coordinate d, let `R_d = -2πi r_d / N_d` on the centered image grid.
+The trajectory perturbation and its adjoint on the residual are
+
+```text
+D(s)   = sum_d dk[...,d] * E(R_d * s)
+D.H(e) = sum_d conj(R_d) * E.H(dk[...,d] * e)
+```
+
+The VJP applies E to the ramp times each of `J(v)` and `s`, pairs
+the results with `e` and `E(J(v))`, and takes the negative real sum
+over coils and any independent contrasts. Each coordinate uses two
+additional transforms. No Fourier matrix is materialized in the solve.
+
+`test_trajectory_response` uses independent complex128 Fourier matrices
+for a 2D fit with shared sampling and a 3D fit with a temporal basis.
+It checks trajectory and joint map perturbations against Newton refits
+and every entry of both cotangents against dense mixed derivatives.

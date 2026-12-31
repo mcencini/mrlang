@@ -54,13 +54,15 @@ def _power(z):
 
 
 def _equal_power(x, y):
-    """Compare complex weights against a broadcast slice with bounded scratch."""
+    """Compare magnitudes against a broadcast slice with bounded scratch."""
     if x.numel() > 65536:
         dim = max(range(x.ndim), key=x.size)
         return all(
             _equal_power(a, b)
             for a, b in zip(x.chunk(2, dim), y.chunk(2, dim), strict=True)
         )
+    if not x.is_complex():
+        return torch.equal(x.abs(), y.abs())
     a, ea = _power(x)
     b, eb = _power(y)
     return torch.equal(a, b) and torch.equal(ea, eb)

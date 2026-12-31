@@ -13,6 +13,7 @@ import json
 import platform
 import random
 import statistics
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -20,6 +21,7 @@ from dataclasses import replace
 import numpy as np
 
 from bench.schedule_boundaries import probes
+from bench.schedule_cpu_target import changes, current, groups, throttling
 
 
 def run(case, rounds, seed):
@@ -55,17 +57,21 @@ def run(case, rounds, seed):
             for stage in (forward, multiply, backward):
                 for i in indices:
                     stage(i)
+        return threading.get_ident()
 
     order = random.Random(seed)
-    pairs = []
+    pairs, participants, process = [], [], []
+    paths = groups()
     with ThreadPoolExecutor(max_workers=case.workers) as pool:
 
         def once(local):
+            cpu = time.process_time_ns()
             start = time.perf_counter_ns()
             jobs = [pool.submit(execute, i, local) for i in range(0, case.parts, group)]
-            for job in jobs:
-                job.result()
-            return (time.perf_counter_ns() - start) / 1e6
+            threads = [job.result() for job in jobs]
+            wall = time.perf_counter_ns() - start
+            used = time.process_time_ns() - cpu
+            return wall / 1e6, used / 1e6, len(set(threads))
 
         once(False)
         baseline = out.copy()
@@ -74,10 +80,15 @@ def run(case, rounds, seed):
             raise ValueError("traversals disagree or output is nonfinite")
         del baseline
         first = order.choice([False, True])
+        before = throttling(paths)
         for i in range(rounds):
             local = first if i % 2 == 0 else not first
             a, b = once(local), once(not local)
-            pairs.append((a, b) if local else (b, a))
+            a, b = (a, b) if local else (b, a)
+            pairs.append((a[0], b[0]))
+            process.append((a[1], b[1]))
+            participants.append((a[2], b[2]))
+        after = throttling(paths)
 
     ratios = [a / b for a, b in pairs]
     center = statistics.median(ratios)
@@ -96,6 +107,9 @@ def run(case, rounds, seed):
         "seed": seed,
         "first_local": first,
         "local_sweep_ms": pairs,
+        "process_ms": process,
+        "participating_threads": participants,
+        "throttling": changes(before, after) if paths == groups() else None,
         "median_ratio": center,
         "mad_ratio": statistics.median(abs(v - center) for v in ratios),
     }
@@ -105,13 +119,28 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rounds", type=int, default=7)
     parser.add_argument("--seed", type=int, default=412)
-    parser.add_argument("--cache-kib", type=int)
+    sizing = parser.add_mutually_exclusive_group()
+    sizing.add_argument("--cache-kib", type=int)
+    sizing.add_argument(
+        "--host-l2",
+        action="store_true",
+        help="size probes by queried L2 domain capacity",
+    )
     parser.add_argument("--reverse", action="store_true")
     args = parser.parse_args()
     cache = args.cache_kib * 1024 if args.cache_kib is not None else None
+    target = current()
+    if args.host_l2:
+        cache = target["cache_bytes"]["value"]
+        if cache is None:
+            parser.error("no complete uniform L2 information for this affinity")
     cases = list(probes(cache_bytes=cache))
     random.Random(args.seed).shuffle(cases)
     for probe in cases:
         if args.reverse:
             probe = replace(probe, shape=probe.shape[::-1])
-        print(json.dumps(run(probe, args.rounds, args.seed)), flush=True)
+        row = run(probe, args.rounds, args.seed)
+        row["cpu_target"] = target
+        row["sizing"] = "host_l2" if args.host_l2 else "explicit" if cache else "fixed"
+        row["cache_bytes"] = cache
+        print(json.dumps(row), flush=True)

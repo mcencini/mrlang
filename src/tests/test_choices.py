@@ -382,12 +382,20 @@ def test_what_a_processor_goes_over(monkeypatch):
 
 
 def test_close_ways_are_tried_and_remembered(tmp_path, monkeypatch):
-    import time
+    now = [0.0]  # a clock of its own: a busy machine may sleep longer than asked
 
+    def way(seconds):
+        def run():
+            now[0] += seconds
+
+        return run
+
+    clock = types.SimpleNamespace(perf_counter=lambda: now[0])
+    monkeypatch.setattr(_choices, "time", clock)
     monkeypatch.setenv("MRLANG_WISDOM", str(tmp_path / "w.json"))
     monkeypatch.setattr(_wisdom, "_ON", None)
     monkeypatch.setattr(_wisdom, "_KNOWN", None)
-    ways = {"a": lambda: time.sleep(4e-3), "b": lambda: time.sleep(1e-3)}
+    ways = {"a": way(4e-3), "b": way(1e-3)}
 
     def pick(costs, runs=lambda: ways, case=(1,)):
         return _choices.pick("test", case, costs, runs, HOST)
@@ -596,7 +604,8 @@ def test_pass_finalists_survive_screen_and_reload(tmp_path, monkeypatch):
     monkeypatch.setattr(_wisdom, "_KNOWN", None)
     monkeypatch.setattr(_choices, "near", list)
     monkeypatch.setattr(_choices, "MANY", 2)
-    costs = dict.fromkeys("zba", 0.001)
+    # x is predicted but cannot be bound. It must leave the shortlist.
+    costs = dict.fromkeys("zxba", 0.001)
     times = dict(z=4, b=3, a=5)
 
     def best(name, device, least, **kwargs):
@@ -611,7 +620,7 @@ def test_pass_finalists_survive_screen_and_reload(tmp_path, monkeypatch):
             "passes",
             ("screen",),
             costs,
-            lambda: {n: n for n in costs},
+            lambda: {n: n for n in times},
             HOST,
             held=dict.fromkeys(costs, 1024),
             told=told,
@@ -755,6 +764,21 @@ def test_processes_write_one_file(tmp_path):
     assert [p.wait() for p in running] == [0, 0, 0]
     assert len(json.loads(file.read_text())["winners"]) == 24
     assert os.listdir(tmp_path) == ["w.json"]
+
+
+def test_an_entry_waits_for_a_file_that_is_held(tmp_path, monkeypatch):
+    """By another process, for longer than one waits for it."""
+    monkeypatch.setenv("MRLANG_WISDOM", str(tmp_path / "w.json"))
+    monkeypatch.setattr(_wisdom, "_ON", None)
+    monkeypatch.setattr(_wisdom, "_KNOWN", None)
+    held = tmp_path / "w.json.lock"
+    held.touch()
+    _wisdom.put("winners", "k", {"pick": "x"})
+    assert not (tmp_path / "w.json").exists()
+    held.unlink()
+    _wisdom.put("winners", "l", {"pick": "y"})
+    assert set(json.loads((tmp_path / "w.json").read_text())["winners"]) == {"k", "l"}
+    assert not _wisdom._OWED
 
 
 def test_a_folder_that_cannot_be_written(tmp_path, monkeypatch):
@@ -1344,3 +1368,114 @@ def test_what_kernels_work_in_by_themselves_is_read_after_a_run(monkeypatch):
     assert _composed._own_of(parts, A, HOST) == 40 and len(ran) == 2
     monkeypatch.setattr(_choices, "example", lambda *of: None)  # no room for a trial
     assert _composed._own_of(parts, A, HOST) == 0
+
+
+def tries_all(monkeypatch, name=_composed.PARTS) -> list[str]:
+    """Has every way of a product run in a trial, and ``name`` win where it is one of
+    them, else the first.  Gives the names of the last trial."""
+    took = []
+
+    def pick(what, case, costs, runs, *_, **__):
+        if what != "passes":
+            return next(iter(costs))
+        for run in runs().values():
+            run()
+        took[:] = costs
+        return name if name in costs else next(iter(costs))
+
+    monkeypatch.setattr(_choices, "pick", pick)
+    monkeypatch.setattr(_choices, "tries", lambda: True)
+    # Not from the wisdom of a whole run (MRLANG_TEST_WISDOM): then nothing is tried.
+    monkeypatch.setattr(_choices, "remembered", lambda *_: None)
+    return took
+
+
+def kept_by(op) -> list[torch.Tensor]:
+    """The arrays that ``op``, its parts and their plans keep."""
+    keepers, plans, passes = _composed._keepers(op)
+    runs = [p.held for p in plans], [p._held for p in passes]
+    return _composed._arrays([keepers, runs], "cpu")
+
+
+def test_a_trial_leaves_what_the_way_it_took_runs_with(monkeypatch):
+    """Not what the others needed: 270 MiB of written-out weights for ten volumes at
+    192^3 on an A40, whose kernels had lost."""
+    n = (12, 24, 32)
+    maps = torch.randn(3, *n, dtype=torch.complex64)
+    lines = (torch.rand(5, *n[:2], 1) < 0.4).float()
+    x = torch.randn(5, *n, dtype=torch.complex64)
+
+    def made():
+        C = mr.Coils(maps[:, None], (5, *n))
+        F = mr.FFT(C.oshape, axes=(2, 3, 4))
+        return (mr.Sampling(lines, F.oshape) @ F @ C).N
+
+    def kept(op) -> int:
+        """The bytes that what it is made of keeps."""
+        held = [t.untyped_storage() for t in kept_by(op)]
+        return sum({t.data_ptr(): t.nbytes() for t in held}.values())
+
+    took = tries_all(monkeypatch)
+    want = made()(x)
+    more = 0
+    for name in list(took):
+        tries_all(monkeypatch, name)
+        op, alone = made(), made()
+        assert (op(x) - want).norm() < 1e-5 * want.norm()
+        _composed.force(alone, HOST, name)
+        alone(x)
+        assert kept(op) <= kept(alone), name
+        with monkeypatch.context() as m:
+            m.setattr(_composed, "_leave", lambda *_: None)
+            (op := made())(x)
+            more += kept(op) > kept(alone)
+        assert (op(x) - want).norm() < 1e-5 * want.norm()
+    assert more and _composed.PARTS in took
+
+
+@pytest.mark.parametrize("which", ["A", "H", "N"])
+@pytest.mark.parametrize("basis", [True, False])
+@pytest.mark.parametrize("lines", ["", "0"])
+def test_nothing_reads_what_a_trial_dropped(monkeypatch, which, basis, lines):
+    """A plan of a part had the address of coil maps made for a trial, and read them
+    once they were gone: garbage in 3 of 1,000 random encodings."""
+    monkeypatch.setenv("MRLANG_LINES", lines)
+    if basis:
+        kernels = torch.randn(9, 1, 6, dtype=torch.complex64)
+        image, frames = (3, 1, 9, 8), (3, 6, 1, 8)
+        how = {"basis": [None, torch.randn(1, 6, dtype=torch.complex64)]}
+    else:
+        kernels = torch.randn(3, 1, 3, 2, dtype=torch.complex64)
+        image, frames, how = (2, 10, 10, 10), (2, 10, 10, 10), {}
+    how |= {"mask": (torch.rand(frames) < 0.5).float()}
+
+    def whole():
+        A = mr.Sense(kernels, kernels=True, image_shape=image, **how)
+        return {"A": A, "H": A.H, "N": A.N}[which]
+
+    x = torch.randn(whole().ishape, dtype=torch.complex64)
+    want, dropped = whole()(x), []
+    leave = _composed._leave
+
+    def overwrites(before, op, taken, device):
+        made = kept_by(op)
+        leave(before, op, taken, device)
+        left = [*kept_by(op), *(taken._held if taken is not None else [])]
+        left = {t.untyped_storage().data_ptr() for t in _composed._arrays(left, "cpu")}
+        for t in made:
+            numbers = t.is_floating_point() or t.is_complex()
+            if numbers and t.untyped_storage().data_ptr() not in left:
+                dropped.append(t.fill_(1e9))
+
+    took = tries_all(monkeypatch)
+    whole()(x)
+    monkeypatch.setattr(_composed, "_leave", overwrites)
+    entries = max(x.numel(), want.numel())
+    for name in {*took, _composed.PARTS}:
+        tries_all(monkeypatch, name)
+        for budget in (None, 8 * entries):
+            with mr.memory(budget=budget):
+                op = whole()
+                for _ in range(3):
+                    assert (op(x) - want).norm() < 1e-5 * want.norm(), name
+    assert dropped

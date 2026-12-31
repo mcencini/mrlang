@@ -27,7 +27,6 @@ from ._autograd import (
     live,
     outside_transforms,
     plain_tensor,
-    recorded,
     remember,
 )
 from ._call import extension
@@ -43,6 +42,7 @@ from ._linop import (
     _Adjoint,
     _once,
     _product,
+    _weight_derivative,
     as_given,
     bare,
     keep_runs,
@@ -1143,7 +1143,7 @@ class NUFFT(LinearOperator):
             )
         #: What a derivative was asked for of: trajectory, weights, basis.
         given = (traj, weights, basis)
-        if any(recorded(v) for v in given if v is not None):
+        if any(_weight_derivative(v) for v in given if v is not None):
             self._live = given
             traj, weights, basis = (v if v is None else constant(v) for v in given)
         self.traj = traj
@@ -2464,17 +2464,20 @@ class NUFFT(LinearOperator):
 
     def _apply_live(self, x: torch.Tensor, _: bool) -> torch.Tensor:
         """``_transform`` and ``_expand``, recorded."""
-        traj, weights, basis = self._live
+        return self._sample_product(x, *self._live, self.adjoint)
+
+    def _sample_product(self, x, traj, weights, basis, adjoint):
+        """Apply one recorded direction with explicit, unscaled inputs."""
         device, axis = self.traj.device, len(self.batch)
         w = None if weights is None else torch.broadcast_to(weights.to(device), self.samples)  # fmt: skip # noqa: E501
-        if self.adjoint and w is not None:
+        if adjoint and w is not None:
             x = x * w.conj()
         if basis is None:
-            y = Samples.apply(x, traj, self, self.adjoint)
+            y = Samples.apply(x, traj, self, adjoint)
         else:
             frames = (*basis.shape[1:], *(1,) * (len(self.samples) - basis.dim() + 1))
             rows = [row.reshape(frames) for row in basis.to(device)]
-            if self.adjoint:
+            if adjoint:
                 parts = [Samples.apply(x * r.conj(), traj, self, True) for r in rows]
                 y = torch.stack(parts, axis)
             else:
@@ -2482,7 +2485,7 @@ class NUFFT(LinearOperator):
                     r * Samples.apply(x.select(axis, a), traj, self, False)
                     for a, r in enumerate(rows)
                 )
-        return y if self.adjoint or w is None else y * w
+        return y if adjoint or w is None else y * w
 
     def _rows(self):
         """For every coefficient its place and what a sample is multiplied with:
@@ -2691,7 +2694,7 @@ def live_sense(first, second, x: torch.Tensor) -> torch.Tensor | None:
     nufft = op.nufft
     mult = second.op if nufft.adjoint else first
     _, weights, _ = given = nufft.__dict__.get("_live", (None,) * 3)
-    if any(recorded(v) for v in given[::2] if v is not None):
+    if any(_weight_derivative(v) for v in given[::2] if v is not None):
         return None
     if "_live" not in mult.__dict__:
         maps = op.maps

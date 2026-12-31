@@ -52,6 +52,7 @@ class _Nodes:
     def __init__(self, sizes: tuple[int, ...], double: bool = False) -> None:
         self.sizes, self.count, self.rows, self.maps = sizes, 0, [], []
         self.double = double  # whether the images are
+        self.immutable_rows: torch.Tensor | None = None
         self.places: dict = {}  # of the known maps, by where they lie
         self.tables: list[Table] = []
         self.lists: list[int] = []  # what each table's sums are of, one after another
@@ -174,17 +175,57 @@ class Taken:
         self._held: dict = {}
 
     def of(self) -> tuple[torch.Tensor, ...]:
+        if self.numbers.is_complex():
+            return (torch.view_as_real(self.numbers),)
         return (self.numbers,)
 
     def sizes(self) -> tuple[int, int, int]:
-        return len(self.numbers), 1, self.numbers.shape[1]
+        return (
+            len(self.numbers),
+            1,
+            self.numbers.shape[1] * (1 + self.numbers.is_complex()),
+        )
 
     def on(self, device: torch.device) -> torch.Tensor:
         if device not in self._held:
-            # Four numbers are one load for a card.
-            t = torch.nn.functional.pad(self.numbers, (0, -self.numbers.shape[1] % 4))
-            self._held[device] = t.contiguous().to(device, torch.float32)
+            # Four numbers are one load for a card. Keep the same component
+            # order as the search table, with all real parts first.
+            rows, _, width = self.sizes()
+            pad = -width % 4
+            if self.numbers.is_complex() and device.type == "cpu":
+                t = self.numbers.new_empty((rows, width + pad), dtype=torch.float32)
+                t[:, : width // 2].copy_(self.numbers.real)
+                t[:, width // 2 : width].copy_(self.numbers.imag)
+                t[:, width:].zero_()
+                self._held[device] = t
+            else:
+                raw = (
+                    torch.cat((self.numbers.real, self.numbers.imag), 1)
+                    if self.numbers.is_complex()
+                    else self.numbers
+                )
+                t = torch.nn.functional.pad(raw, (0, pad))
+                self._held[device] = t.contiguous().to(device, torch.float32)
         return self._held[device]
+
+
+def _exact_rows(rows: torch.Tensor) -> torch.Tensor:
+    """Keep widened singles as singles only if every double bit comes back."""
+    narrow = rows.float()
+    # Limit verification scratch even for a large dictionary. A later layout
+    # may be prepared with denormal flushing enabled, so keep subnormals wide.
+    count = max(1, (1 << 16) // max(1, rows.shape[1]))
+    for first in range(0, len(rows), count):
+        part = slice(first, first + count)
+        small = narrow[part]
+        if not torch.equal(
+            small.double().view(torch.int64), rows[part].view(torch.int64)
+        ):
+            return rows
+        magnitude = small.view(torch.int32) & 0x7FFFFFFF
+        if ((magnitude > 0) & (magnitude < 0x800000)).any():
+            return rows
+    return narrow
 
 
 class Nearest:
@@ -217,12 +258,22 @@ class Nearest:
         key = device, together
         if key not in self._held:
             lib = formula_library("cpu")
-            rows, how = self.rows.contiguous(), (*self.rows.shape, 1 + self.complex)
+            # The cone builder always consumes doubles, for either scoring type.
+            rows = self.rows.contiguous().double()
+            how = (*self.rows.shape, 1 + self.complex)
             how += together, self.double
             dtype = torch.float64 if self.double else torch.float32
             made = torch.empty(lib.mrlang_cpu_formula_cones_size(*how), dtype=dtype)
             given = rows.data_ptr(), *how, made.data_ptr()
             cones = lib.mrlang_cpu_formula_cones(*given)
+            if not self.double and not self._held:
+                try:
+                    kept = _exact_rows(rows)
+                    if kept.dtype == torch.float32:
+                        self.rows = kept
+                except torch.OutOfMemoryError:
+                    # Optional retention must not invalidate an already built table.
+                    pass
             self._held[key] = made.to(device), cones
         made, cones = self._held[key]
         return made, self.whole if cones else 1
@@ -1040,8 +1091,12 @@ def _taken(a: torch.Tensor, at: _Named) -> _Named:
     if len(a) > ROWS:
         raise Unreadable("more rows than a float can name")
     n, rest = at.nodes, a.shape[1:]
+    shared = a is n.immutable_rows and a.untyped_storage().nbytes() == a.nbytes
     dtype, a = a.dtype, _real(a.detach().cpu()).reshape(len(a), -1)
-    table = Taken(torch.cat([a.real, a.imag], 1) if a.is_complex() else a)
+    # A dictionary already owns normalized complex rows. Reuse their storage.
+    table = Taken(
+        torch.cat([a.real, a.imag], 1) if a.is_complex() and not shared else a
+    )
     made = torch.stack([n.summed(table, i) for i in at.re.reshape(-1)])
     made = made.reshape(*at.re.shape, -1, *rest).movedim(at.dim(), 0)
     re, im = made[0], made[1] if len(made) == 2 else None
@@ -1368,12 +1423,13 @@ def _(func, c, a, b, *, beta=1, alpha=1):
     return beta * c + alpha * _matmul(a, b)
 
 
-def read(model, x: torch.Tensor) -> tuple[_Nodes, torch.Tensor]:
+def read(model, x: torch.Tensor, *, immutable_rows=None) -> tuple[_Nodes, torch.Tensor]:
     """The operations of ``model``, from ``(*voxels, unknowns)`` like ``x`` to
     ``(*voxels, contrasts)``, and the names of every contrast's real and imaginary
     part, -1 for none."""
     voxels = [(i,) for i in range(x.dim() - 1)] + [()]
     nodes = _Nodes(tuple(x.shape[:-1]), x.real.dtype == torch.float64)
+    nodes.immutable_rows = immutable_rows
     re, im = (
         (
             nodes.add("load", 0, torch.arange(x.shape[-1]), part).reshape(

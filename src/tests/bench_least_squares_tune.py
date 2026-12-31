@@ -71,6 +71,11 @@ def measure(name, a, check=5, varied=False):
         check=plan.check,
         calibration_us=plan.tuning_ns / 1000,
         estimated_replays=plan.break_even(),
+        estimated_batches=plan.break_even_batches(),
+        batch_savings_us=(
+            sum(plan.paired_savings_ns) / 1000 if plan.paired_savings_ns else None
+        ),
+        fresh_total_savings_us=sum(gaps),
         lower_quartile_replays=plan.break_even(conservative=True),
         median_us={k: median(t) for k, t in times.items()},
         paired_savings_us=[gaps[i] for i in (3, 7, 11)],
@@ -84,6 +89,51 @@ def measure(name, a, check=5, varied=False):
     )
 
 
+def mixed_support(n):
+    # Unit coil power on the left. Only the fourth image spans the
+    # varying-power region, so Krylov methods do more work on it.
+    maps = smooth_maps(4, n, n)
+    maps[:, :, n // 2 :] *= torch.linspace(0.2, 1.4, n - n // 2)
+    a = mr.FFT(maps.shape, (1, 2)) @ mr.Coils(maps, (n, n))
+    x = disc(n)
+    left = x.clone()
+    left[:, n // 2 :] = 0
+    data = [a(left * scale) for scale in (1, 2, 3)] + [a(x)]
+    options = dict(damp=0.25, tol=1e-5, check=1)
+    plan = mr.tune_least_squares(a, data, rounds=8, allow_normal=True, **options)
+    base = plan.baseline
+    power = maps.cdouble().abs().square().sum(0)
+    results = {}
+    for trial in plan.trials:
+        if trial.rejection:
+            raise AssertionError((trial.method, trial.rejection))
+        wins = sum(t < b for t, b in zip(trial.times_ns, base.times_ns, strict=True))
+        worst = 0.0
+        # Independently check all four solves outside the timed rounds.
+        for b in data:
+            out = mr.least_squares(a, b, method=trial.method, **options)
+            rhs = a.H(b).cdouble()
+            g = (power + options["damp"] ** 2) * out.x.cdouble() - rhs
+            error = float(g.norm() / rhs.norm())
+            if not out.converged or not error <= options["tol"]:
+                raise AssertionError((trial.method, error))
+            worst = max(worst, error)
+        results[trial.method] = dict(
+            wins=wins,
+            iterations=trial.iterations,
+            total_ms=sum(trial.times_ns) / 1e6,
+            median_ms=trial.median_ns / 1e6,
+            worst_relative_normal=worst,
+        )
+    return dict(
+        problem="mixed_support",
+        structural=base.method,
+        selected=plan.method,
+        calibration_ms=plan.tuning_ns / 1e6,
+        trials=results,
+    )
+
+
 if __name__ == "__main__":
     import argparse
 
@@ -91,8 +141,12 @@ if __name__ == "__main__":
     parser.add_argument("--size", type=int, default=32)
     parser.add_argument("--auto-check", action="store_true")
     parser.add_argument("--varied", action="store_true")
+    parser.add_argument("--mixed-support", action="store_true")
     args = parser.parse_args()
     torch.set_num_threads(1)
+    if args.mixed_support:
+        print(json.dumps(mixed_support(args.size), allow_nan=False))
+        raise SystemExit
     for name, a in problems(args.size):
         print(
             json.dumps(

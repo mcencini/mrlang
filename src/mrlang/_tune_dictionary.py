@@ -1,0 +1,336 @@
+"""Opt-in CPU dictionary selection for a representative matching workload."""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+from statistics import median
+from time import perf_counter_ns
+
+import torch
+
+from ._compact_dictionary import CompactDictionary
+from ._dictionary import Dictionary
+from ._equation import Unreadable
+from ._runtime import formula_library
+
+
+@dataclass(frozen=True)
+class DictionaryTrial:
+    method: str
+    retained_bytes: int
+    first_ns: int
+    match_ns: int
+    project_ns: int
+    warm_rounds: int
+    changed_fraction: float | None
+    value_rmse: float | None
+
+    def cost(self, matches, projections):
+        """One setup and first use of each requested operation, then warm calls."""
+        return (
+            self.first_ns
+            + max(0, matches - 1) * self.match_ns
+            + max(0, projections - 1) * self.project_ns
+        )
+
+
+@dataclass(frozen=True)
+class DictionaryPlan:
+    """A prepared dictionary, its winning trial and the evidence for the choice."""
+
+    dictionary: Dictionary | CompactDictionary = field(repr=False)
+    chosen: DictionaryTrial
+    trials: tuple[DictionaryTrial, ...]
+    rejected: dict[str, str]
+    tuning_ns: int
+
+
+def retained_bytes(d):
+    """Unique CPU tensor storage after match and/or in-place projection."""
+    if isinstance(d, CompactDictionary):
+        tensors = [d._codes, d._over, d.values, d._length, d._reach, d._order]
+    else:
+        tensors = [d.atoms, d._unit, d._over, d.values]
+        for along in (d._matched, d._projected_by):
+            for table in along._tables:
+                tensors.extend(table.of())
+                for value in table._held.values():
+                    tensors.append(value[0] if isinstance(value, tuple) else value)
+    return sum(
+        {
+            t.untyped_storage().data_ptr(): t.untyped_storage().nbytes()
+            for t in tensors
+            if t is not None
+        }.values()
+    )
+
+
+def _compact_sizes(atoms, values):
+    n, k = atoms.shape
+    base = n * (k * atoms.element_size() // 2 + 4) + (
+        0 if values is None else values.nbytes
+    )
+    short = k <= CompactDictionary._short
+    if (
+        short
+        and n <= CompactDictionary._rows
+        and atoms.is_complex()
+        and hasattr(formula_library("cpu"), "mrlang_cpu_formula_nearest_dense")
+    ):
+        base += 4 * n
+    yield "compact", base
+    if short and n > CompactDictionary._rows:
+        groups = (n + 63) // 64
+        yield "ordered", base + 4 * n + 8 * groups
+        yield "regrouped", base + 8 * n + 12 * groups
+
+
+def _build(name, atoms, values):
+    if name == "ordinary":
+        return Dictionary(atoms, values)
+    return CompactDictionary(
+        atoms,
+        values,
+        native=True,
+        ordered=name == "ordered",
+        regroup=name == "regrouped",
+    )
+
+
+def _trial(name, atoms, values, x, axis, matches, projections, compare):
+    # The caller owns x. Restoring a fresh projection input is outside timing.
+    y = x.clone() if projections else None
+    start = perf_counter_ns()
+    d = _build(name, atoms, values)
+    if name in ("ordered", "regrouped") and d._reach is None:
+        raise NotImplementedError("native index unavailable or decoder check failed")
+    fit = d.match(x, axis) if matches else None
+    if projections:
+        d.project(y, axis)
+    first = perf_counter_ns() - start
+    if compare and fit is None:
+        fit = d.match(x, axis)
+    if (fit is not None and not torch.isfinite(fit.scale).all()) or (
+        y is not None and not torch.isfinite(y).all()
+    ):
+        raise ArithmeticError("nonfinite fit or projection")
+    return d, None if fit is None else fit.index, first
+
+
+def _warm(d, x, axis, matches, projections, rounds, remaining):
+    if (matches <= 1 and projections <= 1) or remaining <= 0:
+        return 0, 0, 0
+    y = torch.empty_like(x) if projections > 1 else None
+    match, project = [], []
+    for turn in range(1, rounds + 1):
+        if matches > 1:
+            start = perf_counter_ns()
+            d.match(x, axis)
+            match.append(perf_counter_ns() - start)
+        if projections > 1:
+            y.copy_(x)
+            start = perf_counter_ns()
+            d.project(y, axis)
+            project.append(perf_counter_ns() - start)
+        # Zero is a lower bound for each unmeasured duration. Stop only
+        # when even those optimistic medians cannot beat the incumbent.
+        if turn * 2 >= rounds and turn < rounds and remaining < math.inf:
+            missing = [0] * (rounds - turn)
+            floor = max(0, matches - 1) * int(median(match + missing)) + max(
+                0, projections - 1
+            ) * int(median(project + missing))
+            if floor >= remaining:
+                break
+    return int(median(match or [0])), int(median(project or [0])), turn
+
+
+def _rmse(values, labels, reference):
+    # Accumulate squared parameter errors in bounded voxel tiles.
+    square = torch.zeros(values.shape[1], dtype=torch.float64, device=values.device)
+    for x, y in zip(
+        labels.flatten().split(4096), reference.flatten().split(4096), strict=True
+    ):
+        diff = values.index_select(0, x).double() - values.index_select(0, y).double()
+        square += diff.square().sum(0)
+    return float((square / labels.numel()).sqrt().max())
+
+
+@torch.no_grad()
+def tune_dictionary(
+    atoms: torch.Tensor,
+    example: torch.Tensor,
+    values: torch.Tensor | None = None,
+    *,
+    axis: int = 0,
+    matches: int = 1,
+    projections: int = 0,
+    budget: int | None = None,
+    max_label_change: float | None = None,
+    max_value_rmse: float | None = None,
+    rounds: int = 5,
+) -> DictionaryPlan:
+    """Select a CPU dictionary for a specified number of matches and projections.
+
+    Return a plan whose dictionary is ready for match, project and InDictionary.
+    Supply a representative float32 or complex64 image and fixed atoms.
+    By default only ordinary matching is eligible. Supplying max_label_change
+    in [0,1] explicitly permits FP16 atom rounding, subject to the fraction of
+    labels changed on this image versus ordinary matching. A value of 1 allows
+    skipping that comparison when ordinary storage is unavailable. Even zero
+    allows scale and projection differences and gives no future accuracy bound.
+
+    Alternatively, max_value_rmse explicitly permits rounding if every
+    supplied real parameter map stays within this absolute root mean square
+    error versus ordinary matching on the example. Both limits apply when
+    given together. A required comparison builds the ordinary reference
+    during calibration even if the returned dictionary must be smaller.
+
+    Budget is bytes of retained tensor storage of the selected dictionary for
+    these operations and this image layout. Calibration, scratch, outputs and
+    any additional tables for later uses such as differentiation are outside it.
+    Timing includes construction and first calls, then median warm times for
+    the remaining calls. A losing trial can end early when even zero
+    durations for all remaining samples cannot change the decision.
+    The search cost itself is reported separately.
+    """
+    begin = perf_counter_ns()
+    for key, count in (
+        ("matches", matches),
+        ("projections", projections),
+        ("rounds", rounds),
+    ):
+        if (
+            isinstance(count, bool)
+            or not isinstance(count, int)
+            or count < (1 if key == "rounds" else 0)
+        ):
+            raise ValueError(f"invalid {key}")
+    if not (matches or projections):
+        raise ValueError("need at least one match or projection")
+    if budget is not None and (
+        isinstance(budget, bool) or not isinstance(budget, int) or budget < 0
+    ):
+        raise ValueError("budget must be nonnegative bytes")
+    if max_label_change is not None and (
+        isinstance(max_label_change, bool)
+        or not isinstance(max_label_change, int | float)
+        or not 0 <= max_label_change <= 1
+    ):
+        raise ValueError("max_label_change must be a fraction in [0,1]")
+    for tensor in (atoms, example):
+        if (
+            tensor.layout != torch.strided
+            or tensor.device.type != "cpu"
+            or tensor.dtype not in (torch.float32, torch.complex64)
+        ):
+            raise TypeError("expected strided float32 or complex64 CPU inputs")
+        if not tensor.numel() or not torch.isfinite(tensor).all():
+            raise ValueError("need nonempty finite inputs")
+    if (
+        atoms.ndim != 2
+        or isinstance(axis, bool)
+        or not isinstance(axis, int)
+        or not -example.ndim <= axis < example.ndim
+        or example.shape[axis] != atoms.shape[1]
+    ):
+        raise ValueError("expected (rows, K) atoms and K coefficients on example axis")
+    if atoms.is_complex() and not example.is_complex():
+        raise ValueError("complex atoms need complex images")
+    if values is not None and (
+        values.device.type != "cpu"
+        or values.layout != torch.strided
+        or values.ndim != 2
+        or len(values) != len(atoms)
+        or not values.numel()
+    ):
+        raise ValueError("need one nonempty CPU values row per atom")
+
+    if max_value_rmse is not None:
+        if (
+            isinstance(max_value_rmse, bool)
+            or not isinstance(max_value_rmse, int | float)
+            or not 0 <= max_value_rmse < math.inf
+        ):
+            raise ValueError("max_value_rmse must be finite and nonnegative")
+        if (
+            values is None
+            or not values.is_floating_point()
+            or not torch.isfinite(values).all()
+        ):
+            raise ValueError("need finite real parameter values for RMSE")
+    cap = math.inf if budget is None else budget
+    # Lower bound before the ordinary formula warms its native tables.
+    lower = atoms.untyped_storage().nbytes() + atoms.nbytes * 2 + 8 * len(atoms)
+    candidates = [("ordinary", lower)]
+    if max_label_change is not None or max_value_rmse is not None:
+        candidates.extend(_compact_sizes(atoms, values))
+    compare = max_value_rmse is not None or (
+        max_label_change is not None and max_label_change < 1
+    )
+    reference = None
+    best, winner = None, None
+    trials, rejected = [], {}
+    for name, minimum in candidates:
+        ordinary = name == "ordinary"
+        if minimum > cap and not (ordinary and compare):
+            rejected[name] = f"needs at least {minimum} retained bytes"
+            continue
+        try:
+            d, labels, first = _trial(
+                name,
+                atoms,
+                values,
+                example,
+                axis,
+                matches,
+                projections,
+                compare,
+            )
+        except (NotImplementedError, ArithmeticError, Unreadable) as error:
+            if ordinary and compare:
+                raise
+            rejected[name] = str(error)
+            continue
+        if ordinary:
+            reference = labels
+        changed = None
+        if labels is not None and reference is not None:
+            changed = int((labels != reference).sum()) / labels.numel()
+        error = _rmse(values, labels, reference) if max_value_rmse is not None else None
+        size = retained_bytes(d)
+        if size > cap:
+            rejected[name] = f"needs {size} retained bytes"
+        elif max_value_rmse is not None and not error <= max_value_rmse:
+            rejected[name] = f"parameter RMSE {error:.6g}"
+        elif (
+            not ordinary
+            and max_label_change is not None
+            and max_label_change < 1
+            and changed > max_label_change
+        ):
+            rejected[name] = f"changed {changed:.6g} of labels"
+        # No warm calls for a representation that cannot be returned.
+        remaining = (
+            math.inf if best is None else best.cost(matches, projections) - first
+        )
+        match, project, taken = (
+            (0, 0, 0)
+            if name in rejected
+            else _warm(d, example, axis, matches, projections, rounds, remaining)
+        )
+        trial = DictionaryTrial(
+            name, size, first, match, project, taken, changed, error
+        )
+        trials.append(trial)
+        if name not in rejected and (
+            best is None
+            or trial.cost(matches, projections) < best.cost(matches, projections)
+        ):
+            best, winner = trial, d
+        del d
+    if best is None:
+        raise ValueError(f"no eligible dictionary: {rejected}")
+    return DictionaryPlan(
+        winner, best, tuple(trials), rejected, perf_counter_ns() - begin
+    )

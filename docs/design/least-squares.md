@@ -142,8 +142,8 @@ these rules in order.
 
 1. With no state cap, prefer a verified direct reduction from the
    [shifted solver](shifted-choice.md). These include pointwise coil
-   power, unitary Fourier coordinate changes and independent dense Mix
-   blocks. For a bare dense Mix and its adjoint, form the smaller Gram
+   power, unitary Fourier coordinate changes, regular SENSE alias groups
+   and independent dense Mix blocks. For a bare dense Mix and its adjoint, form the smaller Gram
    matrix on either side of the encoding. A wide M uses Mᴴ(MMᴴ + d²I)⁻¹b.
    The adjoint solve uses the same small dimension, transposing only
    individual tiles. Automatic Cholesky requires the factor dimension
@@ -175,6 +175,190 @@ Mix and data at d = 0.5. Uncapped auto selected direct. Caps of 240,
 208 and 168 bytes selected LSMR, LSQR and CG respectively. All four
 agreed within the tested tolerance. A cap of 167 bytes was rejected.
 
+### Direct Cartesian SENSE on a regular product grid
+
+For fixed CPU `Sampling @ FFT @ Coils` or the same product with a
+fixed `Diagonal`, use `method="direct"` or let `allow_normal=True`
+include this candidate. The sampling mask must be a Cartesian product
+of complete regularly spaced lines. On each transformed image axis i,
+of length rᵢ mᵢ, keep one residue class modulo rᵢ. A stride of one
+keeps the entire axis. Require identical sampling support for every
+coil and batch entry, full sampling on untransformed axes and no coil
+FFT. Real signs and complex phases may vary at each acquired sample.
+The acquired magnitude must be finite, positive and constant per coil
+across the whole grid, including batch entries. Supply the actual
+weighted data as usual.
+Either FFT direction and both centering conventions work.
+
+The alias group size R is the product of the strides, so 2 × 3
+sampling requires six columns. Require 2 ≤ R ≤ 8, at least R coils,
+positive damping and no state cap. Automatic selection and tuning
+also require R ≤ `iters`. A simpler diagonal reduction takes precedence
+where eligible. Spatially coupled regularization falls outside this
+objective.
+
+The solver infers candidate strides and starting positions from the
+projection of the support onto each transformed axis. It then verifies
+that each acquired entry has the required magnitude and that the
+number of nonzeros equals the size of the grid. Broadcast axes count
+once. For complex64 weights it compares squared magnitudes as sums
+of two doubles in blocks of at most 65,536 entries, as in the
+[shifted solver](shifted-choice.md). This accepts 3+4i and 5i, yet
+distinguishes 1 from 1+2⁻⁴⁰i even though both magnitudes round to
+one in double precision. This is an exact eligibility test. Phase
+factors generated in finite precision can have unequal magnitudes.
+Missing samples, extra calibration lines, mixed coil offsets and
+shears also fail this test.
+
+Write P for the binary mask and F for the unitary transform. Let sᵢ be
+the retained frequency modulo rᵢ relative to zero, negated for an
+inverse FFT. At sampled frequencies the copy displaced by jᵢ mᵢ
+samples along each axis has relative phase
+
+    q(j) = exp(−2πi Σᵢ sᵢ jᵢ / rᵢ).
+
+As in [regular undersampling](regular-undersampling.md), the Fourier
+sum factors across axes and vanishes if two sites differ modulo mᵢ
+on any axis. Within each group, FᴴPF averages the R phase-adjusted
+entries and multiplies copy j by the conjugate of q(j). Packing the
+copy indices in row-major order gives one column per copy, using the
+same order for the coil maps, phases and image cotangent.
+
+Let D denote the actual sample weights, G the positive diagonal of
+per-coil magnitudes and Q the diagonal with entries qⱼ. Then DᴴD = G²P
+and G commutes with the spatial transform. With coil maps as columns
+of M, let v be copy zero of FᴴDᴴb and K = (GM)ᴴ(GM)/R + d²I. Solve
+for Qx and return x = QᴴK⁻¹Mᴴv. For a cotangent g the reverse solve
+computes MK⁻¹Qg, distributes 1/R of it to each copy with its conjugate
+phase, and applies DF. Sample phases therefore matter to both
+directions even though they cancel from K.
+
+The solver scales the coil rows inside each complex128 tile, avoiding a
+second array of rounded weighted maps. In the forward projection it
+uses (GM)ᴴG⁻¹v = Mᴴv. In reverse it divides out G before rounding
+the projected solution and checks the rounded result in the weighted
+coordinates. Binary masks skip these scaling steps. A nonzero
+offset uses R phase values, and the reverse solve also needs an
+image-sized copy for Qg. The result reason reports phase correction.
+With all offsets zero the phase operations are skipped.
+
+Positive damping makes K invertible even with repeated columns.
+The tiled Mix solver uses complex128 Cholesky or thin SVD,
+including the divisor R in both paths. Both directions check the
+original equation after rounding. Besides the usual residual checks,
+the forward reduction applies FᴴDᴴ to the data and the reverse applies
+DF to a full coil buffer. Packing multiple axes can require a full
+map copy and a packed image in the reverse direction. Solver vector
+counts exclude these temporaries. Any state cap excludes direct.
+
+`test_least_squares_aliases.py` compares solutions, gradients and
+Hessian products with independent complex128 matrices, checks a weak
+shift with duplicate columns and rejects unsupported variants.
+The dense checks cover both FFT directions, both centering conventions
+and offsets at strides 2, 3, 4, 5 and 8. Product tests include
+2 × 3 sampling, two separated axes of a volume, 2 × 2 × 2 sampling and
+a batch of images sharing maps. Loading a policy against a
+different sample offset fails the encoding check.
+The tuner allows a compact mask to acquire an unmodified expanded copy
+on first use and rejects writes to either representation on replay.
+
+One Linux CPU run used eight smooth coils, damping 0.1 and tolerance
+1e-5. Columns report median complete solve time in ms / process peak
+RSS in KiB. Each fresh process warmed up once then solved seven noisy
+acquisitions, rebuilding the factors in each direct call. Peak RSS
+includes initialization and residual checks. The host was shared, with
+one pinned thread per run on Xeon Platinum 8573C, PyTorch 2.16.0+cpu,
+a focused CPU build and JIT enabled. Small RSS differences are
+inconclusive. Times apply only to this setup.
+
+| Shape and R | Direct | CG | LSQR | LSMR |
+|---|---:|---:|---:|---:|
+| 64², 2 | 15.43 / 299792 | 22.26 / 297368 | 24.14 / 297040 | 25.59 / 296768 |
+| 128², 4 | 45.96 / 306480 | 75.95 / 305244 | 114.65 / 302020 | 81.87 / 302356 |
+
+Median iterative counts were 15 and 25 respectively. Recomputed relative
+normal residuals stayed below 3.07e-6 for all methods and 1.41e-7 for
+direct. To reproduce from the repository root on Linux, run
+
+```sh
+for size_stride in '64 2' '128 4'; do
+  for method in direct cg lsqr lsmr; do
+    PYTHONPATH=src taskset -c 2 python src/tests/bench_least_squares_aliases.py "$method" $size_stride
+  done
+done
+```
+
+For a separate offset run, append `--offset 1` to the 128² R = 4
+command for each method. With the same CPU setup, the following
+measurements include rebuilding the factors. Direct used zero
+iterations. Compare within this run since shared-host load can vary.
+
+| Method | Median ms | Median iterations | Worst relative normal residual | Peak RSS KiB |
+|---|---:|---:|---:|---:|
+| Direct | 41.96 | 0 | 1.67e-7 | 306508 |
+| CG | 48.18 | 30 | 8.09e-7 | 303936 |
+| LSQR | 59.49 | 25 | 9.26e-6 | 301628 |
+| LSMR | 90.48 | 25 | 6.61e-6 | 301272 |
+
+#### Multi-axis measurements
+
+For two-axis masks with offset one on both axes, the paired benchmark
+rotates all four solvers on the same eight noisy acquisitions after a
+warmup. Each method occupies every position twice. Each timing includes
+setup and the solver's residual check. An additional check using the
+original A and Aᴴ runs outside the timer. These observations are from
+the same development environment as above, pinned to one CPU on a
+shared host with concurrent jobs and CPU quota throttling. They do
+not establish a representative speedup. Isolated runs for RSS showed
+large wall-time variation, so only the paired times are reported.
+
+| Grid, strides | Method | Median elapsed / CPU ms | Median steps | Peak RSS KiB |
+|---|---|---:|---:|---:|
+| 64², 2 × 2 | Direct | 21.15 / 21.16 | 0 | 301528 |
+| | CG | 121.86 / 121.87 | 25 | 297548 |
+| | LSQR | 134.44 / 134.44 | 25 | 297468 |
+| | LSMR | 118.37 / 118.38 | 20 | 297472 |
+| 96², 2 × 3 | Direct | 26.13 / 26.14 | 0 | 305792 |
+| | CG | 146.79 / 146.80 | 30 | 300932 |
+| | LSQR | 180.44 / 180.33 | 30 | 300348 |
+| | LSMR | 173.98 / 172.61 | 30 | 300248 |
+
+All recomputed relative normal residuals were below 9.64e-6 and
+direct stayed below 1.97e-7. Process peak RSS includes initialization,
+operator work and measurement buffers. Reproduce the two paired runs
+as follows. Replace `paired` with each method name in its own process
+for RSS.
+
+```sh
+PYTHONPATH=src taskset -c 3 python src/tests/bench_least_squares_aliases.py paired 64 2 \
+  --offset 1 --second-stride 2 --second-offset 1
+PYTHONPATH=src taskset -c 3 python src/tests/bench_least_squares_aliases.py paired 96 2 \
+  --offset 1 --second-stride 3 --second-offset 1
+```
+
+#### Weighted product grids and calibration
+
+Append `--weighted` to each paired command above for coil gains
+9/16 through 16/16 and a four-phase cycle along the second axis.
+Replacing `paired` with `tuned` then compares the structural
+choice with a policy calibrated in eight rounds on clean data.
+Both policies see eight matched noisy acquisitions in alternating
+order after a warmup. The benchmark checks the original shifted
+equation outside each timed solve.
+
+| Grid, strides | Direct ms | CG ms | LSQR ms | LSMR ms | Selected | Calibration ms | Auto / replay ms |
+|---|---:|---:|---:|---:|---|---:|---:|
+| 64², 2 × 2 | 18.68 | 13.63 | 17.02 | 15.98 | CG | 574 | 16.94 / 12.97 |
+| 96², 2 × 3 | 32.22 | 35.94 | 36.71 | 38.12 | Direct | 1237 | 22.22 / 20.87 |
+
+These are separate paired and replay measurements on the same shared
+CPU host as above. Times are medians except for total calibration.
+All recomputed relative normal residuals were below 5.48e-6.
+At 64² the difference in replay medians suggests roughly 145 solves
+to recover calibration. At 96² both policies chose direct, so there
+is no evidence of a benefit from tuning there. Timing variation across
+runs limits extrapolation.
+
 ## Timing repeated CPU solves
 
 When the same fixed encoding will serve many similar acquisitions, measure
@@ -203,9 +387,10 @@ method. The plan retains timings, iteration counts and relative normal
 residuals for successful timing samples. A rejection takes precedence
 over any earlier samples. Unexpected implementation errors propagate.
 
-To displace a converged baseline, a candidate needs both a lower median
-and wins in at least three quarters of paired rounds. This is a noise
-guard. It offers no statistical guarantee. The lowest median among those
+To displace a converged baseline, a candidate needs a lower median, wins
+in at least three quarters of paired rounds and a strictly lower total
+time over those rounds. These guards offer no statistical guarantee.
+A rare slow call can veto a change. The lowest median among qualifying
 challengers wins. If the baseline failed, use the lowest converged median.
 If none converge, raise. Calibration cost includes rejected trials and
 warmups. A saving per acquisition must cover this cost over future uses.
@@ -411,3 +596,451 @@ saved a median 442 µs per acquisition against structural auto before
 83 ms of calibration. The weighted and radial paired interquartile
 ranges both crossed zero. This compares tuned and structural choices,
 without isolating the effect of using more calibration examples.
+
+### Payback across a mixed batch
+
+Use `plan.break_even_batches()` to estimate how many whole repetitions
+of `plan.sample_indices` would recover the tuning cost. This divides the
+cost by the **sum** of all paired savings and rounds up. With six rounds
+over three acquisitions, each batch counts six solves, including both
+appearances of each acquisition. The estimate includes adjoint timing
+when calibrated with cotangents. It returns `None` if the baseline failed
+or total savings were nonpositive. This complements the median and
+lower-quartile estimates per solve. For example, the 64² Cartesian run
+of `--varied --auto-check --size 64` after adding the guard selected LSMR
+with checks every step. Saving 6.57 ms per six solves against 123.12 ms
+of calibration suggested 19 batches (114 solves), versus 147 solves by
+the median. Neither predicts a change in the acquisition mix.
+
+The distinction also matters at selection time. Run
+`PYTHONPATH=src taskset -c 3 python src/tests/bench_least_squares_tune.py --mixed-support --size 64`.
+The four-coil Cartesian maps have unit power on the left half and varying
+power on the right. Three images are supported only on the left, while
+the fourth spans both halves. At damping 0.25, checking every iteration,
+LSMR took one step on each left image and 19 steps on the full image.
+Two passes give eight paired rounds. In three consecutive calibrations
+in one process on a shared CPU thread, LSMR won six rounds in each.
+
+| Run | LSMR median ms | Direct median ms | LSMR total ms | Direct total ms | Calibration ms |
+|---|---:|---:|---:|---:|---:|
+| 1 | 1.72 | 2.33 | 33.92 | 19.36 | 135.99 |
+| 2 | 1.73 | 2.67 | 32.19 | 22.62 | 132.07 |
+| 3 | 1.22 | 2.09 | 32.96 | 18.28 | 127.55 |
+
+The median and win fraction alone would have selected LSMR each time.
+The total-time guard retained direct, so calibration itself had no
+payback. Replaying all four methods outside timing and evaluating the
+normal with FP64 coil power gave worst relative residual below 8e-6
+at tolerance 1e-5. The example illustrates a selection failure on this
+mix. Host contention can also affect measured totals.
+
+### Joint factor precision and solver choice for Cartesian aliases
+
+The private CPU entry point below accepts fixed, untracked data for
+the regular product grids described above, including weighted grids.
+It requires positive damping. Existing public solves and tuned policies
+keep their original precision. This experiment excludes derivatives.
+
+```python
+from mrlang._precision_solve import solve_aliases
+
+choice = solve_aliases(A, data, damp=0.5, max_gram_bytes=128 * 1024)
+print(choice.result.method, choice.precision, choice.peak_gram_bytes)
+print(choice.refusals, choice.result.normal_residual)
+```
+
+By default try a single-precision Gram and Cholesky solve, retry in
+double precision on a numerical refusal, then use bound complex64 CG
+if both direct candidates fail or cannot fit. A group larger than
+`iters` also sends an automatic solve to CG. Check the original damped
+normal equation after every solve. A failed CG solve raises.
+`method="direct"` disables the CG fallback. Setting `precision="single"`
+or `"double"` pins both direct and its factor precision, even with
+`method="auto"`. Explicit `method="cg"` skips direct trials and rejects
+a factor precision lock. The reported factor precision is then `None`.
+
+For R aliases, `max_gram_bytes` bounds one explicit Gram tile at
+8 R² or 16 R² bytes per site, up to 1,024 sites. The planner reduces
+the tile width before excluding a candidate. `peak_gram_bytes` is the
+largest planned tile across attempted candidates, including failed
+attempts or a stationary solve that skips allocation. This cap excludes
+Cholesky or SVD factors, projections, weights, vectors and library
+scratch. It cannot bound process memory. The existing `max_state_bytes`
+excludes direct entirely and checks CG's four image vectors plus one
+data vector. Setting the Gram cap to zero permits only CG.
+
+In single mode, form the projected right side in complex128 and cast
+it for the triangular solve. Refuse nonfinite Grams and shifts
+λ = damp² at or below √ε₃₂ times the largest unshifted diagonal on
+the tile. This screen alone cannot establish accuracy. Recompute the
+local residual r of the rounded solution x with complex128 products
+using the original weighted columns. In addition to the usual local
+relative residual test, require
+
+    ||r|| ≤ λ ||x|| tol / (1 + tol).
+
+In exact arithmetic the local shifted normal has minimum eigenvalue
+at least λ. Hence the error is at most ||r|| / λ and the true solution
+norm is at least ||x|| − ||r|| / λ. This gives the relative error test
+for nonzero solutions. It covers the local projected system, excluding
+FFT, phase and residual evaluation roundoff. Double retries retain the
+existing local checks and weak-shift SVD path.
+
+For a CPU example use `PYTHONPATH=src:src/tests` and run
+
+```python
+import mrlang as mr
+import torch
+from mrlang._precision_solve import solve_aliases
+from test_precond import disc, smooth_maps
+
+torch.set_num_threads(1)
+maps = smooth_maps(8, 64, 64)
+line = torch.arange(64) % 2 == 1
+mask = mr.Sampling(line[:, None] & line[None, :], maps.shape)
+A = mask @ mr.FFT(maps.shape, (1, 2)) @ mr.Coils(maps, (64, 64))
+data = A(disc(64))
+for damp in (1.0, 0.1, 0.005):
+    for options in ({}, {"precision": "double"}, {"max_gram_bytes": 0}):
+        decision = solve_aliases(A, data, damp=damp, **options)
+        result = decision.result
+        print(decision.precision, decision.peak_gram_bytes, decision.refusals,
+              result.iterations, result.normal_residual / result.initial_normal_residual)
+```
+
+Single passed at damping 1 and 0.1 with a 128 KiB Gram versus 256 KiB
+for double. At 0.005 the shift screen selected double on retry.
+Zero Gram budget gave CG in 10, 25 and 30 iterations respectively.
+All nine relative normal residuals were below 1.15e-6 at tolerance
+1e-5. Six warm rotating rounds on a shared CPU gave median complete
+times of 10.39, 9.12 and 29.44 ms for automatic, double and CG at
+damping 1. At 0.1 these were 9.29, 10.07 and 63.51 ms. The policy
+prioritizes smaller Gram storage. The faster factor precision varied.
+
+## One budget for the solve
+
+`mr.LeastSquares(A, b, damp)` describes a fixed complex64 CPU objective.
+Positive damping gives a unique minimizer. Each call to `mr.solve` checks
+the current inputs, so changing a mask can change the selected method.
+Use `implicit=True` to differentiate in the data and supported weights.
+Use the existing `least_squares` API for undamped objectives.
+
+```python
+problem = mr.LeastSquares(A, b, damp=0.1)
+fit = mr.solve(problem, memory="8GiB", accuracy=1e-4)
+print(fit.result.method, fit.result.reason, fit.precision, fit.tile)
+print(fit.peak_planned_bytes, fit.refusals)
+x = fit.x
+```
+
+The latency policy uses structure without timing a solver race. It first
+considers independent regular Cartesian SENSE blocks as above. It tries
+single precision factors, then double, then CG if needed. One column's
+weighted coil power divided by the alias count lower-bounds the largest
+Gram diagonal. When that alone fails the single precision shift test the
+planner skips the entire first attempt, including its adjoint and FFT.
+All executed tiles still perform their own tests. The acquisition data
+and maps keep their original representation.
+
+When there are no alias blocks, the planner checks for a pointwise
+normal. This covers diagonal weights, coil expansion, fully sampled
+Cartesian SENSE and eligible Fourier changes of coordinates. For
+example, with A = D F C and |D| constant along each FFT axis, the
+unitary F cancels from the normal. Compute Aᴴ b using the original
+encoding, then divide by the coil sum of |D C|² plus d² at each pixel.
+For a trainable mask the residual derivative still uses the entire A,
+even for perturbations that break the constant-magnitude condition.
+
+The [pointwise solve](../../src/tests/test_problem_pointwise.py) reports
+`method="direct"`, no factor precision, zero tile sizes and no Gram.
+It reserves the CG allowance of four image vectors and one data vector.
+For data-only derivatives it also checks the reverse orientation with
+those sizes exchanged. A budget or numerical refusal in automatic mode
+is recorded in `refusals` and the planner tries CG. A direct pin raises.
+Factor precision pins require alias blocks or a supported dense Mix.
+
+The planner can also solve [budgeted dense Mix](mix-budget.md) blocks
+with fixed weights and optional unitary FFTs. Wide and paired problems
+use double precision. For other supported encodings the iterative policy
+above chooses among CG, LSQR and LSMR.
+`optimize="memory"` favors CG, or a single block at a time for pinned
+direct solves. Set `method` to lock any supported method. A `precision`
+of `"single"` or `"double"` requires a direct solve with that factor
+precision. Invalid pins raise. So does failure to meet
+`||A.H(A(x) - b) + damp² x|| <= accuracy ||A.H b||`.
+That test alone gives no relative image error guarantee.
+
+The smaller of the requested budget and an enclosing `mr.memory` budget
+applies, subject to available memory and outer solver reservations.
+Integer budgets are bytes. Unit strings use the same binary multipliers
+as `mr.memory`. Iterative solves count their existing state vectors.
+For alias blocks we reserve two images and two coil arrays, allowing
+for a grouped copy of the maps. For C coils, R aliases and F bytes per
+complex factor entry (8 or 16), the per-block model in bytes is
+
+```text
+(16 + F) C R + 2 F R² + 16 (2 C + 6 R)
+```
+
+This accounts for map panels, factors and projection/check vectors.
+The largest tile fitting the remaining room runs, up to 1024 blocks.
+Operator planning sees the remaining budget after solver reservations.
+`peak_planned_bytes` covers the largest modeled solver attempt, including
+failed attempts. This is a planning target. Caller inputs, inspection,
+indexing and expression temporaries, operator storage and scratch inside
+FFT or factorization libraries can increase actual peak memory.
+
+### CPU development example
+
+With `torch.manual_seed(259)`, generate maps and data with two calls to
+`torch.randn((8, 64, 64), dtype=torch.complex64)`. For `mr.Sense(maps)`,
+damp 1 and accuracy 1e-4, the pointwise plan took a median 5.15 ms,
+compared with 14.00 ms for pinned CG (15 steps). These are complete
+one-thread CPU calls in eight alternating pairs after two warmup pairs.
+Both planned 393216 bytes of solver state. Relative normal residuals
+were 1.92e-7 and 4.49e-6 and relative image disagreement was 7.43e-6.
+This is one fully sampled synthetic case.
+
+With `torch.manual_seed(259)`, draw complex64 standard normal maps and
+then data of shape (8, 64, 64). Apply a centred orthonormal 2-D FFT
+after coil expansion and keep mask positions `[1::2, ::2]`. At accuracy
+1e-4, one CPU thread gave the following median complete times over eight
+rotating rounds after warmup. These timings depend on host load.
+
+| damp | budget | method | blocks per tile | planned bytes | relative normal residual | ms |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| 1 | automatic | direct single | 1024 | 2293760 | 2.03e-7 | 18.7 |
+| 1 | 1 MiB | direct single | 275 | 1047424 | 2.03e-7 | 24.3 |
+| 1 | 400 KiB | CG, 15 steps | — | 393216 | 7.19e-6 | 83.2 |
+| 0.005 | automatic | direct double | 1024 | 2818048 | 2.42e-7 | 18.9 |
+| 0.005 | 1 MiB | direct double | 210 | 1046784 | 2.42e-7 | 22.1 |
+| 0.005 | 400 KiB | CG, 40 steps | — | 393216 | 2.99e-5 | 160.0 |
+
+### Planning the gradient
+
+With `implicit=True`, the derivative with respect to the acquisition data
+is the linear map J = (Aᴴ A + d² I)⁻¹ Aᴴ. A tangent requires J db and a
+reverse product requires Jᴴ g. This differentiates the unique minimizer
+for fixed A and positive d. For learned A see the next section. Damping
+and the steps of a truncated solver are outside this derivative contract. Each product must meet the relative normal
+residual target for its own right side. The selected method is retained
+through higher derivatives. Changed encoding tensors invalidate backward.
+Use PyTorch autograd or forward AD. The existing restriction on torch.func
+transforms still applies.
+
+The planner compares the larger of the two solver states to the budget
+before solving. The two solves run at different times. The estimate
+excludes other tensors retained by the surrounding autograd graph.
+The original solver limit remains in effect when backward runs outside
+the original memory context. A tighter context can reduce tile sizes
+or cause a memory error.
+
+For SENSE alias blocks, the forward solve and tangents can use either factor
+precision. The adjoint uses double factors to project the solution.
+An explicit single precision pin is therefore incompatible with
+`implicit=True`. Inspect `tile` for the primal and `adjoint_tile` for
+the planned adjoint batch size. A zero primal can still have a nonzero
+derivative. The reverse estimate counts four coil arrays and two images,
+including grouped inputs and maps and the full grid before the FFT.
+The reverse panel uses the double formula above with vector term
+16 (2 R + 6 C).
+
+If ordinary CG exceeds the budget or the user requests memory priority,
+both CG recurrences can use the smaller grid. For the wide orientation,
+compute Aᴴ (A Aᴴ + d² I)⁻¹ b, then check the original normal equation
+after projection. For short and long vector sizes S and L, this costs
+max(4 S + L, 3 L + S) modeled bytes. The second term accounts for the
+output and residual check. An ill-conditioned projection can fail the
+check even when the small recurrence appears to converge.
+
+In the 64×64 example above with d = 1, differentiate the squared image
+norm with respect to the data. At 2 MiB the direct plan used 905 single
+blocks per forward tile and 404 double blocks per reverse tile. At 1 MiB
+ordinary paired CG would need 1056 KiB. Smaller-grid CG used 800 KiB in
+the model and its gradient differed from the uncapped direct result by
+1.52e-5 in relative norm. Independent complex128 tests cover weighted
+Cartesian DFTs, rectangular matrices, forward and reverse products, both
+mixed orders and Hessian-vector products.
+
+### Trainable encoding weights
+
+Construct the operator with recording enabled. For example, with
+complex64 coil maps and data on CPU, a real shared sampling mask and a
+map perturbation `direction`,
+
+```python
+m = maps.detach().requires_grad_()
+A = mr.Sense(m, mask=mask)
+fit = mr.solve(mr.LeastSquares(A, data, damp=1), implicit=True, memory="8GiB")
+loss = fit.x.abs().square().sum()
+gradient, = torch.autograd.grad(loss, m, create_graph=True)
+hvp, = torch.autograd.grad(gradient, m, direction)
+```
+
+Supported products use full-precision CPU Coils, Sampling, Diagonal,
+dense Mix and FFT factors. Direct NUFFT support is described below.
+Floating sampling weights are continuous multipliers. Their derivatives
+can be nonzero at unacquired positions.
+Discrete acquisition choices and damping stay fixed. Preserve the
+encoding and its tensors through backward. Rebuild the operator after
+changing a parameter, particularly for derived or transformed weights.
+Use fixed maps for compact storage plans. Quantization has no implicit
+weight derivative here.
+
+Write H = Aᴴ A + d² I. The tangent at the unique damped minimizer satisfies
+
+```text
+H dx = Aᴴ (db − dA x) + dAᴴ (b − A x).
+```
+
+A derivative can have components outside the range of Aᴴ, even at a
+zero solution. Reverse mode solves H w = g and transposes the right
+side against w in real coordinates. The residual partial holds x fixed
+for that operation. Higher derivatives retain the dependence of both x
+and w on the weights. Saved operator occurrences accumulate onto shared
+parameters. This also covers a simplified trainable coil normal.
+
+Auto uses eligible SENSE alias blocks or pointwise normals and otherwise
+tries CG. The alias sensitivity uses the grouped image right side and
+double factors with the same phases and row gains as the primal.
+Its tile budget counts four image vectors, a coil array and the double
+panel. CG and pointwise sensitivities budget four image vectors and
+a coil array in either direction. All paths check the shifted equation before
+returning a product. These budgets exclude derivative graph storage, operator work and residual
+partial temporaries. LSQR, LSMR and single-only pins are unsupported for
+learned encodings. Fixed-encoding calls retain their earlier choices.
+
+The [tests](../../src/tests/test_encoding_solve.py) use independently
+constructed complex128 Fourier matrices and damped dense solves.
+Centered differences of the dense solutions and gradients check joint
+forward products, Hessian-vector products and both mixed orders in the
+data, coil maps and real or complex sampling weights. They also cover
+matrix adjoints, repeated parameters, null directions and invalidation
+after mutation.
+
+### Trainable non-Cartesian samples
+
+For a fixed number of nonuniform samples, the CPU planner also accepts
+a direct forward NUFFT alone or after coil expansion. Use
+`toeplitz=False` for direct solves with or without a temporal basis. The trajectory is float32 in
+grid units with the last image axis first. Real or complex sample
+multipliers broadcast over the sample axes and are shared across coils.
+
+```python
+k = trajectory.detach().requires_grad_()
+A = mr.Sense(maps, traj=k, weights=weights, toeplitz=False,
+             tolerance=1e-6, upsampling=2)
+fit = mr.solve(mr.LeastSquares(A, data, damp=1), implicit=True, check=1)
+gradient, = torch.autograd.grad(fit.x.abs().square().sum(), k, create_graph=True)
+curvature, = torch.autograd.grad(gradient, k, direction)
+```
+
+Set `requires_grad` on maps, data and sample multipliers as needed.
+CG applies the original forward and adjoint and checks the shifted normal
+residual in each sensitivity solve. The trajectory partial uses the
+derivative of the Fourier exponential, multiplying the image by
+`-2πi r_j / N_j` before the transform. This targets the ideal Fourier
+sum. FINUFFT approximates those transforms at the requested tolerance.
+The solver's stopping accuracy does not control that separate error.
+For derivatives of a loss with a trajectory-dependent density correction,
+construct the weights with gradient recording enabled as well.
+
+The [tests](../../src/tests/test_trainable_nufft_solve.py) compare small
+odd and even image axes against explicit complex128 exponentials, including
+joint changes in locations, weights, coil maps and data. The solver state
+budget excludes NUFFT plans, scratch and tensors saved by autograd.
+
+### Trainable temporal basis
+
+For a trajectory shaped (frames, samples, dimensions), pass a real or
+complex FP32 basis of shape (coefficients, frames) to the direct NUFFT or
+SENSE encoding. A third axis can give one weight per sample instead.
+The coefficient axis precedes the spatial axes in the unknown image.
+For example,
+
+```python
+v = basis.detach().requires_grad_()
+A = mr.Sense(maps, traj=k, basis=v, weights=w, toeplitz=False,
+             tolerance=1e-6, upsampling=2)
+fit = mr.solve(mr.LeastSquares(A, data, damp=1), implicit=True, check=1)
+g, = torch.autograd.grad(torch.view_as_real(fit.x).square().sum(), v, create_graph=True)
+hv, = torch.autograd.grad(g, v, direction)
+```
+
+Each coil samples every coefficient image. The forward product sums
+those samples with the corresponding basis rows, then applies the shared
+sample weights. The adjoint conjugates both sets of weights. The
+implicit derivative uses these products for both appearances of A in
+the residual. CG budgets four full coefficient arrays and one data
+array when differentiating encoding parameters. This excludes the
+operator's transform workspace and the autograd graph.
+
+[Independent tests](../../src/tests/test_temporal_solve.py) use explicit
+complex128 matrices and finite differences, including simultaneous
+changes in the data, maps, points, weights and basis. Keep all tensors
+unchanged between forward and backward.
+
+### Toeplitz acceleration for non-Cartesian encodings
+
+On CPU, an explicit `toeplitz=True` requests a convolution for CG on a
+fixed or trainable NUFFT or non-Cartesian SENSE problem. The same numerical
+normal serves the reconstruction and subsequent sensitivity solves in
+that graph. For example, with trainable locations and a temporal basis,
+
+```python
+k = trajectory.detach().requires_grad_()
+A = mr.Sense(maps, traj=k, basis=basis, toeplitz=True,
+             tolerance=1e-6, upsampling=2,
+             psf_tolerance=1e-6, psf_upsampling=2)
+fit = mr.solve(mr.LeastSquares(A, data, damp=1),
+               implicit=True, accuracy=1e-4)
+g, = torch.autograd.grad(torch.view_as_real(fit.x).square().sum(), k,
+                         create_graph=True)
+```
+
+The convolution only replaces products in the CG recurrence. The right
+side, residual, derivatives and acceptance checks use the original
+sampling model. A failed residual check raises even if CG converged on
+its approximate operator. Use `toeplitz=False` for direct products.
+Tighter transform tolerances can help when the two normals disagree.
+The [tests](../../src/tests/test_encoding_toeplitz.py) deliberately
+substitute a wrong normal in the primal and sensitivity solves.
+
+With fixed inputs to the encoding, pass ordinary data for a reconstruction
+or use `implicit=True` and differentiate with respect to the data. For
+`H = A.H @ A + damp² I`, the tangent is `H⁻¹ A.H db` and the pullback
+is `A H⁻¹ g`. Both reuse the same image-space normal. The solve saves
+encoding versions for backward without retaining the data or solution.
+Writes to source tensors between forward and backward invalidate the solve.
+Use `method="auto"` or `"cg"` without preconditioning or factor pins.
+
+The convolution requires full-precision, uncompressed storage.
+Memory priority uses the direct pair. As elsewhere the
+reported solver budget excludes operator storage, including the Toeplitz
+function and FFT workspace. The forward and adjoint counts report direct
+calls. The iteration count reports the steps using the convolution.
+
+[The CPU benchmark](../../src/tests/bench_encoding_toeplitz.py) measures
+a fresh 48×48 reconstruction and one trajectory gradient, including setup.
+It uses four smooth coil maps, 51 spokes, 96 samples per spoke, damping 1
+and accuracy 1e-4. Run on one CPU with six alternating pairs after warmup.
+
+| Basis | Direct total ms | Toeplitz total ms | CG steps in both | Relative gradient difference |
+|---|---:|---:|---:|---:|
+| None | 195.98 | 91.35 | 35 | 8.11e-6 |
+| Two coefficients | 450.21 | 190.69 | 40 | 3.04e-6 |
+
+The table shows median times and maximum relative gradient differences.
+Both cases won six pairs on this shared host. A separate run gave
+176.95 vs 88.56 ms and 374.63 vs 149.17 ms. These timings do not predict
+the crossover for other shapes or short solves.
+
+With fixed maps and sampling, the same benchmark times a fresh solve
+and one **data** gradient with CG pinned in both paths. Six alternating
+pairs again included setup. All twelve pairs favored convolution on this
+CPU. The largest relative image difference was 2.22e-6.
+
+| Basis | Direct total ms | Toeplitz total ms | CG steps in both | Relative gradient difference |
+|---|---:|---:|---:|---:|
+| None | 168.23 | 70.08 | 35 | 3.56e-5 |
+| Two coefficients | 343.45 | 89.20 | 40 | 2.53e-5 |

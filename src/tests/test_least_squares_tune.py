@@ -37,6 +37,7 @@ def test_ineligible_never_run(monkeypatch):
     plan = mr.tune_least_squares(op, b, damp=0.5, max_state_bytes=208, rounds=3)
     assert seen == ["lsqr"] * 4
     assert plan.break_even() is None and plan.paired_savings_ns == (0, 0, 0)
+    assert plan.break_even_batches() is None
     assert all(t.rejection for t in plan.trials if t.method != "lsqr")
     seen.clear()
     plan = mr.tune_least_squares(
@@ -63,6 +64,7 @@ def test_reject_one_late_miss_and_recheck_replay(monkeypatch):
     plan = mr.tune_least_squares(op, b, damp=0.5, rounds=3)
     assert counts == {"lsmr": 3, "lsqr": 4}
     assert plan.break_even() is None and plan.paired_savings_ns == ()
+    assert plan.break_even_batches() is None
     assert plan.method == "lsqr"
     assert next(t for t in plan.trials if t.method == "lsmr").median_ns is None
     with pytest.raises(RuntimeError, match="did not converge"):
@@ -264,6 +266,38 @@ def test_break_even_uses_paired_savings_and_full_cost(monkeypatch):
     assert plan.tuning_ns == 1272
     assert plan.break_even() == 128
     assert plan.break_even(conservative=True) == 1272
+    # The full batch saves 28 ns. Even 45 batches fall short of calibration.
+    assert plan.break_even_batches() == 46
+
+
+@pytest.mark.parametrize("slow", [140, 180])
+def test_one_costly_acquisition_can_erase_four_wins(monkeypatch, slow):
+    _, op, b = problem()
+    data = [b.roll(i, 0) for i in range(5)]
+    clock = 0
+
+    def timed(a, y, **opts):
+        nonlocal clock
+        clock += 100 if opts["method"] == "lsmr" else (slow if y is data[-1] else 90)
+        return mr.least_squares(a, y, **opts)
+
+    monkeypatch.setattr(tune, "perf_counter_ns", lambda: clock)
+    monkeypatch.setattr(tune, "least_squares", timed)
+    plan = mr.tune_least_squares(op, data, damp=0.5)
+    assert plan.method == plan.baseline.method == "lsmr"
+    assert "total time" in plan.reason
+    rival = next(t for t in plan.trials if t.method == "lsqr")
+    assert rival.times_ns == (90, 90, 90, 90, slow)
+    assert rival.median_ns < plan.baseline.median_ns
+    assert plan.break_even_batches() is None
+    assert plan.solve(b).converged
+
+
+def test_costly_median_winner_does_not_hide_another_candidate():
+    base = tune.Trial("cg", (10,) * 5, (), (), None)
+    slow = tune.Trial("lsqr", (1, 1, 1, 1, 50), (), (), None)
+    fast = tune.Trial("lsmr", (5, 6, 7, 8, 11), (), (), None)
+    assert tune._pick([base, slow, fast], "cg")[0] is fast
 
 
 def test_multi_acquisition_rejects_easy_only_method():

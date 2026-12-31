@@ -393,7 +393,7 @@ def _spring_fields(load, springs):
 
     if not isinstance(springs, tuple) or len(springs) != 2:
         raise TypeError("expected springs=(rate, anchor)")
-    for field, dtype in zip(springs, (torch.float32, load.dtype), strict=True):
+    for field, dtype in zip(springs, (load.real.dtype, load.dtype), strict=True):
         if (
             not isinstance(field, torch.Tensor)
             or field.shape != load.shape
@@ -401,9 +401,7 @@ def _spring_fields(load, springs):
             or field.layout != torch.strided
             or field.device != load.device
         ):
-            raise TypeError(
-                "need real rates and complex anchors matching the load shape"
-            )
+            raise TypeError("need real rates and matching anchors with the load shape")
     rate, anchor = springs
     if not bool(
         _AllValid.apply(torch.isfinite(rate) & (rate >= 0) & torch.isfinite(anchor))
@@ -504,15 +502,23 @@ def _equilibrium(
         strain = grid.symmetric_gradient(torch.where(prescribed, u, 0)) - eigenstrain
         strain = strain + grid.symmetric_gradient(torch.where(prescribed, 0, u))
         balance = internal(grid, strain, *material) + (shift * u - load)
+    return u, _reaction(balance, prescribed, values, springs)
+
+
+def _reaction(balance, prescribed, values, springs):
+    """Support force on the body, excluding the free-equation residual."""
+    from ._differences import _AllValid
+
     reaction = torch.where(prescribed, balance, 0)
     # If both arguments are the very same variable, extension is
     # identically zero here. Avoid two opposite, possibly overflowing
     # cotangents. Equal data or shared storage alone do not imply this.
-    if springs is not None and values is not anchor:
+    if springs is not None and values is not springs[1]:
+        rate, anchor = springs
         # Form extension first. Two large position terms can each
         # overflow or round away the entire nonspring force.
         extension = torch.where(prescribed, values - anchor, 0)
         reaction = reaction + rate * extension
     if not bool(_AllValid.apply(torch.isfinite(reaction))):
         raise RuntimeError("nonfinite support reaction")
-    return u, reaction
+    return reaction

@@ -28,6 +28,23 @@ from ._linop import FFT, LinearOperator, Mix, _Adjoint
 from ._nufft import NUFFT, _digest
 
 
+def _versions(a):
+    # A broadcast mask may acquire an expanded weights tensor on first
+    # use. Its initial version is zero. Retain the compact source version
+    # and keep rejecting writes to either tensor, without expanding here.
+    versions = []
+    for factor in a._factors():
+        counts = _layout._written((factor,))
+        if counts is None:
+            return None
+        op = factor.op if type(factor) is _Adjoint else factor
+        if "_spread" in vars(op) and "weights" not in vars(op):
+            # _written puts the compact tensor last, after ordinary fields.
+            counts = (*counts[:-1], 0, counts[-1])
+        versions.append(counts)
+    return tuple(versions)
+
+
 @dataclass(frozen=True)
 class Trial:
     method: str
@@ -68,7 +85,7 @@ class LeastSquaresPolicy:
             or self.budget != _stream.given_budget()
         ):
             raise RuntimeError("retune after changing CPU threads or the memory budget")
-        if _layout._written(self._encoding._factors()) != self._versions:
+        if _versions(self._encoding) != self._versions:
             raise RuntimeError("retune after changing the encoding weights")
         _check_bindings(self._encoding, self._sources)
 
@@ -123,6 +140,15 @@ class LeastSquaresPlan(LeastSquaresPolicy):
             old - new
             for old, new in zip(self.baseline.times_ns, chosen.times_ns, strict=True)
         )
+
+    def break_even_batches(self) -> int | None:
+        """Whole repetitions of sample_indices to recover calibration cost.
+
+        Charge every paired time, including slow acquisitions. Return None
+        without a converged baseline or positive total savings.
+        """
+        gain = sum(self.paired_savings_ns)
+        return (self.tuning_ns + gain - 1) // gain if gain > 0 else None
 
     def break_even(self, *, conservative: bool = False) -> int | None:
         """Estimated replays to recover tuning cost at median or lower-quartile savings.
@@ -212,7 +238,7 @@ def load_least_squares_plan(a, policy) -> LeastSquaresPolicy:
     # Shape-only probe for the existing validation and admission rules.
     b = torch.empty((), device="cpu", dtype=torch.complex64).expand(a.oshape)
     _validate(a, b, implicit)
-    versions = _layout._written(a._factors())
+    versions = _versions(a)
     if versions is None:
         raise ValueError("replay requires fixed weights with version counters")
     plan = LeastSquaresPolicy(
@@ -273,12 +299,21 @@ def _pick(valid, baseline, baseline_check=5):
         pairs = zip(t.times_ns, base.times_ns, strict=True)
         return 4 * sum(x < y for x, y in pairs) >= 3 * len(base.times_ns)
 
-    faster = [t for t in valid if t.median_ns < base.median_ns and wins(t)]
-    if not faster:
+    # A rare expensive acquisition can erase all of the typical gains.
+    # An equal or slower batch cannot pay back calibration on this mix.
+    total = sum(base.times_ns)
+    typical = [t for t in valid if t.median_ns < base.median_ns and wins(t)]
+    if not typical:
         return base, "kept structural choice after paired CPU trials"
+    faster = [t for t in typical if sum(t.times_ns) < total]
+    if not faster:
+        return (
+            base,
+            "kept structural choice because paired wins did not reduce total time",
+        )
     return (
         min(faster, key=lambda t: t.median_ns),
-        "lower median and faster in at least 75% of paired CPU trials",
+        "lower total and median, faster in at least 75% of paired CPU trials",
     )
 
 
@@ -311,7 +346,9 @@ def tune_least_squares(
     on the representative data. Pass a list or tuple of up to rounds
     acquisitions to cycle through them in order, one per timed round.
     The first also supplies the warmup. Each method sees the same data
-    in a round. Supply one cotangent for all or a matching sequence.
+    in a round. Switching from a converged structural choice requires
+    lower total time, lower median time and at least 75% paired wins.
+    Supply one cotangent for all or a matching sequence.
     With check="auto", also time alternative
     residual check intervals based on the warmup iteration count.
     Supply a representative image cotangent to measure both solves for
@@ -348,7 +385,7 @@ def tune_least_squares(
         for gradient in gradients:
             _validate(a.H, gradient, False)
     bindings = _bindings(a)
-    versions = _layout._written(a._factors())
+    versions = _versions(a)
     if versions is None:
         raise ValueError("tuning requires fixed weights with version counters")
     rejected, baseline = _exclude(
@@ -418,7 +455,7 @@ def tune_least_squares(
     valid = [t for t in trials if t.rejection is None]
     if not valid:
         raise RuntimeError(f"no converged least-squares method: {rejected}")
-    if _layout._written(a._factors()) != versions:
+    if _versions(a) != versions:
         raise RuntimeError("encoding weights changed during tuning")
     _check_bindings(a, bindings)
     best, reason = _pick(valid, baseline, check)

@@ -60,7 +60,7 @@ def test_tile_bounds_and_factor_reuse(monkeypatch):
     monkeypatch.setattr(torch, "cholesky_solve", bounded)
     x = shifted(a, b, lam=1.0, tile=4)
     torch.testing.assert_close(x, b / 2)
-    assert batches == [4, 4, 2]
+    assert batches == [1]  # both trailing axes have zero stride
     assert a._spread._full is None
 
 
@@ -115,3 +115,49 @@ def test_zero_stride_spatial_axis_matches_materialized_operator():
     torch.testing.assert_close(x, shifted(full, b, lam=1.0, tile=11))
     for a in (shared, full):
         assert (a.H(a(x)) + x - b).norm() <= 1e-5 * b.norm()
+
+
+def test_row_gains_require_a_positive_value_per_projected_channel():
+    a = mr.Mix(torch.ones(3, 2), (2,))
+    b = torch.ones(3, dtype=torch.complex64)
+    gains = torch.ones(3, dtype=torch.float64)
+    for invalid in (
+        gains.float(),
+        gains[:-1],
+        gains * 0,
+        -gains,
+        gains * float("inf"),
+        gains.clone().requires_grad_(),
+    ):
+        with pytest.raises(ValueError, match="positive CPU gains"):
+            shifted(a, b, lam=0.1, project="rhs", row_gain=invalid)
+    # A sensitivity RHS lives in the domain, with no projection.
+    gains = torch.tensor([0.75, 1, 2], dtype=torch.float64)
+    x = shifted(a, b[:2], lam=0.1, row_gain=gains)
+    torch.testing.assert_close(x, b[:2] / (2 * gains.square().sum() + 0.1))
+
+
+@pytest.mark.parametrize("tile", [2, 6, 17])
+def test_interleaved_sharing_keeps_distinct_matrices(tile, monkeypatch):
+    rng = torch.Generator().manual_seed(809)
+    weights = torch.randn(5, 3, 2, 1, 3, 1, generator=rng, dtype=torch.complex64)
+    w = weights.expand(5, 3, 2, 4, 3, 5)
+    b = torch.randn(2, 3, 2, 4, 3, 5, generator=rng, dtype=w.dtype).flip(2).conj()
+    a = mr.Mix(w, b.shape, axis=1)
+    calls = []
+    original = torch.linalg.cholesky_ex
+
+    def trace(gram):
+        calls.append(len(gram))
+        return original(gram)
+
+    monkeypatch.setattr(torch.linalg, "cholesky_ex", trace)
+    x = shifted(a, b, lam=2, tile=tile)
+    assert sum(calls) == 6 and max(calls) <= tile
+    assert a._spread._full is None
+    # Use torch's independent broadcasted solves on all logical sites.
+    m = w.movedim((0, 1), (-2, -1)).cdouble()
+    expected = torch.linalg.solve(
+        m.mH @ m + 2 * torch.eye(3), b.movedim(1, -1).cdouble().unsqueeze(-1)
+    )
+    torch.testing.assert_close(x, expected.squeeze(-1).movedim(-1, 1).cfloat())

@@ -35,9 +35,11 @@ from ._linop import (
     Pad,
     Ramp,
     RealPart,
+    Sampling,
     _Compose,
     _product,
     adjoint_pair,
+    as_given,
     same,
 )
 from ._runtime import series_library
@@ -622,7 +624,8 @@ class CGPlan(NamedTuple):
     """For one call with the given encoding, right side, shift and iteration cap.
 
     Eligible means automatic selection passed all guards and built a
-    circulant. Explicit choices pass through without a claim about their use.
+    Jacobi or circulant preconditioner. Explicit choices pass through
+    without a claim about their use.
     """
 
     normal: LinearOperator
@@ -631,7 +634,7 @@ class CGPlan(NamedTuple):
     reason: str
 
 
-def _direct_encoding(encoding, normal):
+def _direct_encoding(encoding, normal, *, allow_basis=False):
     """A direct forward NUFFT, optionally after coils, with its actual adjoint."""
     from ._nufft import NUFFT
 
@@ -641,20 +644,24 @@ def _direct_encoding(encoding, normal):
     if tuple(map(type, factors)) not in ((NUFFT,), (NUFFT, Coils)):
         return False
     transform = factors[0]
-    if transform.adjoint or transform.toeplitz or transform.basis is not None:
+    if transform.adjoint or transform.toeplitz:
         return False
-    if encoding.ishape != transform.spatial:
+    shape = transform.spatial
+    if transform.basis is not None:
+        # A basis adds a coefficient axis. A scalar image Jacobi
+        # preconditioner cannot assume that those coefficients decouple.
+        if not allow_basis:
+            return False
+        shape = (transform.basis.shape[0], *shape)
+    if encoding.ishape != shape:
         return False
     # In particular, never infer positivity from a square shape or a
     # Hermitian flag. A stored approximation need not have the same sign.
-    parts = normal._factors()
-    n = len(factors)
-    if len(parts) != 2 * n or not all(
-        same(f, parts[n + i]) and adjoint_pair(parts[n - i - 1], f)
-        for i, f in enumerate(factors)
-    ):
+    if not _paired(factors, normal):
         return False
     tensors = [transform.traj, *(f.weights for f in factors if f.weights is not None)]
+    if transform.basis is not None:
+        tensors.append(transform.basis)
     return all(
         t.device.type == "cpu"
         and t.dtype in (torch.float32, torch.complex64)
@@ -663,11 +670,88 @@ def _direct_encoding(encoding, normal):
     )
 
 
+def _paired(factors, normal):
+    parts = normal._factors()
+    n = len(factors)
+    return len(parts) == 2 * n and all(
+        same(f, parts[n + i]) and adjoint_pair(parts[n - i - 1], f)
+        for i, f in enumerate(factors)
+    )
+
+
+def _cartesian(factors, normal, b, lam):
+    """Jacobi for a full spatial FFT between fixed coils and sample weights."""
+
+    def decline(reason):
+        return CGPlan(normal, None, False, reason)
+
+    mask, transform, coils = factors
+    if transform.axes != tuple(range(1, len(b.shape) + 1)) or not _paired(
+        factors, normal
+    ):
+        return decline("need all spatial FFT axes and the paired Cartesian normal")
+    if b.numel() < _SMALL or not coils.oshape[0]:
+        return decline("too small for Cartesian setup")
+    # Keep one real inverse image. Build from one coil at a time in double.
+    if b.nbytes > _stream.spare(b.device) // 4 or 16 * b.nbytes > _stream.budget(
+        b.device
+    ):
+        return decline("insufficient memory for Jacobi setup")
+    for op in (mask, coils):
+        w = as_given(op)
+        if (
+            w.device != b.device
+            or w.dtype not in (torch.float32, torch.complex64)
+            or w.layout != torch.strided
+            or op.pairs
+            or op._rounded
+            or tracked(w)
+            or getattr(op, "_rewritten", False)
+        ):
+            return decline("need fixed full-precision CPU factors")
+    if not 0 < float(b.norm()) < math.inf:
+        return decline("need a finite, nonzero right side norm")
+    # Every entry of a unitary spatial FFT has squared modulus 1/n.
+    # diag(C.H F.H D.H D F C) = sum_c |C_c|² mean(|D_c|²).
+    weights = as_given(mask).expand(mask.oshape)
+    maps = as_given(coils).expand(coils.oshape)
+    diag = torch.full_like(b, lam, dtype=torch.float64)
+
+    def power(x):
+        squared = x.real.double().square_()
+        if x.is_complex():
+            z = x.imag.double()
+            squared.addcmul_(z, z)
+        return squared
+
+    shared = power(weights[0]).mean() if weights.stride(0) == 0 else None
+    for w, c in zip(weights, maps, strict=True):
+        scale = shared if shared is not None else power(w).mean()
+        diag.add_(power(c).mul_(scale))
+    low, high = map(float, torch.aminmax(diag))
+    bounds = torch.finfo(torch.float32)
+    if not (bounds.tiny <= low <= high <= 1 / bounds.tiny):
+        return decline("unsafe Jacobi diagonal or inverse range")
+    if high / low < _LEAST:
+        return decline("small shifted diagonal spread")
+    inverse = Diagonal(diag.reciprocal_().float())
+    return CGPlan(
+        normal,
+        inverse,
+        True,
+        f"Cartesian Jacobi, shifted diagonal spread {high / low:.3g}",
+    )
+
+
 def cg_plan(encoding, b, *, lam, iters, precond=None, top=None) -> CGPlan:
     """Choose only the preconditioner of a shifted CPU CG solve, on request.
 
-    The encoding supplies the normal. The scale estimate top must already
-    be available for this same normal. The argument for a unique solution
+    Pass precond="auto" to consider Jacobi for Cartesian SENSE, or
+    circulant for a direct NUFFT with an existing scale estimate top.
+    Pass plan.normal and plan.precond to cg with the same lam, iters and
+    fixed inputs. A declined request sets plan.precond to None and
+    records a reason. The circulant is consumed during one solve.
+    The encoding supplies the normal. The argument for a unique solution
     is for exact adjoint pairs with positive shift. It does not certify
     rounding, convergence or finite-step agreement.
     """
@@ -685,10 +769,6 @@ def cg_plan(encoding, b, *, lam, iters, precond=None, top=None) -> CGPlan:
     bounds = torch.finfo(torch.float32)
     if type(lam) not in (float, int) or not bounds.tiny <= lam <= bounds.max:
         return decline("need a positive normal-range FP32 shift")
-    if type(top) not in (float, int) or not bounds.tiny <= top <= bounds.max:
-        return decline("need an existing positive normal-range FP32 scale")
-    if not isinstance(iters, int) or iters < _LEAST or lam >= top * (_LEAST**-2):
-        return decline("short solve or small estimated spread")
     if (
         b.device.type != "cpu"
         or b.layout != torch.strided
@@ -698,6 +778,18 @@ def cg_plan(encoding, b, *, lam, iters, precond=None, top=None) -> CGPlan:
         return decline("need one complex64 CPU image")
     if tracked(b) or live(encoding) or live(normal):
         return decline("need fixed inputs")
+    factors = encoding._factors()
+    if type(encoding) is _Compose and tuple(map(type, factors)) in (
+        (Sampling, FFT, Coils),
+        (Diagonal, FFT, Coils),
+    ):
+        if not isinstance(iters, int) or iters < _LEAST:
+            return decline("short solve")
+        return _cartesian(factors, normal, b, lam)
+    if type(top) not in (float, int) or not bounds.tiny <= top <= bounds.max:
+        return decline("need an existing positive normal-range FP32 scale")
+    if not isinstance(iters, int) or iters < _LEAST or lam >= top * (_LEAST**-2):
+        return decline("short solve or small estimated spread")
     if not _direct_encoding(encoding, normal):
         return decline("need a direct CPU NUFFT and its paired adjoint")
     if not held(normal, b):

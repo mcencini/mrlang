@@ -5,13 +5,24 @@ from __future__ import annotations
 import ctypes
 import math
 import weakref
+from functools import partial
 from typing import NamedTuple
 
 import torch
 
-from . import _mix_solve, _native, _shifted, _stream
+from . import _mix_solve, _native, _precond, _shifted, _stream
 from ._autograd import live, tracked
-from ._linop import FFT, LinearOperator, Mix, _Adjoint, as_given
+from ._linop import (
+    FFT,
+    Coils,
+    Diagonal,
+    LinearOperator,
+    Mix,
+    Sampling,
+    _Adjoint,
+    _once,
+    as_given,
+)
 from ._nufft import NUFFT
 from ._runtime import solver_library
 
@@ -41,6 +52,8 @@ def _sources(a):
             yield op.traj
             if op.weights is not None:
                 yield op.weights
+            if op.basis is not None:
+                yield op.basis
             continue
         spread = vars(op).get("_spread")
         w = vars(op).get("weights")
@@ -57,7 +70,11 @@ def _bindings(a):
 def _check_bindings(a, bindings):
     # A source write may have invalidated derived weights even when the
     # saved tensor itself has not changed. Refresh before comparing.
-    a._renew()
+    # Live factors use saved input versions and a separate numerical
+    # operator. Rebuilding the original in a no_grad backward pass would
+    # replace its bindings and discard the trainable inputs.
+    if not live(a):
+        a._renew()
     current = tuple(_sources(a))
     if len(current) != len(bindings) or any(
         ref() is not w or w is None for ref, w in zip(bindings, current, strict=True)
@@ -69,8 +86,8 @@ class _DataSolution(torch.autograd.Function):
     """Derivative of the unique damped minimizer for a fixed encoding."""
 
     @staticmethod
-    def forward(ctx, b, x, a, options, *weights):
-        ctx.a, ctx.options = a, options
+    def forward(ctx, b, x, a, solve, *weights):
+        ctx.a, ctx.solve = a, solve
         ctx.bindings = _bindings(a)
         ctx.save_for_backward(*weights)
         return x.view_as(x)
@@ -81,12 +98,12 @@ class _DataSolution(torch.autograd.Function):
         weights = ctx.saved_tensors
         _check_bindings(ctx.a, ctx.bindings)
         # A (Aᴴ A + d² I)⁻¹ = (A Aᴴ + d² I)⁻¹ A.
-        grad = least_squares(ctx.a.H, g, **ctx.options).x
+        grad = ctx.solve(ctx.a.H, g).x
         return (grad, None, None, None, *(None for _ in weights))
 
     @staticmethod
     def jvp(ctx, db, *_):
-        return least_squares(ctx.a, db, **ctx.options).x
+        return ctx.solve(ctx.a, db).x
 
 
 def _validate(a, b, implicit):
@@ -117,22 +134,25 @@ def _validate(a, b, implicit):
             continue
         if type(op) is NUFFT:
             # Backward solves with A.H. Verify the same direct pair in
-            # either orientation and save both inputs used by the samples.
-            if tracked(op.traj) or (op.weights is not None and tracked(op.weights)):
-                raise ValueError("need fixed trajectories and sample weights")
+            # either orientation and save all inputs used by the samples.
+            sources = [v for v in (op.traj, op.weights, op.basis) if v is not None]
+            if any(tracked(v) for v in sources):
+                raise ValueError("need fixed trajectories, sample weights and basis")
             forward = op.H if op.adjoint else op
-            if op.traj is not forward.traj or op.weights is not forward.weights:
+            if (
+                op.traj is not forward.traj
+                or op.weights is not forward.weights
+                or op.basis is not forward.basis
+            ):
                 raise ValueError("need matching NUFFT inputs")
-            # A batched transform is eligible only as the direct SENSE
-            # pair. Check the full encoding, including the coil expansion.
-            if forward.batch:
-                _shifted._structure(a.H if op.adjoint else a)
-            else:
-                _shifted._structure(forward)
+            # Verify the full coil expansion for a batched transform.
+            encoding = (a.H if op.adjoint else a) if forward.batch else forward
+            if forward.toeplitz or not _precond._direct_encoding(
+                encoding, encoding.N, allow_basis=True
+            ):
+                raise ValueError("need a direct NUFFT with a verified paired adjoint")
             if implicit:
-                weights.append(op.traj)
-                if op.weights is not None:
-                    weights.append(op.weights)
+                weights.extend(sources)
             continue
         _shifted._structure(op)
         if implicit:
@@ -216,7 +236,8 @@ def least_squares(
     To also consider a direct reduction and CG, set allow_normal=True
     with method="auto". Pin either with method="direct" or "cg".
     Both require positive damping. Direct solves support a fixed dense
-    Mix with an optional unitary FFT on either or both sides.
+    Mix with an optional unitary FFT on either or both sides, and
+    eligible Cartesian SENSE alias groups on a product grid.
     The state cap counts solver vectors including x, excluding b and
     operator work. Direct factorization needs an uncapped solve.
     For weighted least squares supply W @ A and W(b) with W the square root
@@ -291,7 +312,8 @@ def least_squares(
         if not result.converged:
             raise RuntimeError("implicit least-squares solve did not converge")
         if tracked(b):
-            options = dict(
+            replay = partial(
+                least_squares,
                 method=method,
                 damp=damp,
                 tol=tol,
@@ -300,7 +322,7 @@ def least_squares(
                 max_state_bytes=max_state_bytes,
                 implicit=True,
             )
-            x = _DataSolution.apply(b, result.x, a, options, *weights)
+            x = _DataSolution.apply(b, result.x, a, replay, *weights)
             return result._replace(x=x)
     return result
 
@@ -361,6 +383,155 @@ def lsmr(a, b, **options):
     return least_squares(a, b, method="lsmr", **options)
 
 
+class _Aliases(NamedTuple):
+    mask: LinearOperator
+    transform: LinearOperator
+    coils: LinearOperator
+    strides: tuple[int, ...]
+    offsets: tuple[int, ...]
+    gain: torch.Tensor | None
+
+    @property
+    def count(self):
+        return math.prod(self.strides)
+
+    def group(self, x):
+        # Split each image axis into (copy, site), then put the copies
+        # together as a single Mix dimension. Leave a leading coil alone.
+        d = len(self.strides)
+        for i, stride in enumerate(self.strides):
+            x = x.unflatten(i - d, (stride, -1))
+        x = x.movedim(tuple(range(-2 * d, 0, 2)), tuple(range(-2 * d, -d)))
+        return x.flatten(-2 * d, -d - 1)
+
+    def interleave(self, x):
+        d = len(self.strides)
+        x = x.unflatten(-d - 1, self.strides)
+        return x.movedim(tuple(range(-2 * d, -d)), tuple(range(-2 * d, 0, 2)))
+
+    def phase(self, device):
+        phase = None
+        if any(self.offsets):
+            # Each sampled axis contributes its relative Fourier phase.
+            # Solve for phase * x, keeping the original columns of M.
+            from ._lattice import _turn
+
+            indices = torch.unravel_index(
+                torch.arange(self.count, device=device), self.strides
+            )
+            turns = sum(
+                j.double() * offset / stride
+                for j, offset, stride in zip(
+                    indices, self.offsets, self.strides, strict=True
+                )
+                if offset
+            )
+            phase = _turn(turns).view(self.count, *([1] * len(self.strides)))
+        return phase
+
+    def solve(self, b, lam, tol, dual, *, tile=1024, single=False):
+        # In phase-adjusted coordinates the projector averages R copies.
+        # At each short-grid site the normal is M.H G² M / R for the coil
+        # matrix M and diagonal gains G. See docs/design/least-squares.md.
+        r = self.count
+        w = self.group(as_given(self.coils).expand(self.coils.oshape))
+        local = Mix(w, w.shape[1:])
+        phase = self.phase(b.device)
+        if dual:
+            data = self.group(b)
+            if phase is not None:
+                data = phase * data
+        else:
+            image = self.transform.H(self.mask.H(b))
+            data = image[tuple(slice(n) for n in local.oshape)]
+        result = _mix_solve.shifted(
+            local,
+            data,
+            lam=lam,
+            tol=tol,
+            normal_divisor=r,
+            tile=tile,
+            single=single,
+            row_gain=self.gain,
+            project="solution" if dual else "rhs",
+        )
+        if dual:
+            # Broadcast before restoring the original grid to avoid a
+            # second full-size copy when applying the phase correction.
+            full = self.interleave(result.div_(r).unsqueeze(1).expand_as(w))
+            if phase is not None:
+                full = full * self.interleave(phase).conj()
+            return self.mask(self.transform(full.reshape(self.coils.oshape)))
+        if phase is not None:
+            result.mul_(phase.conj())
+        return self.interleave(result).reshape(self.coils.ishape).contiguous()
+
+
+def _aliases(a, limit, *, for_solve=True):
+    """Recognize regular sampling. Direct solves need 2 to ncoils aliases.
+    Stationary echo fits check their own penalized Hessian instead.
+    """
+    factors = a._factors()
+    if len(factors) != 3:
+        return None
+    mask, transform, coils = factors
+    if (
+        type(mask) not in (Sampling, Diagonal)
+        or type(coils) is not Coils
+        or not _shifted._unitary_fft(transform)
+    ):
+        return None
+    fft = transform.op if type(transform) is _Adjoint else transform
+    if 0 in fft.axes:
+        return None
+    # Infer a product lattice from the support projections. Each one
+    # determines a candidate stride and a residue, never eligibility.
+    pattern = _once(as_given(mask).expand(mask.oshape))
+    strides = [1] * len(coils.ishape)
+    offsets = [0] * len(coils.ishape)
+    selected = pattern
+    for axis in fft.axes:
+        n = pattern.size(axis)
+        if n == 1:
+            continue
+        line = pattern.any(dim=tuple(i for i in range(pattern.ndim) if i != axis))
+        kept = int(torch.count_nonzero(line))
+        if not kept or n % kept:
+            return None
+        r = n // kept
+        if r == 1:
+            continue
+        strides[axis - 1] = r
+        count = math.prod(strides)
+        if for_solve and count > coils.oshape[0]:
+            return None
+        if count > 8 or (limit is not None and count > limit):
+            return None
+        first = line[:r].nonzero().flatten()
+        if first.numel() != 1:
+            return None
+        start = int(first[0])
+        selected = selected.movedim(axis, 0)[start::r].movedim(0, axis)
+        offset = (start - (n // 2 if fft.centered else 0)) % r
+        offsets[axis - 1] = -offset if type(transform) is _Adjoint else offset
+    # Every acquired magnitude must be positive and constant per coil.
+    # This rejects holes, extra lines and nonseparable masks across coils.
+    if for_solve and math.prod(strides) == 1:
+        return None
+    if int(pattern.count_nonzero()) != selected.numel():
+        return None
+    gain = None
+    if not torch.equal(selected, pattern.new_ones(()).expand_as(selected)):
+        first = selected[(slice(None),) + (0,) * len(strides)]
+        ref = first.view(-1, *([1] * len(strides))).expand_as(selected)
+        if not _shifted._equal_power(selected, ref):
+            return None
+        gain = first.cdouble().abs().expand(coils.oshape[0])
+        if not bool((torch.isfinite(gain) & (gain > 0)).all()):
+            return None
+    return _Aliases(mask, transform, coils, tuple(strides), tuple(offsets), gain)
+
+
 class _MixReduction(NamedTuple):
     local: LinearOperator
     output_fft: LinearOperator | None
@@ -390,11 +561,17 @@ def _reduction(a, limit):
     reduction = _local_reduction(a, limit)
     if reduction is not None:
         return False, reduction
+    aliases = _aliases(a, limit)
+    if aliases is not None:
+        return False, aliases
     # A pinned VJP can use the original image-side reduction.
     if limit is None:
         reduction = _local_reduction(a.H, None)
         if reduction is not None:
             return True, reduction
+        aliases = _aliases(a.H, None)
+        if aliases is not None:
+            return True, aliases
     return None
 
 
@@ -428,6 +605,10 @@ class _Pair(LinearOperator):
 
 
 def _cg(a, rhs, lam, tol, iters, check):
+    return _cg_normal(_Pair(a), rhs, lam, tol, iters, check)
+
+
+def _cg_normal(gram, rhs, lam, tol, iters, check):
     fn = getattr(solver_library("cpu"), "mrlang_cpu_least_squares_cg", None)
     if fn is None:
         raise RuntimeError("rebuild the CPU solver library for least-squares CG")
@@ -436,7 +617,7 @@ def _cg(a, rhs, lam, tol, iters, check):
     fn.restype = i64
     x = torch.zeros_like(rhs)
     pool = _native.Pool([x, rhs, torch.empty_like(x), torch.empty_like(x)])
-    pair = _native.Program(_Pair(a), pool)
+    pair = _native.Program(gram, pool)
     normal = pair.struct()
     steps = pool.finish(
         fn(
@@ -455,7 +636,23 @@ def _cg(a, rhs, lam, tol, iters, check):
 
 
 @torch.no_grad()
-def _normal_solve(a, b, damp, tol, iters, check, size, method, reason, reduction, dual):
+def _normal_solve(
+    a,
+    b,
+    damp,
+    tol,
+    iters,
+    check,
+    size,
+    method,
+    reason,
+    reduction,
+    dual,
+    *,
+    alias_tile=1024,
+    single=False,
+    cg_gram=None,
+):
     lam = damp**2
     with _stream.reserve(b, size / b.nbytes):
         # CG overwrites its starting residual. Even an adjoint returning a
@@ -468,13 +665,28 @@ def _normal_solve(a, b, damp, tol, iters, check, size, method, reason, reduction
         if not initial:
             x = torch.zeros_like(rhs)
             reason = "stationary zero start"
+        elif isinstance(reduction, _Aliases):
+            x = reduction.solve(b, lam, tol, dual, tile=alias_tile, single=single)
+            reason = f"independent SENSE alias groups of {reduction.count}"
+            if reduction.gain is not None:
+                reason += " with sample weights"
+            if any(reduction.offsets):
+                reason += " with phase correction"
+            if dual:
+                reason += " on the data side"
         elif isinstance(reduction, _MixReduction):
             # Keep the adjoint product inside the complex128 tile on either
             # side of the solve. The native rhs above sets the stopping scale.
             local, output_fft, input_fft = reduction
             data = output_fft.H(b) if output_fft is not None else b
             x = _mix_solve.shifted(
-                local, data, lam=lam, tol=tol, project="solution" if dual else "rhs"
+                local,
+                data,
+                lam=lam,
+                tol=tol,
+                project="solution" if dual else "rhs",
+                tile=alias_tile,
+                single=single,
             )
             del data
             reason = "independent dense Mix blocks"
@@ -485,6 +697,14 @@ def _normal_solve(a, b, damp, tol, iters, check, size, method, reason, reduction
                 reason += " in Fourier coordinates"
             if output_fft is not None:
                 reason += " after undoing the output FFT"
+        elif dual and method == "cg":
+            # Keep the recurrence on the smaller side of a wide encoding.
+            # Use A.H (A A.H + lam I)^-1 b and check the original system.
+            # Release the large stopping-scale vector before allocating CG.
+            rhs = b.clone(memory_format=torch.contiguous_format)
+            y, steps = _cg(a.H, rhs, lam, tol, iters, check)
+            x = a.H(y)
+            del y
         elif dual:
             y, _, reason = _shifted._direct(a.H, b, lam, tol, *reduction)
             x = a.H(y)
@@ -492,11 +712,17 @@ def _normal_solve(a, b, damp, tol, iters, check, size, method, reason, reduction
             reason += " on the data side"
         elif reduction is not None:
             x, _, reason = _shifted._direct(a, rhs, lam, tol, *reduction)
+        elif cg_gram is not None:
+            x, steps = _cg_normal(cg_gram, rhs, lam, tol, iters, check)
         else:
             x, steps = _cg(a, rhs, lam, tol, iters, check)
         del rhs
         r = a(x) - b
-        g = a.H(r) + lam * x
+        if dual and method == "cg":
+            # Keep x, A.H(r) and g, without another scaled copy of x.
+            g = torch.add(a.H(r), x, alpha=lam)
+        else:
+            g = a.H(r) + lam * x
         residual = float(torch.linalg.vector_norm(r, dtype=torch.complex128))
         normal = float(torch.linalg.vector_norm(g, dtype=torch.complex128))
         if not math.isfinite(residual) or not math.isfinite(normal):
@@ -510,7 +736,7 @@ def _normal_solve(a, b, damp, tol, iters, check, size, method, reason, reduction
         residual,
         normal,
         initial,
-        steps + 1,
-        steps + 2 + int(dual and initial > 0),
+        (steps if cg_gram is None else 0) + 1,
+        (steps if cg_gram is None else 0) + 2 + int(dual and initial > 0),
         size,
     )
