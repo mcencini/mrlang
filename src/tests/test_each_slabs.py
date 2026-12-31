@@ -2,10 +2,9 @@
 
 import random
 
+import mrlang as mr
 import pytest
 import torch
-
-import mrlang as mr
 from mrlang import _rewrite, _runtime, _stream
 from mrlang._call import extension
 
