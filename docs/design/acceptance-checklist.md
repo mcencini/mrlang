@@ -393,7 +393,8 @@ negative results. Each item below links back by issue number to phase 1.
   - [x] CPU scope. [Verify source partitions](cpu-numerical-audit.md#source-and-partition-correspondence), finite moments, coupled fixed-point responses and calibration. Device correspondence remains open.
 - [ ] **412.07** S7. Complete the independent #151 host and A40 evaluation under the agreed protocol.
   - [x] [Replay one repaired-choice development start](scheduling-acceptance.md#repaired-choice-on-one-development-start). Count all 248 primary hits, 184 with zero allowance and 246 at 1% sensitivity. Keep the aggregate open.
-  - [ ] Report correctness, adjoints, whole solves and measured peaks. Compare a tractable exhaustive subset, top-k coverage, median and tail losses, randomized repeated timings, spread, build, size and first use.
+  - [x] CPU scope. [Measure fresh trials and independent full solves](host-solve-audit.md) across the entire runnable small space, including accuracy, adjoints, time, process peaks and packaging.
+  - [ ] Device scope. Report correctness, adjoints, whole solves and measured peaks. Compare a tractable exhaustive subset, top-k coverage, median and tail losses, randomized repeated timings, spread, build, size and first use.
   - [x] Record the [independent campaign judgment](https://github.com/mcencini/mrlang/issues/412#issuecomment-8252435771). Candidate `e74adb02` failed acceptance with 238 of 248 hits. The result stands. No evaluation inputs or rows are used for CPU development.
 
 ### CPU evidence for the evaluations
@@ -414,7 +415,7 @@ negative results. Each item below links back by issue number to phase 1.
 - [x] (259.10) Compare manual, pinned and automatic choices on complete CPU programs, including [nonlinear joint fitting and derivative costs](echo-selection.md).
 - [x] (287.08) [Measure halo, intermediate storage and process peaks](stencil-mri.md) in masked CPU reconstructions, with separate continuum convergence tests.
 - [x] (173.04–05) [Check CPU numerical and uncertainty bounds against the implementation](cpu-numerical-audit.md).
-- [ ] (412.07) Record the independent host evaluation when released under the agreed protocol. Development replays cannot substitute for it.
+- [x] (412.07) Record the [independent host evaluation](host-solve-audit.md) with a fresh decision before measuring each alternative. The final fresh-case campaign is A40-only.
 
 ### Shared evidence required by the parents
 
