@@ -22,11 +22,9 @@ def columns(source):
     pulses = functions["_profile_pulses"]
     if (
         len(pulses) != 4
-        or ast.unparse(pulses[0])
-        != "ids = "
+        or ast.unparse(pulses[0]) != "ids = "
         "_profile_input(fixed[0], 2, torch.int32, 'pulse indices', device=device)"
-        or ast.unparse(pulses[1])
-        != "values = "
+        or ast.unparse(pulses[1]) != "values = "
         "_profile_input(fixed[1], 2, torch.float32, 'pulse values', device=device)"
         or not isinstance(pulses[2], ast.If)
         or pulses[2].orelse
