@@ -88,10 +88,15 @@ static_assert(sizeof(Factor) == 44 * 8, "the caller counts 44 words to a factor"
 /// as they are stored.
 enum Number : unsigned {
   COMPLEX = 0, REALS = 2, BF16 = 3, PAIRS = 4, REAL_PART = 6, AS_IT_IS = 7, SQUARES = 8, BF16_SQUARES = 9, PHASES = 10,
-  MADE = 12 ///< complex, from a `Kernel`
+  MADE = 12, ///< complex, from a `Kernel`
+  REAL_FIRST = 14, COMPLEX_FIRST = 16 ///< of a group's first images alone (`Weight::first`)
 };
+/// Such weights count in the bits of an address from this one on.
+constexpr int COUNTED = 56;
+inline bool counts(unsigned number) { return number == REAL_PART || number / 2 * 2 == COMPLEX; }
+inline unsigned first_kind(unsigned number) { return number == REAL_PART ? unsigned(REAL_FIRST) : COMPLEX_FIRST + number % 2; }
 inline int64_t bytes_of(unsigned number) {
-  return number == PHASES ? 0 : number / 2 * 2 == COMPLEX || number / 2 * 2 == MADE ? 8 : number == BF16 || number == BF16_SQUARES ? 2 : 4;
+  return number == PHASES ? 0 : number / 2 * 2 == COMPLEX || number / 2 * 2 == COMPLEX_FIRST || number / 2 * 2 == MADE ? 8 : number == BF16 || number == BF16_SQUARES ? 2 : 4;
 }
 inline unsigned conjugate(unsigned n) {
   const unsigned kind = n / 2 * 2;
@@ -331,6 +336,8 @@ struct Limits {
   bool groups = false; ///< a group with its matrix there and back along an outer axis too: not by the rules
   bool listed = false; ///< whether a pick can go sample by sample (`by_samples`): not by the rules
   bool orders = false; ///< the transforms along the two outer axes in either order: not by the rules
+  bool firsts = true;  ///< a group with its matrix also has weights of its first images alone; else
+                       ///< those are put on in a pass before or behind it, one image at a time
 };
 
 namespace detail {
@@ -354,7 +361,7 @@ struct Token {
   std::vector<int64_t> moved; ///< which image of the input an image of the output is
   int axis = 0;
   int64_t length = 0;
-  int64_t reals = 0; ///< the images that become real, or have the weights, the first ones
+  int64_t reals = -1; ///< so many images, the first ones, become real or have the weights; -1: all
   Table table;
   Phase phase;
   Kernel kernel;
@@ -384,6 +391,11 @@ struct Token {
     if (n > 1 && (kind == POINT || kind == MIX) && (s[d] != 0 || (line != 0 && d == 2)))
       return false;
     return std::all_of(terms.begin(), terms.end(), [&](const Token &t) { return t.even(d, n); });
+  }
+  /// Whether only the first images, not none and not all, become real or have the weights.
+  bool partial() const {
+    return terms.empty() ? reals > 0 && reals < before
+                         : std::any_of(terms.begin(), terms.end(), [](const Token &t) { return t.partial(); });
   }
   /// The term that has the `k`-th of `count` things, and which of its own that is.
   const Token &term(int64_t &k, int64_t count) const {
@@ -867,7 +879,6 @@ struct Maker {
         for (int d = 0; d < 3; ++d)
           if (go[d] == 1)
             t.s[d] = 0;
-        t.reals = std::max(t.before, t.after);
         if (g.flags & Factor::FIRST) {
           if (li < 1 || t.wider || t.narrower)
             return no("weights of a part of an image");
@@ -1252,6 +1263,14 @@ struct Maker {
     return k;
   }
 
+  /// Whether a pass with a matrix may have what lies between tokens `begin` and `end`.
+  bool grouped_by(size_t begin, size_t end) const {
+    for (size_t k = begin; k < end; ++k)
+      if (!limits.firsts && tokens[k].partial())
+        return false;
+    return true;
+  }
+
   /// Which token goes into which pass.
   bool draft() {
     const size_t n = tokens.size();
@@ -1278,7 +1297,7 @@ struct Maker {
         const size_t other = next_core(end);
         if (!t.packed && t.from <= limits.most && other < n && tokens[other].kind == Token::MIX && !tokens[other].packed &&
             (nullptr == t.blend.data) == (nullptr == tokens[other].blend.data) &&
-            alone(end, other) && weights(end, other) <= limits.weights &&
+            alone(end, other) && grouped_by(end, other) && weights(end, other) <= limits.weights &&
             tokens[other].from == t.to && tokens[other].to == t.from &&
             tokens[other].outer == t.outer && tokens[other].inner == t.inner)
           end = other + 1;
@@ -1317,7 +1336,7 @@ struct Maker {
                           a.centred == b.centred && a.length == b.length && w.n == v.n &&
                           w.lo[along] == 0 && v.lo[along] == 0;
         const bool kept = !matrix || tokens[cores[i + 1].end - 1].to == images;
-        const bool apart = matrix ? alone(cores[i].end, cores[i + 1].begin) &&
+        const bool apart = matrix ? grouped_by(cores[i].end, cores[j].begin) && alone(cores[i].end, cores[i + 1].begin) &&
                                         alone(cores[i + 1].end, cores[j].begin)
                                   : alone(cores[i].end, cores[j].begin);
         bool phased = false; // which only a ROUND has, if not all may
@@ -1426,8 +1445,11 @@ struct Maker {
       size_t p = from, q = to; // up to p the one before may, from q on the one after
       if (before && holds(joined[i - 1].kind))
         p = reach(from, to, &Token::wider);
+      while (before && joined[i - 1].kind == Pass::MATRIX && !grouped_by(from, p))
+        --p;
       while (after && holds(joined[i].kind) && q > from && !tokens[q - 1].narrower &&
-             weights(q - 1, to) <= limits.weights)
+             weights(q - 1, to) <= limits.weights &&
+             (joined[i].kind != Pass::MATRIX || grouped_by(q - 1, q)))
         --q;
       p = std::min(p, q);
       if (before) {
@@ -1551,7 +1573,7 @@ struct Maker {
   Weight weight(size_t k, int64_t image) const {
     const Token &t = tokens[k].term(image, std::max(tokens[k].before, tokens[k].after));
     Weight w;
-    w.number = image >= t.reals ? AS_IT_IS : t.kind == Token::REAL ? REAL_PART : t.number;
+    w.number = t.reals >= 0 && image >= t.reals ? AS_IT_IS : t.kind == Token::REAL ? REAL_PART : t.number;
     if (w.number == REAL_PART || w.number == AS_IT_IS)
       return w;
     const int64_t at = offset_of(t, image);
@@ -1617,7 +1639,9 @@ struct Maker {
         else if (step != (*out)[k].step)
           return false;
       }
-    return true;
+    return std::all_of(out->begin(), out->end(), [&](const Weight &w) {
+      return w.first == 0 || (counts(w.number) && w.step == 0 && each.size() < 128);
+    });
   }
   static bool grouped(const std::vector<int64_t> &each, Place *p) {
     p->image = each[0];

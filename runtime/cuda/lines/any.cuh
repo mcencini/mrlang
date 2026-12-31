@@ -33,6 +33,14 @@ inline unsigned long long mrlang_upper_half(unsigned long long a, unsigned long 
 }
 #endif
 
+#ifdef MRLANG_LINES_LIBRARY
+/* Weights that only the first `images` of a group have count in the upper bits of their address,
+ * where no array has any: up to 0 at the first image without them.  All of the group share them.
+ * On a card they are put on in a pass of their own (`Limits::firsts`). */
+inline const char* counted(const char* w, int64_t images) { return (const char*)((uintptr_t)w - ((uintptr_t)images << compose::COUNTED)); }
+inline const cplx* first_of(const char* from) { return (const cplx*)((uintptr_t)from & (((uintptr_t)1 << compose::COUNTED) - 1)); }
+#endif
+
 /* `v` times the number at place `k` from `from` on, of a kind (`compose::Number`). */
 MRLANG_DEVICE cplx weighed(cplx v, const char* from, size_t k, unsigned kind)
 {
@@ -46,6 +54,11 @@ MRLANG_DEVICE cplx weighed(cplx v, const char* from, size_t k, unsigned kind)
 	case compose::REAL_PART: v.y = 0.f; return v;
 	case compose::SQUARES: { const float w = ((const float*)from)[k]; return cscale(v, w * w); }
 	case compose::BF16_SQUARES: { const float w = widen(((const __nv_bfloat16*)from)[k]); return cscale(v, w * w); }
+#ifdef MRLANG_LINES_LIBRARY
+	case compose::REAL_FIRST: v.y = ((ptrdiff_t)from < 0) ? 0.f : v.y; return v;
+	case compose::COMPLEX_FIRST: return ((ptrdiff_t)from < 0) ? cmul(v, first_of(from)[k]) : v;
+	case compose::COMPLEX_FIRST + 1: return ((ptrdiff_t)from < 0) ? cmulc(v, first_of(from)[k]) : v;
+#endif
 	default: return v;
 	}
 }
@@ -111,20 +124,12 @@ struct Divisor {
 	}
 };
 
-/* Weights that only the first images of a group have say in their kind how many those are, so
- * that nothing takes them for weights of all.  `kind_of`: the kind for image `image`. */
-inline MRLANG_BOTH_MEMBER unsigned kind_first(unsigned kind, unsigned images) { return kind | (images << 8); }
-inline MRLANG_BOTH_MEMBER unsigned kind_of(unsigned kind, unsigned image)
-{
-	return (kind < 256u) ? kind : (image < (kind >> 8)) ? (kind & 255u) : (unsigned)compose::AS_IT_IS;
-}
-
 struct Listed {
 
 	const char* w;
 	ptrdiff_t step;		/* bytes to those of the next image of a group */
 	unsigned s0, s1, s2;	/* entries for a step along each axis */
-	unsigned kind;		/* and of how many images (`kind_of`) */
+	unsigned kind;
 #ifdef MRLANG_LINES_LIBRARY
 	const unsigned* only[2] = { nullptr, nullptr };	/* of weights for some places alone: which one a place is */
 
@@ -262,15 +267,15 @@ struct List {
 		if (0 == many)
 			return v;
 
-		v = weighed(v, l0.w + (ptrdiff_t)image * l0.step, l0.at(a, b, c), kind_of(l0.kind, image));
+		v = weighed(v, l0.w + (ptrdiff_t)image * l0.step, l0.at(a, b, c), l0.kind);
 
 		if (1 == many)
 			return v;
 
-		v = weighed(v, l1.w + (ptrdiff_t)image * l1.step, l1.at(a, b, c), kind_of(l1.kind, image));
+		v = weighed(v, l1.w + (ptrdiff_t)image * l1.step, l1.at(a, b, c), l1.kind);
 
-		if (many > 2) v = weighed(v, l2.w + (ptrdiff_t)image * l2.step, l2.at(a, b, c), kind_of(l2.kind, image));
-		if (many > 3) v = weighed(v, l3.w + (ptrdiff_t)image * l3.step, l3.at(a, b, c), kind_of(l3.kind, image));
+		if (many > 2) v = weighed(v, l2.w + (ptrdiff_t)image * l2.step, l2.at(a, b, c), l2.kind);
+		if (many > 3) v = weighed(v, l3.w + (ptrdiff_t)image * l3.step, l3.at(a, b, c), l3.kind);
 		return v;
 	}
 
@@ -284,11 +289,6 @@ struct List {
 		l.f1.w += i * f1.step;
 		l.f2.w += i * f2.step;
 		l.f3.w += i * f3.step;
-
-		for (Listed* const f : { &l.f0, &l.f1, &l.f2, &l.f3 })
-			if (f->kind > 255u)
-				f->kind = ((f->kind >> 8) > i) ? f->kind - (i << 8) : (unsigned)compose::AS_IT_IS;
-
 		return l;
 	}
 	void beside(const List& b)

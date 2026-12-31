@@ -1210,8 +1210,8 @@ def test_a_basis_between_transforms_of_planes(some, library, monkeypatch):
 @pytest.mark.parametrize("some", range(4))
 def test_a_signal_model_inside_an_encoding(some, library, monkeypatch):
     """A matrix for every voxel from tissue parameters, of which the first ones alone
-    are real and have the amplitude: alone, before the coils and transforms, behind them, and
-    there and back, in every way there is."""
+    are real and have the amplitude: alone or before coils and transforms, there, back
+    and both, in several of the ways there are."""
     lib, many, _ = library
     monkeypatch.setattr(_composed, "_library", lambda device: _composed._entries(lib))
     for seed in range(100 * some, 100 * some + many // 10):
