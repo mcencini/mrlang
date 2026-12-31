@@ -509,8 +509,10 @@ The derivative that maps of uncertainty take is compared with the same gradients
 `in_place` and `placed_apart` are the statements behind it. That the C++ finds when an
 array is needed for the last time is not proved, only checked so. Broken on purpose, by
 taking the memory of an array one operation too early or by writing where an operation still
-reads, the lists fail. Not covered: solves that wait in host memory, arrays in half
-precision, and a card.
+reads, the lists fail. The same lists run once more with arrays that wait in host memory
+while a linear solve runs, any number of those that may (`wait` in `list.h`); 16,000 lists
+with memory filled as it is freed gave no wrong number. Not covered: the copies between a
+card and its host, arrays in half precision, and a card.
 
 ## Reproducing proof checks
 
