@@ -112,6 +112,14 @@ void times(const cplx* x, const char* w, size_t s, cplx* y, size_t n, float h)
 template <bool ADDS>
 void times(const cplx* x, const char* w, size_t s, unsigned kind, cplx* y, size_t n, float h = 1.f)
 {
+	if (kind >= compose::REAL_FIRST) {	/* of the first images of a group alone */
+
+		const bool has = (ptrdiff_t)w < 0;
+
+		kind = !has ? (unsigned)compose::AS_IT_IS : (compose::REAL_FIRST == kind) ? (unsigned)compose::REAL_PART : kind - compose::COMPLEX_FIRST;
+		w = reinterpret_cast<const char*>(first_of(w));
+	}
+
 	switch (kind) {
 	case 0: times<0, ADDS>(x, w, s, y, n, h); return;
 	case 1: times<1, ADDS>(x, w, s, y, n, h); return;
@@ -1500,6 +1508,16 @@ static bool listed(const std::vector<compose::Weight>& w, const compose::Triple&
 			if (!told(given, &data))
 				return false;
 
+			if (0 != one.first) {	/* of the first images alone */
+#ifdef MRLANG_LINES_LIBRARY
+				*all[l->n++] = Listed{ counted(data, one.first), (ptrdiff_t)1 << compose::COUNTED, (unsigned)one.s[0], (unsigned)one.s[1], (unsigned)one.s[2],
+					compose::first_kind(one.number) };
+				continue;
+#else
+				return false;
+#endif
+			}
+
 			*all[l->n++] = Listed{ data, (ptrdiff_t)one.step, (unsigned)one.s[0], (unsigned)one.s[1], (unsigned)one.s[2], one.number };
 			continue;
 		}
@@ -2036,7 +2054,8 @@ struct Any {
 	std::vector<double> numbers;	/* of the weights that follow from their place, of the next run */
 	std::vector<const char*> given;	/* and the arrays of those that are told with it */
 	std::vector<compose::Cut::Move> moves;	/* whose places they are (`mrlang_lines_any_at`) */
-	std::vector<std::vector<char>> packs;	/* and what is packed for them */
+	std::vector<std::vector<char>> packs;	/* and what is packed for so many of them */
+	int64_t places = 0;	/* 0: this is a product by itself */
 	bool spends = false;	/* whether that run may write over its input */
 
 	/* Where each image lies that is read, written and kept between the passes, if they do not
@@ -5364,6 +5383,7 @@ static compose::Limits limits_of(void)
 	compose::Limits all = { MRLANG_ANY_MOST, MRLANG_LISTED, takes_length, takes_group, cut, !MRLANG_ANY_TABLES, !MRLANG_ANY_TABLES, MRLANG_ANY_TABLES, MRLANG_ANY_TABLES, true };
 
 	all.groups = all.listed = all.halves = all.orders = MRLANG_ANY_TABLES;
+	all.firsts = !MRLANG_ANY_TABLES;	/* asked for at every value, they cost all kernels of a card registers */
 	return all;
 }
 
@@ -5587,8 +5607,49 @@ extern "C" int64_t mrlang_lines_any_counts(const void* any, double* rows, int64_
 	return (int64_t)all->size();
 }
 
+#ifdef MRLANG_LINES_LIBRARY
+/* Places after one another (`mrlang_lines_any_few`), each with the arrays that are its own. */
+static int row(const Any* a, const cplx* src, cplx* dst, int64_t places, int64_t from, bool keep)
+{
+	const int64_t image = a->plan.inputs * a->plan.input[0] * a->plan.input[1] * a->plan.input[2];
+	std::atomic<int> bad{ 0 };
+
+	const auto run = [&](size_t begin, size_t end) {
+
+		static thread_local std::vector<const char*> here;
+		const std::vector<const char*>* const before = arrays_here();
+
+		here.resize(a->moves.size());
+		arrays_here() = &here;
+
+		for (size_t p = begin; p < end; p++) {
+
+			for (size_t k = 0; k < here.size(); k++)
+				here[k] = a->given[k] + (from + (int64_t)p) * a->moves[k].next();
+
+			if (const int code = a->run(src + (int64_t)p * image, dst + (int64_t)p * image, keep))
+				bad = code;
+		}
+
+		arrays_here() = before;
+	};
+
+	/* A thread takes whole places, where there are enough for all. */
+	if (places < threads_of())
+		run(0, (size_t)places);
+	else
+		over_threads((size_t)places, run);
+
+	return bad;
+}
+#endif
+
 extern "C" int mrlang_lines_any_run(const void* any, const void* src, void* dst, int adds)
 {
+#ifdef MRLANG_LINES_LIBRARY
+	if (const Any* const a = static_cast<const Any*>(any); 0 != a->places)
+		return row(a, (const cplx*)src, (cplx*)dst, a->places, 0, 0 != adds);
+#endif
 	return static_cast<const Any*>(any)->run((const cplx*)src, (cplx*)dst, 0 != adds);
 }
 
@@ -5680,8 +5741,9 @@ extern "C" int mrlang_lines_any_at(void* any, int64_t first)
 	Any& a = *static_cast<Any*>(any);
 
 	a.given.resize(a.moves.size());
+#ifdef MRLANG_LINES_LIBRARY
 	a.packs.resize(a.moves.size());
-
+#endif
 	for (size_t k = 0; k < a.moves.size(); k++) {
 
 		const compose::Cut::Move& m = a.moves[k];
@@ -5691,12 +5753,19 @@ extern "C" int mrlang_lines_any_at(void* any, int64_t first)
 		if (0 == m.entry)
 			continue;
 
-		a.packs[k].resize((size_t)m.bytes());
+		/* What all places share is packed once. */
+		const int64_t places = (0 != m.step) ? a.places : 1;
+		const bool there = (0 == m.step) && !a.packs[k].empty();
+
+		a.packs[k].resize((size_t)(places * m.bytes()));
 		a.given[k] = a.packs[k].data();
+
+		if (there)
+			continue;
 
 		over_threads((size_t)m.rows(), [&](size_t begin, size_t end) {
 
-			m.pack(first, a.packs[k].data(), (int64_t)begin, (int64_t)end);
+			m.pack(first, places, a.packs[k].data(), (int64_t)begin, (int64_t)end);
 		});
 #endif
 	}
@@ -5706,16 +5775,16 @@ extern "C" int mrlang_lines_any_at(void* any, int64_t first)
 
 /* The passes of `size` neighbours along `axis` of the image, where no factor looks from one place
  * to another (runtime/common/cut.h), or null: `why` there are none.  They are the first ones until
- * `mrlang_lines_any_at` says which: their weights are read where they lie. */
+ * `mrlang_lines_any_at` says which.  A card runs them together, on an image whose axes lie as they
+ * did, and reads the weights where they are.  A processor has the places in front, and runs one
+ * after the other (`mrlang_lines_any_row`), whose weights stay in its cache. */
 extern "C" void* mrlang_lines_any_few(const void* any, int64_t axis, int64_t size, int64_t* found, const char** why)
 {
 #ifdef MRLANG_LINES_LIBRARY
-	const bool packed = true;	/* a line of the cache has several places, and memory is far */
+	const compose::Cut c = compose::cut(static_cast<const Any*>(any)->factors, axis, 1, nullptr, nullptr, true);
 #else
-	const bool packed = false;
+	const compose::Cut c = compose::cut(static_cast<const Any*>(any)->factors, axis, size);
 #endif
-	const compose::Cut c = compose::cut(static_cast<const Any*>(any)->factors, axis, size, nullptr, nullptr, packed);
-
 	*why = c.why;
 
 	void* const few = c.why ? nullptr : mrlang_lines_any(c.factors.data(), (int64_t)c.factors.size(), found, why);
@@ -5723,11 +5792,20 @@ extern "C" void* mrlang_lines_any_few(const void* any, int64_t axis, int64_t siz
 	if (few) {
 
 		static_cast<Any*>(few)->moves = c.moves;
+		static_cast<Any*>(few)->places = size;
 		mrlang_lines_any_at(few, 0);
 	}
 
 	return few;
 }
+
+#ifdef MRLANG_LINES_LIBRARY
+/* So many of the places of `mrlang_lines_any_few` from `from` on, each a problem of its own. */
+extern "C" int mrlang_lines_any_row(const void* src, const void*, void* dst, void*, int64_t places, int64_t any, int64_t from)
+{
+	return queried() ? ABLE | ADDS : row((const Any*)any, (const cplx*)src, (cplx*)dst, places, from, keeps());
+}
+#endif
 
 /* How many images `any` reads and writes, and whether each may lie at an address of its own
  * (`mrlang_lines_any_images`) in every way that a run may go: nothing is cleared or kept in the

@@ -802,7 +802,7 @@ with mr.use_stencils("bar"):
 
 Use the same Python execution context for all calls, including backward.
 Do not nest bundle contexts or replace loaded libraries at the same path.
-Only CPU stencil dispatch changes. Other operators still need their own
+Only the dispatch of stencils changes. Other operators still need their own
 runtime support. Include every branch that uses different grid or weight
 shapes, types, offsets or boundary flags. The active bundle rejects missing
 forms even with JIT enabled. Spacing can change the weights while leaving
@@ -816,3 +816,45 @@ both pullbacks, a manufactured neo-Hookean bar and the derivative of
 total displacement. The consumer compiled zero forms. The two example
 stencils produced six exported kernels in one 18,360-byte x86-64-v4
 library in the development run. Size depends on the toolchain.
+
+## Stencils on a card
+
+A stencil whose arrays lie on a card runs there. The same `mri.stencil`
+goes through the same lowering to a sum over places and terms, and then
+through the passes of all other kernels of a card. No kernel is written
+by hand, and one form of any rank, reach, boundary, stride, channel
+route, factor or response is the same text on every device. The answer
+and the transpose by the field give each place a thread, which adds its
+terms in registers.
+
+Two rules exist for a card only.
+
+- **Shared coefficients.** The transpose by coefficients that all places
+  share is a sum over the grid, and one thread for each coefficient would
+  read the whole volume. `mri-split-reductions` adds up an axis at a time,
+  the outermost first, so a thread stands for each place of the axes that
+  are left. A processor keeps its nested loops with the sum in a register,
+  since the arrays between the sums cost it time.
+- **Functions.** A card has instructions for roots, but its exponentials,
+  logarithms and sines come from a library that generated kernels do not
+  carry. `mri-card-functions` writes them out in single precision. In
+  double precision a response that uses them raises
+  `NotImplementedError` before anything is compiled.
+
+`mr.build_stencils(directory, kinds=("cpu", "cuda"))` makes bundles for
+both from calls on a processor. The host that builds needs LLVM 18 with
+its NVPTX target and no card. `mr.use_stencils` takes the library of the
+device on which the arrays lie. The planners of repeated steps and of
+chains accept arrays on a card as well. There they choose tiles for
+memory only, since `cache_bytes` is a processor's cache.
+
+Run `python -m pytest compiler/test/test_stencil_card.py`. Random stencils
+in one to three dimensions go through the passes of a card and run on
+the processor under AddressSanitizer, the threads of a block in turns.
+A sum written out in double precision over all places and terms is the
+reference, for the forward map and every transpose.
+
+**What this does not show.** No card has run these kernels yet. The
+emulation cannot find two threads that write one place at once, and it
+says nothing about time. Several steps can share a launch, see
+[stencil planning](stencil-planning.md#several-steps-in-one-launch-on-a-card).

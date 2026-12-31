@@ -297,6 +297,8 @@ MRLANG_JIT=0 MRLANG_WISDOM=0 OMP_NUM_THREADS=1 python -m pytest -q src/tests/tes
 - [ ] **287.02** M1. Generate CPU and GPU AOT passes for general 2D and 3D stencils, arbitrary offsets, derivatives and Laplacians. Reuse compatible libraries.
   - [x] CPU scope. [Generate strided CPU gathers](local-sparse-contract.md#decimated-cpu-stencils) on 2D and 3D grids and replay odd Haar bands with JIT disabled (#929).
   - [x] Generate CPU gathers for routed field and coefficient adjoints, including prebuilt bundle replay with JIT disabled (#919).
+  - [x] [Generate the same stencils for a card](local-sparse-contract.md#stencils-on-a-card), with every adjoint, and check them on an emulated card and with NVIDIA's assembler.
+  - [ ] Run them on a card and record time and peak memory.
   - [x] [Generate products of two samples](local-sparse-contract.md#products-of-two-local-samples) and all three CPU adjoints. Compare quadratic fields, mixed derivatives and prebuilt forms (#924).
 - [x] **287.03** Generate race-free adjoints with boundary multiplicities, nonlinear and coefficient derivatives, weighted normals and linearizations without avoidable intermediates.
   - [x] [Check generated real and complex responses and adjoints](stencil-stages.md).
@@ -308,6 +310,8 @@ MRLANG_JIT=0 MRLANG_WISDOM=0 OMP_NUM_THREADS=1 python -m pytest -q src/tests/tes
 - [ ] **287.05** M2. Propagate reach, fuse and tile with halos. Price overlap, layout, traffic, cache, shared memory and registers. Compare direct, separable and transform routes only for equivalent operators.
   - [x] CPU scope. [Fuse periodic taps, plan routed tiles and reduce energy](stencil-stages.md#composing-periodic-taps). Device shared memory remains open.
   - [x] [Plan repeated scalar CPU stencils and tiled energy](stencil-planning.md). Compare direct, separable and FFT routes. Broader native fusion remains open.
+  - [x] [Take several steps in one launch](stencil-planning.md#several-steps-in-one-launch-on-a-card) on a card, halos in shared memory, tile and depth by a formula. Checked on an emulated card.
+  - [ ] Run it on a card, compare its time and peak memory with a launch for each step, and correct the formula.
 - [x] **287.06** Validate #258 halo exchange, ownership, synchronization and time blocking without changing the update order or treating coupled tiles as independent solves.
   - [x] [Exchange owned rows and transpose their communication](stencil-halos.md) for finite CPU Jacobi updates. Check blocking and preserve ordering.
 - [x] **287.07** Integrate memory, solver and derivative planning with reach, legality, tiling and fallback diagnostics and explicit scheduling controls.

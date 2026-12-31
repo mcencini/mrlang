@@ -33,6 +33,14 @@ inline unsigned long long mrlang_upper_half(unsigned long long a, unsigned long 
 }
 #endif
 
+#ifdef MRLANG_LINES_LIBRARY
+/* Weights that only the first `images` of a group have count in the upper bits of their address,
+ * where no array has any: up to 0 at the first image without them.  All of the group share them.
+ * On a card they are put on in a pass of their own (`Limits::firsts`). */
+inline const char* counted(const char* w, int64_t images) { return (const char*)((uintptr_t)w - ((uintptr_t)images << compose::COUNTED)); }
+inline const cplx* first_of(const char* from) { return (const cplx*)((uintptr_t)from & (((uintptr_t)1 << compose::COUNTED) - 1)); }
+#endif
+
 /* `v` times the number at place `k` from `from` on, of a kind (`compose::Number`). */
 MRLANG_DEVICE cplx weighed(cplx v, const char* from, size_t k, unsigned kind)
 {
@@ -46,6 +54,11 @@ MRLANG_DEVICE cplx weighed(cplx v, const char* from, size_t k, unsigned kind)
 	case compose::REAL_PART: v.y = 0.f; return v;
 	case compose::SQUARES: { const float w = ((const float*)from)[k]; return cscale(v, w * w); }
 	case compose::BF16_SQUARES: { const float w = widen(((const __nv_bfloat16*)from)[k]); return cscale(v, w * w); }
+#ifdef MRLANG_LINES_LIBRARY
+	case compose::REAL_FIRST: v.y = ((ptrdiff_t)from < 0) ? 0.f : v.y; return v;
+	case compose::COMPLEX_FIRST: return ((ptrdiff_t)from < 0) ? cmul(v, first_of(from)[k]) : v;
+	case compose::COMPLEX_FIRST + 1: return ((ptrdiff_t)from < 0) ? cmulc(v, first_of(from)[k]) : v;
+#endif
 	default: return v;
 	}
 }

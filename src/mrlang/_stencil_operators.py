@@ -1,4 +1,4 @@
-"""Opt-in correspondences from existing operators to CPU mri.stencil forms."""
+"""Opt-in correspondences from existing operators to mri.stencil forms."""
 
 from __future__ import annotations
 
@@ -10,12 +10,12 @@ import torch
 
 from . import priors
 from ._linop import Gradient
-from ._stencil import stencil
+from ._stencil import on_one, stencil
 
 
 def _check(x, shape):
-    if x.shape != shape or x.device.type != "cpu":
-        raise ValueError(f"expected a CPU field of shape {shape}")
+    if x.shape != shape or not on_one(x):
+        raise ValueError(f"expected a field of shape {shape} on a processor or a card")
 
 
 def _shift(rank, axis, distance):
@@ -195,7 +195,7 @@ class _Variation:
 
 
 def as_stencil(op, *, shape=None):
-    """Adapt an existing operator to generated CPU stencil calls, explicitly.
+    """Adapt an existing operator to generated stencil calls, explicitly.
 
     Gradient returns a callable with H, N and weighted_normal. Periodic
     Dwt and Wavelet have H. Give the original image shape for a TV, TGV
@@ -205,8 +205,8 @@ def as_stencil(op, *, shape=None):
     Its measured-data normal must therefore act only on channel zero.
     Centred torch Conv1d/2d/3d and factorized MRLang convolutions return
     modules sharing the original parameters. A WCRR module exposes energy,
-    gradient and both on complete real CPU batches. These routes allow
-    arithmetic reassociation. Use a matching bundle or the CPU compiler.
+    gradient and both on complete real batches. These routes allow
+    arithmetic reassociation. Use a matching bundle or the compiler.
     """
     from ._linop import Dwt
     from ._priors import Wavelet

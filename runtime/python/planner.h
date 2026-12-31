@@ -18,6 +18,7 @@
 #include "../common/readout_toeplitz.h"
 #include "../common/schedules.h"
 #include "../common/slabs.h"
+#include "../common/walks.h"
 #include "arguments.h"
 #include "list.h" // object()
 
@@ -395,6 +396,40 @@ PyObject *counted_on_host(const counts::Operator &op, int way, host::Processor m
 }
 PyObject *counted_volumes(const counts::Operator &op) {
   return object(counts::callback_volumes(op));
+}
+
+// --- stencils in one launch ---------------------------------------------------------
+
+namespace walks = mrlang::walks;
+
+/// (offsets of all terms, periodic axes, repeated ends, transposed, bytes of a place's own
+/// coefficients, inputs, outputs); false: a step that cannot share a launch
+bool stencil_step(const walks::Extents &grid, PyObject *o, walks::Step &step) {
+  const Tuple f = From<Tuple>::get(o);
+  if (PyErr_Occurred())
+    return false;
+  const auto offsets = f.at<walks::Extents>(0);
+  const auto periodic = f.at<std::vector<bool>>(1), clamp = f.at<std::vector<bool>>(2);
+  step.sited = f.at<double>(4), step.inputs = f.at<int64_t>(5), step.outputs = f.at<int64_t>(6);
+  return !PyErr_Occurred() && walks::reads(grid, offsets, periodic, clamp, f.at<bool>(3), step);
+}
+PyObject *stencil_alone(walks::Extents grid, PyObject *given, double bytes, card::Machine m) {
+  walks::Step step;
+  stencil_step(grid, given, step);
+  return PyErr_Occurred() ? nullptr : object(walks::alone(grid, step, bytes, m));
+}
+PyObject *stencil_walk(walks::Extents grid, Tuple given, double bytes, card::Machine m,
+                       walks::Extents tile) {
+  std::vector<walks::Step> steps(PyErr_Occurred() ? 0 : given.size());
+  for (size_t k = 0; k < steps.size(); ++k)
+    if (!stencil_step(grid, PyTuple_GetItem(given.items, Py_ssize_t(k)), steps[k]))
+      return PyErr_Occurred() ? nullptr : none();
+  if (PyErr_Occurred())
+    return nullptr;
+  const walks::Walk w = walks::best(grid, steps, bytes, m, tile);
+  if (w.tile.empty())
+    return none();
+  return tuple(w.seconds, w.threads, w.shared, w.evaluated, w.tile).release();
 }
 
 PyObject *card_seconds(std::vector<counts::Pass> passes, card::Machine m, bool generated) {

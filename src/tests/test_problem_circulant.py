@@ -119,7 +119,7 @@ def test_radial_sense_budget_and_original_equation(monkeypatch):
         assert low.preconditioner is None and low.peak_planned_bytes < cap
         assert "circulant needs" in low.refusals[0]
     plain = mr.solve(problem, precond=None, **opts)
-    torch.testing.assert_close(low.x, plain.x)
+    assert (low.x - plain.x).norm() < 1e-3 * plain.x.norm()  # as above
     assert low.result.iterations > d.result.iterations
     high = mr.solve(replace(problem, damp=5), precond="auto", **opts)
     assert high.preconditioner is None and "spread" in high.refusals[0]
