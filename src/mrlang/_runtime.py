@@ -1235,25 +1235,15 @@ def host_settings():
     return tune if tune is not None and tune(9, 0) >= 0 else None
 
 
-def lines_wait(event) -> None:
-    """The next line kernel waits for this event (a torch.cuda.Event) just
-    before its first middle pass."""
-    for lib in line_libraries():
-        lib.mrlang_lines_middle_waits(ctypes.c_void_p(event.cuda_event))
-
-
-def lines_mark() -> None:
-    """The next line kernel records an event behind its last middle pass."""
-    for lib in line_libraries():
-        lib.mrlang_lines_middle_marks()
-
-
-def lines_marked(stream=None) -> bool:
-    """Has ``stream`` (a torch.cuda.Stream) wait for the event the last line
-    kernel recorded, and says whether there was one; clears what was asked
-    of a kernel that did not run."""
-    handle = None if stream is None else ctypes.c_void_p(stream.cuda_stream)
-    return any([lib.mrlang_lines_marked_wait(handle) for lib in line_libraries()])
+def lines_between() -> tuple[int, ...]:
+    """What the line kernels can do between their passes, as addresses for ``Between``
+    (runtime/python/walk.h): wait for an event just before the first middle pass, record
+    one behind the last, and have a stream wait for that."""
+    names = "middle_waits", "middle_marks", "marked_wait"
+    libs = line_libraries()
+    return tuple(
+        _address(getattr(lib, f"mrlang_lines_{n}")) for lib in libs for n in names
+    )
 
 
 def _release_volumes(device=None) -> int:

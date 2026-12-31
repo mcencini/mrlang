@@ -67,7 +67,8 @@ else()
   if(APPLE)
     target_link_options(mrlang_rewrite PRIVATE -Wl,-dead_strip
       -Wl,-dead_strip_dylibs -Wl,-x
-      -Wl,-exported_symbol,_mrlang_cpu_rewrite)
+      -Wl,-exported_symbol,_mrlang_cpu_rewrite
+      -Wl,-exported_symbol,_mrlang_cpu_slabs)
   endif()
 endif()
 # After the archives that call them; what LLVM was built with decides which.

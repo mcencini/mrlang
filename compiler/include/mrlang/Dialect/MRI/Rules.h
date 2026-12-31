@@ -23,6 +23,10 @@ void populatePlaceRules(mlir::RewritePatternSet &patterns);
 /// reason.
 void populateItemRules(mlir::RewritePatternSet &patterns);
 
+/// Form one leading-axis loop over a declared product, preserving the
+/// invariant prefix and suffix. The run time binds the width later.
+void populateSlabRules(mlir::RewritePatternSet &patterns);
+
 /// What a normal operator may become beside: a mask and a basis along the
 /// frames as one matrix a sample.  For `A^H A` only, as it trades the frames
 /// for weights that have to be made.

@@ -140,6 +140,30 @@ PyObject *cut(std::vector<mrlang::slabs::Factor> order) {
   auto found = mrlang::slabs::find(order);
   return found ? holder(cut_type, found.release()).release() : none();
 }
+/// Bind a lowered mri.each. No second choice of the loop or its order.
+/// Memory and stream availability are still queried at the time of use.
+PyObject *scheduled_cut(std::vector<mrlang::slabs::Factor> order, std::vector<int64_t> loop) {
+  if (PyErr_Occurred())
+    return nullptr;
+  if (loop.size() != 7 || (loop[5] != 0 && loop[5] != 1) ||
+      (loop[6] != 0 && loop[6] != 1) ||
+      !mrlang::slabs::admitted(order, loop[0], loop[1], loop[2], loop[3], loop[4],
+                               loop[5], loop[6])) {
+    PyErr_SetString(PyExc_ValueError, "invalid slab loop");
+    return nullptr;
+  }
+  auto c = std::make_unique<Cut>();
+  c->begin = int(loop[0]);
+  c->end = int(loop[1]);
+  c->first = int(loop[2]);
+  c->last = int(loop[3]);
+  c->count = loop[4];
+  c->sliced = loop[5];
+  c->summed = loop[6];
+  c->core.assign(order.begin() + c->begin, order.begin() + c->end);
+  return holder(cut_type, c.release()).release();
+}
+
 PyObject *cut_places(const Cut &c) {
   return tuple(c.begin, c.end, c.first, c.last, c.count, c.sliced, c.summed).release();
 }

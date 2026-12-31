@@ -6,7 +6,7 @@ In a snapshot, completed and started work are prefixes on each stream.
 The one possibly started but unfinished command can still touch storage.
 Apply the statements to every snapshot of a run satisfying these assumptions.
 
-In `src/mrlang/_nufft.py`, `_Crossing.turns` issues a nonblocking slot fill, waits for
+In `runtime/python/walk.h`, `Walk::run` issues a nonblocking slot fill, waits for
 ready before the first reader and records release after the last reader.
 The next fill of that slot waits on release or takes a stream snapshot.
 `runtime/cuda/lines/support.cu` can move these waits/marks inside a launch

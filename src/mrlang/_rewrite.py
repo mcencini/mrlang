@@ -366,6 +366,28 @@ def _answer(words: tuple[int, ...]) -> list[int]:
     return room[: 1 + ANSWER * room[0]]
 
 
+@functools.lru_cache(maxsize=1024)
+def slab_loop(factors: tuple) -> tuple[int, ...] | None:
+    """The compiler loop for the declared restrictions, in application order.
+    Cache only immutable shape and transition facts. The caller still binds
+    today's weights, slab size, streams and memory budget on each new plan.
+    """
+    words = []
+    for kind, adjoint, domain, image, absent, present, axes in factors:
+        words.extend((kind, adjoint, absent, present, axes, len(domain), len(image)))
+        words.extend(domain)
+        words.extend(image)
+    given = (ctypes.c_int64 * len(words))(*words)
+    out = (ctypes.c_int64 * 7)()
+    lower = rewrite_library().mrlang_cpu_slabs
+    lower.argtypes = [ctypes.c_void_p, ctypes.c_int64, ctypes.c_void_p]
+    lower.restype = ctypes.c_int64
+    status = lower(given, len(words), out)
+    if status < 0:
+        raise RuntimeError("the compiler cannot lower this slab product")
+    return tuple(out) if status else None
+
+
 def rewritten(
     factors: Sequence[LinearOperator], normal: bool = False, closed: tuple = ()
 ) -> list[LinearOperator]:

@@ -17,6 +17,7 @@ from mrlang import _composed
 from mrlang._coils import CoilKernels as Kernels
 from mrlang._coils import Made
 from mrlang._linop import _Compose
+from mrlang._sampled import Sampled
 from test_every_way import ASKED, CARD, FAMILIES, FIRST, LAST, Draw
 
 pytestmark = pytest.mark.skipif(
@@ -59,6 +60,21 @@ def _matrices(factors: list) -> set[int]:
     coils, tables of a transform like its own."""
     kernels = [f for f in (getattr(f, "op", f) for f in factors) if type(f) is Kernels]
     return {m.data_ptr() for f in kernels for m in Made(f).by}
+
+
+def _unseen(factors: list) -> int:
+    """Bytes that a count may say and ``count.cpp`` does not see: a place that several
+    samples have in common is taken for each of them, and a frame of padding alone
+    leaves its numbers of the basis where they are."""
+    found = 0
+    for S in (getattr(f, "op", f) for f in factors):
+        if type(S) is Sampled:
+            real = (S.positions >= 0).all(-1)
+            at = S.positions[real]
+            each = 8 * math.prod(S.ishape[: len(S.ishape) - at.shape[1]])
+            found += each * (len(at) - len(torch.unique(at, dim=0)))
+            found += each * int((~real.reshape(-1, real.shape[-1]).any(1)).sum())
+    return found
 
 
 def _slab(lib, work: int, arrays: range) -> list[int]:
@@ -126,7 +142,7 @@ def test_a_way_moves_and_holds_what_it_says(kind, library, monkeypatch):
             if seen is None:
                 continue
             said = sum(p.moved for p in passes)
-            off = abs(said - seen)
+            off = max(seen - said, said - _unseen(factors) - seen)
             assert off < 0.01 * seen, (seed, name, said, seen)
             # Beside the work there are only tables of the transforms and of the planes.
             work = way.work * 8

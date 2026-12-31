@@ -92,7 +92,7 @@ typedef struct {
 void mrlang_lines_ends(const mrlang_lines_ends_t*);
 ```
 
-Python: `_runtime.lines_ends(...)` beside `lines_wait`. Where the kernel
+Python: `_runtime.lines_ends(...)` beside `lines_between`. Where the kernel
 answers 1 or 4, or the operator is no line kernel, a fallback applies the
 same ends with the solver's own vector steps, so a loop has one code path.
 `_SetWalk` forwards the ends to its units: the load end to each, the start

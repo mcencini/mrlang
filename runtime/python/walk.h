@@ -3,8 +3,9 @@
 // slab's kernels run, and what they make is added up or goes to its place.
 //
 // From bartorch: `struct slab_walk` (src/csrc/ops/sense.c), whose walk takes the slabs
-// in alternate directions and finds the slab it ended with still on the card, and
-// `struct bartorch_stage` (src/csrc/abi/cuda.c), whose streams and events these are.
+// in alternate directions and finds the slab it ended with still on the card,
+// `struct bartorch_stage` (src/csrc/abi/cuda.c), whose streams and events these are, and
+// `slot_ready` and `slot_read` (src/csrc/substitute/nufft_finufft.c), here `Between`.
 // Included by call.cpp, whose `Plan` runs a slab that has run before.
 
 #ifndef MRLANG_PYTHON_WALK_H
@@ -13,18 +14,36 @@
 namespace {
 
 /// The driver's functions, found by Python (nothing here is linked to CUDA), so that a
-/// test can give others.  Streams and events are pointers.
+/// test can give others.  Streams and events are pointers.  Without a card: a copy.
 struct Driver {
   using Event = void *;
   using Stream = void *;
-  int (*create)(Event *, unsigned) = nullptr;
-  int (*destroy)(Event) = nullptr;
-  int (*record)(Event, Stream) = nullptr;
-  int (*wait)(Stream, Event, unsigned) = nullptr; // a stream for an event
-  int (*wait_here)(Event) = nullptr;
-  int (*finish)(Stream) = nullptr;
-  int (*up)(uint64_t to, const void *from, size_t, Stream) = nullptr;
-  int (*down)(void *to, uint64_t from, size_t, Stream) = nullptr;
+  int (*create)(Event *, unsigned) = [](Event *, unsigned) { return 0; };
+  int (*destroy)(Event) = [](Event) { return 0; };
+  int (*record)(Event, Stream) = [](Event, Stream) { return 0; };
+  // A stream for an event.
+  int (*wait)(Stream, Event, unsigned) = [](Stream, Event, unsigned) { return 0; };
+  int (*wait_here)(Event) = [](Event) { return 0; };
+  int (*finish)(Stream) = [](Stream) { return 0; };
+  int (*up)(uint64_t to, const void *from, size_t, Stream) =
+      [](uint64_t to, const void *from, size_t bytes, Stream) {
+        std::memcpy(reinterpret_cast<void *>(to), from, bytes);
+        return 0;
+      };
+  int (*down)(void *to, uint64_t from, size_t, Stream) =
+      [](void *to, uint64_t from, size_t bytes, Stream) {
+        std::memcpy(to, reinterpret_cast<const void *>(from), bytes);
+        return 0;
+      };
+};
+
+/// What a library of line kernels can do inside its next kernel (cuda/lines/support.cu):
+/// wait for an event just before the first pass that reads the weights, record one behind
+/// the last, and have a stream wait for that; 1 if there was one.
+struct Between {
+  void (*wait)(void *event);
+  void (*mark)();
+  int (*marked)(void *stream);
 };
 
 struct Walk {
@@ -32,12 +51,14 @@ struct Walk {
 
   int64_t slabs, slab, count;
   bool sliced; // each slab reads its own part of the input
-  int buffers; // two with a stream for copies
+  int buffers;
   Driver driver;
-  Driver::Stream copies = nullptr, main = nullptr;
+  std::vector<Between> between = {};
+  Driver::Stream copies = nullptr, main = nullptr; // no stream for copies: on `main`
   Driver::Event ready[2] = {}, released[2] = {}, back[BACK] = {}, before = nullptr;
   int64_t holds[2] = {-1, -1}, mark = -1; // which slab of which weights a buffer has
   bool used[2] = {}, reverse = false;
+  bool inside = true; // whether kernels that add have waited inside, as they were told
 
   ~Walk() {
     for (Driver::Event e : {ready[0], ready[1], released[0], released[1], back[0], back[1], before})
@@ -126,8 +147,8 @@ struct Walk {
       waits[b] = false;
       if (from.empty() || (here && !input))
         return true;
-      const Driver::Stream on = w.buffers == 2 ? w.copies : w.main;
-      if (w.buffers == 2 && w.used[b] && !good(w.driver.wait(on, w.released[b], 0)))
+      const Driver::Stream on = w.copies ? w.copies : w.main;
+      if (w.copies && w.used[b] && !good(w.driver.wait(on, w.released[b], 0)))
         return false; // the slab that read this buffer is done first
       w.holds[b] = -1;
       for (std::size_t i = here ? from.size() - 1 : 0; i < from.size(); ++i) {
@@ -148,8 +169,41 @@ struct Walk {
           return false;
       }
       w.holds[b] = k;
-      waits[b] = w.buffers == 2;
+      waits[b] = w.copies;
       return !waits[b] || w.note(w.ready[b], on);
+    }
+
+    /// Slab `k` of `launches` added to `out` by a line kernel that waits for the slab
+    /// between two of its passes, and says when it has read it for the last time: the
+    /// slab crosses under the passes before, and the next one, if there is one for its
+    /// buffer (`next`), under those after.  Null without an exception: not by such a
+    /// kernel, and `out` is as it was.
+    Ref within(int64_t k, PyObject *x, PyObject *out, PyObject *launches, bool next) {
+      const int b = int(k % w.buffers);
+      PyObject *known = PyList_GetItem(launches, k);
+      if (!known || known == Py_None || Py_TYPE(known) != launch_type)
+        return Ref();
+      const Plan &plan = From<Plan &>::get(known);
+      if (!plan.one_that_adds())
+        return Ref();
+      for (const Between &l : w.between) {
+        if (waits[b])
+          l.wait(w.ready[b]);
+        if (next)
+          l.mark();
+      }
+      Ref y(plan.run(x, out, false, true));
+      const bool added = y.get() == out;
+      bool marked = false;
+      for (const Between &l : w.between) // clears what a kernel that did not run was told
+        marked |= l.marked(added && next ? w.copies : w.main) == 1;
+      if (!added) {
+        w.inside = false;
+        return Ref();
+      }
+      waits[b] = false;
+      w.used[b] = !marked;
+      return marked || w.note(w.released[b], w.main) ? std::move(y) : Ref();
     }
 
     /// The answer of slab `k` for `x`, into `out` or added to it if that can be; else
@@ -182,7 +236,7 @@ struct Walk {
     // Whatever is queued on the main stream comes first.  New staging buffers may be
     // memory that queued work has not finished with: without this the copies were
     // overwritten (about 1 application in 5,000 on an RTX 4060, 19 in 20 when forced).
-    if (buffers == 2 && !(note(before, main) && good(driver.wait(copies, before, 0))))
+    if (copies && !(note(before, main) && good(driver.wait(copies, before, 0))))
       return Ref();
     const bool back_and_forth = slabs > 1 && !turn.from.empty();
     const bool down = std::exchange(reverse, back_and_forth && !reverse);
@@ -200,8 +254,6 @@ struct Walk {
       // while this slab is computed.
       if (buffers == 1 ? !turn.stage(k) : t + 1 < slabs && !turn.stage(at(t + 1)))
         return Ref();
-      if (turn.waits[b] && !good(driver.wait(main, ready[b], 0)))
-        return Ref();
       Ref in = turn.input ? turn.to[b].back().part(0, size)
                : sliced   ? given.part(first, size)
                           : Ref::borrowed(x);
@@ -209,11 +261,15 @@ struct Walk {
       if (!in || PyErr_Occurred())
         return Ref();
       PyObject *there = out ? place.get() : acc ? (adds ? acc.get() : nullptr) : into;
-      Ref y = turn.answer(k, in.get(), there, !out && acc && adds, launches, slab, plain);
-      if (!y)
-        return Ref();
-      if (buffers == 2) {
-        if (!note(released[b], main))
+      const bool add = !out && acc && adds;
+      Ref y = add && plain && copies && inside && !between.empty()
+                  ? turn.within(k, in.get(), there, launches, t + buffers < slabs)
+                  : Ref();
+      if (!y) {
+        if (PyErr_Occurred() || (turn.waits[b] && !good(driver.wait(main, ready[b], 0))))
+          return Ref();
+        y = turn.answer(k, in.get(), there, add, launches, slab, plain);
+        if (!y || (copies && !note(released[b], main)))
           return Ref();
         used[b] = true;
       }
@@ -251,16 +307,17 @@ struct Walk {
           return Ref();
       }
     }
-    if (!finished(!turn.from.empty() || left))
+    if (!finished(!turn.from.empty(), left))
       return Ref();
     return out ? Ref::borrowed(out) : std::move(acc);
   }
 
-  /// Nothing reads or writes the host's memory any more.
-  bool finished(bool crossed) {
-    return !crossed || freely([&] {
-      const int code = buffers == 2 ? driver.finish(copies) : 0;
-      const int other = driver.finish(main);
+  /// Nothing reads (`up`) or writes (`down`) the host's memory any more.
+  bool finished(bool up, bool down) {
+    const bool first = up && copies, then = down || (up && !copies);
+    return !(first || then) || freely([&] {
+      const int code = first ? driver.finish(copies) : 0;
+      const int other = then ? driver.finish(main) : 0;
       return code ? code : other;
     });
   }
@@ -291,7 +348,7 @@ PyObject *walk_run(Walk &w, PyObject *x, PyObject *out, PyObject *sum, PyObject 
     const auto of = places.at<Tuple>(b);
     if (PyErr_Occurred() || !read(of, turn.to[b]))
       return nullptr;
-    if (turn.to[b].size() != turn.from.size() || !w.driver.up) {
+    if (turn.to[b].size() != turn.from.size()) {
       PyErr_SetString(PyExc_ValueError, "an array on the host without a place on the card");
       return nullptr;
     }
@@ -306,36 +363,47 @@ PyObject *walk_run(Walk &w, PyObject *x, PyObject *out, PyObject *sum, PyObject 
     PyObject *type, *value, *trace;
     PyErr_Fetch(&type, &value, &trace);
     w.holds[0] = w.holds[1] = -1;
-    if (w.driver.finish && !w.finished(true))
+    if (!w.finished(true, true))
       PyErr_Clear();
     PyErr_Restore(type, value, trace);
   }
   return y.release();
 }
 
-/// Walk(slabs, slab, count, sliced, copies, driver): `copies` is the stream for copies,
-/// or None for one stream and one buffer; `driver` the functions of `Driver` in order,
-/// or nothing without a card.
+/// Walk(slabs, slab, count, sliced, buffers, copies, driver, between): `copies` is the
+/// stream for copies, or None for that of the kernels; `driver` the functions of `Driver`
+/// in order, or nothing without a card; `between` those of `Between`, one library behind
+/// the other.
 PyObject *walk_make(PyObject *of, int64_t slabs, int64_t slab, int64_t count, bool sliced,
-                    PyObject *copies, Tuple driver) {
+                    int64_t buffers, PyObject *copies, Tuple driver, Tuple between) {
   if (PyErr_Occurred())
     return nullptr;
-  Walk *w = new Walk{slabs, slab, count, sliced, copies == Py_None ? 1 : 2, {}};
+  if (buffers < 1 || buffers > 2 || (buffers == 2 && copies == Py_None) || between.size() % 3 ||
+      (driver.size() ? driver.size() != 8 : copies != Py_None)) {
+    PyErr_SetString(PyExc_ValueError, "two buffers take a stream for copies, that the "
+                                      "driver's eight functions, and a library three");
+    return nullptr;
+  }
+  Walk *w = new Walk{slabs, slab, count, sliced, int(buffers), {}};
   Ref self = holder(reinterpret_cast<PyTypeObject *>(of), w); // which frees it
   if (!self)
     return nullptr;
   if (copies != Py_None)
     w->copies = From<Address>::get(copies).at;
-  if (driver.size() == 8) {
-    Py_ssize_t i = 0;
-    const auto take = [&](auto &f) {
-      f = reinterpret_cast<std::remove_reference_t<decltype(f)>>(driver.at<Address>(i++).at);
-    };
+  const auto take = [](Tuple from, Py_ssize_t &i, auto &f) {
+    f = reinterpret_cast<std::remove_reference_t<decltype(f)>>(from.at<Address>(i++).at);
+  };
+  Py_ssize_t i = 0;
+  if (driver.size()) {
     Driver &d = w->driver;
-    take(d.create), take(d.destroy), take(d.record), take(d.wait), take(d.wait_here);
-    take(d.finish), take(d.up), take(d.down);
-  } else if (w->buffers == 2 || driver.size()) {
-    PyErr_SetString(PyExc_ValueError, "two streams take the driver's eight functions");
+    take(driver, i, d.create), take(driver, i, d.destroy), take(driver, i, d.record);
+    take(driver, i, d.wait), take(driver, i, d.wait_here), take(driver, i, d.finish);
+    take(driver, i, d.up), take(driver, i, d.down);
+  }
+  for (i = 0; i < between.size() && !PyErr_Occurred();) {
+    Between l;
+    take(between, i, l.wait), take(between, i, l.mark), take(between, i, l.marked);
+    w->between.push_back(l);
   }
   return PyErr_Occurred() ? nullptr : self.release();
 }
