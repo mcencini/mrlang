@@ -42,8 +42,9 @@ outlining. It assumes valid IR, the extractor, worksharing semantics
 and the ABI. The [optimized check](formal-verification.md#addresses-after-llvm-optimization)
 compares the same products after early common subexpression elimination,
 control flow simplification and dead code elimination. A [vector check](formal-verification.md#vectorized-pair-products)
-covers two 32-column products under forced LLVM 18 vectorization and
-the scalar fallback. Masked tails, the full production pipeline and
+covers BF16 and FP16 pair products with 32–35 columns under forced
+LLVM 18 vectorization. It checks the handoff to scalar tails and the
+full scalar fallback. Masked vectors, the full production pipeline and
 machine code remain open.
 
 From the repository root with `build/compiler/mrlang-opt`, LLVM 18's
