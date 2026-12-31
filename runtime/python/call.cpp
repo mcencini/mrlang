@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstring>
 #include <memory>
 
 #include "list.h"
@@ -304,6 +305,11 @@ struct Plan {
     const long n = was ? PyLong_AsLong(was.get()) : -1;
     Ref now(n < 0 ? nullptr : PyLong_FromLong(n + 1));
     return now && PyObject_SetItem(torch.counts, name, now.get()) == 0;
+  }
+
+  /// Whether it is one line kernel of a card, which has said that it can add.
+  bool one_that_adds() const {
+    return stages.size() == 1 && !passes && stages[0].card && *stages[0].card->adds;
   }
 
   /// Every kernel in turn.  `out` is where the last one writes, or null.
@@ -998,6 +1004,7 @@ PyMethodDef functions[] = {
     answers<mrlang::slabs::fold_volumes>("fold_volumes", "fold_volumes(planes, innermost, "
                                                          "threads): bytes"),
     answers<mrlang::slabs::fold_sums>("fold_sums", "fold_sums(lines, readout, coils, threads): bytes"),
+    python<scheduled_cut>("scheduled_cut", "scheduled_cut(factors, loop): bind a slab loop"),
     python<cut>("cut", "cut(factors): the part of a product that goes slab by slab, or None"),
     python<counted_new>("counted", "counted(factors): a product, to count what it does to memory"),
     python<schedules_found>("schedules", "schedules(machine, coils, rank, spatial, long, whole, "

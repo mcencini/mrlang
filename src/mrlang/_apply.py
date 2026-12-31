@@ -843,13 +843,10 @@ def _one_by_one(found, x: torch.Tensor, out: torch.Tensor | None, add: bool, sha
 
 
 def again(op: LinearOperator, x: torch.Tensor):
-    """``op(x)`` by the kernels that ran whole for it before, as a function of where the
-    result goes; None where it was never run so, or now goes in slabs."""
+    """The kernels that ran ``op(x)`` whole before, and what they have the addresses of;
+    None where it was never run so, or now goes in slabs."""
     kept = op._kept.get("again")
-    if kept is None or not _repeats(*kept[:3], x):
-        return None
-    launch, _, device, _ = kept
-    return lambda out: _launched(launch, device, x, out, False, False)
+    return None if kept is None or not _repeats(*kept[:3], x) else (kept[0], kept[-1])
 
 
 def _repeated(launch, split, device, x, out, spend, add) -> torch.Tensor | None:
@@ -879,18 +876,6 @@ def _launched(launch, device, x, out, spend, add) -> torch.Tensor:
         return launch.run(x, out, spend, add and out is not None)
     with torch.cuda.device(device):
         return launch.run(x, out, spend, add and out is not None)
-
-
-def one_kernel(op: LinearOperator, x: torch.Tensor) -> bool:
-    """Whether ``op(x)`` is a single kernel, so that what a kernel does with the
-    output it does with the answer.  In a sequence of them the same kernel
-    writes an array between two steps, which nobody has cleared."""
-    double = x.dtype in (torch.complex128, torch.float64)
-    try:
-        plan = _plan(op, x.device, torch.complex128 if double else torch.complex64)
-    except Exception:
-        return False
-    return len(plan.steps) == 1
 
 
 def _adding_plan(op: LinearOperator, x: torch.Tensor) -> Plan | None:
