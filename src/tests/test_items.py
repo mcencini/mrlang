@@ -385,8 +385,10 @@ def test_parts_of_a_series_keep_their_plans():
 def test_parts_of_a_series_overlap_little():
     each = 48 * 96 * 96
     items = extension().items
-    assert items(8, each, True, (False, 4, 20, 4.0, 0), -1) == 2
-    assert items(9, each, True, (False, 4, 20, 4.0, 0), -1) == 3
+    assert items(8, each, True, False, (False, 4, 20, 4.0, 0), -1) == 2
+    assert items(9, each, True, False, (False, 4, 20, 4.0, 0), -1) == 3
+    # Maps that are brought together for them stay in the caches: four places a thread.
+    assert items(128, 1 << 14, True, True, (False, 2, 20, 4.0, 0), -1) == 8
 
 
 @pytest.mark.parametrize("back", [1, 2, 3])
