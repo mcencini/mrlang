@@ -5604,6 +5604,13 @@ extern "C" int mrlang_lines_any_places(const void* src, const void*, void* dst, 
 
 	return bad;
 }
+#else
+/* The same on a card, where the loop of a solver starts it as it starts a line kernel (`LINES`,
+ * runtime/solvers.h), with what it asks of the last store (`Ends`). */
+extern "C" int mrlang_lines_any_step(const void* src, const void*, int64_t any, void* dst, void*)
+{
+	return queried() ? ABLE : mrlang_lines_any_run((const void*)any, src, dst, 0);
+}
 #endif
 
 /* For the runs from now on: the numbers of `Factor::RAMP`, three a row, the arrays that were

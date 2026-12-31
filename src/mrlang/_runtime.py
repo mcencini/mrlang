@@ -1508,6 +1508,34 @@ def _address(fn) -> int | None:
     return None if fn is None else ctypes.cast(fn, ctypes.c_void_p).value
 
 
+def _lines_of(found, heard=None, plain=None, prepare=None) -> _Lines:
+    """What the loops in C++ start, given ``found``, functions and their libraries."""
+    ways = (_Way * len(found))()
+    for way, (lib, fused) in zip(ways, found, strict=True):
+        way.fn = _address(fused)
+        for entry in ("stream", "ends", "tune"):
+            setattr(way, entry, _address(getattr(lib, f"mrlang_lines_{entry}")))
+        way.news = None if heard is None else _address(lib.mrlang_lines_news)
+    others = line_libraries()
+    forget = (ctypes.c_void_p * len(others))(
+        *(_address(lib.mrlang_lines_forget) for lib in others)
+    )
+    other = getattr(plain, "lines", None)
+    return _Lines(
+        ways,
+        len(ways),
+        forget,
+        len(others),
+        _address(plain) if other is None else None,
+        None if other is None else ctypes.addressof(other),
+        prepare and _address(prepare[0]),
+        prepare[1] if prepare else 0,
+        _give_back,
+        heard or _HEARD(),
+        LINE_CALLS.ran,
+    )
+
+
 def _line_kernel(text: str, plain, libraries=None, prepare=None):
     """The fused line-transform kernel of a form, where the compiler wrote
     one: it takes the arguments of the plain kernel and answers 1 when a
@@ -1538,30 +1566,7 @@ def _line_kernel(text: str, plain, libraries=None, prepare=None):
         device = torch.device("cuda", torch.cuda.current_device())
         _choices.hear(found[way][0], device, said, launch, what[:8], us[:2])
 
-    ways = (_Way * len(found))()
-    for way, (lib, fused) in zip(ways, found, strict=True):
-        way.fn = _address(fused)
-        for entry in ("stream", "ends", "tune"):
-            setattr(way, entry, _address(getattr(lib, f"mrlang_lines_{entry}")))
-        way.news = _address(lib.mrlang_lines_news)
-    others = line_libraries()
-    forget = (ctypes.c_void_p * len(others))(
-        *(_address(lib.mrlang_lines_forget) for lib in others)
-    )
-    other = getattr(plain, "lines", None)
-    lines = _Lines(
-        ways,
-        len(ways),
-        forget,
-        len(others),
-        _address(plain) if other is None else None,
-        None if other is None else ctypes.addressof(other),
-        prepare and _address(prepare[0]),
-        prepare[1] if prepare else 0,
-        _give_back,
-        heard,
-        LINE_CALLS.ran,
-    )
+    lines = _lines_of(found, heard, plain, prepare)
     at = ctypes.byref(lines)
 
     def words(args):
