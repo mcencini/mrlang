@@ -9,9 +9,18 @@ import torch
 
 from . import _runtime, _stream
 from ._distributed import Part
-from ._stencil import _ELEMENT, _REAL, _bundle, _offset, on_one, stencil
+from ._stencil import _ELEMENT, _REAL, _bundle, _offset, _Spec, on_one, stencil
 from ._stencil_operators import _Routes
-from ._stencil_plan import Schedule, _cached, _derivative, _energy, _slab
+from ._stencil_plan import (
+    Schedule,
+    _cached,
+    _card,
+    _derivative,
+    _energy,
+    _slab,
+    _walk_schedule,
+    _walks,
+)
 from ._stencil_response import Pointwise, read
 from ._stencil_steps import _integer, _window
 
@@ -149,6 +158,26 @@ def _resolve(s, grid, incoming, dtype, device):
     )
 
 
+def _spec(s, grid, dtype, kind):
+    """The stage as a form of its own, channels in front."""
+    a, b = s.rule.channels
+    return _Spec(
+        (a, *grid),
+        dtype,
+        s.weight_shape,
+        s.weight_dtype,
+        s.rule.offsets,
+        tuple(mode == "periodic" for mode in s.rule.boundary),
+        tuple(mode == "clamp" for mode in s.rule.boundary),
+        (b, *grid),
+        s.rule.routes,
+        (),
+        (),
+        s.response,
+        kind=kind,
+    )
+
+
 def _groups(stages, block):
     """Propagate the remaining reach backwards from each output tile."""
     for start in range(0, len(stages), block):
@@ -170,10 +199,10 @@ def _width(owner, n, reach, wrap):
     return min(n, owner.stop + right) - max(0, owner.start - left)
 
 
-def _cost(stages, grid, size, parts, block, cache, ad, energy):
+def _cost(stages, grid, size, parts, block, cache, ad, energy, card, specs):
     n = grid[0]
     row = math.prod(grid[1:])
-    peak = tile = traffic = work = halo = tape = score = 0
+    peak = tile = traffic = work = halo = tape = score = seconds = 0
     for start, part, reach in _groups(stages, block):
         wrap = part[0].rule.boundary[0] == "periodic"
         if parts > 1 and any((s.rule.boundary[0] == "periodic") != wrap for s in part):
@@ -206,6 +235,8 @@ def _cost(stages, grid, size, parts, block, cache, ad, energy):
                 # A cropped derivative must not evaluate the response at
                 # undefined outer sites. Price a second, valid-only call.
                 split = ad and s.response is not None and keep != rows
+                if card is not None:
+                    seconds += card.alone(specs[start + k], sites, 1 + split)
                 if parts > 1:
                     readwrite += 2 * keep * row * size * b + 2 * coeff
                 if split:
@@ -235,7 +266,11 @@ def _cost(stages, grid, size, parts, block, cache, ad, energy):
         traffic,
         tile,
         peak + (tape if ad else 0),
-        score,
+        (
+            score
+            if card is None
+            else seconds + (parts > 1) * traffic / card.machine.memory
+        ),
     )
 
 
@@ -284,7 +319,13 @@ class StagePlan:
             raise ValueError("stage plan exceeds memory slab")
         if c.peak_bytes > _stream.budget(x.device):
             raise MemoryError("stage plan exceeds remaining budget")
-        if c.parts == 1:
+        if c.representation == "walk":
+            grid = tuple(x.shape[1:])
+            specs = [_spec(s, grid, x.dtype, x.device.type) for s in self.stages]
+            x = _walks(x, specs, weights, c)
+            if self.reduction == "energy":
+                return _energy(x)
+        elif c.parts == 1:
             for s, w in zip(self.stages, weights, strict=True):
                 x = s.rule.apply(x, w, tuple(x.shape[1:]), response=s.response)
             if self.reduction == "energy":
@@ -349,6 +390,7 @@ def plan_stencil_stages(
     cache_bytes=None,
     reduction="none",
     derivatives=False,
+    tile=None,
 ):
     """Plan a chain of different scalar and channel stencils on the same grid.
 
@@ -357,7 +399,10 @@ def plan_stencil_stages(
     plan respects mr.memory and mr.reserve. Set derivatives=True to plan
     for future JVPs even with fixed example inputs. Set reduction="energy"
     for half the squared norm. Pointwise responses use smooth scalar
-    arithmetic and support first and second derivatives.
+    arithmetic and support first and second derivatives. On a card the
+    stages of a block can share one launch that keeps the halos between them
+    in shared memory. tile asks for that, and says what a block of threads
+    owns along each axis. A processor runs the same stages in turn.
     """
     if not isinstance(derivatives, bool):
         raise ValueError("derivatives must be a boolean")
@@ -395,13 +440,44 @@ def plan_stencil_stages(
     weights = tuple(s.weights for s in stages)
     ad = derivatives or any(_derivative(field, w) for w in weights)
     budget = _stream.budget(field.device)
+    specs = [_spec(s, grid, field.dtype, field.device.type) for s in resolved]
+    card = _card(field.device)
     choices = []
     refusals = []
     over = False
     count = len(stages)
     blocks = [min(block, count)] if block else sorted({1, min(4, count), count})
     p = parts or minimum
-    while True:
+    if tile is not None:
+        tile = tuple(tile)
+        if len(tile) != len(grid) or not all(_integer(t) and t > 0 for t in tile):
+            raise ValueError("tile has a positive extent for each axis")
+        if p > 1:
+            raise ValueError("stages of one launch need the whole grid")
+    if p == 1 and (tile is not None or card is not None):
+        curved = ad and any(s.response is not None for s in resolved)
+        if curved or any(_derivative(w, w) for w in weights):
+            refusals.append("one launch keeps nothing for these derivatives")
+        else:
+            across = max(
+                math.prod(shape) for s in specs for shape in (s.shape, s.output_shape)
+            )
+            for depth in [min(block, count)] if block else range(2, count + 1):
+                c = _walk_schedule(
+                    specs,
+                    depth,
+                    tile or (),
+                    field.device,
+                    across * field.element_size(),
+                )
+                if isinstance(c, str):
+                    refusals.append(f"tile block={depth}: {c}")
+                elif c.peak_bytes > budget:
+                    over = True
+                    refusals.append(f"tile block={depth} needs {c.peak_bytes} bytes")
+                else:
+                    choices.append(c)
+    while tile is None:
         for depth in blocks if p > 1 else blocks[:1]:
             c = _cost(
                 resolved,
@@ -412,6 +488,8 @@ def plan_stencil_stages(
                 cache_bytes,
                 ad,
                 reduction == "energy",
+                card,
+                specs,
             )
             if c is None:
                 refusals.append(
