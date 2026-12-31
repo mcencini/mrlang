@@ -528,3 +528,106 @@ use public calls. Moving trials to the public entry point did not improve
 the pooled counts at either grouping. Keep the planner unchanged. These
 are repeated observations on six grids in one build. The separate cost
 of the adaptive stop rule and portability across binaries remain open.
+
+## Adaptive trials across CPU builds
+
+The [timer probe](../../bench/schedule_cpu_timer.py) runs the existing
+CPU `_in_turns` and `_best` on the same four finalists as #921.
+The only timer parameter varied is the sizing target for each group,
+5 ms as shipped and 1 ms as a comparison. The target is approximate.
+A warm call and a sizing call precede each group. A wrapper counts
+calls without reading a clock inside the timed loop. The trial clock
+includes all three turns, sizing, warmup and scratch release, and
+excludes candidate generation, binding and the earlier screening stage.
+
+Both CPU builds use the same source, x86-64-v4 target, runtime, four
+workers, FFT and workspace per name. The probe checks the fallback and
+pass workspace against #915, and verifies the forced results and retained
+handles before and after timing. The maximum absolute error relative to
+the largest complex128 reference magnitude was 2.90e−7. Every trial
+completed all three turns. These grids have less than 32 MiB workspace
+spread, so the lean-memory preference cannot change the fastest pick.
+
+### Results and payback
+
+The [second capture](data/cpu-timer.jsonl) ran after the concurrent
+compiler builds. Each build has two processes and six development grids.
+The timer order alternates by grid and reverses in the paired process.
+Counts compare the selected public median with the fastest finalist on
+separate randomized **single / grouped** measurements, as in #921.
+Minimum and median use identical samples. The last column estimates how
+often the minimum selector recovers the measured trial cost against
+the untimed first rule in 1,000 applications. This is a linear projection
+of per-call savings, excluding any earlier startup costs.
+
+| Compiler | Target | Median trial ms | Median calls | Minimum within 5% | Median within 5% | Recovered by 1,000 |
+|---|---:|---:|---:|---:|---:|---:|
+| Clang 18.1.8 | 1 ms | 27.4 | 88.5 | 10 / 9 | 9 / 9 | 1 / 3 |
+| Clang 18.1.8 | 5 ms | 111.3 | 299.5 | 12 / 9 | 11 / 8 | 0 / 0 |
+| GCC 14.2 | 1 ms | 29.7 | 89.5 | 11 / 10 | 8 / 9 | 2 / 4 |
+| GCC 14.2 | 5 ms | 90.4 | 303 | 10 / 9 | 9 / 11 | 0 / 0 |
+
+For each build the untimed rule was within 5% in 9 / 6 cases.
+Neither budget recovered trial time in 100 applications. The 1 ms
+target cut setup but included a 277% grouped loss with Clang. Fastest
+public names differed across builds in four of twelve comparisons for
+each evaluation mode. The same names can also vary between fresh starts.
+
+The [first capture](data/cpu-timer-busy.jsonl) overlapped other CPU
+work. With a 1 ms target, the minimum selector was within 5% on 12 / 12
+of 24 single / grouped comparisons across both builds, versus 17 / 17
+at 5 ms. Load was uncontrolled and these figures provide no causal
+estimate for the compiler or background work. Retain the production
+timer. Anticipated reuse and the cost of the untimed fallback matter
+when deciding whether a trial is worth running.
+
+### Reproduce the timer comparison
+
+```sh
+python -m bench.schedule_cpu_timer
+python -m bench.schedule_cpu_timer --archive docs/design/data/cpu-timer-busy.jsonl
+python -m pytest -q bench/test_schedule_{cpu_timer,cpu_call_scope}.py
+```
+
+For a fresh Linux capture, start with the matching CPU environment
+from #915 and an absolute `MRLANG_KERNELS` directory. Only the CPU
+support and general-pass units are rebuilt. The two stripped libraries
+were 700,600 bytes with Clang and 1,236,392 with GCC. One shared-host
+build took 56 and 120 seconds respectively. Clang reported missed
+vectorizations. The two builds share source and flags and differ in
+binary size and build cost. This does not close the equal-binary-budget
+portfolio comparison.
+
+Keep launch settings and the compiled pass in the same loaded library.
+In a preliminary probe, overriding only the plan library crashed at
+launch construction. The public launcher queries capabilities with
+null operands after setting a flag in the library. A separate library
+does not receive that flag. The benchmark now checks this binding before
+any forced call. Only consistent builds are in the archives.
+
+```bash
+set -e
+work=$(mktemp -d)
+for cxx in g++ clang++; do
+  mkdir "$work/$cxx"
+  for file in "$MRLANG_KERNELS"/*.so; do
+    [[ $(basename "$file") == lines_cpu_* ]] || ln -s "$file" "$work/$cxx/"
+  done
+  "$cxx" -std=c++17 -O3 -march=x86-64-v4 -DMRLANG_LINES_LIBRARY \
+    -ffp-contract=fast -fno-math-errno -Wno-psabi -fopenmp-simd \
+    -fPIC -shared -s -x c++ runtime/cuda/lines/{support,any}.cu \
+    -o "$work/$cxx/lines_cpu_x86-64-v4.so"
+done
+export MRLANG_WISDOM=0 OMP_WAIT_POLICY=PASSIVE OMP_NUM_THREADS=4 MKL_NUM_THREADS=4
+for spec in clang++:0 g++:0 g++:1 clang++:1; do
+  dir="$work/${spec%:*}"
+  MRLANG_KERNELS="$dir" python -m bench.schedule_cpu_timer \
+    --library "$dir/lines_cpu_x86-64-v4.so" --repeat "${spec#*:}"
+done > "$work/capture.jsonl"
+python -m bench.schedule_cpu_timer --archive "$work/capture.jsonl"
+```
+
+The first capture used the opposite build order. The row format records
+each turn as timed calls, microseconds per timed call and total group
+wall time in microseconds, including warmup and sizing. Compare only
+complete pairs of processes per build.
