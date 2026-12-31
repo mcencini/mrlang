@@ -422,7 +422,9 @@ These cross-checks apply to the relevant numbered rows above. Link one
 report to all affected requirements. They are not additional features.
 
 - [ ] Check the actual transformation guards against #173 proofs or independent certificates for derivative rules, precision error bounds, candidate exclusion, solver applicability, gauges, block recovery, stencils, boundaries and halo equivalence. Keep safety decisions outside lossy reduction without conservative guarantees.
+  - [x] CPU scope. [Compare implementation guards with dense references and adjacent refusal cases](cpu-guard-correspondence.md).
 - [ ] Run fresh independent real and complex development regressions for supported APIs, including small or odd shapes, random compositions, layout, training, gradients, full solves, failure paths and pinned choices.
+  - [x] CPU scope. [Check 17 new real and complex API cases](fresh-cpu-regressions.md) with JIT disabled.
 - [ ] Report synchronized cold and warm times and measured peak host and device memory under unrestricted and tight budgets on CPU and A40. Include setup, metadata, copies, scratch, transfers, communication and iteration counts. Keep planned tensor bytes separate from measured peaks.
 - [ ] Test actual multi-device and peer or host-staged execution where available. Record unavailable targets and limitations explicitly, including optional scanner hardware.
 - [ ] Check AOT package deployment with native C++ or MLIR planning and kernels and no required end-user compiler. Record tested revision, environment, commands, thresholds and known exclusions for each parent.
