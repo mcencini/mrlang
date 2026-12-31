@@ -5,7 +5,7 @@ from functools import partial
 import mrlang as mr
 import pytest
 import torch
-from mrlang._root_response import (
+from mrlang import (
     calibration_response,
     fixed_point_response,
     ist_response,

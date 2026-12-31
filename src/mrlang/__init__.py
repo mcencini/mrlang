@@ -90,6 +90,7 @@ from ._pulse import play_pulse, spinors
 from ._ramp import RampResampling
 from ._refined_dictionary import RefinedDictionary
 from ._rigid import JointPoses, RigidTransform, ShotSense
+from ._root_response import calibration_response, fixed_point_response, ist_response
 from ._runtime import (
     counters,
     cpu_level,
@@ -200,6 +201,9 @@ __all__ = [
     "LeastSquares",
     "PeriodicPoisson",
     "ScreenedPoisson",
+    "fixed_point_response",
+    "calibration_response",
+    "ist_response",
     "solve",
     "SolveCosts",
     "plan_solve",
