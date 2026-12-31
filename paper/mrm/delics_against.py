@@ -231,7 +231,8 @@ def run(args) -> None:
             command += ["-R", f"L:7:7:{case['weight']!r}"]
         command += ["-t", files["traj"], "-p", files["root"]]
         command += ["-B", str(args.out / "basis"), *BART[name]]
-        command += ["-g"] if args.device == "cuda" else []
+        # Without the second one BART grids on the processor, its Toeplitz function too.
+        command += ["-g", "--gpu-gridding"] if args.device == "cuda" else []
         return measured(command + [files[k] for k in ("y", "maps", "x")], args)
 
     for name in args.only or ROWS:
