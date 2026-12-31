@@ -1,0 +1,17 @@
+Medians of nine rounds in ms; 112d2eb1 is cand4, 05db23eb is cand3; runner old e65bf6b3, new 03e6bebb
+
+run 1  112d2eb1  old runner  c00-53  C 5.723  H 5.736  K 5.804  contaminated False
+run 1  112d2eb1  old runner  c10-54  C 18.244  H 18.240  K 18.283  contaminated False
+run 1  112d2eb1  old runner  c00-55  C 13.365  H 13.360  K 13.421  contaminated False
+run 2  05db23eb  old runner  c00-53  C 5.715  H 5.723  K 5.789  contaminated False
+run 2  05db23eb  old runner  c10-54  C 18.248  H 18.255  K 18.303  contaminated False
+run 2  05db23eb  old runner  c00-55  C 13.358  H 13.364  K 13.411  contaminated False
+run 3  112d2eb1  new runner  c00-53  C 5.905  H 5.920  K 6.014  contaminated False
+run 3  112d2eb1  new runner  c10-54  C 18.483  H 18.503  K 18.798  contaminated False
+run 3  112d2eb1  new runner  c00-55  C 13.536  H 13.539  K 13.778  contaminated False
+run 4  112d2eb1  old runner  c00-53  C 5.726  H 5.734  K 5.797  contaminated False
+run 4  112d2eb1  old runner  c10-54  C 18.239  H 18.237  K 18.298  contaminated False
+run 4  112d2eb1  old runner  c00-55  C 13.348  H 13.358  K 13.402  contaminated False
+run 5  05db23eb  old runner  c00-53  C 5.722  H 5.729  K 5.797  contaminated False
+run 5  05db23eb  old runner  c10-54  C 18.231  H 18.235  K 18.288  contaminated False
+run 5  05db23eb  old runner  c00-55  C 13.330  H 13.338  K 13.387  contaminated False

@@ -1,0 +1,22 @@
+candidate 112d2eb144f084d91368d2ffb0b003a16a78a8a4
+c10-54: 16 encodings of the same tensors, 6 calls each
+  calls to mean of their encoding                median 4.51e-07  min 4.44e-07  max 4.63e-07  above 2e-6: 0 of 96
+  means of two encodings                         median 3.21e-06  min 3.14e-06  max 3.28e-06  above 2e-6: 120 of 120
+  one call to double                             median 2.83e-06  min 2.79e-06  max 2.86e-06  above 2e-6: 96 of 96
+  mean of an encoding to double                  median 2.79e-06  min 2.76e-06  max 2.82e-06  above 2e-6: 16 of 16
+  one call to mean of the other encodings        median 2.39e-06  min 2.35e-06  max 2.42e-06  above 2e-6: 16 of 16
+  mean of all encodings to double                median 1.72e-06  min 1.72e-06  max 1.72e-06  above 2e-6: 0 of 1
+c00-55: 16 encodings of the same tensors, 6 calls each
+  calls to mean of their encoding                median 8.16e-07  min 6.81e-07  max 1.14e-06  above 2e-6: 0 of 96
+  means of two encodings                         median 1.49e-06  min 1.21e-06  max 1.86e-06  above 2e-6: 0 of 120
+  one call to double                             median 1.52e-06  min 1.30e-06  max 1.94e-06  above 2e-6: 0 of 96
+  mean of an encoding to double                  median 1.28e-06  min 1.19e-06  max 1.50e-06  above 2e-6: 0 of 16
+  one call to mean of the other encodings        median 1.34e-06  min 1.15e-06  max 1.45e-06  above 2e-6: 0 of 16
+  mean of all encodings to double                median 7.82e-07  min 7.82e-07  max 7.82e-07  above 2e-6: 0 of 1
+c10-55: 16 encodings of the same tensors, 6 calls each
+  calls to mean of their encoding                median 8.13e-07  min 6.08e-07  max 1.23e-06  above 2e-6: 0 of 96
+  means of two encodings                         median 1.10e-06  min 8.38e-07  max 1.53e-06  above 2e-6: 0 of 120
+  one call to double                             median 1.38e-06  min 1.19e-06  max 1.96e-06  above 2e-6: 0 of 96
+  mean of an encoding to double                  median 1.13e-06  min 1.06e-06  max 1.26e-06  above 2e-6: 0 of 16
+  one call to mean of the other encodings        median 1.18e-06  min 9.07e-07  max 1.36e-06  above 2e-6: 0 of 16
+  mean of all encodings to double                median 8.33e-07  min 8.33e-07  max 8.33e-07  above 2e-6: 0 of 1
