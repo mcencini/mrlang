@@ -9,7 +9,7 @@ from typing import NamedTuple
 import torch
 
 from . import _least_squares as ls
-from . import _stream
+from . import _poisson, _stream
 from ._autograd import live, tracked
 from ._linop import LinearOperator, Mix, _Adjoint, as_given
 
@@ -28,7 +28,7 @@ class LeastSquares:
 
 
 class Decision(NamedTuple):
-    result: ls.LeastSquaresResult
+    result: ls.LeastSquaresResult | _poisson.PoissonResult
     precision: str | None
     peak_gram_bytes: int
     refusals: tuple[str, ...]
@@ -107,7 +107,7 @@ def _budget(memory):
 
 
 def solve(
-    problem: LeastSquares,
+    problem: LeastSquares | _poisson.PeriodicPoisson,
     *,
     memory: int | str | None = None,
     accuracy: float = 1e-5,
@@ -119,7 +119,13 @@ def solve(
     implicit: bool = False,
     precond: str | None = None,
 ) -> Decision:
-    """Solve a positively damped LeastSquares problem on fixed complex64 CPU data.
+    """Solve a LeastSquares or PeriodicPoisson problem on CPU.
+
+    PeriodicPoisson requires an explicit gauge and supports only direct
+    double-precision Fourier inversion on fixed data. Inspect .result for
+    the nullity, compatibility defect, gauge defect and original residual.
+
+    LeastSquares requires positive damping and complex64 CPU data.
 
     Accuracy bounds the final normal residual relative to ||A.H b||. Raise
     on failure. Latency uses structural selection without calibration.
@@ -148,8 +154,23 @@ def solve(
     direct factors, .peak_planned_bytes for the largest modeled attempt
     and .refusals for alternatives rejected during selection.
     """
+    if isinstance(problem, _poisson.PeriodicPoisson):
+        ls._settings(0, accuracy, iters, check, None, False, False)
+        if implicit is not False or precond is not None:
+            raise ValueError(
+                "periodic direct solve requires fixed data and no preconditioner"
+            )
+        if optimize not in ("memory", "latency"):
+            raise ValueError("expected latency or memory")
+        if method not in ("auto", "direct") or precision not in ("auto", "double"):
+            raise ValueError("periodic systems require direct double precision")
+        with _stream.memory(budget=_budget(memory), device="cpu"):
+            result = _poisson.solve(
+                problem, accuracy, _stream.budget(torch.device("cpu"))
+            )
+        return Decision(result, "double", 0, (), peak_planned_bytes=result.state_bytes)
     if not isinstance(problem, LeastSquares):
-        raise TypeError("expected a LeastSquares problem")
+        raise TypeError("expected a LeastSquares or PeriodicPoisson problem")
     a, b, damp = problem.encoding, problem.data, problem.damp
     ls._settings(damp, accuracy, iters, check, None, True, implicit)
     if not damp:
