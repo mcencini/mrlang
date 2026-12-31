@@ -114,16 +114,16 @@ restriction and transposes. Variable coefficients generally break invariance.
   (#627, #637). See `elastic_steps` and `elastic_equilibrium`.
   [Finite strain](grid-finite-strain.md) adds `mr.elastic_equilibrium`
   with supports and reactions (`elastic_equilibrium_api`).
-- [ ] Propagate reach, fuse and tile. Region analysis alone gives no
-  chosen halo, traffic estimate, cache model or fused execution.
+- [ ] Propagate reach, fuse and tile. [Scalar CPU plans](stencil-planning.md)
+  price repeated stencil halos and tiled energy. General mixed fusion remains open.
 - [x] Coordinate partitioning with #258. [Synchronous CPU halos](stencil-halos.md)
   use balanced ownership, blocking Gloo exchanges and a shrinking valid
   region for each Jacobi block. Check remote adjoints and one-sided sends.
   No asynchronous overlap, independent tile solves or GPU claim.
-- [ ] Generic planning and controls. Explicit discretizations and iteration
-  limits bind these examples. No general custom derivative or schedule
-  interface, memory-aware selection or plan diagnostics for stencil fusion.
-  Do not change method, step, precision, grid or tolerance to fit.
+- [x] [Generic solver and derivative planning controls](stencil-planning.md)
+  for supported scalar recurrences. Account for reserved solver vectors,
+  select a legal representation under memory pressure and refuse stale
+  weights or infeasible pins. The solver and update order stay fixed.
 
 ## M3 — Applications
 
