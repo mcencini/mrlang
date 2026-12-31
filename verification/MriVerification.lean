@@ -6,6 +6,7 @@ import MriVerification.PlaceLanes
 import MriVerification.ProductRules
 import MriVerification.ShortTransforms
 import MriVerification.Convolutions
+import MriVerification.SourcePartition
 import MriVerification.Uncertainty
 import MriVerification.Sensitivities
 import MriVerification.FixedPointError
@@ -815,3 +816,27 @@ import MriVerification.StencilAccessProducts
 /-- info: 'MriVerification.ProfileLayout.physics' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in
 #print axioms MriVerification.ProfileLayout.physics
+
+/-- info: 'MriVerification.SourcePartition.source' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.SourcePartition.source
+
+/-- info: 'MriVerification.SourcePartition.planes' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.SourcePartition.planes
+
+/-- info: 'MriVerification.SourcePartition.channels' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.SourcePartition.channels
+
+/-- info: 'MriVerification.SourcePartition.scale' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.SourcePartition.scale
+
+/-- info: 'MriVerification.SourcePartition.blocks' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.SourcePartition.blocks
+
+/-- info: 'MriVerification.SourcePartition.factor' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.SourcePartition.factor
