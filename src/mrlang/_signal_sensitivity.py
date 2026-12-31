@@ -37,13 +37,36 @@ def _apply(op, v):
     return v.resolve_conj().resolve_neg()
 
 
-def _cartesian(encoding, dmaps):
+def _cartesian(encoding, dmaps, dmask, vary_mask):
     """Split E = T Coils for a single map set shared over contrasts."""
     parts = encoding._factors()
     if tuple(map(type, parts)) not in ((Sampling, FFT, Coils), (FFT, Coils)):
-        raise ValueError("map sensitivity requires Cartesian SENSE")
+        raise ValueError("acquisition sensitivity requires Cartesian SENSE")
     fft, coils = parts[-2:]
-    if any(live(f) or refilled(f) for f in parts[:-1]):
+    mask_shape = None
+    if vary_mask:
+        if len(parts) != 3:
+            raise ValueError("sampling sensitivity requires an explicit mask")
+        sampling = parts[0]
+        if (
+            refilled(sampling)
+            or "_written" in vars(sampling)
+            or sampling._rounded
+            or as_given(sampling).dtype != torch.float32
+        ):
+            raise ValueError("need full-precision real sampling weights")
+        mask_shape = sampling._pattern_shape
+        weights = (
+            sampling._live_weights()
+            if "_live" in vars(sampling)
+            else as_given(sampling)
+        ).detach()
+        _check(weights, weights.shape, torch.float32)
+        if dmask is not None:
+            _check(dmask, mask_shape, torch.float32)
+        if live(sampling):
+            parts = [Sampling(weights, sampling.ishape), fft, coils]
+    elif any(live(f) or refilled(f) for f in parts[:-1]):
         raise ValueError("map sensitivity requires fixed sampling")
     if (
         len(encoding.ishape) not in (3, 4)
@@ -64,10 +87,11 @@ def _cartesian(encoding, dmaps):
     # Use the current values of trainable maps without recording a new
     # differentiation graph or retaining stale derived operators.
     if live(encoding):
-        fixed = Coils(maps, encoding.ishape, storage=torch.complex64)
-        encoding = _Compose([*parts[:-1], fixed], simple=True)
+        coils = Coils(maps, encoding.ishape, storage=torch.complex64)
+        encoding = _Compose([*parts[:-1], coils], simple=True)
     transform = fft if len(parts) == 2 else _Compose(parts[:-1], simple=True)
-    return encoding, transform
+    unmasked = _Compose([fft, coils], simple=True) if vary_mask else None
+    return encoding, transform, unmasked, mask_shape
 
 
 def _lower_bound(hessian, x):
@@ -100,7 +124,9 @@ def response(
     encoding=None,
     adjoint=False,
     dmaps=None,
+    dmask=None,
     map_cotangent=False,
+    mask_cotangent=False,
     dx0=None,
     dlam=0.0,
 ):
@@ -124,9 +150,14 @@ def response(
         raise TypeError("map_cotangent must be a bool")
     if dmaps is not None and not isinstance(dmaps, torch.Tensor):
         raise TypeError("dmaps must be a tensor")
-    vary_maps = dmaps is not None or map_cotangent
-    if vary_maps and encoding is None:
-        raise ValueError("map sensitivity requires Cartesian SENSE")
+    if not isinstance(mask_cotangent, bool):
+        raise TypeError("mask_cotangent must be a bool")
+    if dmask is not None and not isinstance(dmask, torch.Tensor):
+        raise TypeError("dmask must be a tensor")
+    vary_mask = dmask is not None or mask_cotangent
+    vary_encoding = dmaps is not None or map_cotangent or vary_mask
+    if vary_encoding and encoding is None:
+        raise ValueError("acquisition sensitivity requires Cartesian SENSE")
     shape, back, norm = mixed.oshape, None, _voxel_norm
     if encoding is not None:
         if not isinstance(encoding, LinearOperator):
@@ -134,8 +165,10 @@ def response(
         encoding._renew()
         if encoding.ishape != mixed.oshape:
             raise ValueError("encoding input must match signal shape")
-        if vary_maps:
-            encoding, transform = _cartesian(encoding, dmaps)
+        if vary_encoding:
+            encoding, transform, unmasked, mask_shape = _cartesian(
+                encoding, dmaps, dmask, vary_mask
+            )
         elif live(encoding):
             raise ValueError("stationary sensitivities require a fixed encoding")
         shape, back, norm = encoding.oshape, encoding.H, _global_norm
@@ -144,7 +177,7 @@ def response(
     _check(y, shape, torch.complex64)
     target = x if adjoint else y
     _check(direction, target.shape, target.dtype)
-    if vary_maps:
+    if vary_encoding:
         signal = formula.signal(x)
         error = _apply(encoding, signal) - y
         residual = _apply(back, error)
@@ -189,6 +222,7 @@ def response(
             and math.isfinite(penalty)
         ):
             raise RuntimeError("nonfinite stationary cotangent")
+        result = data, prior, penalty
         if map_cotangent:
             # The maps occur in E.H and E. Reduce over contrasts only,
             # preserving one complex spatial cotangent per coil.
@@ -197,19 +231,31 @@ def response(
             maps -= (_apply(pull, data) * signal.conj()).sum(1)
             if not torch.isfinite(maps).all():
                 raise RuntimeError("nonfinite stationary map cotangent")
-            return data, prior, penalty, maps
-        return data, prior, penalty
+            result += (maps,)
+        if mask_cotangent:
+            # E = mask * U. Use U directly, even where mask is zero.
+            mask = -(_apply(unmasked, jv).conj() * error).real.sum_to_size(mask_shape)
+            mask -= (_apply(unmasked, signal).conj() * data).real.sum_to_size(
+                mask_shape
+            )
+            if not torch.isfinite(mask).all():
+                raise RuntimeError("nonfinite stationary mask cotangent")
+            result += (mask,)
+        return result
 
     if dmaps is not None:
         change = dmaps[:, None]
         direction = direction - _apply(transform, change * signal)
-        # Also vary the adjoint acting on the nonzero data residual.
-        pulled = _apply(back, direction) - (
-            change.conj() * _apply(transform.H, error)
-        ).sum(0)
+    if dmask is not None:
+        direction = direction - dmask * _apply(unmasked, signal)
+    pulled = _apply(back, direction)
+    # Also vary the adjoint acting on the nonzero data residual.
+    if dmaps is not None:
+        pulled = pulled - (change.conj() * _apply(transform.H, error)).sum(0)
+    if dmask is not None:
+        pulled = pulled - _apply(unmasked.H, dmask * error)
+    if vary_encoding:
         del signal, error
-    else:
-        pulled = _apply(back, direction)
     rhs = formula.adjoint(x, pulled) - dlam * (x - x0)
     if dx0 is not None:
         rhs += lam * dx0

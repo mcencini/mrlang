@@ -210,6 +210,7 @@ class SignalModel(NonlinearOperator):
         lam: float,
         encoding: LinearOperator | None = None,
         dmaps: torch.Tensor | None = None,
+        dmask: torch.Tensor | None = None,
         dx0: torch.Tensor | None = None,
         dlam: float = 0.0,
         iters: int = 50,
@@ -222,7 +223,9 @@ class SignalModel(NonlinearOperator):
         Return the response to data, prior and penalty changes
         ``dy, dx0, dlam``. For Cartesian SENSE with full complex64 maps
         shared over contrasts, pass ``dmaps`` shaped (coils, *spatial)
-        to also vary the maps. Sampling stays fixed.
+        to also vary the maps. Pass a float32 ``dmask`` with the original
+        sampling shape to vary continuous real sampling weights. Both
+        perturbations may be supplied in the same call.
 
         Uses the full Hessian including residual
         curvature. Checks stationarity, a conservative positive curvature
@@ -247,6 +250,7 @@ class SignalModel(NonlinearOperator):
             iters,
             encoding=encoding,
             dmaps=dmaps,
+            dmask=dmask,
             dx0=dx0,
             dlam=dlam,
         )
@@ -262,18 +266,22 @@ class SignalModel(NonlinearOperator):
         lam: float,
         encoding: LinearOperator | None = None,
         map_cotangent: bool = False,
+        mask_cotangent: bool = False,
         iters: int = 50,
     ) -> (
         tuple[torch.Tensor, torch.Tensor, float]
         | tuple[torch.Tensor, torch.Tensor, float, torch.Tensor]
+        | tuple[torch.Tensor, torch.Tensor, float, torch.Tensor, torch.Tensor]
     ):
         """Real adjoint of stationary_jvp with the same checks and scope.
 
         Give a detached float32 cotangent shaped like the solution.
         Returns cotangents for the complex data, real prior and scalar
         penalty, in that order. For Cartesian SENSE, ``map_cotangent=True``
-        appends the complex map cotangent summed over contrasts. Both
-        complex pairings take the real part of the conjugate inner product.
+        appends the complex map cotangent summed over contrasts.
+        ``mask_cotangent=True`` appends the real sampling cotangent in
+        the original mask shape, last if both are requested. Complex
+        pairings take the real part of the conjugate inner product.
         """
         from ._signal_sensitivity import response
 
@@ -288,6 +296,7 @@ class SignalModel(NonlinearOperator):
             encoding=encoding,
             adjoint=True,
             map_cotangent=map_cotangent,
+            mask_cotangent=mask_cotangent,
         )
 
     def _pulled(self, x: torch.Tensor, v: torch.Tensor) -> torch.Tensor | None:
