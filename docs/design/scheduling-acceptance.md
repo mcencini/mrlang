@@ -15,8 +15,8 @@ Test names below refer to `bench/test_schedule_*.py`.
 | S1 Planner trace | `trace` checks wisdom records. [Reference replay](schedule-history.md#enumeration-and-execution-checks) checks #332, #372 and #402 through native enumeration, named restoration and CPU execution. [Draft #737](https://github.com/mcencini/mrlang/pull/737) adds shortlist and per-launch resources. [Cache reconciliation](#which-trial-supplied-a-cache-hit) checks archived measurements offline. [Device replay](#public-launch-resources-on-the-development-archive) matches public plans and observed resources. [Decision replay](#replay-of-refusals-and-trial-choices) checks exclusions, shortlists and choices. [Finalist replay](#replay-the-actual-finalists) checks the draft CPU producer. | Verify the live observer and compiled stack evidence. Integrate provenance with production decisions and integrate the ordered finalists after screening. |
 | S2 Target facts | `cpu_target` checks CPU topology and ISA. `resources` distinguishes measured and unknown facts. | Complete target queries, cost integration and cache invalidation across architectures, flags and drivers. See #590 for AMD and Metal. |
 | S3 Compiler diagnostics | `resources` tests CUDA assembler facts and limits. #414 and #417 describe comparisons. | [CUDA 12.6 block dimensions](#cuda-126-block-dimensions) and [build comparisons](#compile-only-build-feedback) cover CPU and offline CUDA. Other device backends belong to #590. Static spill counts do not measure traffic. |
-| S4 Search | `runtime/common/compose.h` enumerates named ways. `search` checks small offline spaces and retention. | Cover combinations by slab, storage versus recomputation and general legality and coverage of new transformations. |
-| S5 Portfolio | `portfolio` and `budget_replay` exercise synthetic pruning, calibration and budgets. | Match build, startup, workspace and trial costs on hardware. A simulated choice gives no speed guarantee. |
+| S4 Search | `runtime/common/compose.h` enumerates named ways. `search` checks small offline spaces and retention. [CPU coverage](#cpu-coverage-at-equal-trial-budgets) checks all runnable names on six grids. | Cover combinations by slab, storage versus recomputation and general legality and coverage of new transformations. |
+| S5 Portfolio | `portfolio` and `budget_replay` exercise synthetic pruning, calibration and budgets. [Matched shortlists](#cpu-coverage-at-equal-trial-budgets) compare three policies in one installed CPU build. | Match build, startup, workspace and trial costs on hardware. A simulated choice gives no speed guarantee. |
 | S6 Integration | CPU public normal checks below exercise reused operators. The three device archives record one target and toolchain. | Complete backend-specific lowering, numerical and performance checks. CPU emulation cannot validate device synchronization. |
 | S7 Experiments | The replay below tests manifest order and per-start coverage. | Complete independent evaluation, end-to-end solves, peak memory, exhaustive subset and timing distribution, build and startup costs. No transfer to a second card established. |
 
@@ -401,3 +401,74 @@ thread bounds.
 These results describe a particular input and toolchain. They give no
 execution count, dynamic shared allocation, occupancy or timing estimate.
 Do not use the register threshold as a scheduling rule.
+
+## CPU coverage at equal trial budgets
+
+The [CPU probe](../../bench/schedule_cpu_coverage.py) compares six synthetic
+four-coil SENSE normals on 2D and 3D grids in two fresh processes per
+worker count. The [archive](data/cpu-coverage.jsonl) fixes the runtime,
+lines library, Torch version, FFT backend, seeds and wait policy.
+From the CPU environment above, reproduce in this order.
+
+```sh
+for repeat in 0 1; do
+  for t in 1 4; do
+    OMP_WAIT_POLICY=PASSIVE OMP_NUM_THREADS=$t MKL_NUM_THREADS=$t \
+      python -m bench.schedule_cpu_coverage --threads "$t"
+  done
+done
+python -m pytest -q bench/test_schedule_cpu_coverage.py
+```
+
+With wisdom off, the probe enables trial timing and observes the
+ordered shortlist and actual finalists of the existing CPU policy.
+The full trace lists separate kernels last. The live order put them
+second among equal predicted times. Preserve that order for ties.
+The probe checks executable names against a second enumeration without
+refusal records, forces each, and compares repeated public calls to
+an independent complex128 centered Fourier reference. The maximum
+absolute error divided by the maximum reference magnitude was 2.90e−7
+or less across 156 forced choices. The other 216 of 372 reported
+entries carry refusal reasons. No speed is assigned to those entries.
+This covers all runnable ways in this build for these inputs. It cannot
+establish which unimplemented transformations are legal or profitable.
+
+Every live shortlist included all six or seven executable choices.
+All 24 runs kept the fastest observed choice among the four finalists.
+The live winner matched the fastest public median on all 12 one-worker
+runs. With four workers, eight of twelve choices were within 5%.
+On the 32 × 48 grid both processes chose passes over coils, losing
+18% and 26%. The worst loss, 80% on 24 × 24 × 32, did not repeat.
+The planner times its internal calls and evaluation measures warmed
+public calls. Host load, timing noise and call scope can all affect
+that gap. These observations locate the losses after screening without
+establishing a general winner.
+
+### Three-name comparison
+
+Replay three names per policy with the same rule-based fallback. Charge
+the intermediate bytes reported by the planner. Compare caps at the
+fallback's charge and the largest reported charge. Both choices use
+the same binaries. Three shuffled rounds supply the selection medians
+and eleven separate rounds the evaluation medians. These calls are
+shared across offline replays. The live trial above has its own budget.
+
+Rank uses the reported cost. Greedy and exact also cover pass sequence,
+thread ownership and the nearest workspace values around zero. Exact
+enumerates all subsets containing the fallback, 408 across 48 budgets.
+Greedy matched its retained names in all 48. Each cell below counts
+cases that retained the fastest name, then cases that selected within
+5% of the fastest feasible median, out of twelve.
+
+| Workers | Workspace cap | Rank | Greedy | Exact |
+|---:|---|---:|---:|---:|
+| 1 | Fallback | 12 / 11 | 12 / 11 | 12 / 11 |
+| 1 | Largest | 12 / 11 | 12 / 11 | 12 / 11 |
+| 4 | Fallback | 11 / 11 | 9 / 9 | 9 / 9 |
+| 4 | Largest | 9 / 7 | 9 / 9 | 9 / 9 |
+
+The larger cap changes which three alternatives compete. Greater
+structural coverage did not consistently improve the chosen time.
+Keep the selection policy unchanged. Separate binary portfolios,
+startup costs, new native transformations and peak memory beyond
+the reported workspace still need independent comparisons.
