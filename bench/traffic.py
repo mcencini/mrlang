@@ -43,6 +43,7 @@ import tempfile
 from dataclasses import dataclass
 
 import torch
+from torch.overrides import TorchFunctionMode
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "src" / "tests"), str(ROOT / "tools")]
@@ -82,7 +83,8 @@ def an_a40(free=40 << 30):
     for (m, k), f in said.items():
         setattr(m, k, f)
     try:
-        yield device
+        with _Said():
+            yield device
     finally:
         for (m, k), f in before.items():
             setattr(m, k, f)
@@ -95,6 +97,24 @@ class OnCard(torch.Tensor):
     """An array of this processor's that says it is on the card, as do its slices."""
 
     device = property(lambda _: torch.device("cuda", 0))
+
+
+class _Said(TorchFunctionMode):
+    """What asks for an array on the card gets one of this processor's that says so."""
+
+    def __torch_function__(self, func, types, args=(), kwargs=None):
+        def card(x):
+            return isinstance(x, torch.device) and x.type == "cuda"
+
+        kwargs = kwargs or {}
+        moves = func is torch.Tensor.to
+        kept = tuple(x for x in args if not (moves and card(x)))
+        told = {k: x for k, x in kwargs.items() if not card(x)}
+        moved = len(kept) + len(told) < len(args) + len(kwargs)
+        if moved and moves and len(kept) == 1 and not told:
+            return kept[0].as_subclass(OnCard)
+        out = func(*kept, **told)
+        return out.as_subclass(OnCard) if moved and torch.is_tensor(out) else out
 
 
 def on_card(op):
