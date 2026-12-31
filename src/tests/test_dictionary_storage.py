@@ -127,11 +127,15 @@ def test_rejected_ordinary_calibration_releases_tables_before_compact(monkeypatc
     enabled = gc.isenabled()
     gc.disable()
     try:
-        cap = atoms.nbytes // 2 + 4 * len(atoms)
+        # Permit the ordinary lower bound so full preparation is needed.
+        # Its formula tables then make the actual retained size too large.
+        cap = 3 * atoms.nbytes + 8 * len(atoms)
         plan = mr.tune_dictionary(
             atoms, x, projections=1, max_label_change=0.25, budget=cap
         )
         assert plan.chosen.method == "compact"
+        assert plan.trials[0].method == "ordinary"
+        assert plan.trials[0].retained_bytes > cap
         assert plan.chosen.changed_fraction is not None
     finally:
         if enabled:
