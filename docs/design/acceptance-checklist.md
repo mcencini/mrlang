@@ -34,11 +34,11 @@ and closures into a percentage.
 
 For a requirement that also calls for hardware measurements, check the
 host work independently. Its numbered box still needs all evidence in
-the original scope. Keep the 65 baseline IDs fixed. **24 remain open**
+the original scope. Keep the 65 baseline IDs fixed. **23 remain open**
 after completing 173.01–02, 254.01, 254.03–04, 254.06, 254.09, 254.11–12, 254.15, 254.18–19,
 259.01–10, 287.01, 287.03–04, 287.06–07, 290.01–11,
-294.01, 294.03 and 412.03.
-Of these, 15 are in phase 1 and 9 in phase 2. The [CPU delivery review](solver-delivery.md)
+294.01, 294.03, 412.03 and 412.05.
+Of these, 14 are in phase 1 and 9 in phase 2. The [CPU delivery review](solver-delivery.md)
 for #290 is complete. Its hardware requirements remain separate.
 
 These checks follow the original requirements. Checked examples apply
@@ -90,7 +90,7 @@ only to the paths named. The open steps below can proceed on CPU.
   and compare spinning, parking and serial traversal with fixed output order.
 - [x] (412.04 → 412.05) [Recheck serial traversal in complete CG solves](scheduling-acceptance.md#retained-cg-comparison)
   with two right-hand sides and independent iterates.
-- [ ] (412.04 → 412.05) Test serial admission on fresh CPU shapes including
+- [x] (412.04 → 412.05) [Test serial admission on fresh CPU shapes](cpu-serial-admission.md) including
   trial costs. Compare additional transformations under matched memory,
   build and binary costs.
 - [x] (290.06 → 259.07) [Check singular periodic systems and gradient fits](periodic-poisson.md)
@@ -299,12 +299,15 @@ The remaining implementation work can proceed in parallel. The completed A40 com
   - [x] [Integrate the observer and ordered finalists](scheduling-acceptance.md#production-trace-integration) and verify CPU cache hits across restarts (#737).
   - [ ] Check the actual library and per-launch symbols, registers, stack and shared memory on a development device. Retain missing facts as unknown.
 - [ ] **412.02** S2. Complete CPU and CUDA target queries and cost integration. Invalidate cached evidence on changes to architecture, compiler, flags, driver, runtime, variant or calibration.
+  - [x] [Qualify host calibration and trial choices by CPU context](cpu-serial-admission.md#which-cpu-can-reuse-a-trial). CUDA remains separate.
 - [x] **412.03** S3. Connect versioned resource diagnostics to build feedback across supported toolchains.
   - [x] [Check exact and maximum block dimensions](scheduling-acceptance.md#cuda-126-block-dimensions) with an offline CUDA 12.6 compiler fixture (#903).
   - [x] [Compare CPU stack and offline CUDA resource cliffs](scheduling-acceptance.md#compile-only-build-feedback) with GCC 14.2, Clang 18.1 and CUDA 12.6 for sm_80 and sm_86 (#908). Keep static counters separate from measured traffic.
 - [ ] **412.04** S4. Enumerate legal fusion, ownership, reduction, tiling, storage, recomputation, specialization, vectorization and unrolling alternatives, including mixed slab execution. Deduplicate and test bounded search against exhaustive small spaces and resource cliffs.
+  - [x] [Check mixed CPU slabs with stored and regenerated maps](cpu-serial-admission.md#mixing-passes-and-kernels-by-slab).
   - [x] [Force and validate all 156 runnable choices](scheduling-acceptance.md#cpu-coverage-at-equal-trial-budgets) in 24 synthetic runs and distinguish screening from final choice loss (#915).
-- [ ] **412.05** S5. Compare calibrated, diverse and pruned portfolios at equal build, binary, startup, workspace and trial budgets. Perturb calibration and preserve a legal fallback.
+- [x] **412.05** S5. Compare calibrated, diverse and pruned portfolios at equal build, binary, startup, workspace and trial budgets. Perturb calibration and preserve a legal fallback.
+  - [x] [Replay all ten portfolios with shared build and memory costs](cpu-serial-admission.md#matched-resource-and-search-budgets) and nine calibration settings.
   - [x] [Separate FFT buffer visits and worker waits](scheduling-acceptance.md#worker-waits-and-fft-buffer-visits) across two compilers and two affinity settings (#944).
   - [x] [Measure work distribution](scheduling-acceptance.md#four-worker-recheck) on two CPU builds with full trial costs. Keep the formula choice after the unstable 2D result (#941).
   - [x] [Check the 1,000-solve forecast](scheduling-acceptance.md#measuring-1000-additional-solves) against measured totals on both CPU builds, separating wins with and without a changed plan (#938).
@@ -313,6 +316,7 @@ The remaining implementation work can proceed in parallel. The completed A40 com
   - [x] [Compare internal and public CPU calls](scheduling-acceptance.md#four-worker-call-timing) at matched call counts. Neither grouping nor entry point consistently explained the observed losses (#921).
   - [x] [Compare adaptive trial targets on two CPU builds](scheduling-acceptance.md#adaptive-trials-across-cpu-builds) with minimum and median selection on the same samples. Record costs and projected payback (#926).
 - [ ] **412.06** S6. Verify CPU and CUDA lowering, packaging, runtime, calibration, numerics and performance separately. Record hardware gaps and track AMD and Metal in #590.
+  - [x] [Verify host deployment, compilation, timing and retained solves](cpu-serial-admission.md). No device claims.
 
 ## 2. Validate complete programs
 

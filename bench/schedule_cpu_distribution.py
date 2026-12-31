@@ -81,7 +81,7 @@ def pair(report):
     return out
 
 
-def capture(shape, coils, seed, repeat, selector=pair):
+def capture(shape, coils, seed, repeat, selector=pair, *, additional=MORE):
     import mrlang as mr
     import torch
     from mrlang import _composed, _native
@@ -114,7 +114,7 @@ def capture(shape, coils, seed, repeat, selector=pair):
     owners = OWNERS if selector is pair else tuple(plans)
     samples = {k: [] for k in owners}
     ops, handles, errors = {}, {}, {}
-    for i in range(PREFIX + MORE):
+    for i in range(PREFIX + additional):
         for owner in rng.sample(owners, len(owners)):
             name = plans[owner]["name"]
             start = perf_counter_ns()
