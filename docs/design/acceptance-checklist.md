@@ -34,11 +34,10 @@ and closures into a percentage.
 
 For a requirement that also calls for hardware measurements, check the
 host work independently. Its numbered box still needs all evidence in
-the original scope. Keep the 65 baseline IDs fixed. **50 remain open**
-after completing 254.09, 259.03–04, 290.01–11 and 412.03. Of these, 40 are
-in phase 1 and 10 in phase 2. All eleven numbered #290 requirements have
-evidence. The [delivery review](solver-acceptance.md#cpu-review) still
-needs packaged native execution and comparable peak measurements.
+the original scope. Keep the 65 baseline IDs fixed. **49 remain open**
+after completing 254.09, 259.03–05, 290.01–11 and 412.03. Of these, 39 are
+in phase 1 and 10 in phase 2. The [CPU delivery review](solver-delivery.md)
+for #290 is complete. Its hardware requirements remain separate.
 
 These checks follow the original requirements. Checked examples apply
 only to the paths named. The open steps below can proceed on CPU.
@@ -166,6 +165,7 @@ The remaining implementation work can proceed in parallel. The completed A40 com
 - [ ] **254.07** Compare exhaustive FP32, FP16, BF16 and scaled INT8 at fixed rank, including Tensor Core matching. Consider INT4 only with supporting evidence.
 - [ ] **254.08** Check hardware candidate selection and near-tie FP32 rescoring. Require conservative exclusion or exhaustive fallback for any exact guarantee. Measure approximate misses separately.
 - [x] **254.09** Bound dictionary search and refinement including originals, packed tables, scales, candidates, calibration, regeneration and transfers. Verify peak use without a voxel-by-atom score array.
+  - [x] [Regenerate requested rows from borrowed atoms](dictionary-memory.md#refine-from-the-callers-atoms) and release rejected public dictionaries before trying compact storage. Verify all ten digests against the first driver.
   - [x] [Count live CPU arrays](dictionary-memory.md) under wide and tight budgets, including original rows and second scans. Measure calibration separately and report the net cost of refinement.
 - [ ] **254.11** M2. Fuse decoding and scaling into consumers. Compare FP16, BF16 and scaled INT8 with FP32, including heterogeneous ranges and group or block scales.
   - [x] Check split Jacobian workspace against live buffers and per-worker scratch at one, two and four CPU workers in `test_jacobian_precision.py` (#936).
@@ -188,7 +188,8 @@ The remaining implementation work can proceed in parallel. The completed A40 com
   - [x] [Evidence](solver-decisions.md#structural-checks-and-reconstruction-error) — Compare diagonal, batched block and alias solves with CG, including factorization and memory. Refuse coupled splits.
 - [x] **259.04** Check variable projection and Schur elimination against coupled references, including invertibility, constraints, recovered variables and differentiation.
   - [x] [Check amplitude recovery and coupled elimination](elimination-decisions.md) against complex128 and constrained solves. Keep unverified spatial reductions out of automatic selection.
-- [ ] **259.05** Lower equivalent formulations through general normal, axis and packed rules. Preserve conditioning and solution correspondence without global dense normals.
+- [x] **259.05** Lower equivalent formulations through general normal, axis and packed rules. Preserve conditioning and solution correspondence without global dense normals.
+  - [x] [Lower packed Hermitian blocks](packed-solve.md) with arbitrary mixing axes, verified unitary factors, original residuals, implicit derivatives and bounded local expansion. Refuse divergent broadcast weights and global expansion.
 - [ ] **259.06** M2. Select among no preconditioner, diagonal, block, circulant and justified low-rank or coarse options using setup, memory, spectral evidence and original residuals.
   - [x] [Select plain or preconditioned CG for masked diffusion](screened-poisson.md#selection-and-cost) under a workspace cap and verify the residual after rounding (#930).
   - [x] [Compare plain CG, independent field splits and Schur elimination](field-split.md#selection-and-memory) on eligible fixed Cartesian mixtures, including trial cost, explicit pins and plan replay (#925).
@@ -302,6 +303,7 @@ negative results. Each item below links back by issue number to phase 1.
 - [ ] **173.04** Bound precision, reduction order, library and NUFFT error separately from exact proofs. Verify CPU and device sums, packed ranges, approximation guards and gradients at unchanged tolerances.
 - [ ] **173.05** Connect #230 estimator, tangent, adjoint, calibration and fixed-point identities to implementation, source partitioning and backend arithmetic. Check conditional assumptions and independent references.
 - [ ] **412.07** S7. Complete the independent #151 host and A40 evaluation under the agreed protocol.
+  - [x] [Replay one repaired-choice development start](scheduling-acceptance.md#repaired-choice-on-one-development-start). Count all 248 primary hits, 184 with zero allowance and 246 at 1% sensitivity. Keep the aggregate open.
   - [ ] Report correctness, adjoints, whole solves and measured peaks. Compare a tractable exhaustive subset, top-k coverage, median and tail losses, randomized repeated timings, spread, build, size and first use.
   - [x] Record the [independent campaign judgment](https://github.com/mcencini/mrlang/issues/412#issuecomment-8252435771). Candidate `e74adb02` failed acceptance with 238 of 248 hits. The result stands. No evaluation inputs or rows are used for CPU development.
 
@@ -346,7 +348,7 @@ results. Hardware observations remain separate.
 - [ ] CPU review for #294 differential products and solver semantics
 - [ ] CPU review for #254 storage, arithmetic and error budgets
 - [ ] CPU review for #259 selection, locks and replay
-- [ ] CPU review for #290 solver applicability and recovery
+- [x] CPU review for #290 [solver applicability and recovery](solver-delivery.md), including installed execution and [matched peak measurements](solver-peaks.md).
 - [ ] CPU review for #287 local rules and deployment
 - [ ] CPU review for #173 proof coverage and runtime correspondence
 - [ ] CPU review for #412 host planning, resources and evaluation
@@ -359,6 +361,7 @@ results. Hardware observations remain separate.
 - [ ] Close [#254](https://github.com/mcencini/mrlang/issues/254) after composable storage and arithmetic policies have guarded accuracy and fallback plus measured benefit on substantial workloads.
 - [ ] Close [#259](https://github.com/mcencini/mrlang/issues/259) after opt-in selection shows a practical advantage and explicit choices, custom steps, locks and replay remain available.
 - [ ] Close [#290](https://github.com/mcencini/mrlang/issues/290) after validated methods broaden the supported systems and preserve user-specified mathematics and algorithms.
+  - [ ] Verify on-device behavior of the [native solver choices](https://github.com/mcencini/mrlang/pull/854) with synchronized A40 measurements and report multi-device coverage or limits.
 - [ ] Close [#287](https://github.com/mcencini/mrlang/issues/287) after reusable local rules deliver correct derivatives, compositional fusion, memory-aware execution and measured MRI benefit.
 - [ ] Close [#173](https://github.com/mcencini/mrlang/issues/173) after the agreed proof obligations, compiler correspondence, numerical boundaries and deployment checks are documented and verified.
 - [ ] Close [#412](https://github.com/mcencini/mrlang/issues/412) after S1–S7 have linked integration and independent acceptance evidence within the agreed hardware scope.

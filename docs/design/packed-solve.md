@@ -29,6 +29,11 @@ normal residual. Complex128 tests construct a spatial Fourier
 reference and check the primal, data JVP and VJP, mixed derivatives
 and Hessian products. Implicit data derivatives use double factors.
 A change to the packed source invalidates saved sensitivities.
+For a [batch of acquisitions](mix-acquisitions.md), preserve packing as
+the mixing axis moves and verify every result separately. Detect a
+materialized broadcast that differs from its compact source before
+selecting a joint or independent solve. This check also covers dense
+CPU Mix. A single global triangle stays matrix-free even in a batch.
 
 ## Cost and controls
 
