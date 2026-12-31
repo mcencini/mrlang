@@ -319,10 +319,13 @@ from the execution budget.
 | 128 × 128 | 0 | 11,665,408 | 11,665,408 | 11,665,408 | 3.72e-7 |
 | 128 × 128 | 0.04 | 14,286,848 | 13,893,632 | 13,500,416 | 2.56e-6 |
 
-For the six-vector check, pass the corresponding byte count as
-`max_bytes` to `jacobian_step`. Both mixed solves passed the
+The benchmark repeats the mixed solve with one fewer vector by
+reducing `max_bytes` by `x.nbytes`. Both mixed solves passed the
 original-equation check on their second compact update. The two
 layouts returned bitwise identical steps at both sizes. At 128 × 128,
 keeping both compact coefficients now costs 2.125 MiB above reference
 by default or 1.75 MiB above reference with recomputation.
-A smaller cap of 11.375 MiB admits compact coil maps alone.
+The last run at each size allows only the reference budget plus
+four bytes per complex coil coefficient. At 64 × 64 and 128 × 128,
+respectively, this selects compact maps alone at 2,981,888 and
+11,927,552 bytes with independent residuals of 2.47e-6 and 2.41e-6.

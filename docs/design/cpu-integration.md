@@ -22,6 +22,8 @@ tracks the full requirements, including deployment targets beyond CPU.
     within an execution tensor budget and retry in reference precision if needed.
   - [x] [Share reference storage and release encoded data early](jacobian-precision.md#four-coil-memory-check).
     Recheck the equation with an independent derivative and centered FFTs.
+  - [x] [Reuse the private residual](jacobian-precision.md#reusing-the-correction-residual)
+    and regenerate the original right-hand side when only six vectors fit.
 - [x] [Differentiation](https://github.com/mcencini/mrlang/issues/294).
   Document [supported derivatives and guard coverage](derivative-coverage.md).
   Include the cost of the data pullback in measured CPU solve selection.
@@ -31,6 +33,8 @@ tracks the full requirements, including deployment targets beyond CPU.
     in the coupled response and verify the adjoint against masked two-coil refits.
   - [x] [Vary shared Cartesian coil maps](signal-equations.md#stationary-fits-with-trainable-coil-maps)
     and check the response against independent refits and a 3D solution.
+  - [x] [Vary continuous Cartesian sampling weights](signal-equations.md#stationary-fits-with-trainable-sampling-weights)
+    at fixed locations, including zero weights and joint coil map changes.
 - [x] [Mechanics](https://github.com/mcencini/mrlang/issues/287).
   Expose shifted StVK and neo-Hookean [equilibria](grid-finite-strain.md)
   and reaction sensitivities through `mr.elastic_equilibrium`.
@@ -46,6 +50,8 @@ tracks the full requirements, including deployment targets beyond CPU.
     against public comparator times, selected plans and cold phases.
   - [x] [Match cache hits to archived trials](scheduling-acceptance.md#which-trial-supplied-a-cache-hit)
     across process restarts and replacements using the draft CPU producer.
+  - [x] [Match 16,008 public development profiles](scheduling-acceptance.md#public-launch-resources-on-the-development-archive)
+    to plan traces and compare launch resources across starts.
 - [x] Exercise [trainable Cartesian coil maps](adaptive-cg.md#joint-training-policy),
   adaptive arithmetic, precision-aware setup and preconditioning together.
   Record unsupported combinations.
@@ -59,6 +65,8 @@ tracks the full requirements, including deployment targets beyond CPU.
     and prove relative byte correspondence for the extracted accesses.
   - [x] [Verify relative addresses after three LLVM 18 optimizations](formal-verification.md#addresses-after-llvm-optimization)
     on the same five products.
+  - [x] [Check vectorized BF16 and FP16 pair products](formal-verification.md#vectorized-pair-products)
+    and their scalar fallback for contiguous 32-column rows.
 
 ## 2. Compare complete programs
 
@@ -82,19 +90,19 @@ system. Separate planning measurements from execution measurements.
 
 ### Remaining requirements
 
-After #883–#886, all seven parents remain open. The linked reviews
+After #888–#891, all seven parents remain open. The linked reviews
 list individual acceptance tests and gaps. Completing this inventory
 does not discharge the requirements.
 
 | Tracker | Checked CPU scope | What still blocks closure |
 |---|---|---|
-| [#294](derivative-acceptance.md) | [Native mixed products](signal-equations.md#mixed-second-products-on-cpu) and stationary sensitivities for smooth fits with fixed acquisitions or shared trainable Cartesian maps | Extend nonlinear sensitivities to other acquisition parameters. Keep finite and converged semantics explicit. Extend guards, reuse and independent application evidence. |
-| [#254](precision-acceptance.md) | [Joint Jacobian and encoding planning](jacobian-precision.md) with shared storage and checked corrections at a fixed iterate | Propagate accuracy and storage through whole programs, account for calibration and peak memory, and measure realistic volumes and device arithmetic. |
+| [#294](derivative-acceptance.md) | [Native mixed products](signal-equations.md#mixed-second-products-on-cpu) and stationary sensitivities for smooth fits with fixed acquisitions, shared trainable Cartesian maps and continuous sampling weights | Extend nonlinear sensitivities to other acquisition parameters. Keep finite and converged semantics explicit. Extend guards, reuse and independent application evidence. |
+| [#254](precision-acceptance.md) | [Joint Jacobian and encoding planning](jacobian-precision.md) with shared storage and six- or seven-vector checked corrections at a fixed iterate | Propagate accuracy and storage through whole programs, account for calibration and peak memory, and measure realistic volumes and device arithmetic. |
 | [#259](solver-acceptance.md) | [Method locks and calibration image checks](solve-policy.md) for damped least squares | Extend verified reductions, preconditioner selection, cost and diagnostic coverage across derivative and execution plans. |
 | [#290](solver-acceptance.md) | Matrix-free CPU LSQR and LSMR with independent residuals | Validate explicit gauges, coupled and multilevel methods, and document workload evidence before adding indefinite, general or pipelined variants. |
 | [#287](mechanics-acceptance.md) | [Prebuilt CPU stencils and both adjoints](local-sparse-contract.md#prebuilt-cpu-stencil-bundles) | General lowering and device deployment, fusion, halo exchange, memory planning and realistic application comparisons. |
-| [#173](verification-acceptance.md) | Loop bounds, exclusivity and coverage for selected products, with relative byte checks through three LLVM 18 passes | Extend correspondence through full optimization, vectorization, machine code and device lowering. Cover asynchronous execution and floating-point implementation. Extend uncertainty correspondence. |
-| [#412](scheduling-acceptance.md) | [All three development starts](scheduling-acceptance.md#reproduce-the-development-replay) replayed offline | Integrate trial provenance and reconcile S1 with device resource usage. Complete S2–S7 resource, integration, search and evaluation obligations. |
+| [#173](verification-acceptance.md) | Loop bounds, exclusivity and coverage for selected products, with relative byte checks through three LLVM 18 passes and two vectorized examples | Extend correspondence through full optimization, partial vectors, machine code and device lowering. Cover asynchronous execution and floating-point implementation. Extend uncertainty correspondence. |
+| [#412](scheduling-acceptance.md) | [All three development starts](scheduling-acceptance.md#reproduce-the-development-replay) replayed offline with public launch resources | Integrate live trial provenance and check stack use and other missing resource data. Complete S2–S7 resource, integration, search and evaluation obligations. |
 
 **Scope decisions.** [#412 S7](https://github.com/mcencini/mrlang/issues/412)
 limits this campaign to the A40. Transfer to a second card remains
