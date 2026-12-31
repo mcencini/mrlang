@@ -459,6 +459,7 @@ enum ProxKind : int32_t {
   PROX_NORMALIZED = 10, // the step each[0] of z over its norms, times these
   PROX_BALL = 11,       // sizes of at most `weight`, over the joint entries of `layout`
   PROX_BOX = 12,        // both parts of z between `weight` and `high`
+  PROX_TENSOR_BOX = 13, // function holds TensorBounds over both components
 };
 
 
@@ -606,6 +607,11 @@ template <class V> int prox(V &v, void **buffers, Prox &g, int32_t z, double ste
     return 0;
   case PROX_BALL:
     v.shrink(a, g.weight, g.layout, true);
+    return 0;
+  case PROX_TENSOR_BOX:
+    v.numbers(Projected<real, 2>{reinterpret_cast<real *>(a),
+                                 *static_cast<const TensorBounds *>(g.function)},
+              g.size);
     return 0;
   case PROX_BOX:
     v.boxed(a, g.weight, g.high, g.size);

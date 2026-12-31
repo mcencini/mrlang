@@ -976,7 +976,55 @@ class Prox(ctypes.Structure):
     PROX_NORMALIZED,
     PROX_BALL,
     PROX_BOX,
-) = range(13)
+    PROX_TENSOR_BOX,
+) = range(14)
+
+
+class _TensorBounds(ctypes.Structure):
+    """Broadcast views over real components. Mirrors TensorBounds in common/passes.h."""
+
+    _fields_ = [
+        ("low", ctypes.c_void_p),
+        ("high", ctypes.c_void_p),
+        ("rank", ctypes.c_int64),
+        *((n, ctypes.c_int64 * (MAX_RANK + 1)) for n in ("shape", "lower", "upper")),
+    ]
+
+    @classmethod
+    def available(cls, dtype, device):
+        lib = solver_library(device.type, dtype == torch.complex128)
+        size = getattr(lib, f"mrlang_{device.type}_tensor_bounds", None)
+        return size is not None and size() == ctypes.sizeof(cls)
+
+    @classmethod
+    def of(cls, prior, shape, dtype, device):
+        if dtype in (torch.complex64, torch.complex128):
+            shape = (*shape, 2)
+            dtype = torch.float32 if dtype == torch.complex64 else torch.float64
+        if len(shape) > MAX_RANK + 1 or dtype not in (torch.float32, torch.float64):
+            return None
+        b = cls(rank=len(shape))
+        b.shape[: b.rank] = shape
+        for field, stride in (("low", b.lower), ("high", b.upper)):
+            value = getattr(prior, field)
+            if (
+                not isinstance(value, torch.Tensor)
+                or value.dtype != dtype
+                or value.device != device
+                or value.layout != torch.strided
+                or value.is_neg()
+                or value.requires_grad
+            ):
+                return None
+            try:
+                view = value.expand(shape)
+            except RuntimeError:
+                return None
+            stride[: b.rank] = view.stride()
+            setattr(b, field, view.data_ptr())
+        # Own both tensors even if a monitor replaces a bound between iterations.
+        b.keep = prior.low, prior.high
+        return b
 
 
 def pieces(prior, shape) -> list[tuple[int, tuple[int, ...], object]] | None:
@@ -1054,6 +1102,15 @@ class ProxStep:
             return
         elif kind is P.Box and _number(prior.low) and _number(prior.high):
             c.kind, c.weight, c.high = PROX_BOX, float(prior.low), float(prior.high)
+            return
+        elif kind is P.Box:
+            self.bounds = _TensorBounds.of(prior, self.shape, pool.dtype, pool.device)
+            if self.bounds is not None and _TensorBounds.available(
+                pool.dtype, pool.device
+            ):
+                c.kind, c.function = PROX_TENSOR_BOX, ctypes.addressof(self.bounds)
+            else:
+                self.why = "its bounds need Python"
             return
         elif kind is P.Ball and _number(prior.radius) and float(prior.radius) > 0:
             self._soft(PROX_BALL, layout(self.shape, prior.joint_axes))
@@ -2127,7 +2184,7 @@ def _energy(prior, pool: Pool, valued: bool):
     return _ENERGY(energy)
 
 
-BETWEEN, BALL, HOST_SIDE = range(3)
+BETWEEN, BALL, HOST_SIDE, TENSOR_BOX = range(4)
 
 
 class Unknown(ctypes.Structure):
@@ -2205,6 +2262,13 @@ class Moving:
         elif of is Box and all(_number(v) for v in (prior.low, prior.high)):
             own.low, own.high = float(prior.low), float(prior.high)
         else:
+            if of is Box:
+                self.bounds = _TensorBounds.of(
+                    prior, self.x.shape, self.x.dtype, self.x.device
+                )
+                if self.bounds is not None:
+                    own.constraint, own.w = TENSOR_BOX, ctypes.addressof(self.bounds)
+                    return None
             axes = getattr(prior, "joint_axes", ())
             at = None
             if of is Ball and _number(prior.radius):
@@ -2218,7 +2282,9 @@ class Moving:
 
     def along(self, g: torch.Tensor | None) -> list[torch.Tensor]:
         """Takes the gradient; what has to live until the update."""
-        self.struct.g = self.struct.w = None
+        self.struct.g = None
+        if self.struct.constraint != TENSOR_BOX:
+            self.struct.w = None
         if g is None:
             return []
         held = [g.resolve_conj().resolve_neg().contiguous()]
@@ -2256,6 +2322,15 @@ def descent(
     unknown its gradient and says whether that is enough.  Or it is None and ``fit =
     (normal, b, lam, prior)`` has all of the objective: only the prior's energy and
     ``monitor(i, value)`` are called from C++ then."""
+    # All unknowns share the module selected by the first, even when
+    # their real precision differs. Older modules do not know TENSOR_BOX.
+    like = unknowns[0].x
+    if any(
+        u.struct.constraint == TENSOR_BOX for u in unknowns
+    ) and not _TensorBounds.available(like.dtype, like.device):
+        for u in unknowns:
+            if u.struct.constraint == TENSOR_BOX:
+                u.struct.constraint, u.struct.w = HOST_SIDE, None
     of = (Unknown * len(unknowns))(*(u.struct for u in unknowns))
     for u, own in zip(unknowns, of, strict=True):
         u.struct = own  # where C++ looks

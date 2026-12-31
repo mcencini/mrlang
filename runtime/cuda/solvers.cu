@@ -862,6 +862,9 @@ __global__ void k_symbol(Symbol<real> s, int64_t count, const cx *in, cx *out) {
   }
 }
 
+/// Advertise PROX_TENSOR_BOX and TENSOR_BOX to the Python bindings.
+EXPORT int64_t mrlang_cuda_tensor_bounds(void) { return sizeof(TensorBounds); }
+
 EXPORT int64_t mrlang_cuda_solver_copy(const cx *in, const cx *, cx *out, cx *,
                                        const SolverCopy *copy, void *queue) {
   Cuda v(queue);

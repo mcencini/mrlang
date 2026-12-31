@@ -209,6 +209,17 @@ def _facts(prior, shape) -> tuple | None:
         return (id(prior), prior.randshift)
     if type(prior) is P.Slope:
         return (id(prior),)
+    if type(prior) is P.Box and not torch.is_grad_enabled():
+        limits = prior.low, prior.high
+        if all(
+            isinstance(v, torch.Tensor)
+            and v.layout == torch.strided
+            and not v.requires_grad
+            for v in limits
+        ) and any(v.dim() for v in limits):
+            # The program borrows the two views. A replacement, resize or
+            # transpose needs fresh pointers and strides. Values stay live.
+            return tuple((id(v), v.data_ptr(), v.shape, v.stride()) for v in limits)
     if (flat := _native.pieces(prior, shape)) is None:
         return None
     return _each_of(p for _, _, p in flat)

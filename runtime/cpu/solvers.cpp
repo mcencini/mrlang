@@ -1684,6 +1684,9 @@ EXPORT int64_t mrlang_cpu_mix(Mixing *m, void **now, void **before, double tol, 
   return mix(v, *m, now, before, tol);
 }
 
+/// Advertise PROX_TENSOR_BOX and TENSOR_BOX to the Python bindings.
+EXPORT int64_t mrlang_cpu_tensor_bounds(void) { return sizeof(TensorBounds); }
+
 EXPORT int64_t mrlang_cpu_solver_copy(const cx *in, const cx *, cx *out, cx *,
                                       const SolverCopy *copy) {
   const SolverCopy &q = *copy;

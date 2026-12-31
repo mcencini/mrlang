@@ -577,9 +577,18 @@ The tests forbid calls back into the corresponding Python products.
 `src/tests/test_solver_kernels_on_host.py::test_bound_moves` checks the
 card entry points by running them on a CPU, including the stream argument.
 
+For FISTA, ADMM and Adam, `Box` with two fixed tensor bounds reads their
+strides over the real components, including the last axis of a complex
+unknown. Each bound stays in its own storage. The step borrows the two
+views for the solve, so their storage and layout must stay valid for its
+duration. The solver handles up to nine real axes, in the same precision
+and on the same device as the unknown. In a list of Adam unknowns only
+those with a gradient are projected. See `src/tests/test_solver_tensor_bounds.py`.
+
 Calls back to Python remain for
 
-- functions, networks and steps of one's own, and bounds that are tensors;
+- functions, networks and steps of one's own, trainable or unsupported tensor
+  bounds, and balls with tensor-valued radii;
 - gridding without its Toeplitz form, mirrored boundaries, unsupported
   layouts, and the moves above with older modules;
 - the smooth coil maps of a joint fit: a third of a fit at 32 x 32, a tenth at 192 x 192,
