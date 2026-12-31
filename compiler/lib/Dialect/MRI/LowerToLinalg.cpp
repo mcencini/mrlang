@@ -1136,17 +1136,49 @@ stencil::Boundary stencilBoundary(StencilOp op, unsigned axis) {
                                  : stencil::Boundary::Zero;
 }
 
+/// Decode the same term records used for structural reach. Unrouted
+/// scalar fields have one distinct slot per displacement.
+stencil::Term stencilTerm(StencilOp op, size_t t) {
+  size_t rank = op.getPeriodic().size();
+  auto d = op.getOffsets().slice(t * rank, rank);
+  stencil::Term term{0, 0, static_cast<int64_t>(t), {d.begin(), d.end()}};
+  if (auto routes = op.getRoutes()) {
+    term.output = (*routes)[3 * t];
+    term.input = (*routes)[3 * t + 1];
+    term.slot = (*routes)[3 * t + 2];
+  }
+  return term;
+}
+
 /// Keep periodic steps in [0,n) and zero-exterior steps in [-n,n].
-int64_t stencilStep(StencilOp op, size_t term, unsigned axis,
+int64_t stencilStep(StencilOp op, int64_t delta, unsigned axis,
                     stencil::Direction direction) {
   auto grid = op.getType().getCodomain();
-  int64_t n = grid.getDimSize(axis);
+  int64_t n = grid.getDimSize(axis + op.getRoutes().has_value());
   auto mode = stencilBoundary(op, axis);
   if (mode == stencil::Boundary::Clamp && n == 1)
     return 0;
-  int64_t delta = op.getOffsets()[term * grid.getRank() + axis];
   int64_t d = stencil::displacement(delta, n, mode, direction);
   return mode == stencil::Boundary::Periodic && d < 0 ? d + n : d;
+}
+
+/// Only execute a routed term for its destination channel or slot.
+Value forChannel(OpBuilder &b, Location l, Value channel, int64_t destination,
+                 Value base, function_ref<Value(OpBuilder &, Location)> add) {
+  if (!channel)
+    return add(b, l);
+  Value match = b.create<arith::CmpIOp>(
+      l, arith::CmpIPredicate::eq, channel,
+      b.create<arith::ConstantIndexOp>(l, destination));
+  return b.create<scf::IfOp>(
+              l, match,
+              [&](OpBuilder &nb, Location nl) {
+                nb.create<scf::YieldOp>(nl, add(nb, nl));
+              },
+              [&](OpBuilder &nb, Location nl) {
+                nb.create<scf::YieldOp>(nl, base);
+              })
+      .getResult(0);
 }
 
 /// Even for an absent term, speculative extracts need valid coordinates.
@@ -1225,7 +1257,8 @@ Data emitStencilWeights(OpBuilder &b, Location loc, StencilOp op, Data y) {
           // The displacement depends only on the outer term loop.
           Value step;
           for (int64_t k = 0; k < weights.getDimSize(0); ++k) {
-            int64_t d = stencilStep(op, k, a, stencil::Direction::Forward);
+            int64_t d = stencilStep(op, op.getOffsets()[k * rank + a], a,
+                                    stencil::Direction::Forward);
             Value v = nb.create<arith::ConstantIndexOp>(l, d);
             if (k) {
               Value match = nb.create<arith::CmpIOp>(
@@ -1253,42 +1286,122 @@ Data emitStencilWeights(OpBuilder &b, Location loc, StencilOp op, Data y) {
   return Data(generic.getResult(0), sizes);
 }
 
+/// Each destination owns one slot, or one (slot, point) for varying
+/// weights. Accumulate every term using it, with no channel scatters.
+Data emitRoutedWeights(OpBuilder &b, Location loc, StencilOp op, Data y) {
+  auto grid = op.getType().getCodomain();
+  auto weights = op.getType().getDomain();
+  Type elem = weights.getElementType();
+  unsigned rank = grid.getRank() - 1;
+  bool shared = weights.getRank() == 1;
+  SmallVector<OpFoldResult> sizes;
+  for (int64_t n : weights.getShape())
+    sizes.push_back(b.getIndexAttr(n));
+  Value init = b.create<tensor::EmptyOp>(loc, sizes, elem);
+  SmallVector<utils::IteratorType> iterators(sizes.size(),
+                                            utils::IteratorType::parallel);
+  auto generic = b.create<linalg::GenericOp>(
+      loc, TypeRange{init.getType()}, ValueRange{}, ValueRange{init},
+      ArrayRef<AffineMap>{b.getMultiDimIdentityMap(sizes.size())}, iterators,
+      [&](OpBuilder &nb, Location l, ValueRange) {
+        Value slot = nb.create<linalg::IndexOp>(l, 0);
+        SmallVector<Value> lower, upper, steps, point;
+        for (unsigned a = 0; a < rank; ++a) {
+          if (shared) {
+            lower.push_back(nb.create<arith::ConstantIndexOp>(l, 0));
+            upper.push_back(
+                nb.create<arith::ConstantIndexOp>(l, grid.getDimSize(a + 1)));
+            steps.push_back(nb.create<arith::ConstantIndexOp>(l, 1));
+          } else {
+            point.push_back(nb.create<linalg::IndexOp>(l, a + 1));
+          }
+        }
+        Value sum = emitZero(nb, l, elem);
+        for (size_t t = 0; t < op.getOffsets().size() / rank; ++t) {
+          auto route = stencilTerm(op, t);
+          auto accumulate = [&](OpBuilder &body, Location where, ValueRange ivs,
+                                ValueRange acc) -> scf::ValueVector {
+            ValueRange at = shared ? ivs : ValueRange(point);
+            SmallVector<Value> from{
+                body.create<arith::ConstantIndexOp>(where, route.input)};
+            SmallVector<Value> out{
+                body.create<arith::ConstantIndexOp>(where, route.output)};
+            llvm::append_range(out, at);
+            Value valid;
+            for (unsigned a = 0; a < rank; ++a) {
+              int64_t d = stencilStep(op, route.offset[a], a,
+                                      stencil::Direction::Forward);
+              Value step = body.create<arith::ConstantIndexOp>(where, d);
+              from.push_back(offsetIndex(body, where, at[a],
+                                         grid.getDimSize(a + 1), step,
+                                         stencilBoundary(op, a), valid));
+            }
+            Value x = body.create<tensor::ExtractOp>(where, op.getGiven(), from);
+            Value dy = body.create<tensor::ExtractOp>(where, y.value, out);
+            Value term =
+                emitProduct(body, where, x, dy, grid.getElementType(), true);
+            if (elem != grid.getElementType())
+              term = body.create<complex::ReOp>(where, term);
+            Value next = emitSum(body, where, acc[0], term, elem);
+            if (valid)
+              next = body.create<arith::SelectOp>(where, valid, next, acc[0]);
+            return {next};
+          };
+          sum = forChannel(nb, l, slot, route.slot, sum,
+                           [&](OpBuilder &body, Location where) {
+            auto nest = scf::buildLoopNest(body, where, lower, upper, steps,
+                                           ValueRange{sum}, accumulate);
+            return nest.results.front();
+          });
+        }
+        nb.create<linalg::YieldOp>(l, sum);
+      });
+  return Data(generic.getResult(0), sizes);
+}
+
 /// One parallel gather in either direction. Capture the source separately
 /// from the output so that a neighbouring read cannot be overwritten.
 Data emitStencil(OpBuilder &b, Location loc, StencilOp op, Data x, bool adjoint) {
   x = settle(b, loc, x);
+  bool routed = op.getRoutes().has_value();
   if (op.getByWeights() && adjoint)
-    return emitStencilWeights(b, loc, op, x);
+    return routed ? emitRoutedWeights(b, loc, op, x)
+                  : emitStencilWeights(b, loc, op, x);
   auto grid = op.getType().getCodomain();
   Value field = op.getByWeights() ? op.getGiven() : x.value;
   Value weights = op.getByWeights() ? x.value : op.getGiven();
   Type elem = grid.getElementType();
-  unsigned rank = grid.getRank();
+  unsigned rank = grid.getRank() - routed;
   auto direction = adjoint ? stencil::Direction::Adjoint
                            : stencil::Direction::Forward;
   bool varying = cast<RankedTensorType>(weights.getType()).getRank() > 1;
   auto offsets = op.getOffsets();
   if (op.getByWeights())
     x.sizes = tensor::getMixedSizes(b, loc, field);
-  refine(b, x.sizes, grid);
+  refine(b, x.sizes, adjoint ? op.getType().getDomain() : grid);
   Value init = b.create<tensor::EmptyOp>(loc, x.sizes, elem);
-  SmallVector<utils::IteratorType> iterators(rank, utils::IteratorType::parallel);
+  SmallVector<utils::IteratorType> iterators(grid.getRank(),
+                                            utils::IteratorType::parallel);
   auto generic = b.create<linalg::GenericOp>(
       loc, TypeRange{init.getType()}, ValueRange{}, ValueRange{init},
-      ArrayRef<AffineMap>{b.getMultiDimIdentityMap(rank)}, iterators,
+      ArrayRef<AffineMap>{b.getMultiDimIdentityMap(grid.getRank())}, iterators,
       [&](OpBuilder &nb, Location l, ValueRange) {
+        Value channel;
+        if (routed)
+          channel = nb.create<linalg::IndexOp>(l, 0);
         SmallVector<Value> point;
         for (unsigned a = 0; a < rank; ++a)
-          point.push_back(nb.create<linalg::IndexOp>(l, a));
+          point.push_back(nb.create<linalg::IndexOp>(l, a + routed));
         Value sum = emitZero(nb, l, elem);
         for (size_t t = 0; t < offsets.size() / rank; ++t) {
+          auto route = stencilTerm(op, t);
           SmallVector<Value> from(point), lower, upper, steps;
           SmallVector<unsigned> axes;
           Value valid;
           bool empty = false;
           for (unsigned a = 0; a < rank; ++a) {
-            int64_t n = grid.getDimSize(a);
-            int64_t d = stencilStep(op, t, a, direction);
+            int64_t n = grid.getDimSize(a + routed);
+            int64_t d = stencilStep(op, route.offset[a], a, direction);
             if (!d)
               continue;
             auto mode = stencilBoundary(op, a);
@@ -1314,19 +1427,29 @@ Data emitStencil(OpBuilder &b, Location loc, StencilOp op, Data x, bool adjoint)
                                 ValueRange acc) -> scf::ValueVector {
             for (auto [axis, iv] : llvm::zip(axes, ivs))
               from[axis] = iv;
-            SmallVector<Value> at{body.create<arith::ConstantIndexOp>(where, t)};
+            SmallVector<Value> at{
+                body.create<arith::ConstantIndexOp>(where, route.slot)};
             if (varying)
               llvm::append_range(at, adjoint ? from : point);
             Value w = body.create<tensor::ExtractOp>(where, weights, at);
-            Value v = body.create<tensor::ExtractOp>(where, field, from);
+            SmallVector<Value> source;
+            if (routed)
+              source.push_back(body.create<arith::ConstantIndexOp>(
+                  where, adjoint ? route.output : route.input));
+            llvm::append_range(source, from);
+            Value v = body.create<tensor::ExtractOp>(where, field, source);
             Value term = emitProduct(body, where, w, v, elem, adjoint);
             Value next = emitSum(body, where, acc[0], term, elem);
             if (valid)
               next = body.create<arith::SelectOp>(where, valid, next, acc[0]);
             return {next};
           };
-          sum = scf::buildLoopNest(nb, l, lower, upper, steps, ValueRange{sum},
-                                   accumulate).results.front();
+          sum = forChannel(nb, l, channel, adjoint ? route.input : route.output,
+                           sum, [&](OpBuilder &body, Location where) {
+            auto nest = scf::buildLoopNest(body, where, lower, upper, steps,
+                                           ValueRange{sum}, accumulate);
+            return nest.results.front();
+          });
         }
         nb.create<linalg::YieldOp>(l, sum);
       });

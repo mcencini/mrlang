@@ -360,8 +360,14 @@ LogicalResult StencilOp::verify() {
   auto given = cast<RankedTensorType>(getGiven().getType());
   auto field = getByWeights() ? given : getType().getDomain();
   auto weights = getByWeights() ? getType().getDomain() : given;
-  if (grid != field || !grid.hasStaticShape() || !grid.getRank() ||
-      llvm::is_contained(grid.getShape(), 0))
+  auto routes = getRoutes();
+  unsigned leading = routes ? 1 : 0;
+  if (!grid.hasStaticShape() || !field.hasStaticShape() ||
+      grid.getRank() <= leading || grid.getRank() != field.getRank() ||
+      grid.getElementType() != field.getElementType() ||
+      llvm::is_contained(grid.getShape(), 0) ||
+      llvm::is_contained(field.getShape(), 0) ||
+      grid.getShape().drop_front(leading) != field.getShape().drop_front(leading))
     return emitOpError("needs matching nonempty static grids");
   Type elem = grid.getElementType();
   auto complex = dyn_cast<ComplexType>(elem);
@@ -370,7 +376,7 @@ LogicalResult StencilOp::verify() {
     return emitOpError("needs real or complex f32 or f64 data");
   if (weights.getElementType() != elem && weights.getElementType() != real)
     return emitOpError("weights must match the field or its real component");
-  size_t rank = grid.getRank();
+  size_t rank = grid.getRank() - leading;
   if (getPeriodic().size() != rank)
     return emitOpError("needs one periodic flag per grid axis");
   if (auto clamp = getClamp()) {
@@ -382,10 +388,25 @@ LogicalResult StencilOp::verify() {
   }
   if (getOffsets().empty() || getOffsets().size() % rank)
     return emitOpError("needs complete nonempty offset vectors");
-  if (!weights.getRank() ||
-      weights.getDimSize(0) != static_cast<int64_t>(getOffsets().size() / rank) ||
-      (weights.getRank() != 1 && weights.getShape().drop_front() != grid.getShape()))
-    return emitOpError("weights must have shape (terms) or (terms, grid)");
+  size_t terms = getOffsets().size() / rank;
+  if (!weights.getRank() || weights.getDimSize(0) <= 0 ||
+      (weights.getRank() != 1 &&
+       weights.getShape().drop_front() != grid.getShape().drop_front(leading)))
+    return emitOpError("weights must have shape (slots) or (slots, grid)");
+  if (!routes) {
+    if (weights.getDimSize(0) != static_cast<int64_t>(terms))
+      return emitOpError("weights must have shape (terms) or (terms, grid)");
+  } else {
+    if (routes->size() != 3 * terms)
+      return emitOpError("needs one output, input and slot triple per offset");
+    for (size_t t = 0; t < terms; ++t) {
+      auto route = routes->slice(3 * t, 3);
+      if (route[0] < 0 || route[0] >= grid.getDimSize(0) ||
+          route[1] < 0 || route[1] >= field.getDimSize(0) ||
+          route[2] < 0 || route[2] >= weights.getDimSize(0))
+        return emitOpError("channel or slot outside its declared extent");
+    }
+  }
   return success();
 }
 

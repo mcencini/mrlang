@@ -196,7 +196,7 @@ def MRI_FoldOp : MRI_Op<"fold", [Pure]> {
 def MRI_StencilOp : MRI_Op<"stencil", [Pure]> {
   let summary = "Weighted finite offsets on a fixed grid.";
   let description = [{
-    A single field on a static grid. Each successive rank-sized slice of
+    A field on a static grid. Each successive spatial-rank-sized slice of
     offsets is one signed displacement d[t]. The periodic flags choose
     wrap (true) or zero exterior (false) independently on each axis.
     An optional clamp flag per axis changes zero exterior to extension
@@ -206,6 +206,11 @@ def MRI_StencilOp : MRI_Op<"stencil", [Pure]> {
     gathers with the conjugated weight at each source point. Include
     every preimage of a clamped endpoint, including at corners.
 
+    With routes, fields have a leading channel dimension. One triple
+    (output channel, input channel, weight slot) per term specifies the
+    sum at each output channel. Weights have shape (slots) or (slots,
+    grid) and slots may repeat. Offsets and boundaries remain spatial.
+
     With by_weights the given operand is the fixed field x. The domain
     is now the weight tensor. The forward map is the same sum applied
     to weight tangents. Its adjoint sums conj(x[p + d[t]]) y[p] over
@@ -213,7 +218,8 @@ def MRI_StencilOp : MRI_Op<"stencil", [Pure]> {
   }];
   let arguments = (ins AnyRankedTensor:$given, DenseI64ArrayAttr:$offsets,
                        DenseBoolArrayAttr:$periodic,
-                       OptionalAttr<DenseBoolArrayAttr>:$clamp, UnitAttr:$by_weights);
+                       OptionalAttr<DenseBoolArrayAttr>:$clamp,
+                       OptionalAttr<DenseI64ArrayAttr>:$routes, UnitAttr:$by_weights);
   let results = (outs MRI_LinopType:$result);
   let assemblyFormat = "$given attr-dict `:` type($given) `as` type($result)";
   let hasVerifier = 1;

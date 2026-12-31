@@ -182,3 +182,59 @@ def test_invalid_clamp(clamp, reason):
     """
     parsed = subprocess.run([OPT, "-"], input=text, capture_output=True, text=True)
     assert parsed.returncode != 0 and reason in parsed.stderr, parsed.stderr
+
+
+@pytest.mark.parametrize(
+    "route, reason",
+    [
+        ("0, 0", "triple per offset"),
+        ("-1, 0, 0", "channel or slot"),
+        ("3, 0, 0", "channel or slot"),
+        ("0, 2, 0", "channel or slot"),
+        ("0, 0, 1", "channel or slot"),
+    ],
+)
+@pytest.mark.parametrize("by_weights", [False, True])
+def test_invalid_stencil_route(route, reason, by_weights):
+    field, weights = "2x5xf32", "1x5xf32"
+    domain, given = (weights, field) if by_weights else (field, weights)
+    by = "by_weights, " if by_weights else ""
+    text = f"""
+    func.func @check(%w: tensor<{given}>) {{
+      %a = mri.stencil %w {{{by}offsets = array<i64: 0>,
+                           periodic = array<i1: false>, routes = array<i64: {route}>}}
+        : tensor<{given}> as !mri.linop<tensor<{domain}> -> tensor<3x5xf32>>
+      return
+    }}
+    """
+    parsed = subprocess.run([OPT, "-"], input=text, capture_output=True, text=True)
+    assert parsed.returncode != 0 and reason in parsed.stderr, parsed.stderr
+
+
+class Routed(Form):
+    def written(self):
+        self.known = self.double = True
+        field, grid = (2, 3, 5), (3, 3, 5)
+        weights = (2,) if self.seed < 6 else (2, 3, 5)
+        domain, given = field, weights
+        by = ""
+        if self.seed % 6 >= 3:
+            domain, given = weights, field
+            by = "by_weights, "
+        arg = self.argument(self.noise(given), self.tensor(given))
+        text = (
+            f"mri.stencil {arg} {{{by}offsets = array<i64: 0, 0, -5, 1, 0, -2>, "
+            "routes = array<i64: 2, 1, 0, 1, 0, 1, 0, 1, 1>, "
+            "periodic = array<i1: false, true>, clamp = array<i1: true, false>} "
+            f": {self.tensor(given)} as {self.linop(domain, grid)}"
+        )
+        op = self.emit(text), domain, grid
+        if self.seed % 3 == 1:
+            op = self.adjoint(op)
+        if self.seed % 3 == 2:
+            op = self.product(self.adjoint(op), op)
+        return self.kernel(op)
+
+
+def test_routed_stencil():
+    assert not differences([Routed(i) for i in range(12)], _levels()[-1])

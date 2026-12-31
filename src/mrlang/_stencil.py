@@ -36,6 +36,8 @@ class _Spec(NamedTuple):
     offsets: tuple[tuple[int, ...], ...]
     periodic: tuple[bool, ...]
     clamp: tuple[bool, ...]
+    output_shape: tuple[int, ...]
+    routes: tuple[tuple[int, int, int], ...]
 
 
 def _offset(d):
@@ -54,12 +56,18 @@ def stencil(
     periodic: Sequence[bool],
     *,
     clamp: Sequence[bool] | None = None,
+    channels: tuple[int, int] | None = None,
+    routes: Sequence[tuple[int, int, int]] | None = None,
     adjoint: bool = False,
 ) -> torch.Tensor:
     """Sum weights[t,p] * field[p + offsets[t]], or apply the field adjoint.
 
     Nonperiodic axes use zero exterior unless their clamp flag is true.
     Give one weight per term, or one per term and output point.
+    For leading channel axes give channels=(inputs, outputs) and one
+    (output, input, weight slot) route per offset. Slots may repeat and
+    weights have shape (slots,) or (slots, *spatial). The adjoint uses
+    the same forward routes and channel counts.
     Uses a prebuilt CPU bundle or the CPU compiler with MRLANG_JIT=1.
     Both arguments support PyTorch derivatives.
     """
@@ -74,21 +82,48 @@ def stencil(
     ):
         raise TypeError("use real or complex f32/f64 and matching or real weights")
     shifts = tuple(tuple(_offset(d) for d in row) for row in offsets)
+    shape = output_shape = spatial = tuple(field.shape)
+    mapping = ()
+    nslots = len(shifts)
+    if channels is not None or routes is not None:
+        if channels is None or routes is None or len(channels) != 2:
+            raise ValueError("supply (inputs, outputs) and channel routes together")
+        inputs, outputs = map(_offset, channels)
+        if min(inputs, outputs) <= 0 or field.ndim < 2:
+            raise ValueError("need positive channel counts and a spatial grid")
+        spatial = tuple(field.shape[1:])
+        shape, output_shape = (inputs, *spatial), (outputs, *spatial)
+        if field.shape != (output_shape if adjoint else shape):
+            raise ValueError("field channel count does not match the stencil")
+        mapping = tuple(tuple(_offset(i) for i in row) for row in routes)
+        if len(mapping) != len(shifts) or any(len(row) != 3 for row in mapping):
+            raise ValueError("give one (output, input, slot) route per offset")
+        nslots = weights.shape[0] if weights.ndim else 0
+        for o, i, s in mapping:
+            if not (0 <= o < outputs and 0 <= i < inputs and 0 <= s < nslots):
+                raise ValueError("channel or slot outside its declared extent")
     flags = tuple(periodic)
-    if not shifts or any(len(row) != field.ndim for row in shifts):
+    if not shifts or any(len(row) != len(spatial) for row in shifts):
         raise ValueError("give one or more full-rank offsets")
-    if len(flags) != field.ndim or any(not isinstance(p, bool) for p in flags):
+    if len(flags) != len(spatial) or any(not isinstance(p, bool) for p in flags):
         raise ValueError("give one boolean periodic flag per grid axis")
-    edges = tuple(clamp) if clamp is not None else (False,) * field.ndim
-    if len(edges) != field.ndim or any(not isinstance(p, bool) for p in edges):
+    edges = tuple(clamp) if clamp is not None else (False,) * len(spatial)
+    if len(edges) != len(spatial) or any(not isinstance(p, bool) for p in edges):
         raise ValueError("give one boolean clamp flag per grid axis")
     if any(wrap and edge for wrap, edge in zip(flags, edges, strict=True)):
         raise ValueError("an axis cannot be both periodic and clamped")
-    shape = tuple(field.shape)
-    if weights.shape not in ((len(shifts),), (len(shifts), *shape)):
-        raise ValueError("weights must have shape (terms,) or (terms, *grid)")
+    if weights.shape not in ((nslots,), (nslots, *spatial)):
+        raise ValueError("weights must have shape (slots,) or (slots, *spatial)")
     spec = _Spec(
-        shape, field.dtype, tuple(weights.shape), weights.dtype, shifts, flags, edges
+        shape,
+        field.dtype,
+        tuple(weights.shape),
+        weights.dtype,
+        shifts,
+        flags,
+        edges,
+        output_shape,
+        mapping,
     )
     slots = (None, weights, field) if adjoint else (field, weights, None)
     if fw._current_level >= 0:
@@ -139,9 +174,10 @@ def _type(shape, dtype):
 
 @functools.lru_cache(maxsize=256)
 def _form(spec, missing):
-    grid = _type(spec.shape, spec.dtype)
+    field = _type(spec.shape, spec.dtype)
+    grid = _type(spec.output_shape, spec.dtype)
     weights = _type(spec.weight_shape, spec.weight_dtype)
-    domain, fixed = (weights, grid) if missing == 1 else (grid, weights)
+    domain, fixed = (weights, field) if missing == 1 else (field, weights)
     by = "by_weights, " if missing == 1 else ""
     shifts = ", ".join(str(d) for row in spec.offsets for d in row)
     flags = ", ".join(str(p).lower() for p in spec.periodic)
@@ -149,6 +185,10 @@ def _form(spec, missing):
     if any(spec.clamp):
         edges = ", ".join(str(p).lower() for p in spec.clamp)
         clamp = f", clamp = array<i1: {edges}>"
+    routes = ""
+    if spec.routes:
+        entries = ", ".join(str(i) for route in spec.routes for i in route)
+        routes = f", routes = array<i64: {entries}>"
     op = f"!mri.linop<{domain} -> {grid}>"
     before, after = (domain, grid) if missing == 2 else (grid, domain)
     tin, given, out = (t.replace("tensor", "memref") for t in (before, fixed, after))
@@ -157,7 +197,7 @@ def _form(spec, missing):
         f"  %x = bufferization.to_tensor %a restrict : {tin}",
         f"  %v = bufferization.to_tensor %b restrict : {given}",
         f"  %s = mri.stencil %v {{{by}offsets = array<i64: {shifts}>, "
-        f"periodic = array<i1: {flags}>{clamp}}} : {fixed} as {op}",
+        f"periodic = array<i1: {flags}>{clamp}{routes}}} : {fixed} as {op}",
     ]
     name = "%s"
     if missing != 2:
@@ -268,7 +308,7 @@ class _Apply(torch.autograd.Function):
         shape, dtype = (
             (spec.weight_shape, spec.weight_dtype)
             if w is None
-            else (spec.shape, spec.dtype)
+            else (spec.output_shape if y is None else spec.shape, spec.dtype)
         )
         out = torch.empty(shape, dtype=dtype, device="cpu")
         call(fn, source, fixed, out, kind="cpu")
