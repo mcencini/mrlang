@@ -106,7 +106,9 @@ class Scan:
         out = samples.to(torch.complex128) @ self.matrix.conj() * self.scale
         return out.reshape(*samples.shape[:-1], *self.spatial)
 
-    def run(self, built, op, x, threads=32, slabs=0, add=None, ends=None):
+    def run(
+        self, built, op, x, threads=32, slabs=0, add=None, ends=None, refused=False
+    ):
         """What a kernel makes of ``x``, and the calls of the samples' side."""
         lib, weights = built(op)
         p, calls = self.plan.points, []
@@ -146,7 +148,7 @@ class Scan:
         for what, value in ((0, threads), (5, slabs), (6, int(add is not None))):
             lib.mrlang_lines_tune(what, value)
         x = x.contiguous()
-        assert lib.k(*_memref(x), *args, *_memref(y)) == 0
+        assert lib.k(*_memref(x), *args, *_memref(y)) == int(refused)
         lib.mrlang_lines_tune(6, 0)
         return y, calls
 
@@ -433,3 +435,90 @@ def test_a_gradient_by_the_places_makes_its_kernels_once():
     (_, first), *others, (back, last) = given
     assert back and all(kept is first for _, kept in others) and last is not first
     assert "_alone" not in A.H.__dict__
+
+
+@pytest.mark.parametrize("storage", [None, torch.bfloat16])
+@pytest.mark.parametrize("phase", [False, True])
+def test_one_bank_form_for_shared_and_varying_maps(
+    points, built, forms, storage, phase
+):
+    scan = Scan(points, (14, 12, 16), count=60, seed=186, touch=True)
+    shape = (3, *scan.spatial)
+    w, basis = scan.noise(scan.count), scan.noise(3, 5)
+    rows = (basis.repeat_interleave(12, 1) * w).cdouble()
+    x = scan.noise(*(scan.spatial if phase else shape))
+    s = scan.noise(2, scan.count)
+    p = scan.noise(*shape) if phase else None
+
+    def bank(count):
+        raw = scan.noise(2, count, *scan.spatial)
+        C = mr.Coils(raw, shape, storage)
+        first = C if p is None else C @ mr.Multiply(p, scan.spatial)
+        A = scan.operator(first, 2, w, basis)
+        ops = (A, A.H, normal(A))
+        texts = []
+        for op in ops:
+            text, args = form(op, device="cuda")
+            assert text in forms
+            assert sum(a is C.weights for a in args) == 1
+            texts.append(text)
+        assert C._ones == ((1,) if count == 1 else ())
+        assert C.weights.shape[1] == count
+        if storage:
+            raw = torch.view_as_complex(torch.view_as_real(raw).to(storage).float())
+        maps = raw.cdouble()
+        if p is not None:
+            maps = maps * p.cdouble()
+
+        def back(y):
+            z = maps.conj() * scan.exact_back(y[:, None] * rows.conj())
+            return z.sum((0, 1) if phase else 0)
+
+        want = (scan.exact(maps * x) * rows).sum(1)
+        for op, arg, expected in zip(
+            ops, (x, s, x), (want, back(s), back(want)), strict=True
+        ):
+            got, calls = scan.run(built, op, arg)
+            assert off(got, expected) < 8e-4
+            assert len(calls) == (12 if op is ops[-1] else 6)
+        if count == 3:
+            # Keep all storage accessible even in a faulty kernel. Only
+            # the reported extent is too small for the coefficient loop.
+            def truncated(op):
+                lib, args = built(op)
+                return lib, [a[:, :2] if a is C.weights else a for a in args]
+
+            for op, arg in zip(ops, (x, s, x), strict=True):
+                _, calls = scan.run(truncated, op, arg, refused=True)
+                assert not calls
+        return texts
+
+    assert bank(1) == bank(3)
+
+
+def test_grid_bank_dispatch_without_new_forms(forms, monkeypatch):
+    """The real prospective card plans, with all arrays staying on the CPU."""
+    assert len(forms) == 42
+    g = torch.Generator().manual_seed(151186)
+    cuda = torch.device("cuda")
+    frame = ((18, 18, 18), [torch.ones(11)] * 3)
+    monkeypatch.setattr(_nufft._Points, "grid", lambda self: frame)
+    monkeypatch.setattr(
+        _runtime, "gridded_kernel", lambda a: form(a, device=cuda)[0] in forms
+    )
+    for i in range(12):
+        n = (10 + i % 4, 12, 14)
+        coils, rank = 1 + i % 3, 2 + i % 5
+        b = torch.randn(rank, 4, dtype=torch.cfloat, generator=g)
+        k = torch.rand(4, 12, 3, generator=g)
+        F = mr.NUFFT(k, (coils, rank, *n), basis=b, toeplitz=False)
+        maps = torch.randn(coils, rank, *n, dtype=torch.cfloat, generator=g)
+        p = mr.Multiply(torch.randn(rank, *n, dtype=torch.cfloat, generator=g), n)
+        for storage in (None, torch.bfloat16):
+            C = mr.Coils(maps, (rank, *n), storage)
+            for A in (F @ C, F @ C @ p):
+                there, back = A._factors(), A.H._factors()
+                for parts in (there, back, back + there):
+                    steps = _gridded.joined(parts[::-1], cuda)
+                    assert len(steps) == 1
+                    assert isinstance(steps[0], _gridded.Gridded)
