@@ -98,6 +98,9 @@ def test_noisy_and_repeatable_wins():
     assert tune._pick([base, noisy], "cg")[0] is base
     assert tune._pick([base, noisy, steady], "cg")[0] is steady
     assert tune._pick([noisy, steady], "cg")[0] is noisy
+    # Of two candidates of one method the first is the choice of structure.
+    twin = trial("cg", *noisy.times_ns)
+    assert tune._pick([base, twin], "cg")[0] is base
 
 
 def test_radial_recursive_residual_margin():
@@ -133,7 +136,7 @@ def test_cartesian_check_selection(monkeypatch):
         return mr.least_squares(*args, **opts)
 
     monkeypatch.setattr(tune, "least_squares", timed)
-    monkeypatch.setattr(tune, "perf_counter_ns", lambda: clock)
+    monkeypatch.setattr(tune, "_clock", lambda: clock)
     plan = mr.tune_least_squares(
         a, b, damp=0.5, check="auto", rounds=3, allow_normal=True
     )
@@ -220,7 +223,7 @@ def test_tune_implicit_uses_both_times(monkeypatch):
         clock += (1 if forward else 20) if opts["method"] == "lsmr" else 4
         return mr.least_squares(a, data, **opts)
 
-    monkeypatch.setattr(tune, "perf_counter_ns", lambda: clock)
+    monkeypatch.setattr(tune, "_clock", lambda: clock)
     monkeypatch.setattr(tune, "least_squares", timed)
     plan = mr.tune_least_squares(op, b, damp=0.5, rounds=3, cotangent=b[:4])
     assert plan.method == "lsqr"
@@ -258,7 +261,7 @@ def test_break_even_uses_paired_savings_and_full_cost(monkeypatch):
         clock += next(costs[opts["method"]])
         return mr.least_squares(*args, **opts)
 
-    monkeypatch.setattr(tune, "perf_counter_ns", lambda: clock)
+    monkeypatch.setattr(tune, "_clock", lambda: clock)
     monkeypatch.setattr(tune, "least_squares", timed)
     plan = mr.tune_least_squares(op, b, damp=0.5)
     assert plan.baseline.method == "lsmr" and plan.method == "lsqr"
@@ -281,7 +284,7 @@ def test_one_costly_acquisition_can_erase_four_wins(monkeypatch, slow):
         clock += 100 if opts["method"] == "lsmr" else (slow if y is data[-1] else 90)
         return mr.least_squares(a, y, **opts)
 
-    monkeypatch.setattr(tune, "perf_counter_ns", lambda: clock)
+    monkeypatch.setattr(tune, "_clock", lambda: clock)
     monkeypatch.setattr(tune, "least_squares", timed)
     plan = mr.tune_least_squares(op, data, damp=0.5)
     assert plan.method == plan.baseline.method == "lsmr"

@@ -467,6 +467,14 @@ def solver_library(kind: str, wide: bool = False) -> ctypes.CDLL | None:
                 ("layer", i64, [ptr]),
                 ("descent", i64, [ptr]),
                 ("lbfgs", i64, [ptr]),
+                (
+                    "least_squares",
+                    i64,
+                    [ptr, ptr, i64, i64, i64, i64, f64, f64, ctypes.c_int, ptr],
+                ),
+                ("least_squares_cg", i64, [ptr, i64, i64, i64, f64, f64]),
+                ("small_room", i64, [ptr, ctypes.c_int]),
+                ("small", i64, [ptr, ptr, ctypes.c_int, ptr]),
                 ("halve", None, [ptr, ptr, i64]),
                 ("unhalve", None, [ptr, ptr, i64]),
                 ("mix", i64, [ptr, ptr, ptr, f64]),
@@ -474,7 +482,7 @@ def solver_library(kind: str, wide: bool = False) -> ctypes.CDLL | None:
                 ("varpro_along", i64, [ptr, ctypes.c_int]),
                 ("adam", None, [ptr] * 5 + [i64, ctypes.c_int] + [f64] * 4 + [i64]),
             ):
-                if wide and name.startswith("varpro"):
+                if wide and name.startswith(("varpro", "small")):
                     continue
                 fn = getattr(lib, f"mrlang_{kind}_{name}")
                 fn.restype, fn.argtypes = result, args + where

@@ -4,6 +4,7 @@ import mrlang as mr
 import pytest
 import torch
 from test_least_squares import problem
+from test_mix_solve import small_solves
 from test_precond import disc, spokes
 
 
@@ -139,23 +140,16 @@ def test_fft_coordinate_reduction():
 
 def test_wide_mix_factors_small_side_in_both_directions(monkeypatch):
     a, op, b = problem(3, 19)
-    sizes = []
-    factor = torch.linalg.cholesky_ex
-
-    def record(gram):
-        sizes.append(gram.shape[-2:])
-        return factor(gram)
-
-    monkeypatch.setattr(torch.linalg, "cholesky_ex", record)
+    calls = small_solves(monkeypatch)
     assert choose(op, b, damp=1.0, iters=2).method != "direct"
-    assert not sizes
+    assert not calls
     y = b.requires_grad_()
     result = choose(op, y, damp=1.0, iters=3, implicit=True)
     assert result.method == "direct" and result.adjoint_calls == 3
     grad = torch.autograd.grad(result.x.abs().square().sum(), y, create_graph=True)[0]
     hv = torch.autograd.grad(grad, y, b.detach())[0]
     # One forward, one reverse, then both again for the Hessian product.
-    assert sizes == [(3, 3)] * 4
+    assert [c.size for c in calls] == [(19, 3)] * 4
     a = a.cdouble()
     j = torch.linalg.solve(a.mH @ a + torch.eye(19), a.mH)
     torch.testing.assert_close(

@@ -1,24 +1,21 @@
-"""Opt-in timing of complete CPU least-squares solves on representative data."""
+"""Opt-in timing of complete least-squares solves on representative data, on the machine
+and the device that will run them."""
 
 from __future__ import annotations
 
 import json
 import math
-import random
 from dataclasses import dataclass, field
 from statistics import median, quantiles
-from time import perf_counter_ns
 
 import torch
 
-from . import _layout, _stream
+from . import _call, _layout, _least_squares, _mix_solve, _shifted, _stream
 from ._least_squares import (
     LeastSquaresResult,
     _bindings,
     _check_bindings,
-    _iterative,
     _reduction,
-    _selection_sizes,
     _settings,
     _sources,
     _validate,
@@ -55,6 +52,8 @@ class Trial:
     check: int = 5
     adjoint_iterations: tuple[int, ...] = ()
     adjoint_relative_residuals: tuple[float, ...] = ()
+    #: On a card, the most memory a solve took beside the encoding and the data.
+    peak_bytes: int | None = None
 
     @property
     def median_ns(self):
@@ -63,7 +62,7 @@ class Trial:
 
 @dataclass(frozen=True)
 class LeastSquaresPolicy:
-    """A pinned method for more data from the same fixed CPU encoding."""
+    """A pinned method for more data from the same fixed encoding."""
 
     method: str
     reason: str
@@ -90,7 +89,7 @@ class LeastSquaresPolicy:
         _check_bindings(self._encoding, self._sources)
 
     def export(self) -> dict:
-        """JSON-safe numerical choices for the same fixed CPU encoding."""
+        """JSON-safe numerical choices for the same fixed encoding and device."""
         self._check()
         signature = _signature(self._encoding)
         self._check()
@@ -180,6 +179,17 @@ _OPTIONS = (
 )
 
 
+def _device(a):
+    return next(iter(_shifted.devices(a)), torch.device("cpu"))
+
+
+def _place(device):
+    # Times of one card say little about another.
+    if device.type == "cuda":
+        return f"cuda {torch.cuda.get_device_name(device)}"
+    return device.type
+
+
 def _signature(a):
     # Use compact sources, never materialize a broadcast coil or sample map.
     factors = []
@@ -208,7 +218,9 @@ def _signature(a):
     for w in _sources(a):
         shape, dtype, digest = _digest(w.resolve_neg())
         sources.append([shape, dtype, digest.hex()])
-    return json.dumps(["cpu", "complex64", factors, sources], allow_nan=False)
+    return json.dumps(
+        [_place(_device(a)), "complex64", factors, sources], allow_nan=False
+    )
 
 
 def _integer(value):
@@ -216,7 +228,7 @@ def _integer(value):
 
 
 def load_least_squares_plan(a, policy) -> LeastSquaresPolicy:
-    """Bind an exported CPU solver policy to an equivalent encoding without timing."""
+    """Bind an exported solver policy to an equivalent encoding without timing."""
     if not isinstance(a, LinearOperator):
         raise TypeError("expected a linear encoding")
     if (
@@ -236,8 +248,8 @@ def load_least_squares_plan(a, policy) -> LeastSquaresPolicy:
     damp, iters, cap = policy["damp"], policy["iters"], policy["max_state_bytes"]
     _settings(damp, policy["tol"], iters, policy["check"], cap, True, implicit)
     # Shape-only probe for the existing validation and admission rules.
-    b = torch.empty((), device="cpu", dtype=torch.complex64).expand(a.oshape)
-    _validate(a, b, implicit)
+    b = torch.empty((), device=_device(a), dtype=torch.complex64).expand(a.oshape)
+    _validate(a, b, implicit, _shifted.KINDS)
     versions = _versions(a)
     if versions is None:
         raise ValueError("replay requires fixed weights with version counters")
@@ -251,80 +263,66 @@ def load_least_squares_plan(a, policy) -> LeastSquaresPolicy:
     plan._check()
     if _signature(a) != policy["encoding"]:
         raise ValueError("encoding differs from exported policy")
-    rejected, _ = _exclude(a, b, damp, iters, cap, method in ("cg", "direct"), implicit)
-    if method in rejected:
-        raise ValueError(f"ineligible {method}: {rejected[method]}")
+    problem = _problem(a, b, damp, iters, cap, method in ("cg", "direct"), implicit)
+    refused, _ = _call.extension().solver_admit(problem)
+    refused = dict(zip(("lsmr", "lsqr", "cg", "direct"), refused, strict=True))
+    if refused[method]:
+        raise ValueError(f"ineligible {method}: {refused[method]}")
     plan._check()
     return plan
 
 
-def _exclude(a, b, damp, iters, cap, allow_normal, implicit):
-    rejected = {}
-    if not allow_normal or not damp:
-        rejected["direct"] = rejected["cg"] = (
-            "needs allow_normal=True and positive damping"
-        )
-    elif cap is not None:
-        rejected["direct"] = "factor storage is not bounded by the state cap"
-    elif _reduction(a, iters) is None:
-        rejected["direct"] = "no eligible local reduction"
+def _problem(a, b, damp, iters, cap, allow_normal, implicit):
+    """What the choice in C++ (runtime/common/choice.h) sees of the problem."""
+    normal = allow_normal and damp > 0
+    direct = None
+    if normal and cap is None and _reduction(a, iters) is None:
+        direct = "no eligible local reduction"
     image = math.prod(a.ishape) * b.element_size()
-    sizes = _selection_sizes(image, b.nbytes, implicit)
-    if cap is not None:
-        for method, size in sizes.items():
-            if size > cap:
-                rejected.setdefault(method, f"needs {size} bytes of solver state")
-        if len(rejected) == 4:
-            raise MemoryError("no eligible solver fits max_state_bytes")
-    baseline = "direct"
-    if baseline in rejected:
-        baseline, _ = _iterative(
-            image, b.nbytes, sizes, allow_normal and damp > 0, cap, implicit
-        )
-    return rejected, baseline
+    card = _mix_solve._on_card(b.device)
+    return _least_squares._problem(image, b.nbytes, normal, cap, implicit, card, direct)
 
 
-def _pick(valid, baseline, baseline_check=5):
-    base = next(
-        (t for t in valid if t.method == baseline and t.check == baseline_check), None
+def _pick(trials, baseline, check=5):
+    """The fastest that repeats, and why, against the choice of structure."""
+    # Candidates of mr.tune_solve can share a method: the first is the choice.
+    alike = (
+        i for i, t in enumerate(trials) if (t.method, t.check) == (baseline, check)
     )
-    if base is None:
-        return (
-            min(valid, key=lambda t: t.median_ns),
-            "lowest median after structural choice failed",
-        )
-
-    # Isolated fast calls on a busy processor should not displace a sound plan.
-    def wins(t):
-        pairs = zip(t.times_ns, base.times_ns, strict=True)
-        return 4 * sum(x < y for x, y in pairs) >= 3 * len(base.times_ns)
-
-    # A rare expensive acquisition can erase all of the typical gains.
-    # An equal or slower batch cannot pay back calibration on this mix.
-    total = sum(base.times_ns)
-    typical = [t for t in valid if t.median_ns < base.median_ns and wins(t)]
-    if not typical:
-        return base, "kept structural choice after paired CPU trials"
-    faster = [t for t in typical if sum(t.times_ns) < total]
-    if not faster:
-        return (
-            base,
-            "kept structural choice because paired wins did not reduce total time",
-        )
-    return (
-        min(faster, key=lambda t: t.median_ns),
-        "lower total and median, faster in at least 75% of paired CPU trials",
-    )
+    times = tuple(t.times_ns for t in trials)
+    index, reason = _call.extension().solver_pick(times, next(alike, -1))
+    return trials[index], reason
 
 
 def _sample(a, b, options):
-    result = least_squares(a, b, **options)
+    """Steps and relative residual of one solve, or why it does not count."""
+    try:
+        result = least_squares(a, b, **options)
+    except FloatingPointError as error:
+        return str(error)
     if not result.initial_normal_residual:
         raise ValueError("stationary data cannot calibrate a solve")
     relative = result.normal_residual / result.initial_normal_residual
     if not result.converged or not math.isfinite(relative) or relative > options["tol"]:
-        raise FloatingPointError(f"relative normal residual {relative:g} failed")
+        return f"relative normal residual {relative:g} failed"
     return result.iterations, relative
+
+
+def _memory(card):
+    """Bytes in use, from when on their peak counts, or that peak."""
+
+    def held(start):
+        if not start:
+            return torch.cuda.max_memory_allocated(card)
+        torch.cuda.synchronize(card)
+        torch.cuda.reset_peak_memory_stats(card)
+        return torch.cuda.memory_allocated(card)
+
+    return held
+
+
+#: Nanoseconds, for tests; None: the machine's clock.
+_clock = None
 
 
 def tune_least_squares(
@@ -340,7 +338,9 @@ def tune_least_squares(
     rounds=5,
     cotangent=None,
 ):
-    """Time complete solves once for repeated fixed-encoding CPU acquisitions.
+    """Time complete solves once for repeated fixed-encoding acquisitions, on the
+    device of the data. Trials on a card also hold the peak memory of each method,
+    from PyTorch's counter, which this resets.
 
     One warmup then 3 to 31 shuffled rounds. Every solve must converge
     on the representative data. Pass a list or tuple of up to rounds
@@ -361,12 +361,11 @@ def tune_least_squares(
     """
     if not isinstance(rounds, int) or isinstance(rounds, bool) or not 3 <= rounds <= 31:
         raise ValueError("need 3 to 31 timing rounds")
-    start = perf_counter_ns()
     data = tuple(b) if isinstance(b, tuple | list) else (b,)
     if not 1 <= len(data) <= rounds:
         raise ValueError("need between one and rounds representative acquisitions")
     for sample in data:
-        _validate(a, sample, False)
+        _validate(a, sample, False, _shifted.KINDS)
     b = data[0]
     indices = tuple(i % len(data) for i in range(rounds))
     adaptive = isinstance(check, str) and check == "auto"
@@ -375,7 +374,7 @@ def tune_least_squares(
     implicit = cotangent is not None
     _settings(damp, tol, iters, check, max_state_bytes, allow_normal, implicit)
     if implicit:
-        _validate(a, b, True)
+        _validate(a, b, True, _shifted.KINDS)
         if isinstance(cotangent, tuple | list):
             gradients = tuple(cotangent)
             if len(gradients) != len(data):
@@ -383,83 +382,44 @@ def tune_least_squares(
         else:
             gradients = (cotangent,) * len(data)
         for gradient in gradients:
-            _validate(a.H, gradient, False)
+            _validate(a.H, gradient, False, _shifted.KINDS)
     bindings = _bindings(a)
     versions = _versions(a)
     if versions is None:
         raise ValueError("tuning requires fixed weights with version counters")
-    rejected, baseline = _exclude(
-        a, b, damp, iters, max_state_bytes, allow_normal, implicit
-    )
-    methods = ("lsmr", "lsqr", "cg", "direct")
-    samples = {(name, check): [] for name in methods}
-    rejected = {(name, check): reason for name, reason in rejected.items()}
-    rng = random.Random(259)
-    for turn in range(rounds + 1):
-        index = indices[turn - 1] if turn else 0
-        pending = rng.sample(list(samples), len(samples))
-        for key in pending:
-            method, interval = key
-            if key in rejected:
-                continue
-            options = dict(
-                method=method,
-                damp=damp,
-                tol=tol,
-                iters=iters,
-                check=interval,
-                max_state_bytes=max_state_bytes,
-            )
-            phase = "primal"
-            before = perf_counter_ns()
-            try:
-                steps, relative = _sample(a, data[index], options)
-                reverse = None
-                if implicit:
-                    phase = "adjoint"
-                    reverse = _sample(a.H, gradients[index], options)
-            except FloatingPointError as error:
-                rejected[key] = f"{phase} on sample {index}: {error}"
-                continue
-            elapsed = perf_counter_ns() - before
-            if turn:
-                samples[key].append((elapsed, steps, relative, reverse))
-            elif adaptive and interval == check and method != "direct":
-                # CG checks its cheap recursive estimate. Each LSQR/LSMR
-                # check costs another forward and adjoint, so try fewer
-                # checks for long solves and earlier ones for short solves.
-                if reverse is not None:
-                    steps = max(steps, reverse[0])
-                alternative = None
-                if method == "cg" or steps <= check:
-                    alternative = 1
-                elif steps > 2 * check:
-                    alternative = 2 * check
-                if alternative is not None:
-                    extra = (method, alternative)
-                    samples[extra] = []
-                    pending.append(extra)  # warm up before timed rounds
-    trials = tuple(
-        Trial(
-            name,
-            tuple(row[0] for row in rows),
-            tuple(row[1] for row in rows),
-            tuple(row[2] for row in rows),
-            rejected.get((name, interval)),
-            interval,
-            tuple(adj[0] for *_, adj in rows if adj is not None),
-            tuple(adj[1] for *_, adj in rows if adj is not None),
+
+    def solve(method, interval, index, back):
+        options = dict(
+            method=method,
+            damp=damp,
+            tol=tol,
+            iters=iters,
+            check=interval,
+            max_state_bytes=max_state_bytes,
         )
-        for (name, interval), rows in samples.items()
+        if back:
+            return _sample(a.H, gradients[index], options)
+        return _sample(a, data[index], options)
+
+    problem = _problem(a, b, damp, iters, max_state_bytes, allow_normal, implicit)
+    trials, structural, best, reason, elapsed = _call.extension().solver_tune(
+        problem,
+        check,
+        adaptive,
+        rounds,
+        len(data),
+        solve,
+        _memory(b.device) if b.device.type == "cuda" else None,
+        _clock,
     )
-    valid = [t for t in trials if t.rejection is None]
-    if not valid:
-        raise RuntimeError(f"no converged least-squares method: {rejected}")
+    trials = tuple(Trial(*t) for t in trials)
+    if best < 0:
+        refused = {(t.method, t.check): t.rejection for t in trials}
+        raise RuntimeError(f"no converged least-squares method: {refused}")
     if _versions(a) != versions:
         raise RuntimeError("encoding weights changed during tuning")
     _check_bindings(a, bindings)
-    best, reason = _pick(valid, baseline, check)
-    structural = next(t for t in trials if t.method == baseline and t.check == check)
+    best = trials[best]
     return LeastSquaresPlan(
         best.method,
         reason,
@@ -475,7 +435,7 @@ def tune_least_squares(
         versions,
         bindings,
         trials,
-        perf_counter_ns() - start,
-        structural,
+        elapsed,
+        trials[structural],
         indices,
     )

@@ -3,8 +3,9 @@
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _mix_solve, _stream
+from mrlang import _mix_solve
 from test_least_squares import problem
+from test_mix_solve import small_solves
 from test_problem_grad import check_derivatives
 
 
@@ -47,17 +48,10 @@ def test_paired_budget_and_replay(monkeypatch):
         mr.solve(task, memory=cap - 1, **opts)
     low = mr.solve(task, memory=cap - 1, implicit=True)
     assert low.refusals and low.result.method != "direct"
-    calls = []
-    original = torch.linalg.cholesky_ex
-
-    def trace(gram):
-        calls.append((gram.shape, gram.dtype, _stream.budget(b.device)))
-        return original(gram)
-
-    monkeypatch.setattr(torch.linalg, "cholesky_ex", trace)
+    calls = small_solves(monkeypatch)
     fit = mr.solve(task, memory=cap, **opts)
     fit.x.real.sum().backward(retain_graph=True)
-    assert calls == [((1, 3, 3), torch.complex128, 0)] * 2
+    assert calls == [((7, 3), 1, 1, False, 0)] * 2
     with mr.memory(budget=cap - 1), pytest.raises(MemoryError, match="Mix"):
         fit.x.real.sum().backward(retain_graph=True)
     weights.add_(1)
@@ -179,17 +173,10 @@ def test_separate_matrix_and_vector_budgets(monkeypatch):
     matrix = 32 * 4 * 2 + 32 * 2**2 + 64 * 2
     vector = 16 * (2 * 2 + 6 * 4) + 64 * 5
     cap = state + 3 * matrix + 6 * vector
-    calls = []
-    original = torch.cholesky_solve
-
-    def trace(rhs, factor):
-        calls.append((tuple(rhs.shape), _stream.budget(b.device)))
-        return original(rhs, factor)
-
-    monkeypatch.setattr(torch, "cholesky_solve", trace)
+    calls = small_solves(monkeypatch)
     fit = mr.solve(task, memory=cap, **options)
     assert fit.tile == 6 and fit.peak_planned_bytes == cap
-    assert calls == [((3, 2, 2), 0)] * 2
+    assert calls == [((4, 2), 3, 6, False, 0)]
     smaller = mr.solve(task, memory=cap - 1, **options)
     assert smaller.tile == 3 and smaller.peak_planned_bytes == state + 3 * (
         matrix + vector

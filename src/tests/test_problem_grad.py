@@ -3,9 +3,9 @@
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _stream
 from test_least_squares import problem as dense_problem
 from test_least_squares_aliases import problem, weighted_grid
+from test_mix_solve import small_solves
 from torch.autograd import forward_ad
 
 
@@ -92,16 +92,9 @@ def test_adjoint_budget_and_pins(monkeypatch):
     with mr.memory(budget=minimum):
         fit = mr.solve(task, implicit=True, memory="8MiB")
     assert fit.adjoint_tile == 1 and fit.peak_planned_bytes == minimum
-    seen = []
-    original = torch.linalg.cholesky_ex
-
-    def trace(gram):
-        seen.append((gram.shape[0], gram.dtype, _stream.budget(b.device)))
-        return original(gram)
-
-    monkeypatch.setattr(torch.linalg, "cholesky_ex", trace)
+    seen = small_solves(monkeypatch)
     g = torch.autograd.grad(fit.x.real.sum(), b, retain_graph=True)[0]
-    assert seen == [(1, torch.complex128, 0)] * 12
+    assert [(c.tile, c.single, c.budget) for c in seen] == [(1, False, 0)]
     with mr.memory(budget=minimum - 1), pytest.raises(MemoryError, match="adjoint"):
         fit.x.real.sum().backward()
     ref = torch.autograd.grad(low.x.real.sum(), b)[0]

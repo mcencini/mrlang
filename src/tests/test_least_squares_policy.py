@@ -27,7 +27,7 @@ def test_policy_round_trip(monkeypatch):
     def unexpected(*args):
         pytest.fail("must not retime a pinned method")
 
-    monkeypatch.setattr(tune, "perf_counter_ns", unexpected)
+    monkeypatch.setattr(tune, "_sample", unexpected)
     weights = a.clone()
     restored = mr.load_least_squares_plan(mr.Mix(weights, (4,)), payload)
     assert restored.export() == payload

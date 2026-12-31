@@ -52,12 +52,15 @@ reject the entire call. This checks residual accuracy in the stated
 arithmetic. It cannot certify solution error or bitwise agreement
 with native single-precision products.
 
-For tile limit T, factor at most T positions together. For a group of
-P positions, process at most floor(T/P) right sides per position at
-once, reusing those factors. Index views directly, including expanded
-weights. Excluding the inputs, result and library-internal workspace,
-the local matrix and vector storage is O(T(mn + n² + m + n)) numbers,
-plus O(T × rank) coordinate entries. No full spatial matrix or batch
+Each vector is one item of a loop in C++ (`runtime/small.h`), done from the
+Gram matrix to the check by one thread, on a processor or a card. It finds
+its entries by their addresses, including those of expanded weights. Where
+several vectors share a matrix, factor at most T positions together, for
+the tile limit T, and reuse their factors for all vectors. Excluding the
+inputs and the result, the storage is n(n + 3)/2 numbers for each of these
+factors. Vectors with more than eight unknowns also need n(n + 9)/2 numbers,
+for each thread of a processor or for T of them on a card. Those with a weak
+shift, solved from singular values, need n(m + n + 5). No full spatial matrix or batch
 of all position-wise factors is required. Coincident values at distinct
 trailing positions can still be factored separately.
 
@@ -66,9 +69,7 @@ tiny complex128 encoding matrix assembled from unit images, and check
 the original residual with both A.H(A(x)) and A.N(x). They exercise
 real and complex weights, shared and varying coefficients, a conjugate
 strided right side, and refusal when a shift is lost or the requested
-accuracy cannot survive output rounding. With 10 trailing positions,
-12 shared vectors each and T = 4, they observe factor batches of 4,
-4 and 2, and at most four vectors per solve. No timing or peak-memory
+accuracy cannot survive output rounding. No timing or peak-memory
 claim follows from this bound.
 
 ```sh

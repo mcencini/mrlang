@@ -69,7 +69,8 @@ P × ((16 + f) mn + 2 f n² + 64 n) + T × (16 (2n + 6m) + 64 (r + 2)).
 
 The first term includes the matrix panels, two square panels and
 rank-test scales. The second covers projection and residual vectors
-and gather coordinates. Release the Gram before the thin SVD.
+and gather coordinates. This is a bound: the code in C++ (`runtime/small.h`)
+holds matrices only for the threads at work and for shared factors.
 
 A zero stride on a trailing weight axis proves that every index along
 it uses the same matrix. Treat those coordinates as additional right

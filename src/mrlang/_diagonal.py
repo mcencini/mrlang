@@ -41,12 +41,13 @@ def shifted(
     if live(encoding) or tracked(w) or tracked(b):
         raise ValueError("only fixed inputs are supported")
     if any(
-        t.device.type != "cpu"
+        t.device != b.device
+        or t.device.type not in ("cpu", "cuda")
         or t.layout != torch.strided
         or t.dtype not in (torch.float32, torch.complex64)
         for t in (w, b)
     ):
-        raise ValueError("expected CPU float32 or complex64 inputs")
+        raise ValueError("expected float32 or complex64 inputs on one device")
     components = torch.view_as_real(w) if w.is_complex() else w[..., None]
     if gain is None:
         denominator = _squares(components if coils else [components])
@@ -54,7 +55,7 @@ def shifted(
         if (
             not coils
             or gain.dtype != torch.float32
-            or gain.device.type != "cpu"
+            or gain.device != b.device
             or tracked(gain)
             or gain.ndim != len(encoding.oshape)
             or gain.shape[0] != encoding.oshape[0]

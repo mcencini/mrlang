@@ -6,6 +6,7 @@ import torch
 from mrlang import _stream
 from test_least_squares import problem as dense_problem
 from test_least_squares_aliases import problem
+from test_mix_solve import small_solves
 
 
 def test_sense_shared_budget_and_original_equation(monkeypatch):
@@ -16,18 +17,11 @@ def test_sense_shared_budget_and_original_equation(monkeypatch):
     # 2 images, 2 coil arrays and 3 local panels of 576 bytes each.
     base = 2 * (b.nbytes + b[0].nbytes)
     cap = base + 3 * 576
-    seen = []
-    original = torch.linalg.cholesky_ex
-
-    def trace(gram):
-        seen.append((gram.shape[0], _stream.budget(b.device)))
-        return original(gram)
-
-    monkeypatch.setattr(torch.linalg, "cholesky_ex", trace)
+    seen = small_solves(monkeypatch)
     with mr.memory(budget=cap):
         tiled = mr.solve(task, memory="1MiB")
         assert _stream.given_budget() == cap
-    assert seen == [(3, 0)] * 4
+    assert [(c.tile, c.single, c.budget) for c in seen] == [(3, True, 0)]
     assert tiled.peak_planned_bytes == cap
     assert tiled.tile == 3 and not tiled.refusals
     assert mr.solve(task, memory=cap - 1).tile == 2
