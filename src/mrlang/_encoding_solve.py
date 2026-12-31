@@ -151,24 +151,10 @@ def _encoding(a):
 def _direct(grid, rhs, shift, tol, tile):
     # The tangent right side is already in image space. A local block
     # solves the full shifted normal, with no projection or division of rhs.
-    columns = grid.group(as_given(grid.coils).expand(grid.coils.oshape))
-    b = grid.group(rhs)
-    phase = grid.phase(rhs.device)
-    if phase is not None:
-        b = phase * b
-    local = Mix(columns, columns.shape[1:])
-    x = _mix_solve.shifted(
-        local,
-        b,
-        lam=shift,
-        tol=tol,
-        normal_divisor=grid.count,
-        tile=tile,
-        row_gain=grid.gain,
+    x = rhs.new_empty(rhs.shape)
+    return grid.sites(
+        rhs, x, asked=_mix_solve.GIVEN, lam=shift, tol=tol, tile=tile, single=False
     )
-    if phase is not None:
-        x.mul_(phase.conj())
-    return grid.interleave(x).reshape_as(rhs).contiguous()
 
 
 @dataclass(frozen=True)

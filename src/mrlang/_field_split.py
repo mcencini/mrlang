@@ -6,7 +6,7 @@ from typing import NamedTuple
 import torch
 
 from . import _least_squares as ls
-from . import _mix_solve, _stream
+from . import _stream
 from ._algebra import Identity, concatenate
 from ._jacobi_solve import Attempt
 from ._linop import FFT, Diagonal, LinearOperator, Mix, Sampling, _Compose, as_given
@@ -28,6 +28,14 @@ def eligible(a):
         and len(mix.ishape) in (3, 4)
         and fft.axes == tuple(range(1, len(mix.ishape)))
     )
+
+
+def _tiles(shape, width):
+    """Coordinates of at most width positions, even for an expanded view."""
+    count = math.prod(shape)
+    for start in range(0, count, width):
+        at = torch.arange(start, min(start + width, count), device="cpu")
+        yield torch.unravel_index(at, shape)
 
 
 class _Layout(NamedTuple):
@@ -92,7 +100,7 @@ def _build(a, damp, schur, tile, *, automatic=False):
     rows = mix.oshape[0]
     weights = as_given(mask).expand(mask.oshape)
     power = torch.zeros(rows, device="cpu", dtype=torch.float64)
-    for index in _mix_solve._tiles(shape, tile):
+    for index in _tiles(shape, tile):
         power += weights[(slice(None), *index)].cdouble().abs().square().sum(1)
     power /= math.prod(shape)
     maps = as_given(mix)
@@ -103,7 +111,7 @@ def _build(a, damp, schur, tile, *, automatic=False):
     factors = torch.empty(fields, fields, *shape, device="cpu", dtype=torch.complex64)
     smallest = lo = math.inf
     hi = 0.0
-    for index in _mix_solve._tiles(shape, tile):
+    for index in _tiles(shape, tile):
         at = (slice(None), slice(None), *index)
         w = maps[at].movedim(-1, 0).cdouble()
         h = w.mH @ (power[:, None] * w)

@@ -1,4 +1,4 @@
-"""Opt-in matrix-free least squares for fixed MRI encodings on CPU."""
+"""Opt-in matrix-free least squares for fixed MRI encodings, where the data lie."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ from typing import NamedTuple
 
 import torch
 
-from . import _mix_solve, _native, _precond, _shifted, _stream
+from . import _call, _mix_solve, _native, _precond, _shifted, _solvers, _stream
 from ._autograd import live, tracked
 from ._linop import (
     FFT,
@@ -24,7 +24,6 @@ from ._linop import (
     as_given,
 )
 from ._nufft import NUFFT
-from ._runtime import solver_library
 
 
 class LeastSquaresResult(NamedTuple):
@@ -106,18 +105,22 @@ class _DataSolution(torch.autograd.Function):
         return ctx.solve(ctx.a, db).x
 
 
-def _validate(a, b, implicit):
+def _validate(a, b, implicit, kinds=("cpu",)):
+    """The weights that a derivative keeps.  ``kinds``: of devices for ``b``."""
     if not isinstance(a, LinearOperator) or not isinstance(b, torch.Tensor):
         raise TypeError("expected an encoding and a data tensor")
     if (
-        b.device.type != "cpu"
+        b.device.type not in kinds
         or b.dtype != torch.complex64
         or b.layout != torch.strided
         or b.shape != a.oshape
         or not b.numel()
         or not math.prod(a.ishape)
     ):
-        raise ValueError("need complex64 CPU data of the encoding output shape")
+        raise ValueError(
+            "need complex64 data of the encoding output shape"
+            f" in memory of {' or '.join(kinds)}"
+        )
     if not isinstance(implicit, bool):
         raise TypeError("implicit must be a bool")
     if torch._C._are_functorch_transforms_active():
@@ -148,7 +151,7 @@ def _validate(a, b, implicit):
             # Verify the full coil expansion for a batched transform.
             encoding = (a.H if op.adjoint else a) if forward.batch else forward
             if forward.toeplitz or not _precond._direct_encoding(
-                encoding, encoding.N, allow_basis=True
+                encoding, encoding.N, allow_basis=True, kinds=_shifted.KINDS
             ):
                 raise ValueError("need a direct NUFFT with a verified paired adjoint")
             if implicit:
@@ -157,6 +160,8 @@ def _validate(a, b, implicit):
         _shifted._structure(op)
         if implicit:
             weights.append(as_given(op))
+    if any(d != b.device for d in _shifted.devices(a)):
+        raise ValueError("need the encoding and the data on one device")
     return weights
 
 
@@ -187,33 +192,26 @@ def _settings(damp, tol, iters, check, max_state_bytes, allow_normal, implicit):
         raise ValueError("need a nonnegative integer state budget")
 
 
-def _state_sizes(image, data):
-    return dict(
-        cg=4 * image + data, lsqr=4 * image + 2 * data, lsmr=5 * image + 2 * data
-    )
+def _state_sizes(image, data, both=False):
+    """Bytes of each iterative solver's vectors; ``both``: the more of the problem and
+    of its adjoint, which a gradient solves by the same method."""
+    sizes = _call.extension().solver_sizes(image, data, both)
+    return dict(zip(("lsmr", "lsqr", "cg"), sizes, strict=True))
 
 
 def _selection_sizes(image, data, implicit):
-    sizes = _state_sizes(image, data)
-    if not implicit:
-        return sizes
-    # Backward solves with A.H using the same method. The two sets
-    # of vectors are live at different times.
-    reverse = _state_sizes(data, image)
-    return {k: max(size, reverse[k]) for k, size in sizes.items()}
+    return _state_sizes(image, data, implicit)
 
 
-def _iterative(image, data, sizes, use_normal, cap, implicit):
-    limit = math.inf if cap is None else cap
-    if use_normal and sizes["lsqr"] > limit:
-        return "cg", "CG fits the state budget with one data vector"
-    # A tall forward encoding is wide in backward. Its shape alone
-    # does not favor CG for the pair of solves.
-    if use_normal and not implicit and data >= 2 * image:
-        return "cg", "CG saves a data vector for a tall encoding"
-    if sizes["lsmr"] > limit:
-        return "lsqr", "LSQR saves one image under the state budget"
-    return "lsmr", "LSMR targets the normal residual"
+def _problem(image, data, use_normal, cap, implicit, card, direct=None):
+    """``Problem`` in runtime/common/choice.h.  ``direct``: why not a direct solve."""
+    cap = -1 if cap is None else int(min(cap, 2**63 - 1))
+    return image, data, use_normal, implicit, card, cap, direct
+
+
+def _iterative(image, data, use_normal, cap, implicit, card=False):
+    problem = _problem(image, data, use_normal, cap, implicit, card)
+    return _call.extension().solver_iterative(problem)
 
 
 def least_squares(
@@ -229,7 +227,8 @@ def least_squares(
     implicit=False,
     allow_normal=False,
 ):
-    """Minimize ||A x - b||² + damp² ||x||² from zero, on complex64 CPU data.
+    """Minimize ||A x - b||² + damp² ||x||² from zero, on complex64 data where it lies,
+    on a processor or a card.
 
     Pass method="lsqr", "lsmr" or "auto". Auto prefers LSMR for the normal
     residual stopping test, or LSQR to save one image under max_state_bytes.
@@ -249,7 +248,7 @@ def least_squares(
     Auto selects a method that fits both solve directions under the cap.
     Explicit methods check the state limit separately at each solve.
     """
-    weights = _validate(a, b, implicit)
+    weights = _validate(a, b, implicit, _shifted.KINDS)
     if method not in ("auto", "lsqr", "lsmr", "direct", "cg"):
         raise ValueError("expected auto, direct, cg, lsqr or lsmr")
     _settings(damp, tol, iters, check, max_state_bytes, allow_normal, implicit)
@@ -273,7 +272,12 @@ def least_squares(
             raise ValueError("no verified direct reduction for this encoding")
     if method == "auto":
         method, reason = _iterative(
-            image, data, sizes, use_normal, max_state_bytes, implicit
+            image,
+            data,
+            use_normal,
+            max_state_bytes,
+            implicit,
+            _mix_solve._on_card(b.device),
         )
     if max_state_bytes is not None and sizes[method] > max_state_bytes:
         raise MemoryError(f"{method} needs {sizes[method]} bytes of solver state")
@@ -329,13 +333,6 @@ def least_squares(
 
 def _run(a, b, method, size, n, m, iters, check, damp, tol):
     """Release the program pool before a forward derivative starts."""
-    lib = solver_library("cpu")
-    fn = getattr(lib, "mrlang_cpu_least_squares", None)
-    if fn is None:
-        raise RuntimeError("rebuild the CPU solver library for least squares")
-    ptr, i64, f64, i32 = ctypes.c_void_p, ctypes.c_int64, ctypes.c_double, ctypes.c_int
-    fn.argtypes = [ptr, ptr, i64, i64, i64, i64, f64, f64, i32, ptr, i32]
-    fn.restype = i64
     with torch.no_grad(), _stream.reserve(b, size / (m * b.element_size())):
         b = b.detach().resolve_conj().resolve_neg().contiguous()
         x = b.new_zeros(a.ishape)
@@ -354,21 +351,20 @@ def _run(a, b, method, size, n, m, iters, check, damp, tol):
         )
         forward, adjoint = _native.Program(a, pool), _native.Program(a.H, pool)
         f, h = forward.struct(), adjoint.struct()
-        stats = (f64 * 5)()
-        steps = pool.finish(
-            fn(
-                ctypes.byref(f),
-                ctypes.byref(h),
-                n,
-                m,
-                iters,
-                check,
-                damp,
-                tol,
-                method == "lsmr",
-                stats,
-                torch.get_num_threads(),
-            )
+        stats = (ctypes.c_double * 5)()
+        steps = _native._launch(
+            "least_squares",
+            pool,
+            ctypes.byref(f),
+            ctypes.byref(h),
+            n,
+            m,
+            iters,
+            check,
+            damp,
+            tol,
+            method == "lsmr",
+            stats,
         )
         return x, steps, stats
 
@@ -410,61 +406,72 @@ class _Aliases(NamedTuple):
         return x.movedim(tuple(range(-2 * d, -d)), tuple(range(-2 * d, 0, 2)))
 
     def phase(self, device):
-        phase = None
-        if any(self.offsets):
-            # Each sampled axis contributes its relative Fourier phase.
-            # Solve for phase * x, keeping the original columns of M.
-            from ._lattice import _turn
-
-            indices = torch.unravel_index(
-                torch.arange(self.count, device=device), self.strides
+        """In complex128 by copy, or None where all are one."""
+        if not any(self.offsets):
+            return None
+        # Each sampled axis contributes its relative Fourier phase.
+        # Solve for phase * x, keeping the original columns of M.
+        turns = sum(
+            torch.arange(r, device=device, dtype=torch.float64).view(
+                -1, *([1] * (len(self.strides) - 1 - i))
             )
-            turns = sum(
-                j.double() * offset / stride
-                for j, offset, stride in zip(
-                    indices, self.offsets, self.strides, strict=True
-                )
-                if offset
+            * (offset / r)
+            for i, (offset, r) in enumerate(
+                zip(self.offsets, self.strides, strict=True)
             )
-            phase = _turn(turns).view(self.count, *([1] * len(self.strides)))
-        return phase
+        )
+        angle = -2 * math.pi * (turns % 1)
+        return torch.polar(torch.ones_like(angle), angle).flatten()
 
-    def solve(self, b, lam, tol, dual, *, tile=1024, single=False):
+    def solve(self, b, lam, tol, dual, *, tile=None, single=False):
         # In phase-adjusted coordinates the projector averages R copies.
         # At each short-grid site the normal is M.H G² M / R for the coil
         # matrix M and diagonal gains G. See docs/design/least-squares.md.
-        r = self.count
-        w = self.group(as_given(self.coils).expand(self.coils.oshape))
-        local = Mix(w, w.shape[1:])
+        options = dict(lam=lam, tol=tol, tile=tile, single=single)
+        if dual:
+            full = b.new_empty(self.coils.oshape)
+            self.sites(b, full, asked=_mix_solve.APPLIED, **options)
+            return self.mask(self.transform(full))
+        image = self.transform.H(self.mask.H(b))
+        x = b.new_empty(self.coils.ishape)
+        return self.sites(image, x, asked=_mix_solve.RHS, **options)
+
+    def sites(self, b, out, *, asked, **options):
+        """The small system at each site of the short grid, where the data lie."""
+        w = as_given(self.coils).expand(self.coils.oshape)
+        short = [n // r for n, r in zip(self.coils.ishape, self.strides, strict=True)]
+
+        def copies(x):
+            # Where the copies of a site are, from the first on.
+            by = x.stride()[-len(short) :]
+            at = [0]
+            for r, n, step in zip(self.strides, short, by, strict=True):
+                at = [a + k * n * step for a in at for k in range(r)]
+            return at
+
+        def coils(x):
+            return [k * x.stride(0) for k in range(len(w))]
+
         phase = self.phase(b.device)
-        if dual:
-            data = self.group(b)
-            if phase is not None:
-                data = phase * data
-        else:
-            image = self.transform.H(self.mask.H(b))
-            data = image[tuple(slice(n) for n in local.oshape)]
-        result = _mix_solve.shifted(
-            local,
-            data,
-            lam=lam,
-            tol=tol,
-            normal_divisor=r,
-            tile=tile,
-            single=single,
-            row_gain=self.gain,
-            project="solution" if dual else "rhs",
+        dual = asked == _mix_solve.APPLIED
+        strides = (x.stride()[-len(short) :] for x in (w, b, out))
+        return _mix_solve.solve_small(
+            w,
+            b,
+            out,
+            size=(len(w), self.count),
+            row=w.stride(0),
+            col=copies(w),
+            places=list(zip(short, *strides, strict=True)),
+            in_at=coils(b) if asked == _mix_solve.RHS else copies(b),
+            out_at=coils(out) if dual else copies(out),
+            copies=copies(out) if dual else None,
+            turn=phase,
+            divisor=self.count,
+            gain=self.gain,
+            asked=asked,
+            **options,
         )
-        if dual:
-            # Broadcast before restoring the original grid to avoid a
-            # second full-size copy when applying the phase correction.
-            full = self.interleave(result.div_(r).unsqueeze(1).expand_as(w))
-            if phase is not None:
-                full = full * self.interleave(phase).conj()
-            return self.mask(self.transform(full.reshape(self.coils.oshape)))
-        if phase is not None:
-            result.mul_(phase.conj())
-        return self.interleave(result).reshape(self.coils.ishape).contiguous()
 
 
 def _aliases(a, limit, *, for_solve=True):
@@ -605,34 +612,41 @@ class _Pair(LinearOperator):
 
 
 def _cg(a, rhs, lam, tol, iters, check):
+    if _mix_solve._on_card(rhs.device):
+        return _cg_on_card(a, rhs, lam, tol, iters, check)
     return _cg_normal(_Pair(a), rhs, lam, tol, iters, check)
 
 
 def _cg_normal(gram, rhs, lam, tol, iters, check):
-    fn = getattr(solver_library("cpu"), "mrlang_cpu_least_squares_cg", None)
-    if fn is None:
-        raise RuntimeError("rebuild the CPU solver library for least-squares CG")
-    i64, f64 = ctypes.c_int64, ctypes.c_double
-    fn.argtypes = [ctypes.c_void_p, i64, i64, i64, f64, f64, ctypes.c_int]
-    fn.restype = i64
     x = torch.zeros_like(rhs)
     pool = _native.Pool([x, rhs, torch.empty_like(x), torch.empty_like(x)])
     pair = _native.Program(gram, pool)
     normal = pair.struct()
-    steps = pool.finish(
-        fn(
-            ctypes.byref(normal),
-            rhs.numel(),
-            iters,
-            check,
-            lam,
-            # Recursive residuals can underestimate the original equation.
-            # Leave rounding margin for the final check against the user tol.
-            max(0.5 * tol, torch.finfo(torch.float32).eps),
-            torch.get_num_threads(),
-        )
+    steps = _native._launch(
+        "least_squares_cg",
+        pool,
+        ctypes.byref(normal),
+        rhs.numel(),
+        iters,
+        check,
+        lam,
+        _recursive(tol),
     )
     return x, steps
+
+
+def _recursive(tol):
+    # Recursive residuals can underestimate the original equation.
+    # Leave rounding margin for the final check against the user tol.
+    return max(0.5 * tol, torch.finfo(torch.float32).eps)
+
+
+def _cg_on_card(a, rhs, lam, tol, iters, check):
+    """``mr.cg`` on the operator's own normal product, whose kernels need no array of
+    samples, and which plans storage and memory for the whole solve."""
+    _native.solves(rhs)  # from here on
+    x = _solvers.cg(a.N, rhs, lam=lam, tol=_recursive(tol), iters=iters, check=check)
+    return x, _native.solves(rhs)[0].steps
 
 
 @torch.no_grad()
@@ -649,7 +663,7 @@ def _normal_solve(
     reduction,
     dual,
     *,
-    alias_tile=1024,
+    alias_tile=None,
     single=False,
     cg_gram=None,
 ):

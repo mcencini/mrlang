@@ -47,20 +47,12 @@ def test_precision_retry_and_pins():
     assert "weak shift" in cg.refusals[0] and "64 bytes" in cg.refusals[1]
 
 
-def test_local_error_rejects_small_but_amplified_residual(monkeypatch):
+def test_local_error_rejects_small_but_amplified_residual():
     a, b, *_ = problem(2, 0, True, offset=1)
-    original = torch.cholesky_solve
-
-    def biased(rhs, factor):
-        x = original(rhs, factor)
-        if factor.dtype == torch.complex64:
-            x.mul_(1 + 4e-6)
-        return x
-
-    monkeypatch.setattr(torch, "cholesky_solve", biased)
-    # A relative residual near 4e-6 passes the 1e-5 residual check but
-    # fails the shift-scaled error test on at least one group.
-    out = solve_aliases(a, b, damp=0.5)
+    # The rounding of a factor in single precision passes the check of the
+    # residual, but not that of the image, which a shift of some thousandth
+    # of the Gram may amplify as often.
+    out = solve_aliases(a, b, damp=0.05)
     assert out.precision == "double" and "local image error" in out.refusals[0]
 
 

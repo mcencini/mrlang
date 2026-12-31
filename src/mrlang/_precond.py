@@ -634,8 +634,9 @@ class CGPlan(NamedTuple):
     reason: str
 
 
-def _direct_encoding(encoding, normal, *, allow_basis=False):
-    """A direct forward NUFFT, optionally after coils, with its actual adjoint."""
+def _direct_encoding(encoding, normal, *, allow_basis=False, kinds=("cpu",)):
+    """A direct forward NUFFT, optionally after coils, with its actual adjoint.
+    ``kinds``: of devices that may hold its inputs."""
     from ._nufft import NUFFT
 
     if type(encoding) not in (NUFFT, _Compose):
@@ -663,7 +664,7 @@ def _direct_encoding(encoding, normal, *, allow_basis=False):
     if transform.basis is not None:
         tensors.append(transform.basis)
     return all(
-        t.device.type == "cpu"
+        t.device.type in kinds
         and t.dtype in (torch.float32, torch.complex64)
         and bool(torch.isfinite(t).all())
         for t in tensors

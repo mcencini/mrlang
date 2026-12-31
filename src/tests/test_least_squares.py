@@ -30,7 +30,8 @@ def test_rectangular(method, m, n, damp):
     assert out.normal_residual == pytest.approx(
         (a.mH @ r + damp**2 * out.x).norm().item(), abs=4e-6
     )
-    assert out.forward_calls == 2 * out.iterations
+    # A check costs a pair of products, once the recurrence says that it may pass.
+    assert out.iterations < out.forward_calls <= 2 * out.iterations
     assert out.adjoint_calls in (out.forward_calls, out.forward_calls + 1)
 
 

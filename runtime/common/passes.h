@@ -19,6 +19,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <type_traits>
 #include <utility>
 
 #include "complex.h"
@@ -433,8 +434,16 @@ template <bool Centre> struct Pull {
   }
 };
 
+/// A pass that sets `Whole` reads scalars that sums over other sizes than its own left,
+/// or numbers that `scalar` holds: `prepare` runs even where it reads no sum.
+template <class P, class = void> struct TakesWhole : std::false_type {};
+template <class P> struct TakesWhole<P, std::enable_if_t<P::Whole>> : std::true_type {};
+
 /// Where a backend keeps a scalar.
 enum Slot : int { S0, S1, S2, S3, S4, PQ, SIZE, RS, NEXT, LEFT, FRESH, SLOTS };
+
+/// How many numbers a backend holds for the loop beside its sums, see `scalar`.
+constexpr int NUMBERS = 32;
 
 /// `Backend` has run<Pass>(pass, n, in slots, out slots, add), read(slot,
 /// count, out), zero(array, n) and clear(slot, count), beside the passes that

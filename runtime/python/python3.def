@@ -3,6 +3,7 @@
 LIBRARY python3.dll
 EXPORTS
     PyBool_FromLong
+    PyBytes_AsString
     PyBytes_FromStringAndSize
     PyCMethod_New
     PyErr_Clear
@@ -16,6 +17,7 @@ EXPORTS
     PyEval_RestoreThread
     PyEval_SaveThread
     PyExc_KeyError DATA
+    PyExc_MemoryError DATA
     PyExc_OverflowError DATA
     PyExc_RuntimeError DATA
     PyExc_TypeError DATA
@@ -35,6 +37,7 @@ EXPORTS
     PyObject_CallFunctionObjArgs
     PyObject_CallMethodObjArgs
     PyObject_CallNoArgs
+    PyObject_CallObject
     PyObject_GetAttr
     PyObject_GetItem
     PyObject_IsTrue
@@ -49,8 +52,10 @@ EXPORTS
     PyType_FromSpec
     PyType_GetFlags
     PyType_GetSlot
+    PyUnicode_AsUTF8String
     PyUnicode_CompareWithASCIIString
     PyUnicode_FromString
+    PyUnicode_FromStringAndSize
     PyUnicode_InternFromString
     _Py_Dealloc
     _Py_FalseStruct DATA

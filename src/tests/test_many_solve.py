@@ -4,6 +4,7 @@ import mrlang as mr
 import pytest
 import torch
 from mrlang import _mix_solve
+from test_mix_solve import small_solves
 
 
 def example(adjoint=False):
@@ -21,16 +22,9 @@ def example(adjoint=False):
 @pytest.mark.parametrize("adjoint", [False, True])
 def test_shared(adjoint, monkeypatch):
     task, w = example(adjoint)
-    calls = []
-    original = torch.linalg.cholesky_ex
-
-    def trace(gram):
-        calls.append(len(gram))
-        return original(gram)
-
-    monkeypatch.setattr(torch.linalg, "cholesky_ex", trace)
+    calls = small_solves(monkeypatch)
     outputs = mr.solve_many(task, precision="double")
-    assert len(outputs) == 4 and calls == [4]
+    assert len(outputs) == 4 and [c.matrices for c in calls] == [4]
     m = w.movedim((0, 1), (-2, -1)).cdouble()
     if adjoint:
         m = m.mH
