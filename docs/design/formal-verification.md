@@ -559,6 +559,71 @@ corresponding grid. The CPU lowering tests in
 `compiler/test/test_stencil_lowering.py` separately check small grids
 through the generated loops against the independent denotation.
 
+### Exact routed stencil products from the compiler
+
+[StencilEdges.lean](../../verification/MriVerification/StencilEdges.lean)
+expands complex multiplication into four signed real bilinear terms.
+Each term carries the destination, input and coefficient component.
+Exchanging input and destination amounts to using the conjugate coefficient.
+The checker requires a permutation of all forward terms from the boundary
+models above and another permutation of their transposes. `multiplicity`
+preserves the count of each transposed contribution. `exactSum` preserves
+any evaluation whose accumulating additions commute. This includes exact
+real summation regardless of the choice of signal and weights.
+
+[The extractor](../../compiler/test/test_stencil_certificate.py) invokes
+`mrlang-opt --mri-lower-to-linalg --canonicalize --cse` on six actual
+`mri.stencil` products. For each output of the two channels, it follows
+the printed identity-indexed parallel `linalg.generic`, selected branches
+and loop-carried sums. It checks every executed extract, including
+speculative reads behind masks. Index sums and unsigned comparisons use
+64-bit values. It expands the executed real operations over independent
+field and weight symbols, keeping signs and repetitions. This checks
+zero, periodic and clamped boundaries, duplicate terms sharing a slot,
+varying weights indexed by the forward row, both extreme displacements
+and the inverse range at a clamped endpoint. It covers 192 signed terms
+across the three forward and three adjoint products.
+
+Compiler CI regenerates [StencilProducts.lean](../../verification/MriVerification/StencilProducts.lean)
+and formal CI checks those concrete lists by kernel reduction. Mutations
+of the conjugation, inverse range, source channel, zero mask, weight slot
+and speculative read must fail correspondence or bounds. Reproduce with
+`python -m pytest -q compiler/test/test_stencil_certificate.py` and
+`cd verification && lake build MriVerification.StencilProducts`.
+
+The trusted boundary includes parsing and symbolic execution of valid
+printed MLIR, the declared tensor layout and ordinary integer semantics.
+The instances use unit stride on one spatial axis and complex FP64
+storage interpreted in exact arithmetic. General dimensions, factors,
+decimation, differentiation in the weights, downstream transformations
+and floating-point accuracy require separate checks.
+
+### Parallel access to buffered stencil operands
+
+[The access test](../../compiler/test/test_stencil_access_certificate.py)
+lowers the same six routed stencils with caller-supplied memory through
+the ordinary CPU bufferization pipeline and parallel loop conversion.
+It requires the declared identity-layout buffers, exact parallel bounds
+and a single store projecting both induction variables. Enumerating all
+iterations gives a conservative set of input coordinates, including
+speculative loads that the selected output does not depend on. Signed
+terms must also match the certified tensor stage with multiplicity.
+
+[StencilAccessProducts.lean](../../verification/MriVerification/StencilAccessProducts.lean)
+checks these load sets and store projections against `ParallelAccess`.
+The same load union is allowed at every iteration. The `in_range`,
+`coverage`, `exclusive` and `read_separate` results therefore apply to
+the 16-byte complex elements under the same ABI assumptions as the
+pointwise products. The inputs have stable contents. Three distinct,
+contiguous allocations have their declared capacity and appropriate
+alignment, with zero base offsets, and each scheduled iteration runs once.
+The checker rejects a store aliasing the input and two channels writing
+the same row. Lowering to OpenMP, LLVM and machine instructions is outside
+this stencil check.
+
+Run `python -m pytest -q compiler/test/test_stencil_access_certificate.py`
+and `cd verification && lake build MriVerification.StencilAccessProducts`.
+
 ## Sharing solver work buffers across steps (#173)
 
 [SolverOverlay.lean](../../verification/MriVerification/SolverOverlay.lean)
@@ -1243,6 +1308,16 @@ columns in the scalar loop. Its phi node starts at zero on fallback and
 at 32 after vector execution. The extractor reads this resume point,
 the vector exit and the scalar exit independently.
 
+The Ubuntu [job log](https://github.com/mcencini/mrlang/actions/runs/52981318704/job/164057736323)
+showed four independent multiply pairs in the opposite issue order.
+For example, the scalar workers computed the imaginary product before
+the real product and still subtracted imaginary from real. The checker
+accepts the complete original worker or a second exact template generated
+by swapping these four pairs of definitions and remapping their sole
+uses. The operands of each addition and subtraction still name exactly
+the same expressions in the same order. No memory, branch, mask or
+shuffle instructions are relaxed. The masked tests use the same check.
+
 [VectorAccess](../../verification/MriVerification/VectorAccess.lean)
 proves that the vector loop stops on a four-column boundary and the
 scalar tail starts at the first unprocessed column. Each column has a
@@ -1641,6 +1716,17 @@ the extracted layouts and rejects nine changes to allocation, accumulation
 or readout shifts. The extractor also rejects changes to the division,
 row ordering, factor stride, loop guards, branches and scratch references.
 
+The checker matches the two instruction orders reproduced by building
+the lowering with Clang and GCC. One issues the row-zero test after the
+safe previous-row load. Both require the clamped predecessor calculation
+and the same selection for row zero. The projection and Jacobian checks
+follow both scratch loads and the exact real and imaginary operands into
+the interleaved store, including the variant that reads imaginary first.
+The real scratch pointer must still feed all derivative offsets. Reversing
+the order of two independent products must preserve each subtraction and
+the real and imaginary lane order. Mutations of the predecessor clamp and
+the imaginary scratch offset are additional negative controls.
+
 On CPU, [simulate](../../src/mrlang/_epg.py) checks projection dimensions
 before dispatch. A basis with zero columns and a matching output needs
 no work. The public [sequence model](../../src/mrlang/_sequences.py)
@@ -1691,9 +1777,24 @@ before the shortcut or generated worker runs. It reads shape, stride,
 dtype, alignment and storage metadata once per dispatch. Inputs may
 broadcast. Outputs need consecutive voxels and separated rows and
 columns, checked in increasing stride order. This sufficient condition
-can reject exotic interleaved views. The guard checks each output
-individually. Disjointness between signal, Jacobian and inputs remains
-a caller obligation. The proof assumes stable views, valid source rows
+can reject exotic interleaved views.
+
+[ProfileAlias](../../verification/MriVerification/ProfileAlias.lean)
+proves byte separation for disjoint half-open envelopes. The CPU
+derivative guard compares absolute addresses, including view offsets,
+between each output and both chain and amplitude. Read-only inputs may
+overlap. For signal and Jacobian columns of a shared allocation, the
+guard also accepts a shared row pitch if the earlier row segment ends
+by the start of the later segment and both fit before the next row.
+The worker theorem applies that case to the two T1/T2 store formulas,
+including masked lanes and either column order. These comparisons
+use a fixed number of descriptors independent of the voxel count.
+Overlapping envelopes in other strided layouts can conservatively fail.
+
+The guard assumes ordinary virtual addressing with no alternate
+mappings onto the same physical bytes. Output separation from tissue,
+pulse, profile and basis buffers remains a caller obligation.
+The proof assumes stable views, valid source rows
 and part and coefficient indices, sufficient private stack, and the
 group assignment conditions below. It excludes the intervening physics
 and accumulation loops, other derivative sets, reverse-mode workers
@@ -1702,11 +1803,13 @@ and the native repeat implementation.
 [Runtime tests](../../src/tests/test_epg_profile.py) inspect the actual
 arguments from native and Python packet builders. They compare complex
 scaling and projection on padded shared output storage with a unit
-derivative reference at 1, 7, 17 and 33 voxels.
+derivative reference at 1, 7, 17 and 33 voxels. Rejection tests cover
+a shifted cross-row collision, two wrappers around the same storage
+and aliases of both outputs with each derivative input before dispatch.
 
 ```sh
 python -m pytest -q compiler/test/test_profile_derivative_certificate.py src/tests/test_epg_profile.py
-(cd verification && lake build MriVerification.ProfileDerivativeProducts)
+(cd verification && lake build MriVerification.ProfileDerivativeProducts MriVerification.ProfileAlias)
 ```
 
 ### CPU EPG group assignment and atomic tickets

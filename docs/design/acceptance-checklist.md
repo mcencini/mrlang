@@ -34,11 +34,11 @@ and closures into a percentage.
 
 For a requirement that also calls for hardware measurements, check the
 host work independently. Its numbered box still needs all evidence in
-the original scope. Keep the 65 baseline IDs fixed. **25 remain open**
-after completing 173.02, 254.01, 254.03–04, 254.06, 254.09, 254.11–12, 254.15, 254.18–19,
+the original scope. Keep the 65 baseline IDs fixed. **24 remain open**
+after completing 173.01–02, 254.01, 254.03–04, 254.06, 254.09, 254.11–12, 254.15, 254.18–19,
 259.01–10, 287.01, 287.03–04, 287.06–07, 290.01–11,
 294.01, 294.03 and 412.03.
-Of these, 16 are in phase 1 and 9 in phase 2. The [CPU delivery review](solver-delivery.md)
+Of these, 15 are in phase 1 and 9 in phase 2. The [CPU delivery review](solver-delivery.md)
 for #290 is complete. Its hardware requirements remain separate.
 
 These checks follow the original requirements. Checked examples apply
@@ -270,10 +270,12 @@ The remaining implementation work can proceed in parallel. The completed A40 com
 
 ### Compiler verification · [#173](https://github.com/mcencini/mrlang/issues/173) · [evidence](verification-acceptance.md)
 
-- [ ] **173.01** Extend exact rewrite correspondence outside the normal rules to remaining gather, scatter, basis, map, sparse and local passes with checked premises.
+- [x] **173.01** Extend exact rewrite correspondence outside the normal rules to remaining gather, scatter, basis, map, sparse and local passes with checked premises.
+  - [x] [Compare signed routed terms from lowered CPU loops with Lean](formal-verification.md#exact-routed-stencil-products-from-the-compiler). This checks the prototype and six emitted examples. Later planner transformations still need guard checks per application.
 - [x] **173.02** Attach theorem identifiers and guard certificates to MLIR rewrites. Evaluate MLIR hooks, SMT for shape, alias and index checks and Alive2 for supported LLVM fragments. Document trust boundaries.
   - [x] [Replay theorem and guard certificates at the Gram pass](gram-certificates.md) and evaluate MLIR verification, Z3 and Alive2 with negative controls.
 - [ ] **173.03** Establish memory and concurrency correspondence for emitted programs and schedules.
+  - [x] [Verify exclusive CPU stencil stores](formal-verification.md#parallel-access-to-buffered-stencil-operands) and [reject profile buffer collisions](formal-verification.md#cpu-epg-jacobian-writes-for-t1-and-t2) while retaining legal padded interleaving.
   - [x] [Bound projection rows and private scratch](formal-verification.md#projected-cpu-epg-profile-writes) for the phased CPU profile worker at three widths. Test public empty projections and zero Jacobians.
   - [x] [Prove disjoint atomic tickets](formal-verification.md#cpu-epg-group-assignment-and-atomic-tickets) under explicit team and counter assumptions. Check actual fork and dispatch with simultaneous workers.
   - [x] [Prove coverage and exclusive signal writes](formal-verification.md#cpu-epg-signal-writes-across-vector-widths) for three CPU vector widths and test 59 tail and full lengths with Clang.
@@ -286,7 +288,7 @@ The remaining implementation work can proceed in parallel. The completed A40 com
   - [x] [Check the EPG knot clamp and index conversion](formal-verification.md#indirect-gathers-and-scatters) in LLVM and Lean through 2²⁸ bins under the stated floating-point assumptions (#923).
   - [ ] Cover other access paths and concurrent mutation. Reject invalid indices and prove or refuse conflicting writes, including atomic updates.
   - [ ] Connect solver last use, host-staged solves, borrowed buffers, legal reuse and aliases to complete access extraction.
-  - [ ] Reconcile the vector and mask certificate mismatch seen in [Ubuntu CI](https://github.com/mcencini/mrlang/actions/runs/52950738760/job/163954316207) with the exact emitted instructions.
+  - [x] Reconcile the vector and mask certificate mismatch seen in [Ubuntu CI](https://github.com/mcencini/mrlang/actions/runs/52950738760/job/163954316207) with the exact emitted instructions.
   - [ ] Check byte arithmetic, alignment, capacity, headroom and rejection paths through production optimization and machine code.
   - [ ] Validate device lowering, concurrent ownership, barriers, atomics, stream visibility and asynchronous retirement against actual execution.
 
