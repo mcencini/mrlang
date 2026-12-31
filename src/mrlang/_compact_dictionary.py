@@ -5,7 +5,8 @@ import math
 
 import torch
 
-from ._dictionary import Match
+from ._dictionary import Match, _PreparedDictionary
+from ._equation import ROWS
 from ._runtime import formula_library
 
 
@@ -122,6 +123,19 @@ class CompactDictionary:
             and hasattr(_library(), "mrlang_cpu_formula_compact_prepare")
         ):
             self._prepare(group, regroup)
+
+    def compile(self):
+        """Deploy the rounded table as one CPU formula per match or projection.
+
+        Decode to FP32 once. The result supports match, project and
+        priors.InDictionary using the same compiler as Dictionary, with
+        extra FP32 search and gather layouts prepared on first use. Drop
+        this compact source when no longer needed. Use the original for
+        low-memory streaming. Near-tie labels can change with score order.
+        """
+        if type(self) is not CompactDictionary:
+            raise NotImplementedError("only unrefined compact rows can be compiled")
+        return _CompiledDictionary(self)
 
     def _prepare(self, group, regroup):
         lib = _library()
@@ -453,6 +467,38 @@ class CompactDictionary:
         x, axis = self._taken(v, axis)
         self._onto(x, axis, x)
         return v if x is v else v.copy_(x)
+
+
+class _CompiledDictionary(_PreparedDictionary):
+    """CPU deployment of a compact dictionary with its original row order."""
+
+    def __init__(self, source):
+        if len(source) > ROWS:
+            raise ValueError("too many rows for compiled dictionary indices")
+        unit = source._over.new_empty(
+            len(source),
+            source._k,
+            dtype=torch.complex64 if source._complex else torch.float32,
+        )
+        for first in range(0, len(source), source._rows):
+            part = slice(first, first + source._rows)
+            unit[part] = source._decode(part)
+        self.values = source.values
+        self._bind(unit, source._over[:, None])
+
+    def __len__(self):
+        return len(self._unit)
+
+    def _taken(self, x, axis):
+        CompactDictionary._check(x)
+        if not x.ndim:
+            raise ValueError("expected signal coefficients")
+        x, axis = super()._taken(x.resolve_neg(), axis)
+        # Keep checks bounded, including for an in-place projection.
+        for tile in x.view(-1).split(65536):
+            if not torch.isfinite(tile).all():
+                raise ValueError("need finite signals")
+        return x, axis
 
 
 def _components(x):

@@ -39,6 +39,7 @@ from ._batch import Batch
 from ._blocks import ADMMBlock, FISTABlock, ISTBlock, LinearSolve, ProximalBlock
 from ._cg_steps import cg_steps
 from ._coils import CoilKernels, coil_kernels, kernels_to_maps
+from ._compact_dictionary import CompactDictionary
 from ._compass import compass
 from ._compile import CompileError
 from ._denoiser import Denoiser
@@ -83,6 +84,7 @@ from ._operator_precision import plan_precision
 from ._partial_fourier import RealImage
 from ._pocs import POCSBlock, pocs
 from ._poisson import PeriodicPoisson
+from ._precision_program import tune_precision
 from ._precision_solve import LeastSquares, solve
 from ._precond import Circulant, Voxelwise, cg_plan
 from ._pridu import PRIDUBlock, pridu
@@ -152,6 +154,7 @@ __all__ = [
     "nets",
     "Denoiser",
     "Dictionary",
+    "CompactDictionary",
     "RefinedDictionary",
     "tune_dictionary",
     "Unrolled",
@@ -223,6 +226,7 @@ __all__ = [
     "tune_solve",
     "tune_sense_storage",
     "plan_precision",
+    "tune_precision",
     "plan_tiled_mix",
     "plan_jacobian",
     "jacobian_step",
