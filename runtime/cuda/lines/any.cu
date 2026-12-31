@@ -4,6 +4,7 @@
 #include "expand.cuh"
 #include "finished.cuh"
 #include "registers.cuh"
+#include "../../common/cut.h"
 
 #include <atomic>
 #include <map>
@@ -5579,6 +5580,31 @@ extern "C" int mrlang_lines_any_call(const void* src, const void*, int64_t any, 
 }
 
 #define MRLANG_ANY_MOVES 6
+
+/* The passes of one of the places along the first axis of the image, for `mrlang_lines_any_places`
+ * (runtime/common/cut.h), or null: `why` there are none.  `data`: the arrays of the first place that
+ * are told with the run, null for the one that is gathered, `steps`: bytes to those of the next,
+ * `count` of them. */
+extern "C" void* mrlang_lines_any_cut(const void* any, const char* gathered, const char* dropped,
+		const char** data, int64_t* steps, int64_t* count, int64_t* found, const char** why)
+{
+	const compose::Cut c = compose::cut(static_cast<const Any*>(any)->factors, 0, gathered, dropped);
+
+	*why = c.why ? c.why : c.moves.size() > MRLANG_ANY_MOVES ? "too many arrays" : nullptr;
+
+	if (*why)
+		return nullptr;
+
+	*count = (int64_t)c.moves.size();
+
+	for (size_t k = 0; k < c.moves.size(); k++) {
+
+		data[k] = c.moves[k].data;
+		steps[k] = c.moves[k].step;
+	}
+
+	return mrlang_lines_any(c.factors.data(), (int64_t)c.factors.size(), found, why);
+}
 
 /* The same for a product in which every place along the first axis of the image is a problem of its
  * own: the passes of all `places`, and those of one, whose arrays `w` are told with the run.  One
