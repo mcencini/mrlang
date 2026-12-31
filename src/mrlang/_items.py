@@ -692,7 +692,7 @@ def plan(
         return None
     solve = device.type == "cuda", torch.get_num_threads(), applications
     size = extension().items(
-        *(found.count, math.prod(found.inner), found.whole),
+        *(found.count, math.prod(found.inner), found.whole, found.few is not None),
         *((*solve, float(vectors), 0), _places._asked()),
     )
     if not size or _lying(found, size) is None:

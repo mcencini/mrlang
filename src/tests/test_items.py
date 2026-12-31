@@ -207,7 +207,7 @@ def test_a_card_takes_small_frames_together():
 
     def at_once(items, *image):
         points = math.prod(image)
-        return extension().items(items, points, True, (True, 4, 10, 4.0, 0), -1)
+        return extension().items(items, points, True, False, (True, 4, 10, 4.0, 0), -1)
 
     assert at_once(200, 192, 192) == 0  # all
     assert at_once(2000, 192, 192) == 223

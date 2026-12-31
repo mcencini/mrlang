@@ -435,9 +435,12 @@ inline int64_t apart_evenly(int64_t count, int64_t size) {
 
 /// How many frames, phases or contrasts of so many entries (_items.py); 0: all of them.
 /// `whole`: several are one product too; small ones fill a kernel, or a processor's
-/// threads, together.
-inline int64_t items_at_once(bool card, int64_t items, int64_t each, bool whole, double vectors,
-                             int64_t threads, int64_t asked) {
+/// threads, together.  `brought`: weights are brought together for every part, as those of
+/// the places of a volume are (cut.h); on a processor few enough of them stay in its caches.
+/// 2 threads, 10 iterations of conjugate gradients with 8, 16 places: 192 x 144 x 128, 8
+/// coils 822, 990 ms; 128^3, 8 coils 432, 467; 64 x 128^2, rank 3, 6 coils 467, 474.
+inline int64_t items_at_once(bool card, int64_t items, int64_t each, bool whole, bool brought,
+                             double vectors, int64_t threads, int64_t asked) {
   if (!card && asked <= 0 && vectors * COMPLEX * items * each < SMALL)
     return 0;
   if (!whole)
@@ -446,6 +449,8 @@ inline int64_t items_at_once(bool card, int64_t items, int64_t each, bool whole,
   int64_t size = asked > 0 ? asked : (full + each - 1) / each;
   if (card && asked <= 0)
     size = std::max(size, int64_t(MODEST / (vectors * COMPLEX * each)));
+  if (!card && asked <= 0 && brought)
+    size = std::min(size, AT_ONCE * threads);
   size = even(items, size);
   if (!card && asked <= 0)
     size = apart_evenly(items, size);
