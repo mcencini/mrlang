@@ -1,0 +1,60 @@
+package, libraries and test files of main 112d2eb144f084d91368d2ffb0b003a16a78a8a4; on the card and the processor; every file with a new, empty wisdom file; trials on (MRLANG_TEST_WISDOM)
+package from the frozen copy: True
+== padded on the card itself: every way by its name, seeds 0 to 79, against double precision on the processor
+cases 80 without a way on the card {} ways tried 423
+ran {'launches 2': 136, 'launches 1': 136, 'launches 4': 59, 'launches 3': 26, 'launches 12': 18, 'launches 5': 17, 'launches 8': 13, 'launches 6': 6, 'launches 20': 5, 'launches 15': 3, 'launches 10': 2, 'launches 30': 2}
+wrong 0 in 0 cases; worst of the right ones 3.2e-07
+== the same with the package and libraries of 05db23eb, which has the fault: it has to say wrong
+cases 80 without a way on the card {} ways tried 423
+ran {'launches 2': 136, 'launches 1': 136, 'launches 4': 59, 'launches 3': 26, 'launches 12': 18, 'launches 5': 17, 'launches 8': 13, 'launches 6': 6, 'launches 20': 5, 'launches 15': 3, 'launches 10': 2, 'launches 30': 2}
+wrong 54 in 38 cases; worst of the right ones 3.2e-07
+   3 2d 12*[line2 line1 pick(0|1)] / launches 2 anew nan
+   5 2d 6*[pick(0|1)] / launches 2 anew nan
+   7 2d 10*[line2 line1 pick(0|2)] / launches 2 anew nan
+   7 2d 10*[line2 line1 pick(0|2)] / launches 4 anew nan
+   9 2d 12*[line2 line1 pick(0|1)] / launches 2 anew nan
+   11 2d 30*[pick(0|2)] / launches 2 anew nan
+   11 2d 30*[pick(0|2)] / launches 4 anew nan
+   12 2d 9*[pick(0|1)] / launches 2 anew nan
+   13 2d 9*[pick(0|1)] / launches 2 anew nan
+   14 2d 12*[line2 line1 pick(0|2)] / launches 2 anew nan
+   16 2d 20*[pick(0|2)] / launches 2 anew nan
+   16 2d 20*[pick(0|2)] / launches 4 anew nan
+
+== native_solvers (src/tests/test_native_solvers.py) exit 0, 110 s
+================= 498 passed, 3 warnings in 109.41s (0:01:49) ==================
+
+== call (src/tests/test_call.py) exit 0, 10 s
+SKIPPED [1] src/tests/test_call.py:636: needs the sources and the library for Linux
+================== 74 passed, 1 skipped, 2 warnings in 8.47s ===================
+
+== choices_945 (src/tests/test_choices.py) exit 0, 24 s
+============================= 95 passed in 23.58s ==============================
+
+== every_way_padded (src/tests/test_every_way.py -s) exit 0, 261 s
+ran: {'passes': 600, 'folds': 114, 'parts': 167, 'coils': 53}
+ran: {'launches': 582}
+======================== 2 passed in 260.29s (0:04:20) =========================
+
+== every_way (src/tests/test_every_way.py -s) exit 0, 285 s
+ran: {'parts': 282, 'passes': 516, 'thin': 158, 'coils': 79, 'folds': 69, 'strips': 90, 'slabs': 3}
+ran: {'launches': 330, 'images': 40, 'apart': 147, 'planes': 9, 'turned': 8}
+======================== 42 passed in 284.00s (0:04:44) ========================
+
+== frontend (src/tests/test_frontend.py) exit 0, 1019 s
+SKIPPED [1] src/tests/test_frontend.py:219: needs the compiler (LLVM 18), which an installation does not have
+SKIPPED [1] src/tests/test_frontend.py:235: needs the compiler (LLVM 18), which an installation does not have
+SKIPPED [1] src/tests/test_frontend.py:665: needs the compiler (LLVM 18), which an installation does not have
+SKIPPED [1] src/tests/test_frontend.py:846: blochsim's multi-echo model is not where this test looks: No module named 'blochsim.models'
+SKIPPED [4] src/tests/test_frontend.py:4000: a basis comes with the pattern of its frames
+SKIPPED [2] src/tests/test_frontend.py:4129: a centred transform is taken at even lengths
+FAILED src/tests/test_frontend.py::test_card_kernels_store_their_text_deflated
+FAILED src/tests/test_frontend.py::test_segments_along_the_readout[spatial0-cuda]
+FAILED src/tests/test_frontend.py::test_segments_along_the_readout[spatial1-cuda]
+FAILED src/tests/test_frontend.py::test_the_line_libraries_are_here - Asserti...
+FAILED src/tests/test_frontend.py::test_coil_transform_with_a_basis_on_a_card[1]
+FAILED src/tests/test_frontend.py::test_coil_transform_with_a_basis_on_a_card[3]
+FAILED src/tests/test_frontend.py::test_units_add_into_one_answer_on_a_card[1]
+FAILED src/tests/test_frontend.py::test_units_add_into_one_answer_on_a_card[2]
+FAILED src/tests/test_frontend.py::test_units_add_into_one_answer_on_a_card[3]
+====== 9 failed, 883 passed, 10 skipped, 2 warnings in 1017.87s (0:16:57) ======
