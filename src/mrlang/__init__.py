@@ -107,6 +107,7 @@ from ._solve_cost import SolveCosts
 from ._solve_plan import plan_solve
 from ._solvers import admm, cg, fista, max_eig, soft_threshold, solver_plan
 from ._stencil import build_stencils, use_stencils
+from ._stencil_steps import stencil_steps
 from ._stream import memory, pin, release, reserve
 from ._torchop import TorchOp
 from ._transition import PulseShape
@@ -195,6 +196,7 @@ __all__ = [
     "elastic_equilibrium",
     "build_stencils",
     "use_stencils",
+    "stencil_steps",
     "LeastSquares",
     "PeriodicPoisson",
     "ScreenedPoisson",
