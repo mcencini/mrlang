@@ -94,6 +94,11 @@ class _Image(NonlinearOperator):
             return RealPart(self.ishape, self.real)
         return Identity(self.ishape)
 
+    def _framed_linearization(self, x):
+        # The only stored coefficient is one, exactly representable even
+        # in BF16. Keep the fused pass without rounding image values.
+        return self._approximate(x, None)
+
     def _approximate(self, x: torch.Tensor, J: LinearOperator | None):
         if not self.framed:
             return self._evaluate_and_linearize(x)

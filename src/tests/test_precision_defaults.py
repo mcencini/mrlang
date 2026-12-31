@@ -69,3 +69,16 @@ def test_fold_of_explicit_bf16_does_not_round_again(monkeypatch):
     combined = _rewrite._joined([(1.0, a, (0, 1)), (1.0, b, (0, 1))])
     assert combined.weights.dtype == torch.float32
     assert torch.equal(combined.weights, torch.full((7,), 1.0 + 2**-10))
+
+
+@pytest.mark.parametrize("real", [True, False])
+def test_framed_image_keeps_exact_pass(monkeypatch, real):
+    from mrlang.tools import _Image
+
+    monkeypatch.delenv("MRLANG_HALVES", raising=False)
+    model = _Image((5, 7), real, True)
+    x = torch.randn(model.ishape, dtype=torch.complex64)
+    y, jac = model._framed_linearization(x)
+    assert torch.all(jac._factors()[0].weights == 1)
+    torch.testing.assert_close(y, model._evaluate(x), rtol=0, atol=0)
+    torch.testing.assert_close(jac(x), model.linearize(x)(x), rtol=0, atol=0)
