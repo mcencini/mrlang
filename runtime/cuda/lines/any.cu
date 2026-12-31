@@ -2301,6 +2301,20 @@ struct Any {
 		return ((op->matrices < 1) || told(given, &op->there.p)) && ((op->matrices < 2) || told(given, &op->back.p));
 	}
 
+	/* Zeros in the images that a launch of `items` begins: that of the first unless it adds to
+	 * it, those of the others, `out.image` further each, unless they add.  A launch may end one
+	 * image and begin the next. */
+	static void begun(AnyZero op, const size_t* n, bool first, bool others, size_t items)
+	{
+		const size_t more = ((0 == op.out.image) || others) ? 0 : items - 1;
+
+		if (first)
+			op.out.p += op.out.image;
+
+		if (const size_t all = more + (first ? 0 : 1))
+			zero(op, n, all);
+	}
+
 #ifndef MRLANG_LINES_LIBRARY
 	/* Zeros where the samples of a table that lie at none of its places go, before its other ones
 	 * are written; `next` of the items after the first. */
@@ -2322,8 +2336,7 @@ struct Any {
 		/* All in one launch: they are small where there are many. */
 		op.out.image = (size_t)(next.p - first.p);
 
-		if (0 == first.adds)
-			zero(op, places, ((next.p == first.p) || (0 != next.adds)) ? 1 : items);
+		begun(op, places, 0 != first.adds, 0 != next.adds, items);
 	}
 
 	/* `fills`: who stores by it writes the zeros of `unreached` too, where nothing is added. */
@@ -2422,8 +2435,7 @@ struct Any {
 				op.out.p += f.out.at((0 == t.begin) ? (unsigned)strip.lo[0] : 0, (1 == t.begin) ? (unsigned)strip.lo[1] : 0,
 						(2 == t.begin) ? (unsigned)strip.lo[2] : 0);
 
-			if (!f.summed(0))
-				zero(op, n, ((0 == f.out.image) || f.summed(1)) ? 1 : items);
+			begun(op, n, f.summed(0), f.summed(1), items);
 		}
 
 #ifdef MRLANG_LINES_LIBRARY

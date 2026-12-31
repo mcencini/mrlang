@@ -101,8 +101,12 @@ def test_radial_sense_budget_and_original_equation(monkeypatch):
     opts = dict(method="cg", iters=200, check=2)
     cap = d.peak_planned_bytes
     pinned = mr.solve(problem, memory=cap, precond="circulant", **opts)
-    # Threads add up the samples of a grid place in any order, and CG amplifies that.
+    # Threads add up in another order each time, and the steps carry the rounding on:
+    # the same call twice differs by up to 1e-4 in norm at the same residual.
     assert (d.x - pinned.x).norm() < 1e-3 * d.x.norm()
+    assert pinned.result.iterations == d.result.iterations
+    limit = 1e-5 * pinned.result.initial_normal_residual
+    assert pinned.result.normal_residual <= limit
 
     def forbidden(*args, **kwargs):
         pytest.fail("unexpected setup")

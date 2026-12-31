@@ -28,6 +28,32 @@ def compiled(lanes, projected=False):
     return indirect.compile_cpu(form, f"--mri-lower-epg=lanes={lanes}")
 
 
+def projected_reads(worker, start, base, lanes, scratch):
+    """Match both complete scratch read orders, returning the real pointer.
+
+    The real and imaginary arrays always start at off and off | 1.
+    Follow their exact SSA names into the output shuffle and derivative reads.
+    """
+    v = f"<{lanes} x float>"
+    off = base - 6
+
+    def load(ptr, index):
+        return [
+            f"%{ptr} = getelementptr {v}, ptr %{scratch}, i64 %{index}",
+            f"%{ptr+1} = load {v}, ptr %{ptr}, align {4*lanes}",
+        ]
+
+    def imag(index):
+        return [f"%{index} = or disjoint i64 %{off}, 1", *load(index + 1, index)]
+
+    body = worker[start - 5 : start]
+    if body == load(base - 5, off) + imag(base - 3):
+        return base - 5, base - 1
+    if body == imag(base - 5) + load(base - 2, off):
+        return base - 2, base - 3
+    raise ValueError("unexpected projection scratch loads")
+
+
 def extract(text, lanes, *, projected=False):
     # This is the packet accepted in ProfileLaunchProducts. The other
     # widths change only the group size in the static loop.
@@ -92,6 +118,10 @@ def extract(text, lanes, *, projected=False):
     if projected:
         # The projection certificate checks the coefficient/part row definition.
         expected = expected.replace("%1393,", "%1410,")
+        real, imag = projected_reads(worker, first, base, lanes, 245 + delta - 57)
+        expected = expected.replace("%1416,", f"%{imag-delta},").replace(
+            "%1413,", f"%{real+1-delta},"
+        )
     if body != lift(expected).splitlines():
         raise ValueError("unexpected signal store")
     terms = [lanes, lanes.bit_length() - 1, start, threshold, tail]

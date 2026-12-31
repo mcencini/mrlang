@@ -10,7 +10,15 @@ import ctypes
 
 import torch
 
-from ._epg_profile import _check_profile, _profile_input, _profile_pulses
+from ._epg_profile import (
+    _check_forward,
+    _check_maps,
+    _check_profile,
+    _check_rows,
+    _profile_input,
+    _profile_pulses,
+    _separate,
+)
 from ._runtime import repeats_library
 
 #: Flags of a row that change what it does (LowerEPG.cpp); the others say that
@@ -160,6 +168,7 @@ def refresh(tables):
         for key in ("_repeats", "_profiles", "_across", "_copies"):
             tables.__dict__.pop(key, None)
     if present:
+        _check_rows(tables)
         tables._inputs = schema, tuple(_stamp(t) for t in inputs)
     else:
         tables.__dict__.pop("_inputs", None)
@@ -254,7 +263,9 @@ def outputs(fixed: tuple) -> tuple:
     return (fixed, True) if kept[0] is None else kept[0]
 
 
-def simulated(tables, tissue, signal, basis, wrt, amplitude, chain, jacobian) -> bool:
+def simulated(
+    tables, tissue, signal, basis, wrt, amplitude, chain, jacobian, checked=None
+) -> bool:
     """``_epg.simulate`` for a balanced train that repeats; False where the
     train, or what is asked of it, is another."""
     given = {name: t for name, t in tissue.items() if t is not None}
@@ -267,10 +278,35 @@ def simulated(tables, tissue, signal, basis, wrt, amplitude, chain, jacobian) ->
     keep = [
         given[n].to(torch.float32).contiguous() if n in given else None for n in _TISSUE
     ]
+    if device.type == "cpu":
+        if checked is None:
+            checked = _check_forward(
+                tables, tissue, signal, basis, wrt, amplitude, chain, jacobian
+            )
+        _check_maps(keep, voxels)
     check = library.profile_check if device.type == "cpu" else None
     found = _made(tables, device, basis, keep[_TISSUE.index("B1")], voxels, check)
     (start, period, repeats, sampled), rotations, profile, fixed = found
     fixed, projected = (fixed, False) if basis is None else outputs(fixed)
+    if device.type == "cpu":
+        first = int(fixed[0][start, 4])
+        stop = int(fixed[0][start + period * repeats - 1, 2])
+        if (
+            not 1 <= sampled <= _SAMPLES
+            or first < 0
+            or stop > len(fixed[2])
+            or first + sampled * repeats != stop
+        ):
+            raise ValueError("invalid EPG repeat sample count")
+        # A basis may have been compacted into cached sample destinations.
+        if projected:
+            if fixed[4].shape[1] != signal.shape[0]:
+                raise ValueError("invalid EPG projected output count")
+        elif basis is not None:
+            lo, hi = torch.aminmax(fixed[2][:, 2])
+            if int(lo) < 0 or int(hi) >= signal.shape[0]:
+                raise ValueError("invalid EPG repeat output index")
+        _separate(checked, (fixed[2], fixed[4], rotations, profile))
     if device.type == "cuda" and fixed[4].shape[1] > COEFFICIENTS:
         return False
     keep.append(None if amplitude is None else amplitude.resolve_conj().contiguous())

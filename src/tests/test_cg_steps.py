@@ -253,3 +253,25 @@ def test_preconditioner_guards():
         mr.cg_steps(n, b, iters=1, precond=mr.Identity((2,)))
     with pytest.raises(ArithmeticError, match="step 1"):
         mr.cg_steps(n, b, iters=1, precond=mr.Diagonal(-torch.ones(4)))
+
+
+@pytest.mark.parametrize("scale, steps", [(1.0, 14), (1e-10, 2)])
+@pytest.mark.parametrize("every", [None, 1])
+def test_small_residual_products(scale, steps, every):
+    # By homogeneity, H of ||x(b)||² applied to b equals the gradient.
+    # An unscaled finite Krylov reference avoids tiny normal equations.
+    d = torch.linspace(0.75, 1.25, 20)
+    v = torch.complex(0.7 + d, d.flip(0))
+    b = (scale * v).requires_grad_()
+    x = mr.cg_steps(mr.Diagonal(d), b, lam=0.05, iters=steps, checkpoint_every=every)
+    (g,) = torch.autograd.grad(x.abs().square().sum(), b, create_graph=True)
+    (hv,) = torch.autograd.grad(g, b, v)
+    rhs = v.cdouble().requires_grad_()
+    if steps == 2:
+        out = projected(
+            d.double().sqrt().diag().cdouble(), rhs, torch.zeros_like(rhs), 0.05, steps
+        )
+    else:
+        out = rhs / (d.double() + 0.05)
+    (expected,) = torch.autograd.grad(out.abs().square().sum(), rhs)
+    torch.testing.assert_close(hv.cdouble(), expected, rtol=4e-5, atol=2e-6)

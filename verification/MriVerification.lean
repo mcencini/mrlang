@@ -6,6 +6,7 @@ import MriVerification.PlaceLanes
 import MriVerification.ProductRules
 import MriVerification.ShortTransforms
 import MriVerification.Convolutions
+import MriVerification.SourcePartition
 import MriVerification.Uncertainty
 import MriVerification.Sensitivities
 import MriVerification.FixedPointError
@@ -31,6 +32,9 @@ import MriVerification.ProfileStoreProducts
 import MriVerification.ProfileShares
 import MriVerification.ProfileProjectionProducts
 import MriVerification.ProfileDerivativeProducts
+import MriVerification.ProfileAlias
+import MriVerification.ProfileLayout
+import MriVerification.ProfileSamples
 import MriVerification.PassBindings
 import MriVerification.PassScratch
 import MriVerification.PassBorrow
@@ -51,6 +55,8 @@ import MriVerification.DictionaryRerank
 import MriVerification.LocalityMasks
 import MriVerification.StencilClamp
 import MriVerification.StencilShift
+import MriVerification.StencilProducts
+import MriVerification.StencilAccessProducts
 
 -- Review trusted axioms explicitly in CI. The guarded commands also reject
 -- a changed assumption set (e.g. sorryAx); do not just grep for "sorry".
@@ -187,6 +193,30 @@ import MriVerification.StencilShift
 /-- info: 'MriVerification.StencilShift.periodic_transpose' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms MriVerification.StencilShift.periodic_transpose
+
+/-- info: 'MriVerification.StencilEdges.conjugate' does not depend on any axioms -/
+#guard_msgs in
+#print axioms MriVerification.StencilEdges.conjugate
+
+/-- info: 'MriVerification.StencilEdges.multiplicity' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.StencilEdges.multiplicity
+
+/-- info: 'MriVerification.StencilEdges.exactSum' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.StencilEdges.exactSum
+
+/-- info: 'MriVerification.StencilEdges.zeroLowering' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.StencilEdges.zeroLowering
+
+/-- info: 'MriVerification.StencilEdges.periodicLowering' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.StencilEdges.periodicLowering
+
+/-- info: 'MriVerification.StencilEdges.clampLowering' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.StencilEdges.clampLowering
 
 /-- info: 'MriVerification.AliasFold.covers' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in
@@ -711,6 +741,34 @@ import MriVerification.StencilShift
 #guard_msgs in
 #print axioms MriVerification.ProfileProjection.projectedByte
 
+/-- info: 'MriVerification.ProfileSamples.replay' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.ProfileSamples.replay
+
+/-- info: 'MriVerification.ProfileSamples.factor' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.ProfileSamples.factor
+
+/-- info: 'MriVerification.ProfileSamples.mean' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.ProfileSamples.mean
+
+/-- info: 'MriVerification.ProfileSamples.readPair' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.ProfileSamples.readPair
+
+/-- info: 'MriVerification.ProfileAlias.envelopes' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.ProfileAlias.envelopes
+
+/-- info: 'MriVerification.ProfileAlias.pitched' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.ProfileAlias.pitched
+
+/-- info: 'MriVerification.ProfileAlias.workers' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.ProfileAlias.workers
+
 /-- info: 'MriVerification.ProfileDerivative.unique' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms MriVerification.ProfileDerivative.unique
@@ -738,3 +796,47 @@ import MriVerification.StencilShift
 /-- info: 'MriVerification.ProfileGuards.rotation' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms MriVerification.ProfileGuards.rotation
+
+/-- info: 'MriVerification.ProfileLayout.grow' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.ProfileLayout.grow
+
+/-- info: 'MriVerification.ProfileLayout.separate' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.ProfileLayout.separate
+
+/-- info: 'MriVerification.ProfileLayout.owner' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.ProfileLayout.owner
+
+/-- info: 'MriVerification.ProfileLayout.accumulation' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.ProfileLayout.accumulation
+
+/-- info: 'MriVerification.ProfileLayout.physics' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.ProfileLayout.physics
+
+/-- info: 'MriVerification.SourcePartition.source' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.SourcePartition.source
+
+/-- info: 'MriVerification.SourcePartition.planes' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.SourcePartition.planes
+
+/-- info: 'MriVerification.SourcePartition.channels' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.SourcePartition.channels
+
+/-- info: 'MriVerification.SourcePartition.scale' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.SourcePartition.scale
+
+/-- info: 'MriVerification.SourcePartition.blocks' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.SourcePartition.blocks
+
+/-- info: 'MriVerification.SourcePartition.factor' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.SourcePartition.factor

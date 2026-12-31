@@ -47,9 +47,37 @@ def template(suffix=""):
     )
 
 
+def reverse_products(expected, *, reversed_input=False):
+    """The GCC build emits the second independent product first.
+
+    Swap SSA definitions in the checked template only, with each use still
+    reading the same product. Keep subtraction and addition operand order.
+    """
+    pattern = re.compile(
+        r"^(%\d+) = fmul (<4 x float>|float) ([^\n]+)\n"
+        r"(%\d+) = fmul \2 ([^\n]+)\n"
+        r"(%\d+ = (?:fsub|fadd) \2 )" + (r"\4, \1$" if reversed_input else r"\1, \4$"),
+        re.MULTILINE,
+    )
+
+    def swap(match):
+        first, kind, a, second, b, use = match.groups()
+        for name in (first, second):
+            if len(re.findall(rf"{name}\b", expected)) != 2:
+                raise ValueError(f"unverified additional use of {name}")
+        return f"{first} = fmul {kind} {b}\n{second} = fmul {kind} {a}\n" + (
+            f"{use}{first}, {second}" if reversed_input else f"{use}{second}, {first}"
+        )
+
+    other, n = pattern.subn(swap, expected)
+    if n != 4:
+        raise ValueError("expected four independent product pairs")
+    return other
+
+
 def check_worker(expected, clean, label, ty):
     """Report changed instructions even when pytest abbreviates the module."""
-    if expected == clean:
+    if expected == clean or reverse_products(expected) == clean:
         return
     diff = difflib.unified_diff(
         expected.splitlines(),
@@ -279,3 +307,28 @@ def test_worker_mismatch_reports_changed_instruction():
 
 if __name__ == "__main__":
     print("\n".join(certificates()))
+
+
+@pytest.mark.parametrize("name,ty,rows", CASES)
+def test_product_order(name, ty, rows):
+    worker = vectorize(product(ty, rows, 33))
+    # Exercise the other exact worker on either compiler build.
+    clean = "\n".join(
+        s
+        for line in worker.splitlines()
+        if (s := line.split("; preds =")[0].strip()) and not s.startswith(";")
+    )
+    try:
+        other = reverse_products(clean)
+    except ValueError:
+        # Operand numbering already reversed. Generate the canonical template
+        # from this worker with the same operation on the reversed ordering.
+        other = reverse_products(clean, reversed_input=True)
+    assert extract(other, ty) == extract(worker, ty)
+    for opname in ("fsub", "fadd"):
+        changed, n = re.subn(
+            rf"({opname} <4 x float> )(%\d+), (%\d+)", r"\1\3, \2", other, count=1
+        )
+        assert n == 1
+        with pytest.raises(ValueError, match="unexpected vector"):
+            extract(changed, ty)

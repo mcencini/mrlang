@@ -1,5 +1,6 @@
 """Match the CPU EPG projection loops around the checked signal stores."""
 
+import difflib
 import re
 from pathlib import Path
 from string import Template
@@ -59,6 +60,40 @@ def extract(text, lanes):
         SIMULATION="SIMULATION",
         OUTPUT="OUTPUT",
     )
+    if f"%{1469+shift} = or disjoint i64 %{1468+shift}, 1" in worker:
+        # The imaginary-first variant has the same two independent multiply
+        # pairs and the same two loads, in the opposite issue order.
+        # Move the first-row comparison after the previous row-end load.
+        # The load still uses max(row, 1) - 1, even for row zero.
+        lines = expected.splitlines()
+        at = next(i for i, s in enumerate(lines) if s.startswith("%258 ="))
+
+        def later(m):
+            n = int(m[1])
+            return f"%{265 if n==258 else n-1}"
+
+        check, *read, select = lines[at : at + 9]
+        lines[at : at + 9] = [
+            re.sub(r"%(25[89]|26[0-5])\b", later, s) for s in (*read, check, select)
+        ]
+        for k in (1436, 1442):
+            pos = next(i for i, s in enumerate(lines) if s.startswith(f"%{k} ="))
+            a, b, sub = lines[pos : pos + 3]
+            lines[pos : pos + 3] = [
+                f"%{k} = " + b.split(" = ")[1],
+                f"%{k+1} = " + a.split(" = ")[1],
+                sub.replace(f"%{k}, %{k+1}", f"%{k+1}, %{k}"),
+            ]
+        pos = next(i for i, s in enumerate(lines) if s.startswith("%1469 ="))
+        v = f"<{lanes} x float>"
+        lines[pos : pos + 5] = [
+            "%1469 = or disjoint i64 %1468, 1",
+            f"%1470 = getelementptr {v}, ptr %245, i64 %1469",
+            f"%1471 = load {v}, ptr %1470, align {4*lanes}",
+            f"%1472 = getelementptr {v}, ptr %245, i64 %1468",
+            f"%1473 = load {v}, ptr %1472, align {4*lanes}",
+        ]
+        expected = "\n".join(lines) + "\n"
     # Wider workers unpack more input lanes before allocating scratch.
     expected = re.sub(
         r"(?m)(?<=%)\d+\b|^\d+(?=:)",
@@ -70,7 +105,13 @@ def extract(text, lanes):
         worker[start:pulse] != first.splitlines()
         or worker[accumulate:] != last.splitlines()
     ):
-        raise ValueError("unexpected projection loops")
+        diff = difflib.unified_diff(
+            first.splitlines() + last.splitlines(),
+            worker[start:pulse] + worker[accumulate:],
+            n=1,
+            lineterm="",
+        )
+        raise ValueError("unexpected projection loops\n" + "\n".join(diff))
     return f"⟨{layout}, {alloc}, {acc}, {readout}⟩"
 
 
@@ -106,6 +147,7 @@ def test_refuse_mutated_projection(lanes):
     d = 26 * (lanes - 4)
     for old, new in (
         ("udiv i64 %82, %34", "udiv i64 %82, %33"),
+        (f"i64 %{255+d}, i64 1)", f"i64 %{255+d}, i64 0)"),
         (f"mul i64 %{1463+d}, %{253+d}", f"mul i64 %{1463+d}, %34"),
         (f"add i64 %{1466+d}, %{255+d}", f"add i64 %{1466+d}, 1"),
         (f"mul i64 %{1467+d}, %84", f"mul i64 %{1463+d}, %84"),

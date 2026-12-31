@@ -83,6 +83,10 @@ class _Ordered(NonlinearOperator):
     def _evaluate(self, x: torch.Tensor) -> torch.Tensor:
         return self.turn(self.model._evaluate(x))
 
+    def _relinearize(self, x, J):
+        y, J = self.model._relinearize(x, None)
+        return self.turn(y), self.turn @ J
+
     def _approximate(self, x: torch.Tensor, J: LinearOperator | None):
         y, J = self.model._approximate(x, None)
         return self.turn(y), self.turn @ J

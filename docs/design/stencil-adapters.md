@@ -139,6 +139,7 @@ It misses native workspaces and process overhead.
 The current Gradient path includes first-use setup and was faster when
 warm. The generated route used less tensor storage. Shared-host timings
 vary. Arithmetic order can change, especially in the expanded normal.
-These checks cover the specified CPU correspondences. Automatic replacement
-of arbitrary learned graphs, generic nonlinear pointwise lowering,
-hardware race proofs and GPU execution remain open.
+These checks cover the specified CPU correspondences. For user-specified
+smooth pointwise lowering see [stencil chains](stencil-stages.md).
+Automatic replacement of arbitrary learned graphs, hardware race proofs
+and GPU execution remain open.
