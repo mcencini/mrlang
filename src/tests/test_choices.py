@@ -1215,6 +1215,27 @@ def test_a_way_that_the_limit_holds_back_has_the_kernels_read():
     assert not held_back(20, 40)  # there is no room for either
     assert not held_back(50, 60)  # b is within the limit, c is not let in
     assert not held_back(90, 100)
+    # Two ways through one plan, the slower by the score in more memory, tell nothing
+    # new; another plan does, as the score orders plans less well than ways of one.
+    times, held = {"a / launches 1": 1.0, "a / launches 2": 2.0}, {}
+    held |= {"a / launches 1": 10, "a / launches 2": 50}
+    assert not _composed._held_back(times, held, 20, 100)
+    times, held = {**times, "b / launches 1": 3.0}, {**held, "b / launches 1": 60}
+    assert _composed._held_back(times, held, 20, 100)
+    assert not _composed._held_back(times, held, 20, 55)
+
+
+def test_a_card_times_the_leanest_way_of_the_best_plan_too():
+    costs = {f"a / launches {n}": 1.0 + 0.1 * n for n in (4, 3, 2)}
+    costs |= {"a / launches 1": 1.6, "b / images": 1.2}
+    held = {f"a / launches {n}": 10 * n for n in (4, 3, 2, 1)} | {"b / images": 5}
+    assert "a / launches 1" not in _choices.leading(costs)
+    lead = _choices.leading(costs, held)
+    assert "a / launches 1" in lead and lead == [n for n in costs if n in lead]
+    assert len(lead) == len(_choices.leading(costs)) + 1
+    # Where it is among them as it is, nothing is added.
+    first = _choices.leading(costs)
+    assert _choices.leading(costs, {**held, first[0]: 0}) == first
 
 
 def test_a_trial_on_a_card_runs_each_way_as_a_call_does(monkeypatch):
