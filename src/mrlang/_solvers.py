@@ -435,7 +435,18 @@ class _At:
 
 
 def _cg(
-    normal, b, lam, x0, iters, tol, check, precond=None, device=None, noise=0.0
+    normal,
+    b,
+    lam,
+    x0,
+    iters,
+    tol,
+    check,
+    precond=None,
+    device=None,
+    noise=0.0,
+    *,
+    ordered=None,
 ) -> torch.Tensor:
     """``noise`` is what rounding leaves of the residual, as a share of ``tol``: of a
     part of the image, whose tolerance is made from the whole, it is that of the whole.
@@ -478,8 +489,21 @@ def _cg(
         laid = _layout.plan(normal, [], one, device, iters * count)
         if laid is not None:
 
+            layout = _loops.ordered(laid[0], one, [])
+
             def turned(N, _, b, x0):
-                return _cg(N, b, lam, x0, iters, tol, check, device=device, noise=noise)
+                return _cg(
+                    N,
+                    b,
+                    lam,
+                    x0,
+                    iters,
+                    tol,
+                    check,
+                    device=device,
+                    noise=noise,
+                    ordered=layout,
+                )
 
             if stack is None:
                 return _layout.solved(laid, turned, b, x0)
@@ -516,7 +540,10 @@ def _cg(
     parts = [1] * (2 if precond is None else 1)
     apart = _stream.apart(b, vectors, device, parts, _stream.needed(normal, device))
     with _stream.reserve(b, vectors - apart, device):
-        x = _loops.cg(*args, device=device, apart=apart, noise=noise)
+        placed = None
+        if ordered is not None and precond is None and tuple(b.shape) == ordered.image:
+            placed = iteration(ordered, ordered.size)
+        x = _loops.cg(*args, device=device, apart=apart, noise=noise, placed=placed)
     return _native.home(x, b.device)
 
 
@@ -981,6 +1008,8 @@ def fista(
             )
         steps = _steps(step, iters, continuation, hogwild)
         how = {"check": check, "pqr": pqr, "monitor": watch}
+        if order is not None and monitor is None and not tol:
+            how["ordered"] = _loops.ordered(order, one, [p])
 
         def run(N, c, priors, start, tol):
             if type(parts) is _items.Items:  # may be taken apart further
@@ -1019,19 +1048,40 @@ def fista(
 
 
 def _run_fista(
-    normal, b, prior, x0, steps, tol=0.0, check=5, pqr=None, monitor=None, restart=0
+    normal,
+    b,
+    prior,
+    x0,
+    steps,
+    tol=0.0,
+    check=5,
+    pqr=None,
+    monitor=None,
+    restart=0,
+    *,
+    ordered=None,
 ):
     laid = _layout.plan(normal, [prior], b, None, len(steps))
     if laid is not None:
+        layout = _loops.ordered(laid[0], b, [prior])
 
         def turned(N, priors, b, x0, watch=None):
             given = N, b, priors[0], x0, steps, tol, check, pqr
-            return _run_fista(*given, watch, restart)
+            return _run_fista(*given, watch, restart, ordered=layout)
 
         return _layout.solved(laid, turned, b, x0, monitor=monitor)
     if _native.library(b) is not None and _call.extension() is not None:
         given = normal, b, prior, x0, steps, tol, check, pqr, monitor
-        return _loops.fista(*given, restart=restart)[0]
+        placed = None
+        if (
+            ordered is not None
+            and not (tol or restart or monitor)
+            and tuple(b.shape) == ordered.image
+        ):
+            placed = _loops.place_gradient(
+                prior, x0 is not None, pqr, ordered, ordered.size
+            )
+        return _loops.fista(*given, restart=restart, placed=placed)[0]
     prox = getattr(prior, "prox", prior)
     x = torch.zeros_like(b) if x0 is None else x0.clone()
     stop = tol * norm(b) if tol > 0 else None
@@ -1729,6 +1779,7 @@ def _run_admm(
     places=None,
     paired=False,
     rounds=False,
+    ordered=None,
 ):
     """The image, the scaled duals and the last ``rho``; with ``image_only``
     the duals are those before the last step of the priors, which is left out.
@@ -1752,6 +1803,11 @@ def _run_admm(
                     *(balance, hogwild, order.watch(monitor)),
                     **{"iters": iters, "inner": inner, "alpha": alpha},
                     **{"image_only": image_only, "device": device},
+                    ordered=(
+                        _loops.ordered(order, b, moved)
+                        if image_only and monitor is None
+                        else None
+                    ),
                 )
                 if not image_only:
                     pairs = zip(u, G, there, strict=True)
@@ -1761,6 +1817,8 @@ def _run_admm(
             normal = _layout.rounded(normal, priors, device)
     run = _splits.admm
     more = {"device": device, "apart": apart, "places": places, "paired": paired}
+    if ordered is not None:
+        more["ordered"] = ordered
     fields = [(p, g) for p, g in zip(priors, G, strict=True) if type(g) is Strained]
     native = all(_native.one_array(p, g, balance, b) for p, g in fields)
     if not native or _native.library(b, device) is None:

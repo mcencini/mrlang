@@ -1733,6 +1733,55 @@ public:
   struct Tile {
     Shape image, shape, stride, near;
   };
+  /// The loop over frames has four indices. Collapse adjacent dimensions
+  /// whenever both the image and the frame operator see them as one. In the
+  /// result image still has all frames, while near describes just the batch.
+  static Tile frames(const Shape &shape, const Shape &stride, int at, int64_t size) {
+    if (shape.size() < 2 || shape.size() != stride.size() || at < 0 ||
+        at >= int(shape.size()) || !entries(shape) || size <= 0 || size > shape[0])
+      return {};
+    Shape part(shape.begin() + 1, shape.end());
+    part.insert(part.begin() + at, size);
+    Shape near(part.size());
+    int64_t n = 1;
+    for (int i = int(part.size()) - 1; i >= 0; --i) {
+      near[i] = n;
+      n *= part[i];
+    }
+    const int64_t own = near[at];
+    near.erase(near.begin() + at);
+    using Axis = std::array<int64_t, 3>;
+    std::vector<Axis> beside;
+    for (std::size_t i = 1; i < shape.size(); ++i) {
+      if (shape[i] == 1)
+        continue;
+      const int64_t far = stride[i], few = near[i - 1];
+      if (far <= 0 || far > std::numeric_limits<int64_t>::max() / shape[i])
+        return {};
+      if (!beside.empty() && beside.back()[1] == shape[i] * far &&
+          beside.back()[2] == shape[i] * few) {
+        beside.back() = {beside.back()[0] * shape[i], far, few};
+      } else {
+        beside.push_back({shape[i], far, few});
+      }
+    }
+    if (beside.size() > 3)
+      return {};
+    if (beside.empty())
+      beside.push_back({1, 1, 1});
+    if (beside.size() == 1) {
+      const Axis one{1, 0, 0};
+      beside.insert(beside.front()[1] == 1 ? beside.begin() : beside.end(), one);
+    }
+    Tile t{{shape[0]}, {}, {stride[0]}, {own}};
+    for (auto [extent, far, few] : beside) {
+      t.image.push_back(extent);
+      t.stride.push_back(far);
+      t.near.push_back(few);
+    }
+    return t;
+  }
+
   Tile by_places(const std::vector<int> &order, int64_t size, Shape strides = {},
                  int at = 0, bool local_solve = false) {
     if (shapes.empty() || outputs.empty() || card || measured || count || !kept.empty())
@@ -1780,7 +1829,7 @@ public:
         if (n.what < 0 || n.what >= int(whats.size()) || whats[n.what].across != n.across)
           return {};
       }
-      if ((n.across & ~seen) || ((n.across >> along) & 1))
+      if ((n.across & ~seen) || (size != whole[along] && ((n.across >> along) & 1)))
         return {};
     }
     for (const What &w : whats)
@@ -1802,21 +1851,22 @@ public:
     // Carries enumerate the parts first. In the solver itself a batch of frames
     // returns to its operator's axis, and a single frame loses the axis.
     const bool drop = frames && size == 1;
-    auto axis = [&](int i) { return i == 0 ? at : i - int(drop || i <= at); };
+    auto batched = [&](int i) { return i == 0 ? at : i - int(i <= at); };
+    auto axis = [&](int i) { return drop ? i - 1 : batched(i); };
     Shape local(rank);
     int64_t near = 1;
     for (int i = 0; i < rank; ++i) {
       const int j = i ? i + 4 - rank : 0;
       t.shape[j] = i ? whole[order[i]] : size;
       t.stride[j] = strides[order[i]];
-      t.image[i ? i - int(i <= at) : at] = t.shape[j];
+      t.image[batched(i)] = t.shape[j];
     }
     for (int i = rank - 1; i >= 0; --i) {
       local[i] = near;
       near *= t.image[i];
     }
     for (int i = 0; i < rank; ++i)
-      t.near[i ? i + 4 - rank : 0] = local[i ? i - int(i <= at) : at];
+      t.near[i ? i + 4 - rank : 0] = local[batched(i)];
     if (drop)
       t.image.erase(t.image.begin() + at);
     auto moved = [&](uint32_t mask) {

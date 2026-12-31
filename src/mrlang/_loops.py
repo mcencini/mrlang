@@ -294,8 +294,11 @@ def _can_place(flat):
 
 
 def _coupled(flat):
-    # The normal may mix every axis except the one certified independent by Flat.
-    return ((1 << len(flat.shape)) - 1) ^ (1 << flat.order[0])
+    all_axes = (1 << len(flat.shape)) - 1
+    # Pure permutations do not require any axis to be independent.
+    if isinstance(flat, Domain) and flat.size == flat.shape[flat.order[0]]:
+        return all_axes
+    return all_axes ^ (1 << flat.order[0])
 
 
 def _place(step, flat, size):
@@ -326,6 +329,20 @@ class Domain(NamedTuple):
     def dependencies(self, step, handles):
         for i in range(handles):
             step.mixes(i, _coupled(self))
+
+
+def ordered(order, b, priors):
+    """The original domain when the solver only changes the axis order."""
+    from . import priors as p
+
+    if b.device.type != "cpu" or not hasattr(_call.extension().Step, "by_parts"):
+        return None
+    if any(type(q) not in (p.L1, p.L2, p.NonNegative) for q in priors):
+        return None
+    axes = tuple(order.order)
+    image = tuple(b.shape[a] for a in axes)
+    d = Domain(tuple(b.shape), axes, image[0], image)
+    return d if _can_place(d) else None
 
 
 def partition(parts):

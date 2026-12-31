@@ -224,6 +224,7 @@ def admm(
     paired=False,
     launch=launched,
     partition=None,
+    ordered=None,
 ):
     """See ``_solvers.admm``.  Returns x, the scaled duals and the last rho.
     With ``image_only`` the priors are not applied after the last solve.  ``paired``:
@@ -260,8 +261,11 @@ def admm(
     step = _Iteration(priors, G, linear, alpha, balance.wanted)
     step.pairs = paired
     selected = None
-    if partition is not None and all(g is None for g in G) and not balance.wanted:
-        selected, step.domain = _loops.partition(partition)
+    if not balance.wanted and all(g is None for g in G):
+        if partition is not None:
+            selected, step.domain = _loops.partition(partition)
+        elif ordered is not None and tuple(b.shape) == ordered.image:
+            step.domain = ordered
     state = step.start(like)
     plans: dict = {}
     each = _changes(rhos, hogwild, iters)

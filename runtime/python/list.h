@@ -330,6 +330,16 @@ PyObject *step_forward(Step &step, PyObject *needs, Flags lent, Flags reads) {
   return holder(compiled_type, step.forward(saved, lent, reads)).release();
 }
 
+PyObject *frame_layout(mrlang::list::Shape shape, mrlang::list::Shape stride, int at,
+                       int64_t size) {
+  if (PyErr_Occurred())
+    return nullptr;
+  const auto tile = Step::frames(shape, stride, at, size);
+  if (tile.image.empty())
+    return none();
+  return tuple(tile.image, tile.stride, tile.near).release();
+}
+
 /// Apply once, after finish and before repeated, on an otherwise unpublished step.
 PyObject *step_by_places(Step &step, std::vector<int> order, int64_t size) {
   const auto tile = step.by_places(order, size);

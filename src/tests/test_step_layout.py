@@ -268,3 +268,67 @@ def test_bad_frame_strides(stride):
     before = step.key()
     assert step.by_parts((0, 1, 2), 1, stride, 1, False) is None
     assert step.key() == before
+
+
+@pytest.mark.parametrize("kind", ["cg", "fista", "pogm", "admm"])
+@pytest.mark.parametrize("axis", [1, 2])
+def test_whole_permutation(monkeypatch, kind, axis):
+    from mrlang import _layout
+
+    monkeypatch.setenv("MRLANG_PLACES", "0")
+    monkeypatch.setenv("MRLANG_HALVES", "0")
+    monkeypatch.setattr(_layout, "ORDERED", True)
+    e, b, *_ = _problem(0, axis, (12, 16, 20))
+    seen = []
+    apply = _loops.Domain.apply
+
+    def observe(domain, step, local=False):
+        result = apply(domain, step, local)
+        assert result is not None
+        assert domain.size == domain.shape[domain.order[0]]
+        assert domain.order[0] == axis
+        assert result.image == tuple(b.shape[a] for a in domain.order)
+        seen.append(result.image)
+        return result
+
+    monkeypatch.setattr(_loops.Domain, "apply", observe)
+
+    def run():
+        if kind == "cg":
+            return mr.cg(e.N, b, lam=0.5, iters=7)
+        # A prior that actually looks across the leading axis is legal here.
+        p = mr.priors.L1(0.01, joint_axes=(axis,))
+        if kind == "admm":
+            return mr.admm(
+                e.N, b, p, rho=0.3, iters=4, cg_iters=7, x0=0.1 * b, precond=None
+            )
+        pqr = "optimized" if kind == "pogm" else (1.0, 1.0, 4.0)
+        return mr.fista(e.N, b, p, step=0.02, iters=7, pqr=pqr)
+
+    x = run()
+    assert len(seen) == 1
+    monkeypatch.setattr(_loops, "_can_place", lambda _: False)
+    y = run()
+    assert len(seen) == 1
+    torch.testing.assert_close(x, y, atol=0, rtol=0)
+
+
+def test_native_frame_compression(monkeypatch):
+    from mrlang import _items
+
+    native = _call.extension().frame_layout
+    monkeypatch.delattr(_call.extension(), "frame_layout")
+    # Include insertions in the middle and more than four logical axes.
+    for inner in [(1, 1), (3, 7), (2, 3, 7), (2, 3, 4, 5), (2, 1, 7, 5, 3)]:
+        for at in range(len(inner) + 1):
+            whole = torch.empty((*inner[:at], 5, *inner[at:]), device="meta")
+            view = whole.movedim(at, 0)
+            found = _items.Separate(view, None, at, view.ndim)
+            for size in (1, 2, 5):
+                ref = _items._lying(found, size)
+                actual = native(found.shape, found.stride, at, size)
+                assert actual == (
+                    None if ref is None else (ref["image"], ref["far"], ref["near"])
+                )
+    assert native((3, 4, 5), (20, 5, 1), 3, 2) is None
+    assert native((3, 4, 5), (20, 5, 1), 0, 4) is None
