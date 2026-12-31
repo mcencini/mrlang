@@ -424,6 +424,7 @@ def SmoothMaps(  # noqa: N802
         return m * weights
 
     W = TorchOp(forward, small, (coils, *spatial), adjoint=adjoint, name="SmoothMaps")
+    W._smooth_tables = on
     W.each = forward, adjoint  # of any number of coils
     W.kernels = lambda c: c * on(c.device)[0]
     W.oversampling = oversampling
@@ -1048,9 +1049,48 @@ class _FramedNormal(LinearOperator):
             self.pass_(t, count, scale, True, self.encoded(N, u), out, apart)
         return self.after(out, None)
 
+    def _map_program(self, device):
+        """Separable inverse DFTs, each on its original spatial axis.
+
+        Use the same tables as SmoothMaps. Joining the parts gives the
+        generated real projection and the coil transforms the correct offsets
+        in the solver buffers, including the unused tail of the last page.
+        """
+        from . import _apply
+        from ._algebra import block_diag
+        from ._linop import Diagonal
+        from ._shape import Extract, Reshape
+
+        tables = getattr(self.smooth, "_smooth_tables", None)
+        if tables is None or self.smooth.adjoint or type(self.real) is not RealPart:
+            return None
+        weights, matrices = tables(device)
+        small = self.smooth.ishape
+        pages = (self.ishape[0] - self.maps, *self.ishape[1:])
+        n, full = math.prod(small), math.prod(pages)
+        if n == full:
+            read = Reshape(small, pages)
+        else:
+            read = (
+                Reshape(small, (n,))
+                @ Extract((0,), (n,), (full,))
+                @ Reshape((full,), pages)
+            )
+        maps = Diagonal(weights, small) @ read
+        for axis, turns in enumerate(matrices, 1):
+            if turns is not None:
+                maps = Mix(turns, maps.oshape, axis=axis) @ maps
+        # All four products must be available before committing either end
+        # to a program. Older catalogs can lack a matrix orientation.
+        try:
+            for op in (self.real, self.real.H, maps, maps.H):
+                _apply._plan(op, device)
+        except _apply.MissingKernel:
+            return None
+        return block_diag([self.real, maps])
+
     def _as_steps(self, program, x: int, y: int) -> None:
-        """The same as steps of a solver, which then come back to Python only
-        for the smooth maps."""
+        """Use the same smooth map program in opposite directions."""
         pool = program.pool
         coils, spatial = self.S.shape[0], self.S.shape[1:]
         z, g = pool.temporary(self.wide), pool.temporary(self.wide)
@@ -1061,7 +1101,11 @@ class _FramedNormal(LinearOperator):
             ends = (to, at) if gather else (at, to)
             self.between.add_steps(program, *ends, t, count, gather, factor, apart)
 
-        program.host(self.before, x, z, "the smooth coil maps", there)
+        transform = self._map_program(pool.device)
+        if transform is None:
+            program.host(self.before, x, z, "the smooth coil maps", there)
+        else:
+            program._add(transform, x, z)
         if self.fused is not None:
             program._add(self.fused, z, g)
         else:
@@ -1089,7 +1133,10 @@ class _FramedNormal(LinearOperator):
             program._add(N, u, r)
             seen(r, g, t, count, scale, True)
             pool.free += [u, r]
-        program.host(self.after, g, y, "the smooth coil maps", back)
+        if transform is None:
+            program.host(self.after, g, y, "the smooth coil maps", back)
+        else:
+            program._add(transform.H, g, y)
         pool.free += [z, g]
 
     def _name(self) -> str:

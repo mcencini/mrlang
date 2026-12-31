@@ -585,14 +585,22 @@ duration. The solver handles up to nine real axes, in the same precision
 and on the same device as the unknown. In a list of Adam unknowns only
 those with a gradient are projected. See `src/tests/test_solver_tensor_bounds.py`.
 
+The inner solve of a frame-by-frame joint fit reuses the weights and
+separable Fourier matrices of `SmoothMaps`. Alongside the real parameter
+projection, the program applies one `Mix` per transformed axis. The
+adjoint writes zero into the unused end of the last coefficient page.
+`src/tests/test_solver_joint_maps.py` checks the full CG residual against
+the original tensor contractions, including independent slices and a
+case with no padding.
+
 Calls back to Python remain for
 
 - functions, networks and steps of one's own, trainable or unsupported tensor
   bounds, and balls with tensor-valued radii;
 - gridding without its Toeplitz form, mirrored boundaries, unsupported
   layouts, and the moves above with older modules;
-- the smooth coil maps of a joint fit: a third of a fit at 32 x 32, a tenth at 192 x 192,
-  most of which is their arithmetic;
+- custom smooth maps, a missing generated matrix orientation, other
+  parameter projections and the separate coil-by-coil path of a joint fit;
 - the outer steps of a joint fit with `mr.Voxelwise`: about a twentieth at 32 x 32.
 
 ### What a step does beside its products
