@@ -211,17 +211,25 @@ def MRI_StencilOp : MRI_Op<"stencil", [Pure]> {
     sum at each output channel. Weights have shape (slots) or (slots,
     grid) and slots may repeat. Offsets and boundaries remain spatial.
 
+    An optional fixed factor z and factor_offsets e[t] multiply each
+    term by z[p + e[t]] on the same input channel, with the same grid
+    extension. The map stays linear in x for fixed weights and z.
+    Exchanging fields and offsets gives the derivative in z.
+
     With by_weights the given operand is the fixed field x. The domain
     is now the weight tensor. The forward map is the same sum applied
     to weight tangents. Its adjoint sums conj(x[p + d[t]]) y[p] over
-    uses of each weight, taking the real part for real weights.
+    uses of each weight, including conj(z[p + e[t]]) if present,
+    taking the real part for real weights.
   }];
-  let arguments = (ins AnyRankedTensor:$given, DenseI64ArrayAttr:$offsets,
+  let arguments = (ins AnyRankedTensor:$given, Optional<AnyRankedTensor>:$factor,
+                       DenseI64ArrayAttr:$offsets,
+                       OptionalAttr<DenseI64ArrayAttr>:$factor_offsets,
                        DenseBoolArrayAttr:$periodic,
                        OptionalAttr<DenseBoolArrayAttr>:$clamp,
                        OptionalAttr<DenseI64ArrayAttr>:$routes, UnitAttr:$by_weights);
   let results = (outs MRI_LinopType:$result);
-  let assemblyFormat = "$given attr-dict `:` type($given) `as` type($result)";
+  let assemblyFormat = "$given (`factor` $factor^ `:` type($factor))? attr-dict `:` type($given) `as` type($result)";
   let hasVerifier = 1;
 }
 

@@ -388,6 +388,11 @@ LogicalResult StencilOp::verify() {
   }
   if (getOffsets().empty() || getOffsets().size() % rank)
     return emitOpError("needs complete nonempty offset vectors");
+  if (static_cast<bool>(getFactor()) != getFactorOffsets().has_value())
+    return emitOpError("needs factor and factor_offsets together");
+  if (getFactor() && (getFactor().getType() != field ||
+                      getFactorOffsets()->size() != getOffsets().size()))
+    return emitOpError("factor needs the field type and one offset per term");
   size_t terms = getOffsets().size() / rank;
   if (!weights.getRank() || weights.getDimSize(0) <= 0 ||
       (weights.getRank() != 1 &&

@@ -1286,13 +1286,34 @@ Data emitStencilWeights(OpBuilder &b, Location loc, StencilOp op, Data y) {
   return Data(generic.getResult(0), sizes);
 }
 
+/// Sample the second field at the original output point, including
+/// inside every clamped preimage of a field adjoint. Either read can
+/// suppress the whole term at a zero boundary.
+Value stencilFactor(OpBuilder &b, Location l, StencilOp op, size_t t,
+                    int64_t channel, ValueRange point, Value &valid) {
+  auto grid = op.getType().getCodomain();
+  bool routed = op.getRoutes().has_value();
+  auto offset = op.getFactorOffsets()->slice(t * point.size(), point.size());
+  SmallVector<Value> from;
+  if (routed)
+    from.push_back(b.create<arith::ConstantIndexOp>(l, channel));
+  for (unsigned a = 0; a < point.size(); ++a) {
+    auto d = stencilStep(op, offset[a], a, stencil::Direction::Forward);
+    Value step = b.create<arith::ConstantIndexOp>(l, d);
+    from.push_back(offsetIndex(b, l, point[a], grid.getDimSize(a + routed),
+                               step, stencilBoundary(op, a), valid));
+  }
+  return b.create<tensor::ExtractOp>(l, op.getFactor(), from);
+}
+
 /// Each destination owns one slot, or one (slot, point) for varying
 /// weights. Accumulate every term using it, with no channel scatters.
-Data emitRoutedWeights(OpBuilder &b, Location loc, StencilOp op, Data y) {
+Data emitTermWeights(OpBuilder &b, Location loc, StencilOp op, Data y) {
   auto grid = op.getType().getCodomain();
   auto weights = op.getType().getDomain();
   Type elem = weights.getElementType();
-  unsigned rank = grid.getRank() - 1;
+  bool routed = op.getRoutes().has_value();
+  unsigned rank = grid.getRank() - routed;
   bool shared = weights.getRank() == 1;
   SmallVector<OpFoldResult> sizes;
   for (int64_t n : weights.getShape())
@@ -1310,7 +1331,7 @@ Data emitRoutedWeights(OpBuilder &b, Location loc, StencilOp op, Data y) {
           if (shared) {
             lower.push_back(nb.create<arith::ConstantIndexOp>(l, 0));
             upper.push_back(
-                nb.create<arith::ConstantIndexOp>(l, grid.getDimSize(a + 1)));
+                nb.create<arith::ConstantIndexOp>(l, grid.getDimSize(a + routed)));
             steps.push_back(nb.create<arith::ConstantIndexOp>(l, 1));
           } else {
             point.push_back(nb.create<linalg::IndexOp>(l, a + 1));
@@ -1322,10 +1343,13 @@ Data emitRoutedWeights(OpBuilder &b, Location loc, StencilOp op, Data y) {
           auto accumulate = [&](OpBuilder &body, Location where, ValueRange ivs,
                                 ValueRange acc) -> scf::ValueVector {
             ValueRange at = shared ? ivs : ValueRange(point);
-            SmallVector<Value> from{
-                body.create<arith::ConstantIndexOp>(where, route.input)};
-            SmallVector<Value> out{
-                body.create<arith::ConstantIndexOp>(where, route.output)};
+            SmallVector<Value> from, out;
+            if (routed) {
+              from.push_back(body.create<arith::ConstantIndexOp>(
+                  where, route.input));
+              out.push_back(body.create<arith::ConstantIndexOp>(
+                  where, route.output));
+            }
             llvm::append_range(out, at);
             Value valid;
             for (unsigned a = 0; a < rank; ++a) {
@@ -1333,10 +1357,14 @@ Data emitRoutedWeights(OpBuilder &b, Location loc, StencilOp op, Data y) {
                                       stencil::Direction::Forward);
               Value step = body.create<arith::ConstantIndexOp>(where, d);
               from.push_back(offsetIndex(body, where, at[a],
-                                         grid.getDimSize(a + 1), step,
+                                         grid.getDimSize(a + routed), step,
                                          stencilBoundary(op, a), valid));
             }
             Value x = body.create<tensor::ExtractOp>(where, op.getGiven(), from);
+            if (op.getFactor()) {
+              Value z = stencilFactor(body, where, op, t, route.input, at, valid);
+              x = emitProduct(body, where, x, z, grid.getElementType(), false);
+            }
             Value dy = body.create<tensor::ExtractOp>(where, y.value, out);
             Value term =
                 emitProduct(body, where, x, dy, grid.getElementType(), true);
@@ -1365,8 +1393,8 @@ Data emitStencil(OpBuilder &b, Location loc, StencilOp op, Data x, bool adjoint)
   x = settle(b, loc, x);
   bool routed = op.getRoutes().has_value();
   if (op.getByWeights() && adjoint)
-    return routed ? emitRoutedWeights(b, loc, op, x)
-                  : emitStencilWeights(b, loc, op, x);
+    return (routed || op.getFactor()) ? emitTermWeights(b, loc, op, x)
+                                      : emitStencilWeights(b, loc, op, x);
   auto grid = op.getType().getCodomain();
   Value field = op.getByWeights() ? op.getGiven() : x.value;
   Value weights = op.getByWeights() ? x.value : op.getGiven();
@@ -1432,6 +1460,12 @@ Data emitStencil(OpBuilder &b, Location loc, StencilOp op, Data x, bool adjoint)
             if (varying)
               llvm::append_range(at, adjoint ? from : point);
             Value w = body.create<tensor::ExtractOp>(where, weights, at);
+            Value present = valid;
+            if (op.getFactor()) {
+              Value z = stencilFactor(body, where, op, t, route.input,
+                                      adjoint ? from : point, present);
+              w = emitProduct(body, where, w, z, elem, false);
+            }
             SmallVector<Value> source;
             if (routed)
               source.push_back(body.create<arith::ConstantIndexOp>(
@@ -1440,8 +1474,8 @@ Data emitStencil(OpBuilder &b, Location loc, StencilOp op, Data x, bool adjoint)
             Value v = body.create<tensor::ExtractOp>(where, field, source);
             Value term = emitProduct(body, where, w, v, elem, adjoint);
             Value next = emitSum(body, where, acc[0], term, elem);
-            if (valid)
-              next = body.create<arith::SelectOp>(where, valid, next, acc[0]);
+            if (present)
+              next = body.create<arith::SelectOp>(where, present, next, acc[0]);
             return {next};
           };
           sum = forChannel(nb, l, channel, adjoint ? route.input : route.output,
