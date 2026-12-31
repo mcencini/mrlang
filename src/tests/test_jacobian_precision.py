@@ -928,3 +928,83 @@ def test_tiled_matrix_obeys_both_error_limits():
         )
         assert not result.compact_residuals and not result.compact_bytes
         assert torch.equal(result.step, full.step)
+
+
+def test_encoding_union_selects_physical_matrix_before_allocation():
+    from mrlang import _jacobian_precision as precision
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    model, x, _ = varying_echo()
+    generator = torch.Generator().manual_seed(913)
+    maps = torch.randn(4, 8, 8, generator=generator, dtype=x.dtype)
+    maps = maps / maps.abs().square().sum(0).sqrt()
+    mask = (torch.rand(model.oshape, generator=generator) > 0.3).float()
+    encoding = mr.Sense(maps, image_shape=model.oshape, mask=mask)
+    dy = torch.randn(encoding.oshape, generator=generator, dtype=x.dtype)
+
+    def plan(cap):
+        return precision._step_plans(model, x, dy, encoding, 0.04, None, cap)
+
+    ref, dense, _, added = plan(None)
+    size = dense.matrix.retained_bytes
+    limit = (
+        6 * x.nbytes
+        + ref.retained_bytes
+        + added
+        + max(ref.workspace_bytes, dense.workspace_bytes)
+    )
+    allocations = []
+
+    class Observe(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            out = func(*args, **(kwargs or {}))
+            if isinstance(out, torch.Tensor) and out.dtype == torch.bfloat16:
+                allocations.append(out.untyped_storage().nbytes())
+            return out
+
+    # Both matrices fit until the encoding is included. One byte decides
+    # whether the solver can keep the entire rounded matrix.
+    assert limit - 1 >= 6 * x.nbytes + 3 * size + ref.workspace_bytes
+    with Observe():
+        _, tiled, _, tile_added = plan(limit - 1)
+    assert max(allocations) < size
+    assert tiled.matrix.retained_bytes == size // 8
+    assert added - tile_added == 7 * size // 8
+    allocations.clear()
+    with Observe():
+        _, kept, state, kept_added = plan(limit)
+    assert max(allocations) == size
+    assert kept._source is None and kept_added == added and state == 6 * x.nbytes
+    assert torch.equal(
+        kept.matrix.operator.op.weights, dense.matrix.operator.op.weights
+    )
+    assert kept.error_bound == tiled.error_bound == dense.error_bound
+    assert (
+        kept.normal_error_bound == tiled.normal_error_bound == dense.normal_error_bound
+    )
+    for _ in range(2):
+        assert torch.equal(kept.normal(x), tiled.normal(x))
+
+
+def test_exact_bf16_releases_measurement_tile_before_reference():
+    from mrlang import _jacobian_precision as precision
+    from torch.multiprocessing.reductions import StorageWeakRef
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    w = torch.arange(64, dtype=torch.float32).view(2, 1, 4, 8)
+    buffers = []
+
+    class Observe(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            out = func(*args, **(kwargs or {}))
+            if isinstance(out, torch.Tensor) and out.dtype == torch.bfloat16:
+                if out.numel() == w.numel():
+                    assert buffers and all(b.expired() for b in buffers)
+                else:
+                    buffers.append(StorageWeakRef(out.untyped_storage()))
+            return out
+
+    with Observe():
+        (group,), _ = precision._solve_matrix(mr.Mix(w, (1, 4, 8)), w.nbytes)
+    assert group.delta == 0
+    assert torch.equal(group.compact.weights.float(), w)

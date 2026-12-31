@@ -321,12 +321,10 @@ def _solve_matrix(matrix, cap):
     """Prepare a private stacked Mix without a dense rounded candidate."""
     w = as_given(matrix)
     samples = math.prod(matrix.ishape[1:])
-    x, y = 8 * math.prod(matrix.ishape), 4 * math.prod(matrix.oshape)
-    # Even ignoring the encoding, full + compact cannot fit below this.
-    # An exactly representable BF16 reference handles both roles itself.
+    # Encoding weights and workspace are known only after both plans
+    # bind. Defer the physical rounded layout for any capped solve.
     if (
         cap is None
-        or cap >= w.nbytes * 3 // 2 + max(x + 2 * y, 3 * y)
         or w.shape[2:] != matrix.ishape[1:]
         or not w.is_contiguous()
         or samples % _TILES
@@ -353,63 +351,68 @@ def _solve_matrix(matrix, cap):
     if not group.fixed:
         # A nonzero perturbation precludes this tile in the zero-error
         # reference search. Only the subsequent correction can select it.
-        group.compact = (
-            Mix(tile, (w.shape[1], width)) if group.delta else group.make(True)
-        )
+        if group.delta:
+            group.compact = Mix(tile, (w.shape[1], width))
+        else:
+            # One exact BF16 matrix can be the reference itself. Release
+            # the measurement buffer before allocating that snapshot.
+            del tile
+            group.compact = group.make(True)
     return [group], [(0, False)]
 
 
-def _tiled_matrix(reference, candidate):
-    """Refill a smaller BF16 buffer from the exact matrix under a tight cap."""
-    source = as_given(reference.matrix.operator.op)
-    rounded = as_given(candidate.matrix.operator.op)
-    samples = math.prod(candidate.ishape[1:])
-    if (
-        source.dtype != torch.float32
-        or rounded.dtype != torch.bfloat16
-        or source.shape[2:] != candidate.ishape[1:]
-        or not source.is_contiguous()
-        or samples % _TILES
-    ):
+def _rounded_matrix(reference, candidate, tile_op, available):
+    """Choose physical storage after accounting for the encoding union."""
+    w = as_given(reference.matrix.operator.op)
+    source = w.flatten(2)
+    tile = as_given(tile_op)
+    if available >= w.nbytes // 2:
+        # Materialize through precisely the conversion used for the bound.
+        # Tiled execution otherwise repeats this sweep twice per normal.
+        rounded = tile.new_empty(w.shape)
+        width = tile.shape[-1]
+        for block, out in zip(
+            source.split(width, 2), rounded.flatten(2).split(width, 2), strict=True
+        ):
+            tile.copy_(block)
+            out.copy_(tile)
+        op = Mix(rounded, candidate.ishape)
+        source = None
+    elif available >= tile.nbytes:
+        op = tile_op
+    else:
         return None
-    source = source.view(*source.shape[:2], samples)
-    width = samples // _TILES
-    tile = rounded.new_empty((*source.shape[:2], width))
-    # Verify the actual conversion against the candidate measured for the
-    # coefficient bound, including signed zeros and subnormals.
-    for block, expected in zip(
-        source.split(width, 2), rounded.flatten(2).split(width, 2), strict=True
-    ):
-        tile.copy_(block)
-        if not torch.equal(tile.view(torch.int16), expected.view(torch.int16)):
-            return None
-    op = Mix(tile, (source.shape[1], width))
     forward = _composed.composed(op, torch.device("cpu"))
     back = _composed.composed(op.H, torch.device("cpu"))
     if any(isinstance(p, str) or p.called is None for p in (forward, back)):
         return None
-    if _retained(forward, back) != tile.nbytes:
+    size = as_given(op).nbytes
+    if _retained(forward, back) != size:
         return None
 
-    # Signal assembly holds one full signal plus a tile of projected
-    # input and stacked output. The pullback holds the signal, a stacked
-    # tile and a tile of its result. The full result is solver state.
     x = 8 * math.prod(op.ishape)
     y = 4 * math.prod(op.oshape)
-    work = max(
-        candidate.workspace_bytes,
-        _TILES * y + max(x + 2 * y + 8 * max(forward.work, back.work), 3 * y),
-    )
-    weight = replace(candidate.matrix.weights[0], retained_bytes=tile.nbytes)
+    if source is None:
+        work = max(x + 2 * y + 8 * forward.work, 3 * y + 8 * back.work)
+    else:
+        # Signal assembly holds one full signal plus a tile of projected
+        # input and stacked output. The pullback holds the signal, a stacked
+        # tile and a tile of its result. The full result is solver state.
+        work = _TILES * y + max(x + 2 * y + 8 * max(forward.work, back.work), 3 * y)
+    weight = replace(candidate.matrix.weights[0], retained_bytes=size)
     matrix = replace(
         candidate.matrix,
         operator=forward,
-        retained_bytes=tile.nbytes,
+        retained_bytes=size,
         weights=(weight,),
         workspace_bytes=8 * forward.work,
     )
     return replace(
-        candidate, matrix=matrix, _back=back, workspace_bytes=work, _source=source
+        candidate,
+        matrix=matrix,
+        _back=back,
+        workspace_bytes=max(candidate.workspace_bytes, work),
+        _source=source,
     )
 
 
@@ -429,24 +432,22 @@ def _bind(
     refusals = []
     over = False
     stages = (stacked,) if encoding is None else (stacked, encoding)
+    pending = None
+    if reference is not None and max_bytes is not None:
+        (group,), factors = prepared[0]
+        if group.compact is not None and group.compact.ishape != model.ishape:
+            # Rank both assignments with their measured errors. For the
+            # byte union, start each with the already owned reference.
+            # A narrow choice must bind its actual matrix before return.
+            pending = group.compact
+            base = replace(group, compact=group.full)
+            prepared = [([base], factors), *prepared[1:]]
     for plans, error, groups, flags in _stage_candidates(
         stages, max_error, max_bytes, uses, prepared=prepared
     ):
         plan = plans[0]
-        source = None
         if plan.operator.oshape != (2 * model.oshape[0], *model.oshape[1:]):
-            # Only _solve_matrix can bind a smaller physical matrix.
-            width = math.prod(model.ishape[1:]) // _TILES
-            if (
-                reference is None
-                or not flags[0]
-                or plan.operator.ishape != (model.ishape[0], width)
-                or plan.operator.oshape != (2 * model.oshape[0], width)
-            ):
-                raise ValueError("stacked output does not match model")
-            source = as_given(reference.matrix.operator.op).flatten(2)
-            weight = replace(plan.weights[0], retained_bytes=plan.retained_bytes)
-            plan = replace(plan, weights=(weight,))
+            raise ValueError("stacked output does not match model")
         # Stacking preserves the complex block Frobenius norm. Apply
         # the same scalar majorant twice for J* E* E J. The reverse
         # order does not affect the positive product bound.
@@ -473,16 +474,6 @@ def _bind(
         # Both directions share the same matrix. During normal(), the forward
         # result survives until the adjoint has consumed the doubled input.
         work = max(image + 2 * y + plan.workspace_bytes, 3 * y + 8 * back.work)
-        if source is not None:
-            tile = as_given(plan.operator.op)
-            if _retained(plan.operator, back) != tile.nbytes:
-                refusals.append("Jacobian kernels need an extra tile snapshot")
-                continue
-            work = max(
-                image + 2 * y,
-                3 * y,
-                y + (image + 2 * y) // _TILES + 8 * max(plan.operator.work, back.work),
-            )
         retained = plan.retained_bytes
         encoded = reverse = normal = None
         shape = model.oshape
@@ -516,7 +507,6 @@ def _bind(
             encoded,
             reverse,
             normal,
-            source,
         )
         needed = retained + work
         if reference is not None and max_bytes is not None:
@@ -525,15 +515,17 @@ def _bind(
             needed = _joint_bytes(reference, candidate) + max(
                 work, reference.workspace_bytes
             )
-            # Skip binding another kernel when even one tile cannot fit.
-            saving = plan.retained_bytes - plan.retained_bytes // _TILES
-            if source is None and needed - saving <= max_bytes < needed:
-                tiled = _tiled_matrix(reference, candidate)
-                if tiled is not None:
-                    candidate, plan = tiled, tiled.matrix
-                    needed = _joint_bytes(reference, candidate) + max(
-                        candidate.workspace_bytes, reference.workspace_bytes
-                    )
+            if pending is not None and flags[0]:
+                rounded = _rounded_matrix(
+                    reference, candidate, pending, max_bytes - needed
+                )
+                if rounded is None:
+                    refusals.append("no fitting BF16 Jacobian kernels")
+                    continue
+                candidate, plan = rounded, rounded.matrix
+                needed = _joint_bytes(reference, candidate) + max(
+                    candidate.workspace_bytes, reference.workspace_bytes
+                )
         if max_bytes is not None and needed > max_bytes:
             refusals.append(f"{storage} needs {needed} bytes with Jacobian workspace")
             over = True
