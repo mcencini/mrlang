@@ -31,6 +31,7 @@ import MriVerification.ProfileStoreProducts
 import MriVerification.ProfileShares
 import MriVerification.ProfileProjectionProducts
 import MriVerification.ProfileDerivativeProducts
+import MriVerification.ProfileAlias
 import MriVerification.PassBindings
 import MriVerification.PassScratch
 import MriVerification.PassBorrow
@@ -736,6 +737,18 @@ import MriVerification.StencilAccessProducts
 /-- info: 'MriVerification.ProfileProjection.projectedByte' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms MriVerification.ProfileProjection.projectedByte
+
+/-- info: 'MriVerification.ProfileAlias.envelopes' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.ProfileAlias.envelopes
+
+/-- info: 'MriVerification.ProfileAlias.pitched' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.ProfileAlias.pitched
+
+/-- info: 'MriVerification.ProfileAlias.workers' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.ProfileAlias.workers
 
 /-- info: 'MriVerification.ProfileDerivative.unique' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in

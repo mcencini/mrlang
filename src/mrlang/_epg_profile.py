@@ -70,13 +70,36 @@ def _check_derivatives(signal, jacobian, chain, amplitude, rows, columns, voxels
         ):
             raise ValueError(f"invalid EPG {name} storage")
 
-    descriptor(signal, "signal", (rows, voxels), torch.complex64, output=True)
-    descriptor(
+        # Absolute byte ranges include view offsets and also detect storage
+        # shared through two different wrappers around the same allocation.
+        start = t.data_ptr()
+        width = t.element_size()
+        return start, start + span * width, t.stride(0) * width
+
+    sig = descriptor(signal, "signal", (rows, voxels), torch.complex64, output=True)
+    jac = descriptor(
         jacobian, "Jacobian", (rows, columns, voxels), torch.complex64, output=True
     )
-    descriptor(chain, "chain", (columns, voxels), torch.float32)
+    inputs = [descriptor(chain, "chain", (columns, voxels), torch.float32)]
     if amplitude is not None:
-        descriptor(amplitude, "amplitude", (voxels,), torch.complex64)
+        inputs.append(descriptor(amplitude, "amplitude", (voxels,), torch.complex64))
+    if not rows:
+        return
+
+    for start, end, _ in (sig, jac):
+        for lo, hi, _ in inputs:
+            if start < hi and lo < end:
+                raise ValueError("overlapping EPG output and derivative input")
+
+    (a, end_a, pitch), (b, end_b, other) = sorted((sig, jac))
+    if end_a <= b:
+        return
+    # J[:, :k] and J[:, -1] may share a padded allocation. Each row of
+    # the earlier view must end before the later one starts and vice
+    # versa across adjacent rows. See MriVerification.ProfileAlias.
+    tail = (rows - 1) * pitch
+    if pitch != other or end_a - tail > b or end_b - tail > a + pitch:
+        raise ValueError("overlapping EPG signal and Jacobian")
 
 
 def _profile_pulses(fixed):

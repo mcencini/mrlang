@@ -1777,9 +1777,24 @@ before the shortcut or generated worker runs. It reads shape, stride,
 dtype, alignment and storage metadata once per dispatch. Inputs may
 broadcast. Outputs need consecutive voxels and separated rows and
 columns, checked in increasing stride order. This sufficient condition
-can reject exotic interleaved views. The guard checks each output
-individually. Disjointness between signal, Jacobian and inputs remains
-a caller obligation. The proof assumes stable views, valid source rows
+can reject exotic interleaved views.
+
+[ProfileAlias](../../verification/MriVerification/ProfileAlias.lean)
+proves byte separation for disjoint half-open envelopes. The CPU
+derivative guard compares absolute addresses, including view offsets,
+between each output and both chain and amplitude. Read-only inputs may
+overlap. For signal and Jacobian columns of a shared allocation, the
+guard also accepts a shared row pitch if the earlier row segment ends
+by the start of the later segment and both fit before the next row.
+The worker theorem applies that case to the two T1/T2 store formulas,
+including masked lanes and either column order. These comparisons
+use a fixed number of descriptors independent of the voxel count.
+Overlapping envelopes in other strided layouts can conservatively fail.
+
+The guard assumes ordinary virtual addressing with no alternate
+mappings onto the same physical bytes. Output separation from tissue,
+pulse, profile and basis buffers remains a caller obligation.
+The proof assumes stable views, valid source rows
 and part and coefficient indices, sufficient private stack, and the
 group assignment conditions below. It excludes the intervening physics
 and accumulation loops, other derivative sets, reverse-mode workers
@@ -1788,11 +1803,13 @@ and the native repeat implementation.
 [Runtime tests](../../src/tests/test_epg_profile.py) inspect the actual
 arguments from native and Python packet builders. They compare complex
 scaling and projection on padded shared output storage with a unit
-derivative reference at 1, 7, 17 and 33 voxels.
+derivative reference at 1, 7, 17 and 33 voxels. Rejection tests cover
+a shifted cross-row collision, two wrappers around the same storage
+and aliases of both outputs with each derivative input before dispatch.
 
 ```sh
 python -m pytest -q compiler/test/test_profile_derivative_certificate.py src/tests/test_epg_profile.py
-(cd verification && lake build MriVerification.ProfileDerivativeProducts)
+(cd verification && lake build MriVerification.ProfileDerivativeProducts MriVerification.ProfileAlias)
 ```
 
 ### CPU EPG group assignment and atomic tickets

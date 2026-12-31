@@ -628,9 +628,63 @@ def test_profile_derivative_rejects_bad_descriptor_before_dispatch(
         )
 
 
+@pytest.mark.parametrize("repeated", [False, True])
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "outputs",
+        "wrapper",
+        "next_row",
+        "signal_chain",
+        "jac_chain",
+        "signal_amp",
+        "jac_amp",
+    ],
+)
+def test_profile_derivative_rejects_alias_before_dispatch(
+    no_launch, monkeypatch, bad, repeated
+):
+    t, tissue, out = _repeat_case()
+    monkeypatch.setattr(_epg, "REPEATED", repeated)
+    monkeypatch.setattr(_epg, "simulated", lambda *args: pytest.fail("shortcut called"))
+    jac = out.new_empty((12, 2, 5))
+    chain = torch.ones(2, 5)
+    amplitude = out.new_ones(5)
+    if bad == "outputs":
+        out = jac[:, 1]
+    elif bad == "wrapper":
+        # Separate storage identities, overlapping byte addresses.
+        out = torch.frombuffer(jac.numpy(), dtype=jac.dtype, count=60).view_as(out)
+    elif bad == "next_row":
+        backing = out.new_empty(12 * 15 + 1)
+        jac = backing.as_strided((12, 2, 5), (15, 5, 1))
+        out = backing.as_strided((12, 5), (15, 1), 11)
+    elif bad == "signal_chain":
+        chain = out.real[-2:]
+    elif bad == "jac_chain":
+        chain = jac.imag[-1]
+    elif bad == "signal_amp":
+        amplitude = out[-1]
+    else:
+        amplitude = jac[-1, -1]
+    with pytest.raises(ValueError, match="overlapping EPG"):
+        _epg.simulate(
+            t,
+            tissue,
+            out,
+            wrt=("T1", "T2"),
+            chain=chain,
+            amplitude=amplitude,
+            jacobian=jac,
+        )
+
+
 @pytest.mark.parametrize("voxels", [1, 7, 17, 33])
 @pytest.mark.parametrize("projected", [False, True])
-def test_generated_profile_jacobian_padded_and_strided(monkeypatch, voxels, projected):
+@pytest.mark.parametrize("first", [False, True])
+def test_generated_profile_jacobian_padded_and_strided(
+    monkeypatch, voxels, projected, first
+):
     monkeypatch.setattr(_epg, "REPEATED", False)
     monkeypatch.setattr(_epg, "simulated", lambda *args: False)
     t, _, _ = _repeat_case()
@@ -664,15 +718,16 @@ def test_generated_profile_jacobian_padded_and_strided(monkeypatch, voxels, proj
     chain = (x + 1.0)[:, 1::2]
     amplitude = torch.complex(x[0].cos(), x[0].sin())[1::2]
     expected = pad.clone()
-    expected[1:-1, 2, 1:-2] = base
-    expected[1:-1, :2, 1:-2] = unit * amplitude * chain
+    signal, jac = (0, slice(1, 3)) if first else (2, slice(2))
+    expected[1:-1, signal, 1:-2] = base
+    expected[1:-1, jac, 1:-2] = unit * amplitude * chain
     _epg.simulate(
         t,
         tissue,
-        window[:, 2],
+        window[:, signal],
         chain=chain,
         amplitude=amplitude,
-        jacobian=window[:, :2],
+        jacobian=window[:, jac],
         **args,
     )
     torch.testing.assert_close(pad, expected, rtol=2e-5, atol=1e-8)
