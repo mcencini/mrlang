@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstring>
 #include <memory>
 
 #include "list.h"
@@ -304,6 +305,11 @@ struct Plan {
     const long n = was ? PyLong_AsLong(was.get()) : -1;
     Ref now(n < 0 ? nullptr : PyLong_FromLong(n + 1));
     return now && PyObject_SetItem(torch.counts, name, now.get()) == 0;
+  }
+
+  /// Whether it is one line kernel of a card, which has said that it can add.
+  bool one_that_adds() const {
+    return stages.size() == 1 && !passes && stages[0].card && *stages[0].card->adds;
   }
 
   /// Every kernel in turn.  `out` is where the last one writes, or null.

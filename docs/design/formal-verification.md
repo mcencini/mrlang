@@ -799,7 +799,7 @@ It excludes atomic updates and reductions with their own synchronization.
 
 [StreamLifetime.lean](../../verification/MriVerification/StreamLifetime.lean)
 models ordered streams and waits on specific completion events. It covers
-two directions in `_nufft._Crossing.turns`. A reader waits for the slot
+two directions in `Walk` (`runtime/python/walk.h`). A reader waits for the slot
 fill to finish. A later fill waits for the previous reader to finish.
 The second wait matters even when the data has a live owner. The module
 includes a counterexample with only the first wait. For cyclic placement
