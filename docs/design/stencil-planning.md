@@ -149,6 +149,7 @@ For seven taps on a periodic complex 192³ grid and the shipped speeds of an
 A40 the formula takes three steps at once in tiles of 96 × 16 × 16. It
 expects 0.31 ms a step instead of 0.57 ms, with 31 % more places worked out
 and 23 KiB of shared memory. **These are predictions. No card has run it.**
+`bench/stencil_walk.py` compares images, times and memory on one.
 
 Run `python -m pytest compiler/test/test_stencil_walk.py` for random chains
 of two to five steps through the passes of a card, against a list of all
