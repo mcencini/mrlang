@@ -2054,7 +2054,9 @@ def test_all_coils_of_a_plane_go_in_one_launch(some, library, monkeypatch):
         factors, blocks = _planes(seed, 12)
         _card_is(lib, (blocks + 1) // 2)
         before = lib.card_ran_together()
-        assert _checked(seed, lib, monkeypatch, factors=factors) is None
+        for held in "01":  # the image is read for each coil, or once
+            monkeypatch.setenv("MRLANG_PLANES_HELD", held)
+            assert _checked(seed, lib, monkeypatch, factors=factors) is None
         together += lib.card_ran_together() > before
     _card_is(lib, 2)
     assert together > 2
