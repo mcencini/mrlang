@@ -135,8 +135,11 @@ The largest projection pullback defect was 1.80e-7 or less.
 For the dynamic acquisition, both automatic plans recovered T1 and T2
 within 1.681% and 1.318%, with 0.8911% acquisition residual. The
 ordinary open plan reached 1.682%, 1.314% and 0.8904% respectively
-(rounded). Compressing the retained automatic table from 7.35 to
-1.13 MiB saved just 7.9 MiB of peak RSS. The budget ruled out ordinary
+(rounded). The tight budget reduced the retained automatic table from
+7.35 to 1.13 MiB. Peak RSS fell by 7.9 MiB. The open case had already
+reached its 447.9 MiB peak during atom generation. The tight case also
+changed atom generation to streaming, so this peak difference cannot
+be attributed to table compression alone. The budget ruled out ordinary
 and compiled search. The remaining compact scorer took 334 ms for one
 projection versus 26 ms on the compiled path. Its two warm FISTA loops
 took 1,466 and 1,410 ms versus 55 and 50 ms. This is a recurring cost.
