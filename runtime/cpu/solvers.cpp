@@ -1684,24 +1684,11 @@ EXPORT int64_t mrlang_cpu_mix(Mixing *m, void **now, void **before, double tol, 
   return mix(v, *m, now, before, tol);
 }
 
-/// A solver's copy between distinct numbered buffers. _native._Copy describes
-/// both views in destination order. Reuse the same tiled moves as Parts and
-/// wavelets, including the zero extension of an extracted block's adjoint.
-struct SolverCopy {
-  int64_t shape[4], from[4], into[4], shift[4];
-  int64_t read, write, clear, threads;
-};
-
 EXPORT int64_t mrlang_cpu_solver_copy(const cx *in, const cx *, cx *out, cx *,
                                       const SolverCopy *copy) {
   const SolverCopy &q = *copy;
   Cpu v{static_cast<int>(q.threads)};
-  if (q.clear)
-    v.zero(out, q.clear);
-  if (q.shift[0] || q.shift[1] || q.shift[2] || q.shift[3])
-    v.roll(in, q.from, out, q.into, 4, q.shape, q.shift, 1);
-  else
-    v.carry(in + q.read, q.from, out + q.write, q.into, q.shape);
+  solver_copy(v, q, in, out);
   return 0;
 }
 

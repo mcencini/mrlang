@@ -36,6 +36,24 @@
 
 namespace mrlang_solvers {
 
+/// A solver's copy between distinct numbered buffers. _native._Copy describes
+/// both views in destination order. Reuse the same tiled moves as Parts and
+/// wavelets, including the zero extension of an extracted block's adjoint.
+struct SolverCopy {
+  int64_t shape[4], from[4], into[4], shift[4];
+  int64_t read, write, clear, threads;
+};
+
+template <class V>
+inline void solver_copy(V &v, const SolverCopy &q, const cx *in, cx *out) {
+  if (q.clear)
+    v.zero(out, q.clear);
+  if (q.shift[0] || q.shift[1] || q.shift[2] || q.shift[3])
+    v.roll(in, q.from, out, q.into, 4, q.shape, q.shift, 1);
+  else
+    v.carry(in + q.read, q.from, out + q.write, q.into, q.shape);
+}
+
 enum Kind : int32_t { KERNEL = 0, HOST = 1, SCALE = 2, ADD = 3, LINES = 4 };
 
 /// Buffers a step names: the operator's own input and output, or a number.

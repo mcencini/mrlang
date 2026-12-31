@@ -541,3 +541,60 @@ def test_the_timed_choice(least):
     )
     timed = {t.method for t in plan.trials if t.rejection is None}
     assert timed == {"cg", "lsqr", "lsmr"} and plan.method in timed
+
+
+def test_bound_moves(library, tmp_path, monkeypatch):
+    """Card steps have one extra argument, the caller's stream."""
+    import ctypes
+
+    from mrlang import _runtime
+
+    sampled = card_on_host.library("sampled", tmp_path)
+    shape = (3, 5, 7)
+    read = mr.Sampled(torch.tensor([[3], [3], [-1], [1]]), shape, ndim=2)
+    cut = mr.Extract((0, 1, 2), (3, 3, 5), shape)
+    moves = [
+        read,
+        cut,
+        mr.Roll(shape, 2, 1),
+        mr.Roll(shape, -1, 2, mode="constant"),
+        mr.Permute(shape, (1, 2, 0)),
+    ]
+    examples = []
+    for move in moves:
+        for op in (move, move.H):
+            x = cplx(*op.ishape, seed=15126)
+            examples.append((op, x, op._apply_native(x)))
+
+    # Only the program's target changes. Every actual tensor stays on the host.
+    here = mr.Sampled._here
+    monkeypatch.setattr(
+        mr.Sampled, "_here", lambda op, device: here(op, torch.device("cpu"))
+    )
+    monkeypatch.setattr(_runtime, "sampled_library", lambda kind: sampled)
+    monkeypatch.setattr(_native, "solver_library", lambda *args: library)
+    monkeypatch.setattr(
+        torch.cuda,
+        "current_stream",
+        lambda device: types.SimpleNamespace(cuda_stream=151),
+    )
+    for op, x, expected in examples:
+        program = _native.Program(mr.Identity(x.shape), _native.Pool([x]))
+        program.steps.clear()
+        program.device = torch.device("cuda")
+        program._one(types.SimpleNamespace(op=op), 0, 1)
+        (step,) = program.steps
+        assert step.kind == _native.KERNEL and step.count == 6 and step.args[5] == 151
+        call = ctypes.CFUNCTYPE(ctypes.c_int64, *([ctypes.c_void_p] * 6))(step.fn)
+        out = torch.full(op.oshape, torch.nan, dtype=x.dtype)
+        assert (
+            call(
+                x.data_ptr(),
+                x.data_ptr(),
+                out.data_ptr(),
+                out.data_ptr(),
+                *step.args[4:6],
+            )
+            == 0
+        )
+        torch.testing.assert_close(out, expected)

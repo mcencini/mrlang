@@ -366,7 +366,7 @@ def _pieces_of(op: _Block) -> list[tuple[int, int]] | None:
 
 
 class _Copy(ctypes.Structure):
-    """Mirrors SolverCopy in runtime/cpu/solvers.cpp."""
+    """Mirrors SolverCopy in runtime/solvers.h."""
 
     _fields_ = [
         *((n, ctypes.c_int64 * 4) for n in ("shape", "source", "into", "shift")),
@@ -537,7 +537,7 @@ class Program:
                 self.steps[-1].tune = tune
                 return
             if (
-                self.device.type == "cpu"
+                self.device.type in ("cpu", "cuda")
                 and x != y
                 and self.pool.dtype == torch.complex64
                 and getattr(op, "_on_grid", False)
@@ -546,11 +546,17 @@ class Program:
 
                 if type(op) is Sampled and op._solver_step(self, x, y):
                     return
-            if self.device.type == "cpu" and x != y and (copy := _copy_of(op)):
+            if (
+                self.device.type in ("cpu", "cuda")
+                and x != y
+                and (copy := _copy_of(op))
+            ):
                 lib = library(self.pool.buffers[0], self.device)
-                fn = getattr(lib, "mrlang_cpu_solver_copy", None)
+                fn = getattr(lib, f"mrlang_{self.device.type}_solver_copy", None)
                 if fn is not None:
                     words = [0, 0, 0, 0, ctypes.addressof(copy)]
+                    if self.device.type == "cuda":
+                        words.append(torch.cuda.current_stream(self.device).cuda_stream)
                     self.call(
                         ctypes.cast(fn, ctypes.c_void_p), words, 2, x, y, keep=copy
                     )

@@ -338,7 +338,8 @@ class Sampled(LinearOperator):
         """Keep the table alive when the solver binds its buffers per product."""
         from ._runtime import sampled_library
 
-        fn = getattr(sampled_library("cpu"), "mrlang_cpu_sampled_step", None)
+        kind = program.device.type
+        fn = getattr(sampled_library(kind), f"mrlang_{kind}_sampled_step", None)
         if fn is None or self._table[0].dtype != torch.int32:
             return False
         table = self._here(program.device)
@@ -358,6 +359,8 @@ class Sampled(LinearOperator):
             adjoint=int(self.adjoint),
         )
         words = [0, 0, 0, 0, ctypes.addressof(problem)]
+        if kind == "cuda":
+            words.append(torch.cuda.current_stream(program.device).cuda_stream)
         program.call(
             ctypes.cast(fn, ctypes.c_void_p), words, 2, x, y, keep=(table, problem)
         )
