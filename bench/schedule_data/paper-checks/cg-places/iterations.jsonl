@@ -1,0 +1,4 @@
+{"places": "rule", "iterations": 30, "stage": "pytorch", "cost": -343180.98127090617, "residual": 0.00014407782588284087, "from_truth": 0.05922246724367142}
+{"places": "rule", "iterations": 30, "stage": "whole", "cost": -343181.0062339726, "residual": 0.00013124538097677036, "from_truth": 0.06057416647672653, "from_pytorch": 0.0035407153305649385}
+{"places": "0", "iterations": 30, "stage": "pytorch", "cost": -343180.98127090617, "residual": 0.00014407782588284087, "from_truth": 0.05922246724367142}
+{"places": "0", "iterations": 30, "stage": "whole", "cost": -343180.9813068427, "residual": 0.00014407796021819345, "from_truth": 0.059222511947155, "from_pytorch": 6.523647827330849e-05}
