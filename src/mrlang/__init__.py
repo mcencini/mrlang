@@ -103,6 +103,7 @@ from ._screened import ScreenedPoisson
 from ._sense_storage import tune_sense_storage
 from ._sequences import FSE, MRF, EPGSequence, SequenceModel
 from ._shape import Convolve, Extract, Permute, Reshape, Roll
+from ._signal_products import signal_derivatives
 from ._smooth import nmapg
 from ._solve_cost import SolveCosts
 from ._solve_plan import plan_solve
@@ -255,6 +256,7 @@ __all__ = [
     "FSE",
     "MRF",
     "SignalModel",
+    "signal_derivatives",
     "LookLocker",
     "LookLockerT1",
     "MultiEcho",
