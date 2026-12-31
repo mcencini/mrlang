@@ -8,9 +8,9 @@ br label %omp.par.region1
 omp.par.region1:
 br label %omp_loop.preheader
 omp_loop.preheader:
-%60 = icmp ult i64 %1, 5
+%60 = icmp ult i64 %1, $SMALL
 %61 = add i64 %1, -1
-%62 = lshr i64 %61, 2
+%62 = lshr i64 %61, $SHIFT
 %.inv = icmp sgt i64 %1, 0
 %63 = select i1 %60, i64 0, i64 %62
 store i64 0, ptr %p.lowerbound, align 4
@@ -43,7 +43,7 @@ omp.par.pre_finalize:
 br label %omp.par.outlined.exit.exitStub
 omp_loop.body:
 %69 = add i64 %omp_loop.iv, %65
-%70 = shl i64 %69, 2
+%70 = shl i64 %69, $SHIFT
 br label %omp.wsloop.region
 omp.wsloop.region:
 %71 = call ptr @llvm.stacksave.p0()

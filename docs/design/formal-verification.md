@@ -1557,7 +1557,7 @@ After the guard succeeds they compare its pulse, B1, profile and
 transmit tensors to the words received through the native argument
 packer and the Python ctypes fallback. The recording callback replaces
 the numerical kernel. These tests exercise the Python path on concrete
-inputs. The LLVM proof applies to the four-lane forward wrapper only.
+inputs. The B1 read proof applies to the four-lane forward worker.
 
 This assumes a synchronous OpenMP fork, stable stack storage, a
 nonempty signal with signed i64 dimensions, a valid active interval
@@ -1569,4 +1569,52 @@ other generated wrappers. All checks run outside production code.
 ```sh
 python -m pytest -q compiler/test/test_profile_launch_certificate.py src/tests/test_epg_profile.py
 (cd verification && lake build MriVerification.ProfileLaunchProducts)
+```
+
+### CPU EPG signal writes across vector widths
+
+The [store test](../../compiler/test/test_profile_store_certificate.py)
+lowers the unprojected forward profile form at each register width in
+[`_LANES`](../../src/mrlang/_compile.py). The 4-, 8- and 16-lane
+wrappers forward the same 84 argument words and voxel count. The static
+loop uses the corresponding group size. The extractor checks the output
+row load from sample column two and the [whole write branch](../../compiler/test/profile-store.ll.in),
+including the complex interleave, row stride, full vector store and
+masked tail. It rejects extra uses of the output pointers and branches
+that enter either store directly.
+
+[ProfileStore](../../verification/MriVerification/ProfileStore.lean)
+proves the following for the three checked layouts.
+
+* `empty` checks the unsigned wrap for the runtime's empty interval.
+  `group` bounds the starting voxel of each active iteration.
+* `maskExact` shows both branches write exactly the live real and
+  imaginary components. A short tail fits the signed i32 comparison
+  after truncation and doubling.
+* `signalByte` bounds each byte within signed addressing and backing
+  storage. `launchedByte` connects this result to the forwarded signal
+  descriptor and the current iteration of the static loop.
+  `coverage` gives a group and lane for every component.
+  `exclusive` proves that two active writes to the same byte must have
+  the same row, group, lane and byte position. Distinct groups therefore
+  cannot overwrite one another's signal values.
+
+[Twelve altered layouts](../../verification/MriVerification/ProfileStoreProducts.lean)
+fail Lean acceptance and 39 further mutations fail extraction. Clang
+executes each emitted store slice for every voxel count from one through
+twice the lane count plus one. The 59 cases visit groups in reverse
+order and check the interleaved output, row padding and neighboring rows.
+
+The bounds require valid sample indices and output rows, stable storage,
+a unit inner stride, sufficient row spacing and signed byte span. The
+concurrency conclusion assumes outputs disjoint from inputs and unique
+group assignments from the [CPU runtime](../../runtime/cpu/threads.cpp).
+The tests execute stores sequentially. Runtime assignment, arbitrary
+sample-table edits, projected signals, derivative outputs and concurrent
+external writers remain outside the proof. Only verification code runs
+these checks.
+
+```sh
+python -m pytest -q compiler/test/test_profile_launch_certificate.py compiler/test/test_profile_store_certificate.py
+(cd verification && lake build MriVerification.ProfileStoreProducts)
 ```

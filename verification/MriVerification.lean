@@ -27,6 +27,7 @@ import MriVerification.ProfileGuardProducts
 import MriVerification.ProfileConversion
 import MriVerification.ProfileFlowProducts
 import MriVerification.ProfileLaunchProducts
+import MriVerification.ProfileStoreProducts
 import MriVerification.PassBindings
 import MriVerification.PassScratch
 import MriVerification.PassBorrow
@@ -610,6 +611,34 @@ import MriVerification.StencilShift
 /-- info: 'MriVerification.ProfileLaunch.b1Byte' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms MriVerification.ProfileLaunch.b1Byte
+
+/-- info: 'MriVerification.ProfileStore.empty' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.ProfileStore.empty
+
+/-- info: 'MriVerification.ProfileStore.group' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.ProfileStore.group
+
+/-- info: 'MriVerification.ProfileStore.maskExact' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.ProfileStore.maskExact
+
+/-- info: 'MriVerification.ProfileStore.signalByte' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.ProfileStore.signalByte
+
+/-- info: 'MriVerification.ProfileStore.launchedByte' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.ProfileStore.launchedByte
+
+/-- info: 'MriVerification.ProfileStore.coverage' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.ProfileStore.coverage
+
+/-- info: 'MriVerification.ProfileStore.exclusive' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.ProfileStore.exclusive
 
 /-- info: 'MriVerification.ProfileGuards.shapeRow' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
