@@ -444,15 +444,19 @@ report to all affected requirements. They are not additional features.
 Record the CPU decision separately from the whole-issue decision.
 A CPU review covers the corresponding phase 1 and 2 rows, including
 the applicable shared checks, reproducible commands, limits and negative
-results. Hardware observations remain separate.
+results. Hardware observations remain separate. All seven CPU reviews cover
+the original 65 requirements on the stated domains. The broader
+[#151 architecture work](https://github.com/mcencini/mrlang/issues/151)
+includes native application of layout decisions and whole-program
+lowering outside this baseline. These reviews do not close that work.
 
-- [ ] CPU review for #294 differential products and solver semantics
-- [ ] CPU review for #254 storage, arithmetic and error budgets
+- [x] CPU review for #294 [differential products and solver semantics](derivative-acceptance.md#cpu-review)
+- [x] CPU review for #254 [storage, arithmetic and error budgets](precision-acceptance.md#cpu-review)
 - [x] CPU review for #259 [selection, locks and replay](solver-workload.md#cpu-selection-review)
 - [x] CPU review for #290 [solver applicability and recovery](solver-delivery.md), including installed execution and [matched peak measurements](solver-peaks.md).
-- [ ] CPU review for #287 local rules and deployment
-- [ ] CPU review for #173 proof coverage and runtime correspondence
-- [ ] CPU review for #412 host planning, resources and evaluation
+- [x] CPU review for #287 [local rules and deployment](mechanics-acceptance.md#cpu-review)
+- [x] CPU review for #173 [proof coverage and runtime correspondence](cpu-numerical-audit.md#cpu-review)
+- [x] CPU review for #412 [host planning, resources and evaluation](scheduling-acceptance.md#cpu-review)
 
 ### Parent decisions
 

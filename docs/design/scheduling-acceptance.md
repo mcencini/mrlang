@@ -1,6 +1,6 @@
 # Scheduling acceptance on development data
 
-[Issue #412](https://github.com/mcencini/mrlang/issues/412) has S0 and S3 checked.
+[Issue #412](https://github.com/mcencini/mrlang/issues/412) has S0 and S3–S5 checked.
 The remaining stages need more evidence. The first independent
 [campaign judgment](https://github.com/mcencini/mrlang/issues/412#issuecomment-8252435771)
 was a failure with 238 of 248 hits. The
@@ -8,6 +8,46 @@ was a failure with 238 of 248 hits. The
 leaves that judgment intact. This review uses CPU tests and
 read-only replay of all three published development starts. It does
 not change the selection policy, scorer, budgets or campaign.
+
+## CPU review
+
+Accept 412.01–07 for the measured host configurations. Keep #412 open.
+The coverage table below separates the device obligations. These results
+authorize no change to the frozen candidate, scoring rules or acceptance data.
+
+* **412.01–03.** The [observer](#production-trace-integration) and
+  [host context](cpu-serial-admission.md#which-cpu-can-reuse-a-trial)
+  connect named plans, launch evidence and calibration to their build.
+  Unknown device costs remain unknown. Compiled resource counts cannot
+  establish live memory traffic.
+* **412.04–05.** [Bounded search](cpu-serial-admission.md#executable-search-space)
+  and [matched CPU trials](#cpu-coverage-at-equal-trial-budgets) support
+  the legal alternatives and refusals under the stated budgets. The
+  [1,000-solve comparison](#measuring-1000-additional-solves) does not
+  justify a universal trial threshold.
+* **412.06–07.** [Independent host evaluation](host-solve-audit.md)
+  verified the isolated CPU bundle, forward and adjoint, first use,
+  high-water marks and 429 timed solves. All six fastest plans reached
+  the finalists. Four won selection, with zero median and 25.66% worst
+  loss. The shortlists contained every eligible plan. This gives no
+  guarantee under stronger pruning or different hardware.
+
+At `a96d4b87` three slab tests exposed a singleton-axis rewrite when
+a flat kernel was installed. [#990](https://github.com/mcencini/mrlang/pull/990)
+keeps the scheduled axes through binding. The commands below passed 49
+tests plus five subtests with that repair, including singleton tails,
+retained normals after alias writes and independent complex128 solves.
+Use Python 3.12, PyTorch 2.16 CPU and x86-64-v4 libraries with the 2D
+and 3D SENSE forms. [Host guard tests](cpu-guard-correspondence.md)
+and [loopback checks](stencil-halos.md#cpu-checks) have separate scope.
+This is single-host scheduling without any device synchronization claim.
+
+```bash
+export PYTHONPATH=$PWD:$PWD/src:$PWD/src/tests CUDA_VISIBLE_DEVICES=''
+export MRLANG_JIT=0 MRLANG_HALVES=0 MRLANG_WISDOM=0 MRLANG_CG_REUSE_CHECK=1
+export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+python -m pytest -q -rs bench/test_{host_solve_audit,schedule_{cpu_coverage,cg_reuse,cpu_target}}.py src/tests/test_{cpu_target,sense_slabs,retained_normal}.py
+```
 
 ## Coverage
 

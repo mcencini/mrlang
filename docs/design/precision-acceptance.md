@@ -1,14 +1,107 @@
 # Precision acceptance review for [#254](https://github.com/mcencini/mrlang/issues/254)
 
-**Keep the parent open.** At b8147966 the CPU implementation supports
-bounded coefficient rounding, compact dictionary projection and verified
-mixed-precision corrections for specific problems. The general compiler
-and hardware acceptance criteria remain open. The original milestone and
-short requirement names below identify the tracker rows independently of
-later insertions. “Met” applies to the explicit CPU domain in that row.
-“Partial” leaves the original requirement open.
+## CPU review
 
-## Reproduce the CPU checks
+**Accept the CPU work in the [baseline](acceptance-checklist.md) for
+the domains below. Keep [#254](https://github.com/mcencini/mrlang/issues/254)
+open.** Sixteen requirements have CPU decisions that satisfy their
+scoped criteria. Four require device evidence as well. A dependable
+end-to-end time or peak-memory advantage over the best eligible fixed
+plan remains unestablished. Use explicit error budgets and a reference
+check when accuracy matters. Keep sensitive reductions wide.
+
+| Baseline IDs | CPU decision and limits |
+|---|---|
+| 254.01, 254.02, 254.03, 254.04 | Accept [four precision roles and measured planning](precision-program.md) on generated products. [Storage defaults](precision-policy.md) permit unbounded rounding at eligible sites. Use `MRLANG_HALVES=0` for the wide reference and check explicit pins. A storage choice grants no permission to change rank, regularization or tolerances. |
+| 254.05 | Accept [bounded CPU deployment](#compiler-free-cpu-precision-deployment). The device package remains open. |
+| 254.06, 254.09, 254.10 | Accept [compact projection and retained storage](dictionary-calibration.md) with local fixed-label derivatives and [both reconstruction budgets](volume-mrf.md). Include originals, calibration and preprocessing when measuring the process. |
+| 254.07, 254.08 | [Four CPU formats](dictionary-arithmetic.md) and [near-tie rescoring](dictionary-rescan.md) are evaluated. Exhaustive FP32 won all four arithmetic fixtures. Approximate shortlists can drop winners. Use exhaustive fallback for exactness without certified exclusion. Device search and Tensor Core comparisons remain open. |
+| 254.11, 254.12, 254.13 | Accept [fused scaling](tiled-mix.md), [guarded normals](toeplitz-guard.md), [Jacobian checks](jacobian-precision.md) and [phase, field and relaxation comparisons](phase-response.md) on the specified fixtures. Preserve or reconstruct the original equation when its residual is contractual. |
+| 254.14 | [Native BF16 arithmetic](subspace-arithmetic.md) beat storage-only execution but lost to FP32 on speed and accuracy. Keep the hardware comparison open. |
+| 254.15, 254.16 | Accept [adaptive stages](adaptive-stages.md) and [recovery](precision-recovery.md) on their stated problems. The tests distinguish injected faults from genuine precision loss and check deterministic bypass, retry or refusal. No smooth derivative is promised at a dictionary label switch. |
+| 254.17, 254.18, 254.19, 254.20 | Accept [joint choices on supported products](subspace-program.md), [error reporting and recovery](precision-propagation.md) and the [complete-program comparison](volume-mrf.md). The policies have different error units. They do not form a universal compiler policy or provide a nonlinear bias certificate. |
+
+### What the measurements establish
+
+* **Output agreement can coexist with a failed equation check.** All
+  32 BF16 phase comparisons passed the paired output and sensitivity
+  limits at SNR 20 and 80. The largest relative residual in the actual
+  solve was 2.02e-7 across 64 records. Every compact result failed the
+  same 3e-6 threshold on the original equation, with residuals from
+  7.46e-4 to 1.09e-3. BF16 won 18 of 32 warm comparisons on the shared
+  host. That timing result cannot justify changing a residual contract.
+* **A smaller dictionary can slow every iteration.** In dynamic 3D MRF,
+  tight storage cut the selected table from 7.35 to 1.13 MiB. The
+  projection grew from 26 to 334 ms and warm reconstruction from 205 to
+  1,921 ms. Peak RSS changed from 447.9 to 440.0 MiB with a simultaneous
+  switch to streamed atom preparation. The open peak occurred before
+  dictionary selection. T1 and T2 RMS relative errors were below 1.681%
+  and 1.318% in both automatic runs.
+* **Setup matters even when the chosen format is good.** Cartesian
+  selection chose the format of the fastest warm fixed run in both
+  budgets. Cold time was 587 versus 331 ms open and 450 versus 364 ms
+  tight against the fastest fixed cold runs. The 39 MRF and eight
+  Cartesian arms all met their declared thresholds. Identical prepared
+  methods varied in wall time under host contention.
+
+### Shared checks and reproduction
+
+1. [Guard correspondence](cpu-guard-correspondence.md) compares BF16
+   error and byte boundaries with direct calculations and exercises
+   candidate retention across tiles. These are implementation witnesses.
+   Keep safety decisions outside lossy reduction without a conservative
+   bound. See the [proof limits](#validation-and-delivery-gates).
+2. [Fresh CPU cases](fresh-cpu-regressions.md) include strided 2D and
+   3D coils and gains, comparison with complex128 and refusal under
+   zero error allowance.
+3. [Reconstruction costs](volume-mrf.md) and [derivative costs](phase-response.md)
+   report setup, synchronous cold and warm execution, iteration counts
+   and measured host peaks at both budgets. Workspace and retained bytes
+   have narrower scopes than RSS. There are no device transfers here.
+4. [Two-rank loopback](stencil-halos.md#cpu-checks) and [communication
+   accounting](solver-decisions.md#communication-decision) cover the
+   shared host checks. Precision trials ran locally. They establish
+   nothing about physical peer links, host staging or scanner execution.
+5. The [installed suite](#compiler-free-cpu-precision-deployment) tested
+   277 cases on the documented wheel. The following source review uses
+   developer tools for lowering. It does not repeat wheel installation.
+
+On `a96d4b87` the following focused review passed **116 tests** on Linux
+x86-64-v4 with Python 3.12, CPU PyTorch, LLVM 18 and locally built CPU
+libraries. Set `MRLANG_KERNELS` to the native library directory and
+`MRLANG_OPT` to the compiler. Run from the repository root in Bash.
+
+```bash
+export PYTHONPATH=$PWD:$PWD/src:$PWD/src/tests
+export MRLANG_JIT=0 MRLANG_WISDOM=0 MRLANG_HALVES=0 CUDA_VISIBLE_DEVICES=''
+export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+export PYTEST_DISABLE_PLUGIN_AUTOLOAD=1
+python -m pytest -q -p no:cacheprovider \
+  src/tests/test_precision_{recovery,cancellation,policy}.py \
+  src/tests/test_{guard_correspondence,fresh_cpu,operator_precision}.py \
+  bench/test_volume_mrf.py \
+  bench/test_phase_response.py::{test_refuse_branch_and_magnitude,test_sweep_evidence}
+python -m bench.volume_mrf --compare docs/design/data/volume-mrf.jsonl
+```
+
+These checks validate the archived 64 phase, 39 MRF and eight Cartesian
+records. They do not retime those experiments. A broader run encountered
+six missing-library failures on the local AOT subset. One storage-default
+test needed a RealPart kernel. The Toeplitz policy test and four live
+non-Cartesian and off-resonance cases needed NUFFT. After adding the CPU
+NUFFT module and enabling development compilation for missing plain
+forms, all 24 broader tests passed at `a0439025`. This repeat is a
+source check. The isolated package check below has separate coverage.
+
+```bash
+MRLANG_JIT=1 python -m pytest -q src/tests/test_precision_defaults.py bench/test_phase_response.py
+```
+
+The [#989 regression](https://github.com/mcencini/mrlang/pull/989)
+separates cold storage ownership from interning when equal dictionaries
+remain live. All eight tests in `src/tests/test_compiled_compact.py` passed.
+
+## Earlier CPU checks
 
 Use a development checkout with native CPU lines, solvers and formula
 support and set `MRLANG_OPT` to a built compiler for the lowering tests.
@@ -25,7 +118,7 @@ c++ -std=c++17 -O3 -fopenmp-simd -I runtime verification/diagnostics/check_bfloa
 /tmp/check_bfloat_pairs
 ```
 
-This review passed 401 API and integration checks and 99 benchmark tests,
+The earlier review at b8147966 passed 401 API and integration checks and 99 benchmark tests,
 plus all 65,536 bit patterns per BF16 lane in the host diagnostic. Some
 benchmark tests check archived measurements. Use the linked experiment
 commands to regenerate them. No hardware run is implied. Python modules
@@ -60,7 +153,7 @@ below are under [src/mrlang](../../src/mrlang), tests under
 | Extend BF16 to suitable reusable operands | **Met for fixed CPU products.** `_operator_precision.py` handles coils, real bases, masks, complex diagonals and dense or packed real sample matrices. [Voxelwise Jacobian](jacobian-precision.md) checks include complex sensitivities via a real stack. Complex matrix readers stay full. Toeplitz and preconditioner formats have separate evidence. |
 | Fuse decode, widen and scale | **Met for supported CPU readers.** Generated BF16 passes widen at use. [SENSE storage](sense-storage.md) also tests FP16 and scaled INT8 with one-coil decoding. [Tiled Mix](tiled-mix.md) streams FP16 panels and fuses row and block scales into generated INT8 consumers using exact BF16 staging. |
 | Preserve forward, adjoint, normal and derivative consistency | **Met for supported fixed products.** [Tiled Mix](tiled-mix.md) bounds coefficient and normal changes and checks dense Toeplitz counterexamples. `test_operator_precision.py` checks shared weights, adjoints, normal singular values and #860 range recovery. `test_jacobian_precision.py` checks paired actions and [one encoded correction](jacobian-precision.md#checking-a-complete-gaussnewton-step) against a full plan. [Automatic correction](jacobian-precision.md#automatic-correction-with-a-byte-limit) checks the original equation and includes shared reference storage in its execution budget. [Four-coil checks](jacobian-precision.md#four-coil-memory-check) measure uniform and spatially varying rates at two image sizes. Bit-identical Jacobian blocks can share storage on leading sample axes. The checks include recomputing the right-hand side under tight budgets and [avoiding a full coil stack](jacobian-precision.md#avoiding-the-intermediate-coil-stack) for eligible solves. The 128² varying-rate example costs 1.75 MiB above reference with all compact coefficients resident or 448 KiB with [BF16 matrix refills](jacobian-precision.md#regenerating-a-compact-matrix-in-tiles). The smaller layout is slower. [Streamed setup](jacobian-precision.md#setup-and-execution-peaks) cuts the tight-cap tensor peak on two grids. [Late tiling and reuse](jacobian-precision.md#encoding-costs-and-matrix-reuse) cover one and eight normal products on a fixed grid. The execution cap excludes setup and library overhead. [Toeplitz guards](toeplitz-guard.md) diagnose curvature on small fixtures. Arbitrary quantized normals lack a positivity or differentiation guarantee. |
-| Assess phase and quantitative outputs across encodings | **Partial.** [Quantitative replay](quantitative-integration.md) checks phase separately. [Non-Cartesian comparisons](noncartesian-integration.md) and block INT8 experiments do not establish joint precision selection for NUFFT, subspace and off-resonance products. |
+| Assess phase and quantitative outputs across encodings | **Met for the CPU study.** [Paired phase and sensitivity results](phase-response.md) cover Cartesian, non-Cartesian, subspace and off-resonance encodings at two SNRs. These synthetic cases test explicit BF16 map storage. Raw scanner validation and general automatic joint selection are outside this comparison. |
 
 ## M3 — Mixed arithmetic and adaptive solvers
 
@@ -70,7 +163,7 @@ below are under [src/mrlang](../../src/mrlang), tests under
 | Mixed CG inner solves and reliable updates | **Met for positively damped Cartesian CPU SENSE.** [Adaptive CG](adaptive-cg.md) uses FP32 corrections, optional BF16 maps, optional Jacobi, complex128 accumulation and symmetric Jacobi rescue. `test_adaptive_cg.py` injects stagnation and nonfinite updates and checks ill-conditioned inputs, fallback and refusal. |
 | Check the original residual or name the approximation | **Met for these solves.** `_adaptive_cg._solve` checks every proposed correction against original maps in complex128. `image_accuracy` adds a separate image bound. [Released-map replay](sense-storage.md) instead estimates original error using stored perturbation metadata and can refuse. Neither a compact residual alone nor a final dtype cast carries the original guarantee. |
 | Extend to ADMM, FISTA and nonlinear solvers | **Met for eligible CPU problems.** [Adaptive stages](adaptive-stages.md) use cost, conditioning and progress against the original data for L1 proximal steps and Look-Locker fits. Differentiated outputs retain full stationary corrections. |
-| Verify derivatives, divergence and extreme inputs | **Partial.** `_adaptive_grad.py`, `test_adaptive_grad.py` and `test_adaptive_pcg.py` check implicit responses. Fixed-label derivatives are tested separately. The new cancellation check below complements overflow, range and failure tests. Broader solvers and device reproducibility remain open. |
+| Verify derivatives, divergence and extreme inputs | **Met for the CPU study.** [Recovery and active sets](precision-recovery.md) cover cancellation, near-singularity, underflow, overflow, divergence, unavailable backends and label switches. `test_adaptive_grad.py` and `test_adaptive_pcg.py` check implicit responses. Device reproducibility remains open. |
 
 [Cancellation regression](../../src/tests/test_precision_cancellation.py).
 Two constant coils have sensitivities 1 + 2⁻¹⁵ and 1, which both round to
@@ -123,8 +216,8 @@ formats into automatic production choices.
   evidence. Fresh random whole solves, host/card, layout, autograd and
   packaging checks across target hardware remain required.
 - **Hardware, memory and timing.** CPU wall times, calibration, iterations,
-  RSS and modeled allocations have different scopes. Paired unrestricted
-  and tight `mr.memory` runs need synchronized per-kernel and complete
+  RSS and modeled allocations have different scopes. The remaining device
+  comparisons under both budgets need synchronized per-kernel and complete
   timings, measured host/device peaks including metadata, conversions,
   references and transfers, primarily A40 and also Ada where available.
 - **Compiler and delivery.** The scoped implementations reuse generated

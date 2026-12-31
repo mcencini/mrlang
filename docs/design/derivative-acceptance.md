@@ -51,3 +51,82 @@ export PYTHONPATH=src OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
 python -m pytest -q src/tests/test_{stationary_signal,echo_derivative_targets,encoded_echo_steps,implicit_sense,proximal_curvature}.py
 python -m pytest -q compiler/test/test_{derivative_inventory,implicit_second_order_reference,extension_contract_reference}.py
 ```
+
+## CPU review
+
+**Accept 294.01–04 for the documented CPU paths. Keep #294 open.**
+The remaining cross-target decisions are device solver products and replay
+(294.02) and a matched A40 measurement of the estimation pipeline (294.04).
+The [inventory](derivative-coverage.md) defines which transforms users can
+request. The CPU decision covers those orders, smooth branches and refusal
+conditions only.
+
+* **294.01, composition.** [Signal products](signal-products.md#cpu-evidence)
+  exercise shared tissue and coil perturbations, weighted complex adjoints,
+  mixed derivatives and explicit readout rules across contrast tiles. The
+  tests prohibit dense native linearization and check reuse after mutation,
+  invalidated broadcasts and missing rules. An opaque first-order callback
+  alone does not establish a second derivative.
+* **294.02, solver semantics.** [Solver execution](solver-execution.md) and
+  [solution responses](solver-responses.md#evidence-and-boundaries) separate
+  recorded updates from checked roots. An initial image and learned scaling
+  can change the former. The time/map product above even changes sign.
+  A stationary response requires primal and response checks, residual
+  curvature where applicable and a locally selected branch. Rank loss,
+  unresolved thresholds or a failed solve can require refusal. Fixed-count
+  checkpoint replay does not differentiate a line search or an adaptive
+  storage decision.
+* **294.03, consumers.** [The shared CPU plan](signal-products.md) checks
+  predictor curvature, changing and correlated noise, training, partitioning,
+  preconditioning, storage and custom higher rules. Prescribed pulse times
+  and reset events use a fixed topology. The Euler sensitivity differs from
+  continuous recovery. A changing event sequence is outside this contract.
+* **294.04, pipeline.** [Independent checks](phase-response.md#independent-checks)
+  cover four acquisitions, using complex128 references and step refinement.
+  Both Hessian columns refer to a smooth real scalar loss at fixed noise.
+  On replay of the [64 archived CPU records](data/phase-response.jsonl),
+  the two-step gradient differed from the implicit target by up to 11.93%
+  and the Hessian by 2.24%. After 14 steps the respective maxima were
+  2.73e-7 and 3.20e-7 or less. All 32 compact runs met the output drift
+  limits but **zero** met the original FP32 equation's 3e-6 residual gate.
+  A small residual for the rounded operator cannot authorize that claim.
+
+### Shared checks and limits
+
+[Guard comparisons](cpu-guard-correspondence.md) and the
+[17 new regressions](fresh-cpu-regressions.md) include independent dense
+references, odd and strided layouts, checkpointed joint products, explicit
+solver choices, stale weights and rejected budgets. These are finite checks.
+[Measured costs](phase-response.md#measurements) include setup, first call,
+five warm calls and process RSS under both default and 8 MiB operator
+allowances. The six solves took 48–72 normal applications per replay.
+BF16 won 18 of 32 timing pairs without a consistent peak RSS reduction.
+The operator budget is distinct from process memory.
+
+[Installed response tests](solver-responses.md#installed-verification)
+verified the named CPU wheel paths without JIT. [Host halo checks](stencil-halos.md#cpu-checks)
+cover two local Gloo ranks. Neither establishes distributed derivative
+replay across physical devices. This review used no scanner, peer link
+or accelerator.
+
+### Reproduce the review
+
+The review used revision `a96d4b87` on Linux x86-64-v4 with Python 3.12.14,
+PyTorch 2.16.0+cpu, LLVM 18.1.8 and native CPU libraries including moments
+and NUFFT. Point `MRLANG_KERNELS` at the CPU library directory. From the
+checkout in Bash run
+
+```bash
+export PYTHONPATH=$PWD:$PWD/src:$PWD/src/tests MRLANG_JIT=0 MRLANG_WISDOM=0
+export MRLANG_HALVES=0 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+python -m pytest -q -rs \
+  src/tests/test_{echo_derivative_targets,encoded_echo_steps,implicit_sense,proximal_curvature}.py \
+  src/tests/test_{root_response,fixed_point_reference,grappa_calibration_reference,cg_steps,gmres_parameters}.py \
+  src/tests/test_{fresh_cpu,signal_products,signal_tiles,signal_curvature,signal_derivative_targets}.py \
+  compiler/test/test_{derivative_inventory,implicit_second_order_reference,extension_contract_reference}.py \
+  bench/test_phase_response.py
+```
+
+The review passed 167 tests and 266 subtests without skips.
+The archive check revalidates the case grid, iteration counts, residuals,
+drift and warm medians. It does not repeat the timing campaign.
