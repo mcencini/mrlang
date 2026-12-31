@@ -1,0 +1,731 @@
+{
+ "commit": "f7cb4664",
+ "manifest_sha256": "652b8672f8f2f385b81970a3235bf6eeba3c71e6d9a6c9f8acf63aadceb19199",
+ "runner_sha256": "e65bf6b31a43da02024ced23385bd16aca194b6c3d4e53e3c30c3f337e031334",
+ "generator_sha256": {
+  "schedule_v2": "94925fe2749132b8c285a52166060f2dbd47b1f539b2f275905e79565466e7d9",
+  "schedule_v2_core": "9abed749322edc60ce861662c39e7c81cc0e6338d3e2224697f1e207e2b9646b",
+  "schedule_v2_composition": "1d3722a7da0da535aa8b2c2870d105927d5bad08abba346d027c50f7982d9e3b",
+  "schedule_v2_score": "919e27ba90741dc73d9e2f71c8beb55f72fb342ebac9b1bf6195585a1a20d61f"
+ },
+ "protocol": 2,
+ "mode": "development",
+ "starts": 1,
+ "torch": "2.14.1+cu130",
+ "python": "3.10.12",
+ "threads": 8,
+ "libraries_sha256": {
+  "block_transform_cpu_x86-64-v4.so": "87be726891fd1d70c3b429c04f1f45002370befa691a92c56ed289690214cb8c",
+  "block_transform_cuda.so": "f4a2fd2bbf52fe9cbae5fa802d0598164c00ef32e41c0bbf29cd09523b43869f",
+  "call_cpu_x86-64-v4.so": "a01864bee0e950cafd29f6d9e40d0669bf0e593b75e345d0240888445a5200da",
+  "callbacks_cuda.so": "896a5b17dd162522b72291b824eec961a8acd829eb3f73c182f7e1caf4fed2a7",
+  "design_cpu_x86-64-v4.so": "b2383f7787fac379aaf1a1839531cf54dab29811ee2bafee06f9bd0209f2c21b",
+  "epg_adjoint_cpu_x86-64-v4.so": "ba3dd2c751a3f3eed557f7f5890c8a5d7432b7012d4bb05a826c9164aa09ab55",
+  "epg_adjoint_cuda.so": "e0103792102d5e4325617fe1fefd2676a181ac37fd204de685b9f7dc76b4bc7c",
+  "formula_cpu_x86-64-v4.so": "0d3565bf120c19c0c64ab21f7035237e5172cf55cef32f769bb6d8982bed0dfa",
+  "formula_cuda.so": "1f1b9e62c9f0becdf25373091e974cb973340f6ef9a5a6fb90709114b9c5a324",
+  "igrog_cpu_x86-64-v4.so": "f9679d63dd13ab6e98afb4d7724160f9dac52ba340971df4ab124b888490cfe8",
+  "igrog_cuda.so": "5c54b158b071f5542edf77d1142bb1ad5e4d2c56358001eeb4e13871633ef16d",
+  "inr_cpu_x86-64-v4.so": "165f7061ba9eb8ee9339ffd99d73bc9aa44bd66acf563aaebefccb6b78d5516c",
+  "inr_cuda.so": "d9f31348d1f923540be1c4877726c9fcac2714e5ab42d4fc759afe94a7e6a550",
+  "kernels_cpu_x86-64-v4.so": "5b478ca6ebfd4d3f87da00c48e23b9c40412137086bf54e171d39925382ad177",
+  "kernels_cuda.so": "3a821cd982382878790ab7474240636eab3cdd09e028171a3390a9dc943ce99e",
+  "lines_cpu_x86-64-v4.so": "2c2e459c688ee9feaffcb858969dd69a5d7aeac9ecf82bae6535f02639e46ac4",
+  "lines_cuda.so": "6fda3bae28e64cc13075c9c8badf9370e707acb7bda2c29b6ee7018815c0b01c",
+  "low_rank_cpu_x86-64-v4.so": "c2f59a06b7af2ac7971cae4f73e3b49f3f78b9757040e1376abeecc3a3495edd",
+  "low_rank_cuda.so": "4958e259ef3513c2060c0edacfb35609476bf9899c08005dc959077e688cddca",
+  "models_cpu_x86-64-v4.so": "8429d9072af864e6d3637985ebdf5d93d57042f6e27e2e91b722bd87aad1e93f",
+  "models_cuda.so": "814e95b42972bc47650df709b6cefa2798958d46c01c53576016601a31f5a2f6",
+  "moments_cpu_x86-64-v4.so": "cbf116a4991cd81fc315280e76287e1fcee74922d95b56a94e21a40385234199",
+  "moments_cuda.so": "b615abe7b71e829947ade639b897ca855ae99dd4cdfde23ce2330ff8c21b5ba7",
+  "networks_cpu_x86-64-v4.so": "c0cf8a2de99983bfe3d7a7016acf62f24ec9af1c06c9038d0f3a108766d3785b",
+  "networks_cuda.so": "1470f98808c305ce32ceb2be3646f334c277808df8570121e417c6a46eb93d35",
+  "nufft_cpu_x86-64-v4.so": "fcd0ac5bde5adf671aa2f24e61d20ea165f9f28f3731cb4b735926890636095d",
+  "nufft_cuda.so": "e8a9c2de1fbc79684c766e4b7efbda90372e8e17e3e2d188c44fa02380bcec99",
+  "pools_cpu_x86-64-v4.so": "42594d3efc85df08bf384554e2f1c10e895c505439096ede341c2b45df1fc3df",
+  "pools_cuda.so": "607b881c6d72d8be8f5d53101c44cda4d3e1760048657af3b7d07de399e28f8d",
+  "pulse_cpu_x86-64-v4.so": "da0bc7ac78f8983064208c1b42a39eb0a14a51f30db8de662c8766f955559712",
+  "pulse_cuda.so": "5b8ca91a9949517aa44eff8aa45b679678ae94194059831eb50545ace8c7811a",
+  "real_filter_cpu_x86-64-v4.so": "a4e5a48a56561e8e0ba3e31fc8d6719c1f38983c5b199c7c1c5a0f34f9f19ac4",
+  "real_filter_cuda.so": "fa00a5e27889c193fdbd12b90cd346903f1a1a5a148d8fab1bdfae35f3ae625f",
+  "repeats_cpu_x86-64-v4.so": "58f45e5b0e9ed73dccbda767abbaa483a25b5a64b07a8d27f35b62a6376d595f",
+  "repeats_cuda.so": "0c53994db24aa755c0b09d8c07f208f33e784aed6cd06005cb978aaf1be383a3",
+  "rewrite_cpu.so": "1eecbabb02fe02163bbdc396cb6885c8e5f8e4208fec99fdeb35016ba91d557d",
+  "rules_cpu_x86-64-v4.so": "eb9c9806a29fac15507bef5b71d7d4390cc98013d7a3854eddcba835f9959c55",
+  "runtime_cpu_x86-64-v4.so": "c9e774441c855ee0334d23f09a31319e87ff3eb102f2f83709fe112dd64f3d7b",
+  "runtime_cuda.so": "dd3d6ce0d6afe9b02f1493d81baffc1581abf414f298a8e91fe8167079900765",
+  "sampled_cpu_x86-64-v4.so": "ee936b4aa16641a8fd2c7f4c4c07a9ebb981a73be6378f0e0e1f4b59b86a7056",
+  "sampled_cuda.so": "9d5cf5fbe14cc1392b2de2be7e89f8708c1ee095ea38e5c4a48d21167c626e34",
+  "series_cpu_x86-64-v4.so": "0a2675425d2ae137d55511eecc21a1d6aa1c7e110233c3b1c234726bc409005e",
+  "series_cuda.so": "90c2e5f638f05a5e341c66b78852d9287d2fc59010dc883611845a2bfe280e3c",
+  "similar_cpu_x86-64-v4.so": "86ed56f89905b0a17c78004458210783a2373c54cfa7e27b61415a58b24ef2db",
+  "similar_cuda.so": "74564167167d062f33bf8db6dd7d1dbc528178a1d6a7333d38fe399af1a34864",
+  "solvers64_cpu_x86-64-v4.so": "42d144a023f082ff8466aa3c9961dfcd51b39962f669b26eed57d07931667cba",
+  "solvers64_cuda.so": "7c0cede8708566a0f96a9f9f5519b1b6adad2a97d53de17a6d2f1b1fdb5cf689",
+  "solvers_cpu_x86-64-v4.so": "28d17dd2ab377d64ece9c670617d0784dbd4a0da4029c3d2482c5e0d47af3ea3",
+  "solvers_cuda.so": "a079ab79236c0c005111e777b67a60ea8f6fc910c10a854d000f0cae74521bd5",
+  "trains_cpu_x86-64-v4.so": "2f8af78bc0d8d5b1d3113ffd53447acdd136bc18f38df0cb54a9fd4a7ed6947c",
+  "wavelet_cpu_x86-64-v4.so": "9f639d8af38dd3f629fb4de1d8e856fb866f40ea33860023412706aa4d0e4d80",
+  "wavelet_cuda.so": "049a26d7f59eaaa942b6f9fd3622497444506049e0feabf0f1ee7c7590cd5922"
+ },
+ "libraries_stamp": {
+  "block_transform_cpu_x86-64-v4.so": [
+   408208,
+   1798715867735608078
+  ],
+  "block_transform_cuda.so": [
+   995344,
+   1798715867735608078
+  ],
+  "call_cpu_x86-64-v4.so": [
+   2001800,
+   1798715867747608161
+  ],
+  "callbacks_cuda.so": [
+   10522168,
+   1798715867743608134
+  ],
+  "design_cpu_x86-64-v4.so": [
+   371944,
+   1798715867747608161
+  ],
+  "epg_adjoint_cpu_x86-64-v4.so": [
+   1813408,
+   1798715867747608161
+  ],
+  "epg_adjoint_cuda.so": [
+   18697800,
+   1798715867763608271
+  ],
+  "formula_cpu_x86-64-v4.so": [
+   654320,
+   1798715867735608078
+  ],
+  "formula_cuda.so": [
+   23224624,
+   1798715867779608380
+  ],
+  "igrog_cpu_x86-64-v4.so": [
+   207976,
+   1798715867779608380
+  ],
+  "igrog_cuda.so": [
+   929312,
+   1798715867779608380
+  ],
+  "inr_cpu_x86-64-v4.so": [
+   220224,
+   1798715867779608380
+  ],
+  "inr_cuda.so": [
+   6660272,
+   1798715867783608407
+  ],
+  "kernels_cpu_x86-64-v4.so": [
+   40233232,
+   1798715867811608599
+  ],
+  "kernels_cuda.so": [
+   46639296,
+   1798715867847608845
+  ],
+  "lines_cpu_x86-64-v4.so": [
+   11145624,
+   1798715867855608900
+  ],
+  "lines_cuda.so": [
+   550900440,
+   1798715868239611527
+  ],
+  "low_rank_cpu_x86-64-v4.so": [
+   457360,
+   1798715868239611527
+  ],
+  "low_rank_cuda.so": [
+   12435472,
+   1798715868247611582
+  ],
+  "models_cpu_x86-64-v4.so": [
+   27068688,
+   1798715868267611719
+  ],
+  "models_cuda.so": [
+   62044352,
+   1798715868307611993
+  ],
+  "moments_cpu_x86-64-v4.so": [
+   18584,
+   1798715868307611993
+  ],
+  "moments_cuda.so": [
+   814592,
+   1798715868311612020
+  ],
+  "networks_cpu_x86-64-v4.so": [
+   387688,
+   1798715868311612020
+  ],
+  "networks_cuda.so": [
+   4178864,
+   1798715868311612020
+  ],
+  "nufft_cpu_x86-64-v4.so": [
+   4026616,
+   1798715868315612047
+  ],
+  "nufft_cuda.so": [
+   35920680,
+   1798715868339612212
+  ],
+  "pools_cpu_x86-64-v4.so": [
+   1005720,
+   1798715868343612239
+  ],
+  "pools_cuda.so": [
+   8183296,
+   1798715868347612267
+  ],
+  "pulse_cpu_x86-64-v4.so": [
+   104576,
+   1798715868347612267
+  ],
+  "pulse_cuda.so": [
+   990720,
+   1798715868347612267
+  ],
+  "real_filter_cpu_x86-64-v4.so": [
+   212008,
+   1798715868347612267
+  ],
+  "real_filter_cuda.so": [
+   3812864,
+   1798715868351612294
+  ],
+  "repeats_cpu_x86-64-v4.so": [
+   511008,
+   1798715868351612294
+  ],
+  "repeats_cuda.so": [
+   3780096,
+   1798715868355612321
+  ],
+  "rewrite_cpu.so": [
+   3577672,
+   1798715868355612321
+  ],
+  "rules_cpu_x86-64-v4.so": [
+   191504,
+   1798715868355612321
+  ],
+  "runtime_cpu_x86-64-v4.so": [
+   9936720,
+   1798715868363612376
+  ],
+  "runtime_cuda.so": [
+   36624,
+   1798715868363612376
+  ],
+  "sampled_cpu_x86-64-v4.so": [
+   18552,
+   1798715868363612376
+  ],
+  "sampled_cuda.so": [
+   876032,
+   1798715868363612376
+  ],
+  "series_cpu_x86-64-v4.so": [
+   346752,
+   1798715868363612376
+  ],
+  "series_cuda.so": [
+   1953808,
+   1798715868367612403
+  ],
+  "similar_cpu_x86-64-v4.so": [
+   285376,
+   1798715868367612403
+  ],
+  "similar_cuda.so": [
+   1794096,
+   1798715868367612403
+  ],
+  "solvers64_cpu_x86-64-v4.so": [
+   3964032,
+   1798715868371612431
+  ],
+  "solvers64_cuda.so": [
+   8114368,
+   1798715868375612458
+  ],
+  "solvers_cpu_x86-64-v4.so": [
+   6802568,
+   1798715868383612513
+  ],
+  "solvers_cuda.so": [
+   12726464,
+   1798715868391612567
+  ],
+  "trains_cpu_x86-64-v4.so": [
+   212048,
+   1798715868391612567
+  ],
+  "wavelet_cpu_x86-64-v4.so": [
+   187424,
+   1798715868391612567
+  ],
+  "wavelet_cuda.so": [
+   2293920,
+   1798715868391612567
+  ]
+ },
+ "libraries_place": {
+  "block_transform_cpu_x86-64-v4.so": {
+   "device": "fd:00",
+   "inode": 9712676,
+   "bytes": 408208,
+   "mtime_ns": 1798715867735608078
+  },
+  "block_transform_cuda.so": {
+   "device": "fd:00",
+   "inode": 9712677,
+   "bytes": 995344,
+   "mtime_ns": 1798715867735608078
+  },
+  "call_cpu_x86-64-v4.so": {
+   "device": "fd:00",
+   "inode": 9712679,
+   "bytes": 2001800,
+   "mtime_ns": 1798715867747608161
+  },
+  "callbacks_cuda.so": {
+   "device": "fd:00",
+   "inode": 9712678,
+   "bytes": 10522168,
+   "mtime_ns": 1798715867743608134
+  },
+  "design_cpu_x86-64-v4.so": {
+   "device": "fd:00",
+   "inode": 9712680,
+   "bytes": 371944,
+   "mtime_ns": 1798715867747608161
+  },
+  "epg_adjoint_cpu_x86-64-v4.so": {
+   "device": "fd:00",
+   "inode": 9712681,
+   "bytes": 1813408,
+   "mtime_ns": 1798715867747608161
+  },
+  "epg_adjoint_cuda.so": {
+   "device": "fd:00",
+   "inode": 9712682,
+   "bytes": 18697800,
+   "mtime_ns": 1798715867763608271
+  },
+  "formula_cpu_x86-64-v4.so": {
+   "device": "fd:00",
+   "inode": 9712675,
+   "bytes": 654320,
+   "mtime_ns": 1798715867735608078
+  },
+  "formula_cuda.so": {
+   "device": "fd:00",
+   "inode": 9712683,
+   "bytes": 23224624,
+   "mtime_ns": 1798715867779608380
+  },
+  "igrog_cpu_x86-64-v4.so": {
+   "device": "fd:00",
+   "inode": 9712684,
+   "bytes": 207976,
+   "mtime_ns": 1798715867779608380
+  },
+  "igrog_cuda.so": {
+   "device": "fd:00",
+   "inode": 9712685,
+   "bytes": 929312,
+   "mtime_ns": 1798715867779608380
+  },
+  "inr_cpu_x86-64-v4.so": {
+   "device": "fd:00",
+   "inode": 9712686,
+   "bytes": 220224,
+   "mtime_ns": 1798715867779608380
+  },
+  "inr_cuda.so": {
+   "device": "fd:00",
+   "inode": 9712687,
+   "bytes": 6660272,
+   "mtime_ns": 1798715867783608407
+  },
+  "kernels_cpu_x86-64-v4.so": {
+   "device": "fd:00",
+   "inode": 9712688,
+   "bytes": 40233232,
+   "mtime_ns": 1798715867811608599
+  },
+  "kernels_cuda.so": {
+   "device": "fd:00",
+   "inode": 9712689,
+   "bytes": 46639296,
+   "mtime_ns": 1798715867847608845
+  },
+  "lines_cpu_x86-64-v4.so": {
+   "device": "fd:00",
+   "inode": 9712692,
+   "bytes": 11145624,
+   "mtime_ns": 1798715867855608900
+  },
+  "lines_cuda.so": {
+   "device": "fd:00",
+   "inode": 9712693,
+   "bytes": 550900440,
+   "mtime_ns": 1798715868239611527
+  },
+  "low_rank_cpu_x86-64-v4.so": {
+   "device": "fd:00",
+   "inode": 9712694,
+   "bytes": 457360,
+   "mtime_ns": 1798715868239611527
+  },
+  "low_rank_cuda.so": {
+   "device": "fd:00",
+   "inode": 9712695,
+   "bytes": 12435472,
+   "mtime_ns": 1798715868247611582
+  },
+  "models_cpu_x86-64-v4.so": {
+   "device": "fd:00",
+   "inode": 9712696,
+   "bytes": 27068688,
+   "mtime_ns": 1798715868267611719
+  },
+  "models_cuda.so": {
+   "device": "fd:00",
+   "inode": 9712697,
+   "bytes": 62044352,
+   "mtime_ns": 1798715868307611993
+  },
+  "moments_cpu_x86-64-v4.so": {
+   "device": "fd:00",
+   "inode": 9712698,
+   "bytes": 18584,
+   "mtime_ns": 1798715868307611993
+  },
+  "moments_cuda.so": {
+   "device": "fd:00",
+   "inode": 9712699,
+   "bytes": 814592,
+   "mtime_ns": 1798715868311612020
+  },
+  "networks_cpu_x86-64-v4.so": {
+   "device": "fd:00",
+   "inode": 9712700,
+   "bytes": 387688,
+   "mtime_ns": 1798715868311612020
+  },
+  "networks_cuda.so": {
+   "device": "fd:00",
+   "inode": 9712701,
+   "bytes": 4178864,
+   "mtime_ns": 1798715868311612020
+  },
+  "nufft_cpu_x86-64-v4.so": {
+   "device": "fd:00",
+   "inode": 9712702,
+   "bytes": 4026616,
+   "mtime_ns": 1798715868315612047
+  },
+  "nufft_cuda.so": {
+   "device": "fd:00",
+   "inode": 9712703,
+   "bytes": 35920680,
+   "mtime_ns": 1798715868339612212
+  },
+  "pools_cpu_x86-64-v4.so": {
+   "device": "fd:00",
+   "inode": 9712704,
+   "bytes": 1005720,
+   "mtime_ns": 1798715868343612239
+  },
+  "pools_cuda.so": {
+   "device": "fd:00",
+   "inode": 9712705,
+   "bytes": 8183296,
+   "mtime_ns": 1798715868347612267
+  },
+  "pulse_cpu_x86-64-v4.so": {
+   "device": "fd:00",
+   "inode": 9712706,
+   "bytes": 104576,
+   "mtime_ns": 1798715868347612267
+  },
+  "pulse_cuda.so": {
+   "device": "fd:00",
+   "inode": 9712707,
+   "bytes": 990720,
+   "mtime_ns": 1798715868347612267
+  },
+  "real_filter_cpu_x86-64-v4.so": {
+   "device": "fd:00",
+   "inode": 9712708,
+   "bytes": 212008,
+   "mtime_ns": 1798715868347612267
+  },
+  "real_filter_cuda.so": {
+   "device": "fd:00",
+   "inode": 9712709,
+   "bytes": 3812864,
+   "mtime_ns": 1798715868351612294
+  },
+  "repeats_cpu_x86-64-v4.so": {
+   "device": "fd:00",
+   "inode": 9712710,
+   "bytes": 511008,
+   "mtime_ns": 1798715868351612294
+  },
+  "repeats_cuda.so": {
+   "device": "fd:00",
+   "inode": 9712711,
+   "bytes": 3780096,
+   "mtime_ns": 1798715868355612321
+  },
+  "rewrite_cpu.so": {
+   "device": "fd:00",
+   "inode": 9712712,
+   "bytes": 3577672,
+   "mtime_ns": 1798715868355612321
+  },
+  "rules_cpu_x86-64-v4.so": {
+   "device": "fd:00",
+   "inode": 9712713,
+   "bytes": 191504,
+   "mtime_ns": 1798715868355612321
+  },
+  "runtime_cpu_x86-64-v4.so": {
+   "device": "fd:00",
+   "inode": 9712714,
+   "bytes": 9936720,
+   "mtime_ns": 1798715868363612376
+  },
+  "runtime_cuda.so": {
+   "device": "fd:00",
+   "inode": 9712715,
+   "bytes": 36624,
+   "mtime_ns": 1798715868363612376
+  },
+  "sampled_cpu_x86-64-v4.so": {
+   "device": "fd:00",
+   "inode": 9712716,
+   "bytes": 18552,
+   "mtime_ns": 1798715868363612376
+  },
+  "sampled_cuda.so": {
+   "device": "fd:00",
+   "inode": 9712717,
+   "bytes": 876032,
+   "mtime_ns": 1798715868363612376
+  },
+  "series_cpu_x86-64-v4.so": {
+   "device": "fd:00",
+   "inode": 9712718,
+   "bytes": 346752,
+   "mtime_ns": 1798715868363612376
+  },
+  "series_cuda.so": {
+   "device": "fd:00",
+   "inode": 9712719,
+   "bytes": 1953808,
+   "mtime_ns": 1798715868367612403
+  },
+  "similar_cpu_x86-64-v4.so": {
+   "device": "fd:00",
+   "inode": 9712720,
+   "bytes": 285376,
+   "mtime_ns": 1798715868367612403
+  },
+  "similar_cuda.so": {
+   "device": "fd:00",
+   "inode": 9712721,
+   "bytes": 1794096,
+   "mtime_ns": 1798715868367612403
+  },
+  "solvers64_cpu_x86-64-v4.so": {
+   "device": "fd:00",
+   "inode": 9712722,
+   "bytes": 3964032,
+   "mtime_ns": 1798715868371612431
+  },
+  "solvers64_cuda.so": {
+   "device": "fd:00",
+   "inode": 9712723,
+   "bytes": 8114368,
+   "mtime_ns": 1798715868375612458
+  },
+  "solvers_cpu_x86-64-v4.so": {
+   "device": "fd:00",
+   "inode": 9712724,
+   "bytes": 6802568,
+   "mtime_ns": 1798715868383612513
+  },
+  "solvers_cuda.so": {
+   "device": "fd:00",
+   "inode": 9712725,
+   "bytes": 12726464,
+   "mtime_ns": 1798715868391612567
+  },
+  "trains_cpu_x86-64-v4.so": {
+   "device": "fd:00",
+   "inode": 9712726,
+   "bytes": 212048,
+   "mtime_ns": 1798715868391612567
+  },
+  "wavelet_cpu_x86-64-v4.so": {
+   "device": "fd:00",
+   "inode": 9712727,
+   "bytes": 187424,
+   "mtime_ns": 1798715868391612567
+  },
+  "wavelet_cuda.so": {
+   "device": "fd:00",
+   "inode": 9712728,
+   "bytes": 2293920,
+   "mtime_ns": 1798715868391612567
+  }
+ },
+ "libraries_folder": [
+  "src/mrlang/_kernels"
+ ],
+ "library_bytes": 934897136,
+ "tolerance": 2e-06,
+ "rounds": 9,
+ "warm_up_rounds": 2,
+ "limit_s": 180,
+ "watchdog_s": 300,
+ "trials": 5,
+ "patience_s": 2.0,
+ "precision": "complex64",
+ "clocks": "not set, as that takes rights that we do not have; read each second",
+ "memory_is": "PyTorch's peak and what the libraries hold beside it after the run, in bytes, above what was held before, the output among it",
+ "card": "NVIDIA A40",
+ "card_bytes": 47697690624,
+ "driver": "580.196.07",
+ "cuda": "13.0",
+ "identity": "263e46919b8b90ae",
+ "libraries_used": {
+  "card": [
+   "block_transform_cuda.so",
+   "callbacks_cuda.so",
+   "epg_adjoint_cuda.so",
+   "formula_cuda.so",
+   "igrog_cuda.so",
+   "inr_cuda.so",
+   "kernels_cuda.so",
+   "lines_cuda.so",
+   "low_rank_cuda.so",
+   "models_cuda.so",
+   "moments_cuda.so",
+   "networks_cuda.so",
+   "nufft_cuda.so",
+   "pools_cuda.so",
+   "pulse_cuda.so",
+   "real_filter_cuda.so",
+   "repeats_cuda.so",
+   "runtime_cuda.so",
+   "sampled_cuda.so",
+   "series_cuda.so",
+   "similar_cuda.so",
+   "solvers64_cuda.so",
+   "solvers_cuda.so",
+   "wavelet_cuda.so"
+  ],
+  "lines": [
+   "lines_cuda.so"
+  ]
+ },
+ "calibration": {
+  "source": "shipped",
+  "raw": {
+   "memory": 553000000000.0,
+   "cache": 610000000000.0,
+   "holds": 6291456.0,
+   "library": 300000000000.0,
+   "apart": 222000000000.0,
+   "lines": 137000000000.0,
+   "launch": 6.3e-06,
+   "products": 25416666666.666668,
+   "fast": 137000000000.0,
+   "folds": 137000000000.0,
+   "crossing": 24490000000.0,
+   "processors": 84.0
+  },
+  "reached": {
+   "memory": 558530000000.0,
+   "cache": 1238300000000.0,
+   "holds": 6291456.0,
+   "library": 2889000000000.0,
+   "apart": 32189999999.999996,
+   "lines": 1863200000000.0,
+   "launch": 5.163934426229508e-06,
+   "products": 1336916666666.6667,
+   "fast": 4192200000000.0,
+   "folds": 47950000000.0,
+   "crossing": 25224700000.0,
+   "processors": 84.0
+  },
+  "machines_h_sha256": "2c3dcb0ccd54ddf4f3a4974c047a8585a7ffaffc917886c4658a886277cf775f"
+ },
+ "libraries_sha256_after": {
+  "block_transform_cpu_x86-64-v4.so": "87be726891fd1d70c3b429c04f1f45002370befa691a92c56ed289690214cb8c",
+  "block_transform_cuda.so": "f4a2fd2bbf52fe9cbae5fa802d0598164c00ef32e41c0bbf29cd09523b43869f",
+  "call_cpu_x86-64-v4.so": "a01864bee0e950cafd29f6d9e40d0669bf0e593b75e345d0240888445a5200da",
+  "callbacks_cuda.so": "896a5b17dd162522b72291b824eec961a8acd829eb3f73c182f7e1caf4fed2a7",
+  "design_cpu_x86-64-v4.so": "b2383f7787fac379aaf1a1839531cf54dab29811ee2bafee06f9bd0209f2c21b",
+  "epg_adjoint_cpu_x86-64-v4.so": "ba3dd2c751a3f3eed557f7f5890c8a5d7432b7012d4bb05a826c9164aa09ab55",
+  "epg_adjoint_cuda.so": "e0103792102d5e4325617fe1fefd2676a181ac37fd204de685b9f7dc76b4bc7c",
+  "formula_cpu_x86-64-v4.so": "0d3565bf120c19c0c64ab21f7035237e5172cf55cef32f769bb6d8982bed0dfa",
+  "formula_cuda.so": "1f1b9e62c9f0becdf25373091e974cb973340f6ef9a5a6fb90709114b9c5a324",
+  "igrog_cpu_x86-64-v4.so": "f9679d63dd13ab6e98afb4d7724160f9dac52ba340971df4ab124b888490cfe8",
+  "igrog_cuda.so": "5c54b158b071f5542edf77d1142bb1ad5e4d2c56358001eeb4e13871633ef16d",
+  "inr_cpu_x86-64-v4.so": "165f7061ba9eb8ee9339ffd99d73bc9aa44bd66acf563aaebefccb6b78d5516c",
+  "inr_cuda.so": "d9f31348d1f923540be1c4877726c9fcac2714e5ab42d4fc759afe94a7e6a550",
+  "kernels_cpu_x86-64-v4.so": "5b478ca6ebfd4d3f87da00c48e23b9c40412137086bf54e171d39925382ad177",
+  "kernels_cuda.so": "3a821cd982382878790ab7474240636eab3cdd09e028171a3390a9dc943ce99e",
+  "lines_cpu_x86-64-v4.so": "2c2e459c688ee9feaffcb858969dd69a5d7aeac9ecf82bae6535f02639e46ac4",
+  "lines_cuda.so": "6fda3bae28e64cc13075c9c8badf9370e707acb7bda2c29b6ee7018815c0b01c",
+  "low_rank_cpu_x86-64-v4.so": "c2f59a06b7af2ac7971cae4f73e3b49f3f78b9757040e1376abeecc3a3495edd",
+  "low_rank_cuda.so": "4958e259ef3513c2060c0edacfb35609476bf9899c08005dc959077e688cddca",
+  "models_cpu_x86-64-v4.so": "8429d9072af864e6d3637985ebdf5d93d57042f6e27e2e91b722bd87aad1e93f",
+  "models_cuda.so": "814e95b42972bc47650df709b6cefa2798958d46c01c53576016601a31f5a2f6",
+  "moments_cpu_x86-64-v4.so": "cbf116a4991cd81fc315280e76287e1fcee74922d95b56a94e21a40385234199",
+  "moments_cuda.so": "b615abe7b71e829947ade639b897ca855ae99dd4cdfde23ce2330ff8c21b5ba7",
+  "networks_cpu_x86-64-v4.so": "c0cf8a2de99983bfe3d7a7016acf62f24ec9af1c06c9038d0f3a108766d3785b",
+  "networks_cuda.so": "1470f98808c305ce32ceb2be3646f334c277808df8570121e417c6a46eb93d35",
+  "nufft_cpu_x86-64-v4.so": "fcd0ac5bde5adf671aa2f24e61d20ea165f9f28f3731cb4b735926890636095d",
+  "nufft_cuda.so": "e8a9c2de1fbc79684c766e4b7efbda90372e8e17e3e2d188c44fa02380bcec99",
+  "pools_cpu_x86-64-v4.so": "42594d3efc85df08bf384554e2f1c10e895c505439096ede341c2b45df1fc3df",
+  "pools_cuda.so": "607b881c6d72d8be8f5d53101c44cda4d3e1760048657af3b7d07de399e28f8d",
+  "pulse_cpu_x86-64-v4.so": "da0bc7ac78f8983064208c1b42a39eb0a14a51f30db8de662c8766f955559712",
+  "pulse_cuda.so": "5b8ca91a9949517aa44eff8aa45b679678ae94194059831eb50545ace8c7811a",
+  "real_filter_cpu_x86-64-v4.so": "a4e5a48a56561e8e0ba3e31fc8d6719c1f38983c5b199c7c1c5a0f34f9f19ac4",
+  "real_filter_cuda.so": "fa00a5e27889c193fdbd12b90cd346903f1a1a5a148d8fab1bdfae35f3ae625f",
+  "repeats_cpu_x86-64-v4.so": "58f45e5b0e9ed73dccbda767abbaa483a25b5a64b07a8d27f35b62a6376d595f",
+  "repeats_cuda.so": "0c53994db24aa755c0b09d8c07f208f33e784aed6cd06005cb978aaf1be383a3",
+  "rewrite_cpu.so": "1eecbabb02fe02163bbdc396cb6885c8e5f8e4208fec99fdeb35016ba91d557d",
+  "rules_cpu_x86-64-v4.so": "eb9c9806a29fac15507bef5b71d7d4390cc98013d7a3854eddcba835f9959c55",
+  "runtime_cpu_x86-64-v4.so": "c9e774441c855ee0334d23f09a31319e87ff3eb102f2f83709fe112dd64f3d7b",
+  "runtime_cuda.so": "dd3d6ce0d6afe9b02f1493d81baffc1581abf414f298a8e91fe8167079900765",
+  "sampled_cpu_x86-64-v4.so": "ee936b4aa16641a8fd2c7f4c4c07a9ebb981a73be6378f0e0e1f4b59b86a7056",
+  "sampled_cuda.so": "9d5cf5fbe14cc1392b2de2be7e89f8708c1ee095ea38e5c4a48d21167c626e34",
+  "series_cpu_x86-64-v4.so": "0a2675425d2ae137d55511eecc21a1d6aa1c7e110233c3b1c234726bc409005e",
+  "series_cuda.so": "90c2e5f638f05a5e341c66b78852d9287d2fc59010dc883611845a2bfe280e3c",
+  "similar_cpu_x86-64-v4.so": "86ed56f89905b0a17c78004458210783a2373c54cfa7e27b61415a58b24ef2db",
+  "similar_cuda.so": "74564167167d062f33bf8db6dd7d1dbc528178a1d6a7333d38fe399af1a34864",
+  "solvers64_cpu_x86-64-v4.so": "42d144a023f082ff8466aa3c9961dfcd51b39962f669b26eed57d07931667cba",
+  "solvers64_cuda.so": "7c0cede8708566a0f96a9f9f5519b1b6adad2a97d53de17a6d2f1b1fdb5cf689",
+  "solvers_cpu_x86-64-v4.so": "28d17dd2ab377d64ece9c670617d0784dbd4a0da4029c3d2482c5e0d47af3ea3",
+  "solvers_cuda.so": "a079ab79236c0c005111e777b67a60ea8f6fc910c10a854d000f0cae74521bd5",
+  "trains_cpu_x86-64-v4.so": "2f8af78bc0d8d5b1d3113ffd53447acdd136bc18f38df0cb54a9fd4a7ed6947c",
+  "wavelet_cpu_x86-64-v4.so": "9f639d8af38dd3f629fb4de1d8e856fb866f40ea33860023412706aa4d0e4d80",
+  "wavelet_cuda.so": "049a26d7f59eaaa942b6f9fd3622497444506049e0feabf0f1ee7c7590cd5922"
+ }
+}
