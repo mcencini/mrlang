@@ -192,3 +192,18 @@ def test_repeated_cg_and_even_depth():
         got = mr.cg(p, x, lam=damp, iters=5)
     want = solve(lambda v: reference(b, m, w, v), x.cdouble())
     assert (got.cdouble() - want).norm() <= 1e-5 * want.norm()
+
+
+@pytest.mark.parametrize("cut", [1, 3])
+@pytest.mark.parametrize("route", ["passes", "kernels"])
+def test_singleton_plane_keeps_scheduled_axes(cut, route, monkeypatch):
+    from mrlang import _items
+
+    b, m, w, x = inputs(4)
+    # Force availability of the flat alternative independently of the catalog.
+    monkeypatch.setattr(_items._apply, "_there", lambda *args: True)
+    p = plan_sense_slabs(b, m, w, cut=cut, route=route)
+    for image in (x, x.flip(1)):
+        torch.testing.assert_close(
+            p(image).cdouble(), reference(b, m, w, image), rtol=4e-6, atol=4e-6
+        )
