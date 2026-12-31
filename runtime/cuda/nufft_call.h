@@ -36,9 +36,11 @@ extern int mrlang_nufft_tuned[MRLANG_NUFFT_TUNES];
 // a pass; the transform; the samples.
 extern double mrlang_nufft_stages[3];
 
-// Lets go of what a plan of cuFINUFFT's holds that these transforms do not use:
-// its cuFFT plan with its work area, and what only the sorting read.
-void mrlang_sense_trim(void *plan);
+// Once cuFINUFFT has sorted the samples: puts those of a bin in the order they were given
+// in, in `room` where the coordinates were unless the plan goes on reading them, and lets
+// go of what a plan holds that these transforms do not use: its cuFFT plan with its work
+// area, and what only the sorting read.  1 with the reason in `error`, else 0.
+int mrlang_sense_settle(void *plan, float *room, void *stream, std::string &error);
 
 // The trajectory, borrowed: count x dim on the card, kx first, and what turns it
 // into radians per pixel.

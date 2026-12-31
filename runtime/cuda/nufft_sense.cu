@@ -27,6 +27,7 @@
 #include <string>
 #include <tuple>
 
+#include <cub/device/device_radix_sort.cuh>
 #include <cufinufft/contrib/helper_cuda.h>
 
 #include <cufinufft.h>
@@ -197,6 +198,25 @@ __global__ void k_radians(Points p, float *out) {
       out[d * p.count + j] = mrlang_points::radians(p, j, d);
 }
 
+// The bin of every sample, from where the bins start in cuFINUFFT's order.
+__global__ void k_bins(int count, int bins, const int *order, const int *starts, int *bin) {
+  const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= count)
+    return;
+  int low = 0, high = bins; // the last bin that starts at i or before
+  while (high - low > 1) {
+    const int middle = low + (high - low) / 2;
+    (starts[middle] <= i ? low : high) = middle;
+  }
+  bin[order[i]] = low;
+}
+
+__global__ void k_count(int count, int *out) {
+  const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < count)
+    out[i] = (int)i;
+}
+
 } // namespace
 
 // The friend named in the patched plan header.
@@ -312,6 +332,45 @@ struct mrlang_sense {
     }
   }
 
+  // The samples of a bin in the order they were given in.  cuFINUFFT's threads take
+  // places in a bin as they come, another order at each sorting; blocks of other
+  // samples round otherwise, so that two operators of one trajectory differed by 3e-6
+  // of the image, each time the same, where equal calls of one differ by 7e-7.
+  // A40, 192^3, 5.4 samples a grid point: a plan takes 29.0 ms for 24.5 and 6 MiB more at its
+  // peak of 1,254, what the sort works in: `sortidx` is free once cuFINUFFT is done, and so is
+  // `room`, where the coordinates were, in two dimensions and more.
+  static void in_order(Plan &p, float *room, cudaStream_t s) {
+    if (p.opts.gpu_method != 2 || p.M < 2 || p.sortidx.size() < (size_t)p.M)
+      return;
+    const int count = (int)p.M, bins = (int)p.binstartpts.size();
+    int bits = 1;
+    while (bits < 31 && (1 << bits) < bins)
+      ++bits;
+    int *more = nullptr, *other = reinterpret_cast<int *>(room);
+    void *work = nullptr;
+    size_t bytes = 0;
+    if (p.dim < 2)
+      checkCudaErrors(cudaMalloc(&more, 2 * sizeof(int) * (size_t)count)), other = more;
+    k_bins<<<blocks(count), 256, 0, s>>>(count, bins, dethrust(p.idxnupts),
+                                         dethrust(p.binstartpts), dethrust(p.sortidx));
+    k_count<<<blocks(count), 256, 0, s>>>(count, dethrust(p.idxnupts));
+    cub::DoubleBuffer<int> keys(dethrust(p.sortidx), other);
+    cub::DoubleBuffer<int> order(dethrust(p.idxnupts), other + count);
+    cudaError_t bad = cub::DeviceRadixSort::SortPairs(nullptr, bytes, keys, order, count, 0,
+                                                      bits, s);
+    if (bad == cudaSuccess)
+      bad = cudaMalloc(&work, bytes);
+    if (bad == cudaSuccess)
+      bad = cub::DeviceRadixSort::SortPairs(work, bytes, keys, order, count, 0, bits, s);
+    if (bad == cudaSuccess && order.Current() != dethrust(p.idxnupts))
+      bad = cudaMemcpyAsync(dethrust(p.idxnupts), order.Current(), sizeof(int) * (size_t)count,
+                            cudaMemcpyDeviceToDevice, s);
+    const cudaError_t late = cudaStreamSynchronize(s);
+    cudaFree(work);
+    cudaFree(more);
+    checkCudaErrors(bad == cudaSuccess ? late : bad);
+  }
+
   static void execute(Plan &p, const MrlangPlaces &from, const MrlangTransform &how) {
     std::lock_guard<std::mutex> guard(transforms_lock);
     DeviceSwitcher switcher(p.opts.gpu_device_id);
@@ -406,8 +465,18 @@ size_t mrlang_sense_bits(void *plan) {
   return mrlang_sense::bits(*static_cast<cufinufft_plan_t<float> *>(plan));
 }
 
-void mrlang_sense_trim(void *plan) {
-  mrlang_sense::trim(*static_cast<cufinufft_plan_t<float> *>(plan));
+int mrlang_sense_settle(void *plan, float *room, void *stream, std::string &error) {
+  auto &p = *static_cast<cufinufft_plan_t<float> *>(plan);
+  try {
+    DeviceSwitcher switcher(p.opts.gpu_device_id);
+    if (!mrlang_sense_keeps(plan)) // its own kernels go on reading the coordinates
+      mrlang_sense::in_order(p, room, (cudaStream_t)stream);
+    mrlang_sense::trim(p);
+  } catch (const std::exception &e) {
+    error = std::string("the samples could not be put in order: ") + e.what();
+    return 1;
+  }
+  return 0;
 }
 
 bool mrlang_sense_keeps(void *plan) {
