@@ -32,7 +32,7 @@ import torch
 
 from ._autograd import plain
 from ._call import call
-from ._epg_profile import ARRAY, _check_forward, _check_maps, _check_profile
+from ._epg_profile import ARRAY, _borrow, _check_forward, _check_maps, _check_profile
 from ._links import (
     BY_DELAY,
     BY_EFFICIENCY,
@@ -1125,6 +1125,15 @@ def simulate(
             raise ValueError("invalid CPU EPG projection basis, parts or output rows")
         if not basis.shape[1]:
             return
+    args = (tables, tissue, signal, basis, wrt, amplitude, chain, jacobian)
+    if device.type == "cpu" and tables.profile is not None:
+        with _borrow(tables, tissue, (basis, amplitude, chain), (signal, jacobian)):
+            return _simulate(*args)
+    return _simulate(*args)
+
+
+def _simulate(tables, tissue, signal, basis, wrt, amplitude, chain, jacobian):
+    device, voxels = signal.device, signal.shape[-1]
     given = (basis, wrt, amplitude, chain, jacobian)
     if tables.profile is not None:
         checked = (

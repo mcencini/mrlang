@@ -859,3 +859,82 @@ def test_cached_factors_cannot_receive_generated_signal(monkeypatch, no_launch):
     signal = torch.view_as_complex(f)
     with pytest.raises(ValueError, match="overlapping EPG"):
         _epg.simulate(t, tissue, signal)
+
+
+@pytest.mark.parametrize(
+    "names", [("T1", "T2", "B1"), ("B1", "B0"), ("inv_efficiency", "T2prime")]
+)
+@pytest.mark.parametrize("cols", [1, 9])
+def test_profile_derivative_columns(monkeypatch, names, cols):
+    """Compare projected accumulation with separate rows, across a SIMD tail."""
+    monkeypatch.setattr(_epg, "REPEATED", False)
+    monkeypatch.setattr(_epg, "simulated", lambda *args: False)
+    t, _, _ = _repeat_case()
+    t.profile = t.profile[:1]
+    t.pulse_values[1:, 0] = 0.02
+    n = 33
+    b = torch.linspace(0.5, 0.99, n)
+    tissue = dict(T1=900 + b, T2=80 + b, B1=b, B0=b, inv_efficiency=b, T2prime=80 + b)
+    g = torch.Generator().manual_seed(173)
+    chain = torch.randn(len(names), n, generator=g)
+    amplitude = torch.randn(n, dtype=torch.complex64, generator=g)
+    basis = torch.randn(t.samples, cols, dtype=torch.complex64, generator=g)
+
+    def run(projection, rows):
+        pad = torch.full((len(names) + 1, rows, n + 2), -100 + 21j)
+        out = pad[:, :, 1:-1].transpose(0, 1)
+        # Signal and Jacobian have separate contiguous row groups.
+        _epg.simulate(
+            t,
+            tissue,
+            out[:, 0],
+            basis=projection,
+            wrt=names,
+            chain=chain,
+            amplitude=amplitude,
+            jacobian=out[:, 1:],
+        )
+        assert (pad[:, :, [0, -1]] == -100 + 21j).all()
+        return out
+
+    raw = run(None, t.samples)
+    expected = torch.einsum("sr,skv->rkv", basis.cdouble().conj(), raw.cdouble())
+    torch.testing.assert_close(
+        run(basis, cols).cdouble(), expected, rtol=3e-5, atol=2e-6
+    )
+
+
+def test_concurrent_profile_calls(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    started, release = Event(), Event()
+    table, maps, out = _case()
+    other, shared, separate = _case()
+
+    def blocked(*args):
+        started.set()
+        assert release.wait(20)
+        raise ValueError("simulated launch failure")
+
+    monkeypatch.setattr(_epg, "_simulate", blocked)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(_epg.simulate, table, maps, out)
+        try:
+            assert started.wait(10)
+            monkeypatch.setattr(_epg, "_simulate", lambda *a: True)
+            assert _epg.simulate(other, maps, separate)
+            for args in [
+                (table, shared, separate),
+                (other, shared, out.view_as(out)),
+                (other, dict(shared, B1=out.real[0]), separate),
+            ]:
+                with pytest.raises(RuntimeError, match="concurrent CPU"):
+                    _epg.simulate(*args)
+            with pytest.raises(RuntimeError, match="concurrent CPU"):
+                _adjoint.adjoint(other, shared, out)
+        finally:
+            release.set()
+        with pytest.raises(ValueError, match="simulated launch failure"):
+            future.result()
+        assert _epg.simulate(table, maps, out)

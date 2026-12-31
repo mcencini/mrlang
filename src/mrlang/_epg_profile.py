@@ -1,5 +1,8 @@
 """Profile gather inputs shared by generated and handwritten CPU EPG paths."""
 
+from contextlib import contextmanager
+from threading import Lock, get_ident
+
 import torch
 
 from ._autograd import plain_tensor
@@ -317,3 +320,63 @@ def _check_profile(
         bound *= magnitude(driven[::3])
     if not bound <= 2**127:
         raise ValueError("nonfinite or excessive EPG profile knot input")
+
+
+_active = {}
+_lock = Lock()
+
+
+def _ranges(tensors):
+    for t in tensors:
+        if (
+            isinstance(t, torch.Tensor)
+            and t.device.type == "cpu"
+            and t.numel()
+            and t.layout == torch.strided
+        ):
+            t = plain_tensor(t)
+            lo = t.data_ptr()
+            yield lo, lo + t.element_size() * _span(t)
+
+
+@contextmanager
+def _borrow(tables, tissue, reads, writes=()):
+    """Reserve public CPU profile operands for a synchronous call.
+
+    Recursion through partitions and derivative batches is synchronous.
+    Tables have mutable lazily populated caches, even on a read-only call.
+    """
+    sources = (
+        tables.pulse_ints,
+        tables.pulse_values,
+        tables.sample_ints,
+        tables.sample_times,
+        tables.factors,
+        tables.profile,
+        tables.lengths,
+        *tissue.values(),
+        *reads,
+    )
+    inputs = tuple(_ranges(sources))
+    outputs = tuple(_ranges(writes))
+
+    def conflict(left, right):
+        return any(a < d and c < b for a, b in left for c, d in right)
+
+    key = object()
+    owner = get_ident()
+    with _lock:
+        for thread, table, old, new in _active.values():
+            if thread != owner and (
+                table is tables
+                or conflict(new, inputs)
+                or conflict(outputs, old)
+                or conflict(outputs, new)
+            ):
+                raise RuntimeError("concurrent CPU EPG profile buffer or table use")
+        _active[key] = (owner, tables, inputs, outputs)
+    try:
+        yield
+    finally:
+        with _lock:
+            del _active[key]

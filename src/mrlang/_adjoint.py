@@ -42,7 +42,13 @@ from ._epg import (
     simulate,
     simulation_kind,
 )
-from ._epg_profile import _check_cotangent, _check_maps, _check_profile, _profile_input
+from ._epg_profile import (
+    _borrow,
+    _check_cotangent,
+    _check_maps,
+    _check_profile,
+    _profile_input,
+)
 from ._links import PER_ROW, PER_SAMPLE, Links
 from ._pools import (
     POOL_PROPERTIES,
@@ -106,6 +112,14 @@ def adjoint(
 
     With a ``direction`` in the tissue, the derivative of that gradient along
     it, while the cotangent moves along ``change``."""
+    if tables.profile is not None and cotangent.device.type == "cpu":
+        reads = (cotangent, change, *(direction or {}).values())
+        with _borrow(tables, tissue, reads):
+            return _profile_adjoint(tables, tissue, cotangent, direction, change)
+    return _profile_adjoint(tables, tissue, cotangent, direction, change)
+
+
+def _profile_adjoint(tables, tissue, cotangent, direction, change):
     if tables.profile is not None and tables.profile.shape[0] > 1:
         places = tables.across_slice()  # the signal is their mean
         parts = [adjoint(t, tissue, cotangent, direction, change) for t in places]

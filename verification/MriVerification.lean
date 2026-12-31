@@ -32,6 +32,7 @@ import MriVerification.ProfileShares
 import MriVerification.ProfileProjectionProducts
 import MriVerification.ProfileDerivativeProducts
 import MriVerification.ProfileAlias
+import MriVerification.ProfileLayout
 import MriVerification.ProfileSamples
 import MriVerification.PassBindings
 import MriVerification.PassScratch
@@ -794,3 +795,23 @@ import MriVerification.StencilAccessProducts
 /-- info: 'MriVerification.ProfileGuards.rotation' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms MriVerification.ProfileGuards.rotation
+
+/-- info: 'MriVerification.ProfileLayout.grow' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.ProfileLayout.grow
+
+/-- info: 'MriVerification.ProfileLayout.separate' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.ProfileLayout.separate
+
+/-- info: 'MriVerification.ProfileLayout.owner' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.ProfileLayout.owner
+
+/-- info: 'MriVerification.ProfileLayout.accumulation' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.ProfileLayout.accumulation
+
+/-- info: 'MriVerification.ProfileLayout.physics' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.ProfileLayout.physics
