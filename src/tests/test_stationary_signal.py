@@ -660,3 +660,152 @@ def test_basis_guards_and_refresh():
         basis.mul_(1.5)
     with pytest.raises(RuntimeError, match="stationarity"):
         jvp(db)
+
+
+@pytest.mark.parametrize("shape,subspace", [((3, 4), False), ((2, 3, 2), True)])
+def test_trajectory_response(shape, subspace):
+    gen = torch.Generator().manual_seed(898)
+    x0 = 0.4 + 0.5 * torch.rand(*shape, 2, generator=gen)
+    maps = torch.randn(2, *shape, dtype=torch.complex64, generator=gen)
+    traj = torch.rand(4, 3, len(shape), generator=gen) * 1.6 - 0.8
+    weights = torch.randn(4, 1, dtype=torch.complex64, generator=gen) * 0.7
+    basis = (
+        torch.randn(3, 4, dtype=torch.complex64, generator=gen) if subspace else None
+    )
+    dk = torch.randn(traj.shape, generator=gen)
+    dm = torch.randn(maps.shape, dtype=maps.dtype, generator=gen)
+    k, coils = traj.double(), maps.cdouble()
+    axes = [(torch.arange(n, dtype=torch.double) - n // 2) / n for n in shape]
+    grid = torch.cartesian_prod(*axes).flip(-1)
+
+    def encode(images, points, sens):
+        # Independent direct sum in grid units. kx is the last spatial axis.
+        phase = torch.exp(-2j * torch.pi * (points @ grid.T))
+        z = (sens[:, None] * images[None]).flatten(2)
+        samples = torch.einsum("ckn,ftn->ckft", z, phase) / len(grid) ** 0.5
+        if basis is not None:
+            samples = (samples * basis[..., None]).sum(1)
+        return samples * weights
+
+    y0 = encode(_model(x0.double()).movedim(-1, 0), k, coils)
+    y = y0.cfloat() + 0.2 * torch.randn(y0.shape, dtype=torch.complex64, generator=gen)
+    lam = 6.0
+    fit = _refit(x0, y.cdouble(), x0.double(), lam, lambda a: encode(a, k, coils))
+    m = mr.SignalModel(_model)
+    w = torch.randn(x0.shape, generator=gen)
+    opts = dict(solution=fit.float(), lam=lam)
+    args = dict(
+        image_shape=(3, *shape),
+        weights=weights,
+        basis=basis,
+        tolerance=1e-6,
+        upsampling=2,
+        toeplitz=True,
+    )
+    fixed = mr.Sense(maps, traj=traj, **args)
+    _, _, _, gk = m.stationary_vjp(
+        y, x0, w, encoding=fixed, traj_cotangent=True, **opts
+    )
+    _, _, _, map_only = m.stationary_vjp(
+        y, x0, w, encoding=fixed, map_cotangent=True, **opts
+    )
+    op = mr.Sense(maps.requires_grad_(), traj=traj.requires_grad_(), **args)
+    _, _, _, gm, grad = m.stationary_vjp(
+        y, x0, w, encoding=op, map_cotangent=True, traj_cotangent=True, **opts
+    )
+    assert grad.shape == traj.shape and grad.dtype == torch.float32
+    assert not grad.requires_grad and maps.grad is None and traj.grad is None
+    torch.testing.assert_close(grad, gk)
+    torch.testing.assert_close(gm, map_only)
+    for joint in (False, True):
+        dx = m.stationary_jvp(
+            y,
+            x0,
+            torch.zeros_like(y),
+            encoding=op if joint else fixed,
+            dmaps=dm if joint else None,
+            dtraj=dk,
+            **opts,
+        )
+
+        def refit(s, joint=joint):
+            sens = coils + s * dm.cdouble() if joint else coils
+            return _refit(
+                fit,
+                y.cdouble(),
+                x0.double(),
+                lam,
+                lambda a: encode(a, k + s * dk.double(), sens),
+            )
+
+        h = 1e-4
+        expected = (refit(h) - refit(-h)) / (2 * h)
+        torch.testing.assert_close(dx.double(), expected, rtol=1e-4, atol=5e-6)
+        pair = (gk * dk).sum()
+        if joint:
+            pair += (gm.conj() * dm).real.sum()
+        torch.testing.assert_close(
+            pair.double(), (expected * w).sum(), rtol=1e-4, atol=5e-6
+        )
+
+    def objective(x, points, sens):
+        error = encode(_model(x).movedim(-1, 0), points, sens) - y
+        return error.abs().square().sum() + lam * (x - x0).square().sum()
+
+    hessian = torch.autograd.functional.hessian(lambda x: objective(x, k, coils), fit)
+    v = torch.linalg.solve(hessian.reshape(fit.numel(), -1), w.double().flatten())
+    point = fit.requires_grad_()
+    k.requires_grad_()
+    coils.requires_grad_()
+    (g,) = torch.autograd.grad(objective(point, k, coils), point, create_graph=True)
+    want_k, want_m = torch.autograd.grad(-g.flatten().dot(v), (k, coils))
+    torch.testing.assert_close(gk.double(), want_k, rtol=1e-4, atol=5e-6)
+    torch.testing.assert_close(gm.cdouble(), want_m, rtol=1e-4, atol=5e-6)
+
+
+def test_trajectory_guards_and_refresh():
+    gen = torch.Generator().manual_seed(899)
+    m = mr.SignalModel(_model)
+    x = torch.rand(3, 4, 2, generator=gen)
+    signal = m(x)
+    maps = torch.randn(2, 3, 4, dtype=torch.complex64, generator=gen)
+    k = torch.rand(6, 2, generator=gen, requires_grad=True)
+    args = dict(
+        image_shape=signal.shape, traj=k, tolerance=1e-6, upsampling=2, toeplitz=False
+    )
+    op = mr.Sense(maps, **args)
+    y = op(signal).detach()
+    dk = torch.ones_like(k)
+    opts = dict(solution=x, lam=8.0)
+
+    def jvp(delta, encoding=op):
+        return m.stationary_jvp(
+            y, x, torch.zeros_like(y), encoding=encoding, dtraj=delta, **opts
+        )
+
+    assert torch.isfinite(jvp(dk)).all()
+    with pytest.raises(ValueError, match="shape"):
+        jvp(dk.T)
+    with pytest.raises(ValueError, match="finite detached"):
+        jvp(dk * torch.nan)
+    with pytest.raises(ValueError, match="finite detached"):
+        jvp(k)
+    with pytest.raises(TypeError, match="float32"):
+        jvp(dk.double())
+    with pytest.raises(TypeError, match="tensor"):
+        jvp(True)
+    with pytest.raises(TypeError, match="traj_cotangent"):
+        m.stationary_vjp(y, x, x, encoding=op, traj_cotangent=1, **opts)
+    with pytest.raises(ValueError, match="non-Cartesian SENSE"):
+        jvp(dk, mr.Sense(maps, image_shape=signal.shape))
+    with pytest.raises(ValueError, match="fixed NUFFT"):
+        jvp(dk, mr.Sense(maps, **args, weights=torch.ones(6, requires_grad=True)))
+    with pytest.raises(ValueError, match="fixed NUFFT"):
+        m.stationary_vjp(y, x, x, encoding=op, mask_cotangent=True, **opts)
+    with torch.no_grad():
+        k.mul_(0.85)
+    with pytest.raises(RuntimeError, match="stationarity"):
+        jvp(dk)
+    fresh = mr.Sense(maps, **dict(args, traj=k.detach()))
+    y = fresh(signal)
+    torch.testing.assert_close(jvp(dk), jvp(dk, fresh))
