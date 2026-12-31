@@ -123,6 +123,7 @@ Each writes its rows, `panels.json` and a finished figure (PDF, PNG) into its ow
 | `noise.py` | 7A to 7C, S10A, S10B | Standard deviations by `mrlang.uncertainty` against 1,000 full runs. |
 | `classical.py` | 3A, 3B, 3D | One simulated 3-D radial subspace scan by BART, bartorch and MRLang (`src/tests/bench_against_bart.py`), with the exact iterate as the reference. |
 | `learning.py` | 5C, 5D | An image as a small network, and a training step of an unrolled network, against PyTorch. |
+| `selection.py` | 2C | The scorer's output of a final test of #412, every row of it, with the verdict in the footer. A test that did not pass stays a draft. |
 | `solvers.py` | 4B, 4C, S6A to S6C | Five regularized problems by LSQR, LSMR, CG and the direct solver; the choice by rules and by timing, and what the timing costs. |
 | `budgets.py` | S5A (card) or S5B (processor), S5C | One `A^H A x` under memory budgets of 1 to 1/16 of its own working memory; the memory really held is reported, not the budget. |
 | `delics_performance.py` | 6D, S8C | Time and peak memory of every step of the Deli-CS reconstruction, from raw samples to T1 and T2. |
