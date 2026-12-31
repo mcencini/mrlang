@@ -36,7 +36,7 @@ The setup probes #463, #472, #475 and #482 concern the private shifted path.
 | M0.2 Applicability | [Least squares](least-squares.md) specifies paired products, damping, complex convention, stopping and status. `least_squares_choice` checks admission. A normal alone gives no positive-definiteness guarantee. Flexible preconditioning has no general contract here. |
 | M0.3 Priorities | The conditioning experiment below and the imaging comparisons above show when extra vectors or setup can pay. Broader CPU and device comparisons remain. |
 | M1.1 Rectangular | `runtime/least_squares.h` uses forward and adjoint products for LSQR and LSMR. `least_squares` checks complex128 references and both residuals. Use explicit square-root weights on both data and operator. See the comparison below. No arbitrary constraints. |
-| M1.2 Indefinite and general | [Explicit CPU GMRES](square-mri-solvers.md#explicit-restarted-gmres) uses [one CPU program](square-mri-solvers.md#cpu-execution), bounded restarts, two orthogonalization passes and the original residual. The tested hard Fourier constraint reduces to CG. Defer MINRES and flexible GMRES pending a workload needing them. |
+| M1.2 Indefinite and general | [Explicit CPU GMRES](square-mri-solvers.md#explicit-restarted-gmres) uses [one CPU program](square-mri-solvers.md#cpu-execution), bounded restarts, two orthogonalization passes and the original residual. For fixed invertible factors, [implicit GMRES data derivatives](square-mri-solvers.md#converged-right-hand-side-derivatives) passed independent checks. The direct inverse was faster on the separable example. The tested hard Fourier constraint reduces to CG. Defer MINRES and flexible GMRES pending a workload needing them. |
 | M1.3 Communication | Conditional on #258 profiling. No qualifying pipelined variant or stability comparison established. |
 | M2.1 Gauges | `nullspace_solver_reference` checks compatibility and representative choice. Zero-start rectangular solvers have an exact-arithmetic minimum-norm convention. [Periodic gradient systems and fits](periodic-poisson.md) check structural null spaces, compatibility, mask and gauge. See `test_periodic_poisson.py`. Arbitrary declared bases and changing gauges remain outside this path. |
 | M2.2 Blocks | `opt_in_algorithm_selection_reference` checks coupled elimination. [Block reference](block-krylov-contract.md) distinguishes batching, shared subspaces and recycling. [Bounded field splits](field-split.md) retain the original coupling and check recovery with native CG. See `test_field_split.py`. Other encodings and changing preconditioners remain open. |
@@ -66,7 +66,7 @@ From the repository root in Bash run
 ```bash
 export PYTHONPATH=$PWD:$PWD/src:$PWD/src/tests OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
 export CUDA_VISIBLE_DEVICES='' MRLANG_WISDOM=0
-python -m pytest -q src/tests/test_{gmres,square_mri,solve_policy,tune_solve,tune_toeplitz,least_squares*,problem_*,cg_steps,step_gradients,precond,varpro,shifted,shifted_fft}.py -k "not test_the_kernels_of_a_card"
+python -m pytest -q src/tests/test_{gmres,gmres_grad,square_mri,solve_policy,tune_solve,tune_toeplitz,least_squares*,problem_*,cg_steps,step_gradients,precond,varpro,shifted,shifted_fft}.py -k "not test_the_kernels_of_a_card"
 python -m pytest -q compiler/test/test_{opt_in_algorithm_selection,block_krylov,nullspace_solver}_reference.py
 python src/tests/bench_least_squares.py
 ```

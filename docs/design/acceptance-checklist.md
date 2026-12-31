@@ -61,8 +61,10 @@ only to the paths named. The open steps below can proceed on CPU.
   for CPU EPG launches with four, eight and sixteen lanes.
 - [x] (173.03 → 173.02) [Check static and stolen group assignments](formal-verification.md#cpu-epg-group-assignment-and-atomic-tickets)
   with Lean ticket bounds and a concurrent CPU runtime probe.
-- [ ] (173.03 → 173.02) Verify projected and derivative outputs, general launch marshalling,
-  concurrent writes and the upstream arithmetic.
+- [x] (173.03 → 173.02) [Verify projected forward profile writes](formal-verification.md#projected-cpu-epg-profile-writes)
+  and guard empty CPU bases before dispatch and steady-state sizing.
+- [ ] (173.03 → 173.02) Verify derivative outputs and alternate launches,
+  general marshalling, concurrent writes and upstream arithmetic.
 - [x] (412.04 → 412.05) [Compare the full reported set, executable ways and shortlists](scheduling-acceptance.md#cpu-coverage-at-equal-trial-budgets)
   on six CPU development grids at matched trial and workspace budgets
   (#915). Unavailable schedules have no assigned timing.
@@ -77,9 +79,11 @@ only to the paths named. The open steps below can proceed on CPU.
 - [x] (412.04 → 412.05) [Compare coil and pass ownership](scheduling-acceptance.md#cpu-work-distribution-on-matched-graphs)
   on the same transform graphs and recheck the four-worker result on
   new synthetic shapes (#941).
-- [ ] (412.04 → 412.05) Measure worker waits and intermediate traffic
-  separately. Compare additional transformations under matched memory,
-  build and binary costs.
+- [x] (412.04 → 412.05) [Measure worker waits and logical FFT traffic](scheduling-acceptance.md#worker-waits-and-fft-buffer-visits)
+  separately on matched CPU graphs with clean controls (#944).
+- [ ] (412.04 → 412.05) Separate transform batching from worker ownership
+  and compare additional transformations under matched memory, build
+  and binary costs.
 - [x] (290.06 → 259.07) [Check singular periodic systems and gradient fits](periodic-poisson.md)
   before automatic admission. Verify whole-component masks, range
   compatibility and the chosen gauge against independent SVDs (#918).
@@ -93,8 +97,11 @@ only to the paths named. The open steps below can proceed on CPU.
   Fourier constraint to CG (#936).
 - [x] (290.09 → 259.07) [Bind one CPU program for restarted GMRES](square-mri-solvers.md#cpu-execution)
   and compare native execution with the previous loop and LSQR.
-- [ ] (290.09 → 259.07) Validate derivative contracts and costs before
-  considering automatic entry for square systems.
+- [x] (290.09 → 259.07) [Compare converged GMRES data derivatives](square-mri-solvers.md#converged-right-hand-side-derivatives)
+  with a direct inverse on fixed invertible CPU chains. The direct method
+  won every request on this family. Keep GMRES explicit.
+- [ ] (290.09 → 259.07) Validate parameter-dependent and finite-step
+  derivatives. Compare further square systems before automatic entry.
 - [x] (287.01 → 287.02) [Lower channel routes and shared coefficients](local-sparse-contract.md#channel-routes-and-shared-coefficients)
   and compare CPU boundaries and both adjoints independently (#919).
 - [x] (287.01 → 287.02) [Lower products of shifted fields](local-sparse-contract.md#products-of-two-local-samples)
@@ -105,8 +112,10 @@ only to the paths named. The open steps below can proceed on CPU.
   and independently check all factor pullbacks, including tied inputs (#936).
 - [x] (287.01 → 287.03) [Lower smooth robust responses](local-sparse-contract.md#smooth-robust-stencil-responses)
   on real and complex CPU stencil sums with checked boundary rules.
-- [ ] (287.01 → 287.02) Support mixed degrees, independent factor
-  channels and general nonlinear compositions.
+- [x] (287.01 → 287.02) [Mix polynomial degrees and route independent factor channels](local-sparse-contract.md#mixed-degrees-and-independent-factor-channels)
+  through the CPU IR, generated adjoints and prebuilt bundles.
+- [ ] (287.01 → 287.02) Support general nonlinear compositions and
+  bound bundle growth for independently omitted terms.
 
 The live observer merged in #737 after the first campaign judgment.
 Actual GPU execution, device memory peaks and asynchronous behavior need
@@ -124,6 +133,7 @@ The remaining implementation work can proceed in parallel. The completed A40 com
   - [ ] Reuse sparse structure, shared expressions, caches and derivative workspace in native passes with #289.
   - [ ] Compose registered higher rules from #295 and reject missing rules with an actionable diagnostic.
 - [ ] **294.02** M2. Distinguish finite-step derivatives from sensitivities of converged solutions throughout the solver stack.
+  - [x] [Differentiate converged CPU GMRES in the data](square-mri-solvers.md#converged-right-hand-side-derivatives) through fixed invertible products. Check the adjoint, tangent and quadratic Hessian against explicit Fourier solutions.
   - [x] [Differentiate non-Cartesian weights and bases](signal-equations.md#stationary-fits-with-non-cartesian-weights-and-bases) alongside trajectories and coil maps (#905).
   - [x] [Differentiate a stationary fit twice](signal-equations.md#mixed-second-responses-at-a-stationary-fit) and verify the detached product against independent 2D and 3D refits (#909).
   - [x] [Differentiate finite CPU SignalModel steps](gauss-newton-steps.md#finite-and-stationary-responses-with-non-cartesian-sense) in reverse mode through a trainable non-Cartesian acquisition (#914).
@@ -186,12 +196,14 @@ The remaining implementation work can proceed in parallel. The completed A40 com
 - [x] **290.08** Evaluate mask- and boundary-aware transfer, smoothing and coarse correction on eligible problems. Verify convergence against the fine system.
   - [x] [Check connected aggregates and symmetric smoothing](screened-poisson.md) on fixed 2D face operators with positive shift and periodic or closed boundaries (#930).
 - [ ] **290.09** M3. Integrate native tapes, fused vectors, basis memory, precision and communication. Check converged and exposed finite-step derivatives including preconditioner dependence.
+  - [x] [Guard the implicit GMRES contract](square-mri-solvers.md#converged-right-hand-side-derivatives) with tiled rank checks, saved weight versions and independent convergence checks for each solve.
   - [x] [Run explicit restarted GMRES on one CPU operator program](square-mri-solvers.md#cpu-execution) with caller-owned basis storage and a checked residual on the returned iterate.
 - [ ] **290.10** Expose explicit methods and legal #259 choices, with #260 sharing where compatible. Report breakdown, restart, gauge, work, memory and refusal reasons.
 
 ### Stencils and mechanics · [#287](https://github.com/mcencini/mrlang/issues/287) · [evidence](mechanics-acceptance.md)
 
 - [ ] **287.01** M0. Complete the common local IR across differences, convolution, wavelets and learned priors. Encode offsets, channels, varying coefficients, boundaries, masks, spacing, nonlinear expressions and reach.
+  - [x] [Represent omitted factors and independent channels](local-sparse-contract.md#mixed-degrees-and-independent-factor-channels) in CPU stencil terms, including derivative masks and malformed IR refusal.
   - [x] [Route channels and share coefficient slots](local-sparse-contract.md#channel-routes-and-shared-coefficients) in static local terms (#919).
 - [ ] **287.02** M1. Generate CPU and GPU AOT passes for general 2D and 3D stencils, arbitrary offsets, derivatives and Laplacians. Reuse compatible libraries.
   - [x] [Generate strided CPU gathers](local-sparse-contract.md#decimated-cpu-stencils) on 2D and 3D grids and replay odd Haar bands with JIT disabled (#929).
@@ -211,6 +223,7 @@ The remaining implementation work can proceed in parallel. The completed A40 com
 - [ ] **173.01** Extend exact rewrite correspondence outside the normal rules to remaining gather, scatter, basis, map, sparse and local passes with checked premises.
 - [ ] **173.02** Attach theorem identifiers and guard certificates to MLIR rewrites. Evaluate MLIR hooks, SMT for shape, alias and index checks and Alive2 for supported LLVM fragments. Document trust boundaries.
 - [ ] **173.03** Establish memory and concurrency correspondence for emitted programs and schedules.
+  - [x] [Bound projection rows and private scratch](formal-verification.md#projected-cpu-epg-profile-writes) for the phased CPU profile worker at three widths. Test public empty projections and zero Jacobians.
   - [x] [Prove disjoint atomic tickets](formal-verification.md#cpu-epg-group-assignment-and-atomic-tickets) under explicit team and counter assumptions. Check actual fork and dispatch with simultaneous workers.
   - [x] [Prove coverage and exclusive signal writes](formal-verification.md#cpu-epg-signal-writes-across-vector-widths) for three CPU vector widths and test 59 tail and full lengths with Clang.
   - [x] [Verify routing of 84 ABI words and the voxel count](formal-verification.md#cpu-epg-launch-arguments-and-b1-reads) and inspect concrete native and ctypes launch packets (#936).
@@ -239,6 +252,7 @@ The remaining implementation work can proceed in parallel. The completed A40 com
 - [ ] **412.04** S4. Enumerate legal fusion, ownership, reduction, tiling, storage, recomputation, specialization, vectorization and unrolling alternatives, including mixed slab execution. Deduplicate and test bounded search against exhaustive small spaces and resource cliffs.
   - [x] [Force and validate all 156 runnable choices](scheduling-acceptance.md#cpu-coverage-at-equal-trial-budgets) in 24 synthetic runs and distinguish screening from final choice loss (#915).
 - [ ] **412.05** S5. Compare calibrated, diverse and pruned portfolios at equal build, binary, startup, workspace and trial budgets. Perturb calibration and preserve a legal fallback.
+  - [x] [Separate FFT buffer visits and worker waits](scheduling-acceptance.md#worker-waits-and-fft-buffer-visits) across two compilers and two affinity settings (#944).
   - [x] [Measure work distribution](scheduling-acceptance.md#four-worker-recheck) on two CPU builds with full trial costs. Keep the formula choice after the unstable 2D result (#941).
   - [x] [Check the 1,000-solve forecast](scheduling-acceptance.md#measuring-1000-additional-solves) against measured totals on both CPU builds, separating wins with and without a changed plan (#938).
   - [x] [Test a reuse threshold on complete CG solves](scheduling-acceptance.md#trial-payback-in-repeated-cpu-solves) across two CPU builds. It did not improve aggregate cost at either measured horizon (#931).
@@ -281,6 +295,7 @@ negative results. Each item below links back by issue number to phase 1.
 - [x] (259.10, 290.11) [Compare two shifts on a noisy masked image](screened-poisson.md#cpu-development-comparison) including setup, fine products, planned bytes and the plain CG win (#930).
 - [x] (290.03, 290.11) [Compare fixed-point coil completion and hard Fourier constraints](square-mri-solvers.md) with complex128 and SciPy references. Report the LSQR time and memory win despite more products (#936).
 - [x] (290.11) [Compare native and prior GMRES, LSQR and LSMR](square-mri-solvers.md#nonsymmetric-coil-consistency) on the same two calibrated equations. Include GMRES's larger workspace.
+- [x] (294.04, 290.11) [Measure CPU GMRES primal, forward, reverse and Hessian requests](square-mri-solvers.md#converged-right-hand-side-derivatives) against a direct complex128 solve at two grid sizes.
 - [ ] (259.10, 290.03, 290.11) Complete CPU solver comparisons and record which methods earned inclusion.
 - [ ] (287.08) Measure CPU halo, intermediate storage and realistic application costs.
 - [ ] (173.04–05) Check CPU numerical and uncertainty bounds against the implementation.

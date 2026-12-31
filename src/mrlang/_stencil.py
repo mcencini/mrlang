@@ -401,9 +401,11 @@ def _form(spec, missing):
         shape, shapes[j] = shapes[j], shape
         if selected:
             selected[j], channels = (
-                tuple(route[1] for route in mapping)
-                if mapping
-                else (0,) * len(offsets),
+                (
+                    tuple(route[1] for route in mapping)
+                    if mapping
+                    else (0,) * len(offsets)
+                ),
                 selected[j],
             )
             if mapping:

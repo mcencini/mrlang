@@ -19,6 +19,9 @@ refer to `src/tests/test_<name>.py` unless qualified.
   lowering and both generated adjoints (`stencil_routes`).
 - [x] [Multiply two shifted field samples](local-sparse-contract.md#products-of-two-local-samples)
   and support quadratic expressions with tied fields (`stencil_products`).
+- [x] [Mix polynomial degrees and channel counts](local-sparse-contract.md#mixed-degrees-and-independent-factor-channels)
+  in one local sum. Check omitted factors, partial derivatives, decimated
+  boundaries and bundles (`stencil_mixed`).
 - [x] [Apply real and complex smooth penalties and gradients](local-sparse-contract.md#smooth-robust-stencil-responses)
   to stencil sums. Check nested derivatives and JIT-off replay (`stencil_smooth`).
 - [x] [Generate local polynomial terms](local-sparse-contract.md#local-polynomial-expressions)
@@ -148,7 +151,7 @@ the repository root. Check for skipped compiler tests.
 export PYTHONPATH="$PWD/src:$PWD/src/tests" MRLANG_JIT=1
 export MRLANG_OPT="$PWD/build/compiler/mrlang-opt" CUDA_VISIBLE_DEVICES=''
 python -m pytest -q src/tests/test_{face_applications,dirichlet_poisson,mixed_poisson}.py
-python -m pytest -q src/tests/test_{stencil,stencil_routes,stencil_products,stencil_polynomials,stencil_smooth,stencil_strides,differences,vector_differences,face_flux,smooth_tv}.py
+python -m pytest -q src/tests/test_{stencil,stencil_routes,stencil_products,stencil_polynomials,stencil_mixed,stencil_smooth,stencil_strides,differences,vector_differences,face_flux,smooth_tv}.py
 python -m pytest -q src/tests/test_{elastic_steps,elastic_equilibrium,elastic_equilibrium_api}.py
 python -m pytest -q compiler/test/test_{local_stencil,stencil_lowering}.py
 MRLANG_LOCAL_SEED=287 python compiler/test/test_local_operator_contract.py -v

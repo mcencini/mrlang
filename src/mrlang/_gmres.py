@@ -7,7 +7,7 @@ from typing import NamedTuple
 
 import torch
 
-from . import _least_squares, _mix_solve, _native, _stream
+from . import _field_split, _least_squares, _mix_solve, _native, _stream
 from ._autograd import tracked
 from ._linop import FFT, Mix, Multiply, _Adjoint, _once, as_given
 from ._runtime import solver_library
@@ -207,7 +207,7 @@ def _check_factors(plan, state):
             if not torch.isfinite(w).all() or (w == 0).any():
                 raise ValueError("implicit GMRES needs finite nonzero diagonals")
             continue
-        for ix in _mix_solve._tiles(w.shape[:-2], min(1024, state // panel)):
+        for ix in _field_split._tiles(w.shape[:-2], min(1024, state // panel)):
             block = w[ix].cdouble()
             if not torch.isfinite(block).all():
                 raise ValueError("implicit GMRES needs finite Mix weights")
