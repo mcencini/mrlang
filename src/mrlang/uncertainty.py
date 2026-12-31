@@ -596,6 +596,30 @@ def _total(a: torch.Tensor, b: torch.Tensor) -> float:
     return float(sum(torch.dot(x.double(), y.double()) for x, y in parts))
 
 
+def _sum_voxel_products(into, a, b) -> None:
+    """Sum local gradient products, rounding only the completed voxel covariance."""
+    rows = []
+    for x, y in zip(a, b, strict=True):
+        x, y = (
+            torch.view_as_real(t.resolve_conj()) if t.is_complex() else t[..., None]
+            for t in (x, y)
+        )
+        shape = -1, into.numel(), x.shape[-1]
+        rows.append((x.reshape(shape), y.reshape(shape)))
+    # Batch rows and reduce one real component at a time. This avoids
+    # a vecdot launch for each row and bounds all widened temporaries.
+    for start in range(0, into.numel(), 1 << 15):
+        stop = min(start + (1 << 15), into.numel())
+        total = torch.zeros(stop - start, device=into.device, dtype=torch.float64)
+        for x, y in rows:
+            for i in range(0, x.shape[0], 8):
+                for c in range(x.shape[-1]):
+                    v = x[i : i + 8, start:stop, c].double()
+                    w = y[i : i + 8, start:stop, c].double()
+                    total += (v * w).sum(0)
+        into[start:stop].copy_(total)
+
+
 def _by_gradients(
     J: _Sensitivity, sources: Sequence[Noisy], outputs: _Outputs, test=None
 ) -> tuple[torch.Tensor, list[torch.Tensor]]:
@@ -610,7 +634,7 @@ def _by_gradients(
     along = [torch.zeros(outputs.voxels, **single) for _ in range(n if test else 0)]
 
     def summed(into, a, b) -> None:
-        """Their products over what belongs to a voxel."""
+        """Diagnostic products along one source draw over what belongs to a voxel."""
         for x, y in zip(a, b, strict=True):
             x, y = (
                 torch.view_as_real(t.resolve_conj()) if t.is_complex() else t[..., None]
@@ -653,7 +677,7 @@ def _by_gradients(
         del g
         for p, (i, k) in enumerate(outputs.pairs):
             if k == j:
-                (numbers if one else summed)(out[p], waits[i], waits[j])
+                (numbers if one else _sum_voxel_products)(out[p], waits[i], waits[j])
         waits = {i: v for i, v in waits.items() if last[i] > j}
     return out.reshape(-1, *outputs.space), along
 

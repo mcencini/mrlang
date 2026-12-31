@@ -1804,3 +1804,55 @@ def test_scalar_products_cancel_before_rounding(device):
     a = torch.tensor([2e20, 2e20], dtype=torch.float32, device=device)
     b = torch.tensor([2e20, -2e20], dtype=torch.float32, device=device)
     assert uncertainty._total(a, b) == 0.0
+
+
+def test_voxel_gradient_variance_small_products(device):
+    y = Noisy(torch.zeros(1024, 2, dtype=torch.float32, device=device))
+    weight = y.data.new_tensor(1e-23)
+    found = covariance(
+        lambda a: (a * weight).sum(dim=0),
+        y,
+        space=1,
+        method="gradients",
+        check=False,
+    )
+    expected = (1024 * weight.double().square()).float().expand(2)
+    assert bool((expected > 0).all())
+    torch.testing.assert_close(found.variance(0), expected, atol=0, rtol=0)
+
+
+def test_voxel_gradient_variance_rounds_after_all_sources(device):
+    a = Noisy(torch.zeros(2, dtype=torch.float32, device=device))
+    b = Noisy(torch.zeros_like(a.data))
+    weight = a.data.new_tensor(2e-23)
+    found = covariance(
+        lambda x, y: (x + y) * weight,
+        a,
+        b,
+        space=1,
+        method="gradients",
+        check=False,
+    )
+    expected = (2 * weight.double().square()).float().expand(2)
+    assert bool((expected > 0).all())
+    torch.testing.assert_close(found.variance(0), expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("kind", [torch.float32, torch.complex64])
+def test_voxel_products_cancel_before_rounding(device, kind):
+    a = torch.full((2, 5), 2e20, dtype=kind, device=device)
+    b = a.clone()
+    b[1].neg_()
+    out = torch.zeros(5, device=device)
+    uncertainty._sum_voxel_products(out, [a], [b])
+    assert torch.count_nonzero(out) == 0
+
+
+@pytest.mark.parametrize("kind", [torch.float32, torch.complex64])
+def test_voxel_products_row_and_voxel_tile_edges(device, kind):
+    a = torch.full((17, (1 << 15) + 1), 1e-23, dtype=kind, device=device)
+    out = torch.zeros(a.shape[1], device=device)
+    uncertainty._sum_voxel_products(out, [a], [a])
+    expected = (17 * a[0, 0].real.double().square()).float().expand_as(out)
+    assert bool((expected > 0).all())
+    torch.testing.assert_close(out, expected, atol=0, rtol=0)
