@@ -3,10 +3,13 @@
 import torch
 
 from ._autograd import live
-from ._cg_steps import cg_steps
+from ._cg_steps import _cg_solver, _check_steps
 from ._echoes import InversionMultiEcho, MultiEcho
 from ._joint import LookLocker, LookLockerT1
-from ._linop import FFT, Coils, LinearOperator, Sampling, _Compose, as_given
+from ._linop import FFT, Coils, LinearOperator, Sampling, _Compose, as_given, refilled
+from ._model import SignalModel
+from ._nufft import NUFFT
+from ._solvers import _dot
 
 
 def _fit_signal(model):
@@ -68,7 +71,7 @@ class _Normal(LinearOperator):
 
 
 def gauss_newton_steps(
-    model: MultiEcho | InversionMultiEcho | LookLocker,
+    model: MultiEcho | InversionMultiEcho | LookLocker | SignalModel,
     y: torch.Tensor,
     x0: torch.Tensor,
     *,
@@ -98,6 +101,13 @@ def gauss_newton_steps(
     and encoding inside the function transformed by torch.func when
     differentiating their parameters.
 
+    A SignalModel takes a real float32 start (*spatial, parameters).
+    Pass a pure differentiable contrast-last signal equation and either
+    no encoding or shared non-Cartesian SENSE acting on the contrast-first
+    stack. Use complex64 data in the resulting coordinates. This case
+    supports ordinary reverse mode including mixed and checkpointed
+    derivatives through coil maps, trajectory, weights and temporal basis.
+
     The Jacobian uses the signal expression in single precision, even
     where :func:`gauss_newton` may store an approximate derivative.
     Derivatives follow this finite algorithm, including the
@@ -118,8 +128,13 @@ def gauss_newton_steps(
         raise NotImplementedError(
             "encoded checkpointing supports autograd reverse mode only"
         )
-    lam = _fit_penalty(model, y, x0, lam, encoding)
-    signal = _fit_signal(model)
+    _check_steps(cg_iters, checkpoint_every)
+    if type(model) is SignalModel:
+        signal = _voxel_signal(model, y, x0, encoding)
+        lam = _penalty(lam)
+    else:
+        lam = _fit_penalty(model, y, x0, lam, encoding)
+        signal = _fit_signal(model)
     x = x0
     for _ in range(iters):
         prediction, pull = torch.func.vjp(signal, x)
@@ -128,17 +143,97 @@ def gauss_newton_steps(
         else:
             residual = _encoded(encoding, prediction, y)
         rhs = pull(residual)[0] - lam * (x - x0)
-        step = cg_steps(
-            _Normal(signal, x, pull, encoding, prediction),
-            rhs,
-            lam=lam,
-            iters=cg_iters,
-            checkpoint_every=checkpoint_every,
+        # Bind the linearization at each outer step for checkpoint
+        # replay. One real CG recurrence covers real and complex points.
+        normal = _Normal(signal, x, pull, encoding, prediction)
+        solve = _cg_solver(
+            lambda p, normal=normal: normal(p) + lam * p,
+            lambda r: (r, _dot(r, r)),
+            cg_iters,
+            checkpoint_every,
         )
+        step = solve(rhs, None)
         x = x + step
         if not bool(torch.isfinite(x).all()):
             raise ArithmeticError("nonfinite Gauss–Newton iterate")
     return x
+
+
+def _voxel_signal(model, y, x0, encoding):
+    # A finite response must retain the graph of the user equation at
+    # every iterate. The compiled stationary products freeze their point.
+    if torch.is_inference_mode_enabled():
+        raise RuntimeError("linearization needs autograd, use no_grad for evaluation")
+    if (
+        torch.autograd.forward_ad._current_level >= 0
+        or torch._C._are_functorch_transforms_active()
+    ):
+        raise NotImplementedError(
+            "SignalModel steps support autograd reverse mode only"
+        )
+    if any(hasattr(model.model, name) for name in ("jacobian", "A_jvp", "A_vjp")):
+        raise NotImplementedError("SignalModel steps require automatic derivatives")
+    for arg, dtype in ((x0, torch.float32), (y, torch.complex64)):
+        if (
+            arg.device.type != "cpu"
+            or arg.dtype != dtype
+            or arg.layout != torch.strided
+        ):
+            raise TypeError(f"expected a strided CPU tensor of dtype {dtype}")
+        if not arg.numel() or not torch.isfinite(arg).all():
+            raise ValueError("expected finite, nonempty data and start")
+    if not 2 <= x0.ndim <= 5:
+        raise ValueError("expected (*spatial, parameters) start")
+    shape = y.shape if encoding is None else _nufft_shape(encoding, x0, y)
+
+    def signal(p):
+        z = model.model(p)
+        if z.device.type != "cpu" or z.dtype not in (torch.float32, torch.complex64):
+            raise TypeError("expected a single-precision CPU signal")
+        if z.shape[:-1] != x0.shape[:-1] or (z.shape[-1], *z.shape[:-1]) != shape:
+            raise ValueError(
+                "expected a contrast-last equation matching the acquisition"
+            )
+        return model._frames_first(z)
+
+    return signal
+
+
+def _nufft_shape(encoding, x0, y):
+    if not isinstance(encoding, LinearOperator):
+        raise TypeError("expected a linear encoding")
+    encoding._renew()
+    parts = encoding._factors()
+    if tuple(map(type, parts)) != (NUFFT, Coils):
+        raise NotImplementedError("SignalModel steps require non-Cartesian SENSE")
+    n, coils = parts
+    if (
+        n.adjoint
+        or n.spatial != x0.shape[:-1]
+        or len(n.spatial) not in (2, 3)
+        or coils._ones != (1,)
+        or coils.pairs
+        or coils._rounded
+        or any(refilled(op) or "_written" in vars(op) for op in parts)
+    ):
+        raise ValueError("expected a forward NUFFT with shared full-precision maps")
+    maps = as_given(coils)
+    weight_type = None if n._sample_parameter is None else n._sample_parameter[1]
+    if (
+        n.traj.device.type != "cpu"
+        or n.traj.dtype != torch.float32
+        or maps.device.type != "cpu"
+        or maps.dtype != torch.complex64
+        or n._basis_dtype not in (None, torch.float32, torch.complex64)
+        or weight_type not in (None, torch.float32, torch.complex64)
+    ):
+        raise TypeError("expected single-precision CPU encoding parameters")
+    for value in (maps, n.traj, n.weights, n.basis):
+        if value is not None and not torch.isfinite(value).all():
+            raise ValueError("expected finite encoding parameters")
+    if y.shape != encoding.oshape:
+        raise ValueError(f"expected data of shape {encoding.oshape}")
+    return encoding.ishape
 
 
 def _encoded_shape(model, encoding):
@@ -194,6 +289,10 @@ def _fit_penalty(model, y, x0, lam, encoding=None):
             raise TypeError("expected complex64 CPU images")
         if tuple(arg.shape) != shape or not arg.numel():
             raise ValueError(f"expected a nonempty image of shape {shape}")
+    return _penalty(lam)
+
+
+def _penalty(lam):
     if isinstance(lam, torch.Tensor):
         if lam.device.type != "cpu" or lam.ndim or not lam.is_floating_point():
             raise ValueError("lam must be a real scalar on CPU")
