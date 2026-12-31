@@ -18,7 +18,7 @@ pytestmark = pytest.mark.skipif(
 CASES = (("packedBF16", "bf16", 3), ("packedFP16", "f16", 7))
 
 
-def vectorize(case):
+def vectorize(case, *flags):
     text, _ = translate(case)
     return subprocess.run(
         [
@@ -30,6 +30,7 @@ def vectorize(case):
             "-force-vector-width=4",
             "-force-vector-interleave=1",
             "-enable-interleaved-mem-accesses",
+            *flags,
             "-",
         ],
         input=text,
@@ -113,7 +114,7 @@ def extract(text, ty):
     )
     expected = template().substitute(
         BODY=body,
-        LAST=last,
+        ENTRY=template("-entry").substitute(LAST=last),
         OP=op,
         IMAGE_FACTOR=image_factor,
         WEIGHT_FACTOR=weight_factor,

@@ -1266,3 +1266,42 @@ It covers contiguous rows with full packets and optional scalar tails.
 Masked or partial vector operations, numerical equivalence, the production
 optimization pipeline, machine code and device execution remain outside
 the proof.
+
+## Masked vector tails
+
+[The masked test](../../compiler/test/test_masked_certificate.py) uses the same
+parallel products for 33, 34 and 35 columns in both formats. It adds
+`-enable-masked-interleaved-mem-accesses`,
+`-prefer-predicate-over-epilogue=predicate-dont-vectorize`,
+`-force-tail-folding-style=data-without-lane-mask`,
+`-mtriple=x86_64-unknown-linux-gnu` and `-mcpu=skylake-avx512` to the
+LLVM 18 test flags above. Only the IR is generated. The test runs on
+hosts without AVX-512 and leaves production compilation unchanged.
+
+The [worker](../../compiler/test/product-masked.ll.in) advances by four
+complex columns and exits at 36. It compares four column indices with the
+row width and duplicates each comparison bit for both components. The
+extractor checks that both masked loads and the masked store use that same
+eight-bit mask. For 33 columns only two physical lanes may access memory
+in the last packet. The other six must stay inactive even when the next
+row shares the same allocation.
+
+[MaskedAccess](../../verification/MriVerification/MaskedAccess.lean)
+proves that the packet start and lane index have disjoint bits, that the
+rounded loop bound is reachable, and that each real and imaginary component
+has exactly one active lane. It proves byte bounds for all enabled accesses
+and for the scalar fallback. The [Lean examples](../../verification/MriVerification/MaskedProducts.lean)
+reject 36 changes to the mask limit, vector exit, stride or destination.
+Another 26 changes fail extraction, including a changed shuffle and
+bypasses of each masked operand.
+
+```sh
+python -m pytest -q compiler/test/test_{vector,masked}_certificate.py
+(cd verification && lake build MriVerification.MaskedProducts)
+```
+
+The same ABI, allocation, worksharing and extraction assumptions apply.
+The proof relies on LLVM's masked intrinsic contract that an inactive
+lane performs no memory access. It covers these contiguous interleaved
+loads and stores. Gather/scatter operations, numerical results and
+machine code remain outside the proof.
