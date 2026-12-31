@@ -33,6 +33,7 @@ from ._epg import (
     POOLED,
     PROPERTIES,
     Tables,
+    _check_profile,
     _complete,
     _launches,
     driven_rows,
@@ -477,12 +478,15 @@ def _generated(tables, tissue, cotangent, kind, wrt=(), pools=None):
     names += ("D",) * ("diffusion" in kind) + ("velocity",) * ("flow" in kind)
     given = [maps[n].detach().to(torch.float32) for n in names]
     if tables.profile is not None:
-        given.append(tables.profile_on(device))
+        profile = tables.profile_on(device)
+        given.append(profile)
     driven = by_shims = None
     if "shims" in kind:
         driven = driven_rows(maps)
         by_shims = torch.zeros_like(driven)
         given.append(driven)
+    if device.type == "cpu" and tables.profile is not None:
+        _check_profile(table, profile, given[2], voxels, driven, pools is not None)
     if pools:
         given += [exchange.contiguous(), lines.contiguous()]
     numbers = _numbers(tables, count, semisolid, len(wrt))

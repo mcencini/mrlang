@@ -30,7 +30,7 @@ from contextlib import nullcontext
 
 import torch
 
-from ._autograd import plain
+from ._autograd import plain, plain_tensor
 from ._call import call
 from ._links import (
     BY_DELAY,
@@ -503,6 +503,10 @@ class Tables:
         cache = self.__dict__.setdefault("_profiles", {})
         key = str(device), whole
         if key not in cache:
+            if device.type == "cpu" and (
+                self.profile.ndim != 4 or not self.profile.shape[0]
+            ):
+                raise ValueError("invalid EPG profile positions")
             some = self.profile if whole else self.profile[0]
             cache[key] = some.contiguous().to(device)
         return cache[key]
@@ -1153,6 +1157,78 @@ def simulate(
     _launch(tables, tissue, signal, basis, kwrt, amplitude, chain, jacobian, kind)
 
 
+def _profile_input(t, rank, dtype, name, *, strided=False):
+    """Check the actual memref backing the profile calculation before reading it."""
+    t = plain_tensor(t).detach()
+    if (
+        t.device.type != "cpu"
+        or t.layout != torch.strided
+        or t.ndim != rank
+        or t.dtype != dtype
+        or t.is_neg()
+        or not t.numel()
+        or not (strided or t.is_contiguous())
+    ):
+        raise ValueError(f"invalid EPG {name} descriptor")
+    # The ABI passes data_ptr as the base, including any view offset. Only
+    # B1 may be strided, including a broadcast with a single stored element.
+    span = 1 + (t.numel() - 1) * t.stride(0) if strided else t.numel()
+    if (
+        4 * span > 2**63
+        or 4 * (t.storage_offset() + span) > t.untyped_storage().nbytes()
+        or t.data_ptr() % 4
+    ):
+        raise ValueError(f"invalid EPG {name} storage or alignment")
+    return t
+
+
+def _check_profile(fixed, profile, b1, voxels, driven, pools, *, whole=False):
+    """Runtime premises of IndirectAccess.profileByte in the generated CPU path."""
+    profile = _profile_input(profile, 4 if whole else 3, torch.float32, "profile")
+    shapes, bins, width = profile.shape[-3:]
+    if whole and (profile.shape[0] >= 2**31 or profile.shape[0] * voxels >= 2**63):
+        raise ValueError("invalid EPG profile position count")
+    if width != 8 or not 2 <= bins <= 2**28:
+        raise ValueError("EPG profiles need 2 to 2**28 knots with eight fields")
+    ids = _profile_input(fixed[0], 2, torch.int32, "pulse indices")
+    values = _profile_input(fixed[1], 2, torch.float32, "pulse values")
+    if ids.shape[1] < 6 or values.shape[1] < 9 or ids.shape[0] != values.shape[0]:
+        raise ValueError("invalid EPG profile pulse columns or rows")
+    first, last = torch.aminmax(ids[:, 5])
+    if int(first) < 0 or int(last) >= shapes:
+        raise ValueError("EPG pulse shape index outside profile")
+    b1 = _profile_input(b1, 1, torch.float32, "B1", strided=True)
+    if b1.numel() != voxels:
+        raise ValueError("EPG B1 size must match voxel count")
+
+    # The ordered clamps in readShape cannot remove NaN before fptosi.
+    # Bound every partial product, leaving room for f32 rounding. Reduce
+    # each input once, never a voxel-by-pulse array or a cached verdict.
+    def magnitude(x):
+        low, high = torch.aminmax(x)
+        return max(abs(float(low)), abs(float(high)), 1.0)
+
+    low, high = torch.aminmax(values[:, 8])
+    if not float(low) > 0:
+        raise ValueError("EPG profile knots per radian must be positive")
+    bound = max(float(high), 1.0) * magnitude(values[:, 1])
+    bound *= magnitude(b1 if b1.stride(0) else b1[:1])
+    if driven is not None:
+        driven = _profile_input(driven, 2, torch.float32, "transmit")
+        column = 7 if pools else 6
+        if ids.shape[1] <= column or driven.shape[1] != voxels or driven.shape[0] % 3:
+            raise ValueError("invalid EPG transmit dimensions")
+        shim = ids[:, column].long()
+        # Each shim occupies three rows, each array two triples (a pair
+        # of complex rotations and the power used for semisolid pools).
+        end = shim + 1 + ((ids[:, 0] & ARRAY) != 0)
+        if int(shim.min()) < 0 or int(end.max()) > driven.shape[0] // 3:
+            raise ValueError("EPG transmit index outside drive table")
+        bound *= magnitude(driven[::3])
+    if not bound <= 2**127:
+        raise ValueError("nonfinite or excessive EPG profile knot input")
+
+
 def _launch(
     tables,
     tissue,
@@ -1219,13 +1295,20 @@ def _launch(
     keep += [tissue[name] for name in (*PROPERTIES[3:7], "velocity") if name in tissue]
     if tables.profile is not None:
         whole = averages(kind, capacity)
-        keep.append(tables.profile_on(device, whole))
+        profile = tables.profile_on(device, whole)
+        keep.append(profile)
         if whole:  # the kernel adds to them
             signal.zero_()
             if jacobian is not None:
                 jacobian.zero_()
+    driven = None
     if "shims" in kind:
-        keep.append(driven_rows(tissue))
+        driven = driven_rows(tissue)
+        keep.append(driven)
+    if device.type == "cpu" and tables.profile is not None:
+        _check_profile(
+            fixed, profile, b1, voxels, driven, tables.lengths is not None, whole=whole
+        )
     keep += extra
     out = [torch.view_as_real(signal).flatten(-2)]
     if fit:

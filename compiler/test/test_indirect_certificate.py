@@ -79,7 +79,7 @@ def extract_move(text):
 
 def extract_profile(text):
     # Slice the real voxel worker at its gathered pointer operands. The
-    # shape-table input and pre-conversion FP value are runtime assumptions.
+    # checked shape, B1 and pulse inputs are guarded by _epg._check_profile.
     header, _, rest = text.partition("define internal void @mrlang_kernel_voxels(")
     if not rest:
         raise ValueError("missing EPG worker")
@@ -180,6 +180,11 @@ def test_reject_profile_mutations():
     text = profile()
     for old, new in (
         ("mul i64 %390, %75", "mul i64 %390, %76"),
+        ("i64 %106, i64 %87", "i64 %106, i64 %1"),
+        ("mul i64 %107, %53", "mul i64 %107, %48"),
+        ("ptr %392, i64 8", "ptr %392, i64 7"),
+        ("<4 x float> %400, %146", "<4 x float> %400, %128"),
+        ("<4 x float> %409, %396", "<4 x float> %409, %400"),
         ("ptr %70, i64 %448", "ptr %69, i64 %448"),
         ("@llvm.smin.v4i32(", "@llvm.smax.v4i32("),
         ("sext <4 x i32> %447", "zext <4 x i32> %447"),
