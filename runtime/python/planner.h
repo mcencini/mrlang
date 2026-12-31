@@ -91,11 +91,11 @@ PyObject *arrange_fits(arrange::Product product, arrange::Solve solve, int64_t a
     return nullptr;
   return object(arrange::fits(product, solve, asked, order));
 }
-PyObject *arrange_items(int64_t count, int64_t each, bool whole, arrange::Solve solve,
-                        int64_t asked) {
+PyObject *arrange_items(int64_t count, int64_t each, bool whole, bool brought,
+                        arrange::Solve solve, int64_t asked) {
   if (PyErr_Occurred())
     return nullptr;
-  return object(arrange::items(count, each, whole, solve, asked));
+  return object(arrange::items(count, each, whole, brought, solve, asked));
 }
 PyObject *arrange_turned(int64_t applications, int64_t copy, int64_t points, int64_t spare,
                          bool copies, bool lend, int asked) {

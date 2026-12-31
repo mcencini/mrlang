@@ -102,6 +102,8 @@ def test_unsliced_weight_update_in_cached_streamed_forward(inference):
                 assert moved[id(source)][1] is first
             w.mul_(0.25)
             torch.testing.assert_close(A(x), reference(), atol=2e-5, rtol=2e-5)
+            # With a split of its own, where the values have changed.
+            moved = _stream.find_split(A).cache["moved", device]
             assert moved[id(source)][1] is not first
 
 

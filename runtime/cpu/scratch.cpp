@@ -24,7 +24,10 @@
 namespace {
 
 constexpr size_t kPage = size_t(2) << 20;
-constexpr size_t kHeader = 64;         // before what the caller gets; keeps its alignment
+// Before what the caller gets, which starts at the border of a cache line: else a register
+// as wide as a line is read from two of them, every time.  malloc's large blocks start 16
+// bytes behind one.
+constexpr size_t kLine = 64, kHeader = kLine;
 constexpr size_t kSmall = 256 * 1024;  // malloc keeps those itself
 constexpr int kSlots = 64;
 
@@ -76,9 +79,9 @@ extern "C" {
 
 void *mrlang_take(uint64_t bytes) {
   // Refuse an unrepresentable payload and header before narrowing or adding.
-  if (bytes > std::numeric_limits<size_t>::max() - kHeader)
+  if (bytes > std::numeric_limits<size_t>::max() - kHeader - kLine)
     return nullptr;
-  size_t size = size_t(bytes) + kHeader;
+  size_t size = size_t(bytes) + kHeader + kLine;
   Block found{nullptr, 0};
   if (size >= kSmall) {
     Lock lock;
@@ -100,8 +103,10 @@ void *mrlang_take(uint64_t bytes) {
     if (!found.base)
       return nullptr;
   }
-  *static_cast<Block *>(found.base) = found;
-  return static_cast<char *>(found.base) + kHeader;
+  const uintptr_t end = reinterpret_cast<uintptr_t>(found.base) + kHeader + kLine - 1;
+  char *const data = reinterpret_cast<char *>(end / kLine * kLine);
+  *reinterpret_cast<Block *>(data - kHeader) = found;
+  return data;
 }
 
 void mrlang_give(void *data) {

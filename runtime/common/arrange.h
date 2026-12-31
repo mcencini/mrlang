@@ -124,11 +124,14 @@ inline int64_t fits(const Product &p, const Solve &s, int64_t asked, Asked order
   return size < p.image[0] ? size : 0;
 }
 
-/// Items with an operator each (_items.py), `each` entries; 0 for all together.
-inline int64_t items(int64_t count, int64_t each, bool whole, const Solve &s, int64_t asked) {
-  return !open(s.applications, asked) ? 0
-                                      : cost::items_at_once(s.card, count, each, whole, s.vectors,
-                                                            s.threads, asked > 1 ? asked : 0);
+/// Items with an operator each (_items.py), `each` entries; 0 for all together.  `brought`:
+/// see `cost::items_at_once`.
+inline int64_t items(int64_t count, int64_t each, bool whole, bool brought, const Solve &s,
+                     int64_t asked) {
+  if (!open(s.applications, asked))
+    return 0;
+  return cost::items_at_once(s.card, count, each, whole, brought, s.vectors, s.threads,
+                             asked > 1 ? asked : 0);
 }
 
 /// A solve on a card, one way or the other: seconds of its products, all places of the
