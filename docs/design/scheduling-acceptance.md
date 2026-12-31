@@ -631,3 +631,110 @@ The first capture used the opposite build order. The row format records
 each turn as timed calls, microseconds per timed call and total group
 wall time in microseconds, including warmup and sizing. Compare only
 complete pairs of processes per build.
+
+## Trial payback in repeated CPU solves
+
+The [reuse probe](../../bench/schedule_cpu_reuse.py) measures complete
+eight-step CG solves with a four-coil SENSE normal, two alternating
+right-hand sides and a 0.05 diagonal shift. Four useful solves run with
+the untimed rule. After those four, the available choices are to retain
+the normal or construct a replacement with 1 or 5 ms timing groups.
+The first replacement solve pays for operator construction, screening,
+the adaptive trial, binding and execution. All three paths then reuse
+their own operator. This addresses switching an already running workload
+with no saved wisdom. It does not measure a persistent cache hit.
+
+Each of the six #915 grids runs twice per library on four workers.
+The [first capture](data/cpu-reuse-concurrent.jsonl) overlapped builds.
+The [second](data/cpu-reuse-reversed.jsonl) reversed compiler order
+and overlapped tests. The [third](data/cpu-reuse.jsonl) followed the
+compiler work. These are 72 repeated observations of six development
+grids on one shared host. Each observation has four initial solves and
+100 more per alternative, interleaved in a seeded random order. All
+21,888 solves took eight iterations. The largest relative image error
+against a separate complex128 iteration using direct centered FFTs was
+2.36e−7 or less. This checks a finite trace, without assuming convergence.
+
+### Deciding before a trial
+
+Use the median time T of initial solves two through four, excluding
+first use. With R solves left and target B milliseconds, admit a trial
+only if a hypothetical 5% saving covers its nominal cost.
+
+```text
+0.05 R T ≥ 3 × 4 × (B + 2 T / 8)
+```
+
+Each of three turns sizes and warms a group for each of four finalists.
+T/8 includes solver overhead. The estimate omits screening and binding
+and does not guarantee a saving. The decision uses only those completed
+solves and requested reuse. Separate later times score the decision.
+All timings include the four common solves. A win means a strictly
+smaller total than keeping the rule. The last column sums elapsed time
+over all 72 observations.
+
+| Additional solves | Policy | Trials | Wins | Within 5% of best | Seconds |
+|---:|---|---:|---:|---:|---:|
+| 10 | Keep rule | 0 | 0 | 72 | 13.60 |
+| 10 | Always 1 ms | 72 | 0 | 4 | 19.96 |
+| 10 | Always 5 ms | 72 | 0 | 0 | 25.84 |
+| 100 | Keep rule | 0 | 0 | 56 | 45.79 |
+| 100 | Always 1 ms | 72 | 23 | 23 | 49.52 |
+| 100 | Admit 1 ms by reuse | 22 | 9 | 48 | 47.80 |
+| 100 | Always 5 ms | 72 | 10 | 6 | 55.41 |
+| 100 | Admit 5 ms by reuse | 0 | 0 | 56 | 45.79 |
+
+Both admission rules skipped every trial at ten additional solves.
+At 100, the 1 ms rule avoided 50 trials but missed 14 of the 23 observed
+wins. Only four of its nine wins used a different plan name. Variation
+between runs of the same plan can look like a benefit. The estimated
+cost alone cannot establish that an alternative plan will be faster.
+
+The replay also projects 1,000 additional solves by extending the
+measured sequence with its median after the first timed solve. At
+that horizon the 1 ms rule admits all trials. Its projected total
+was 282.36 seconds against 284.99 seconds for retaining the rule.
+This small projected difference varied by build and process. Keep the
+production policy unchanged. A useful next test would compare measured
+long workloads with different eligible alternatives at matched memory
+and build costs.
+
+### Reproduce the reuse comparison
+
+Run the following from the repository root to reproduce the table.
+Each file also supports `python -m bench.schedule_cpu_reuse --archive PATH`
+for separate library results.
+
+```python
+import json
+from bench.schedule_cpu_reuse import DATA, report
+
+results = []
+for name in ("cpu-reuse-concurrent", "cpu-reuse-reversed", "cpu-reuse"):
+    rows = (DATA / (name + ".jsonl")).read_text().splitlines()
+    results.extend(report(list(map(json.loads, rows))))
+for remaining in (10, 100, 1000):
+    runs = [r["stats"] for r in results if r["remaining"] == remaining]
+    for policy in runs[0]:
+        print(remaining, policy, [
+            sum(r[policy][k] for r in runs)
+            for k in ("trials", "paid", "near_best", "total_ms")
+        ])
+```
+
+To collect a fresh file, use the two matching kernel directories from
+[the adaptive trial build](#reproduce-the-timer-comparison). Disable
+wisdom for the entire process. The probe temporarily enables trial timing
+on the trial arms only and records all twelve final groups per trial.
+The public operator and launch settings must use the same library.
+
+```bash
+set -e
+export MRLANG_WISDOM=0 OMP_WAIT_POLICY=PASSIVE OMP_NUM_THREADS=4 MKL_NUM_THREADS=4
+for spec in g++:0 clang++:0 clang++:1 g++:1; do
+  MRLANG_KERNELS="$work/${spec%:*}" python -m bench.schedule_cpu_reuse \
+    --repeat "${spec#*:}"
+done > "$work/solves.jsonl"
+python -m bench.schedule_cpu_reuse --archive "$work/solves.jsonl"
+python -m pytest -q bench/test_schedule_cpu_reuse.py
+```
