@@ -34,9 +34,9 @@ and closures into a percentage.
 
 For a requirement that also calls for hardware measurements, check the
 host work independently. Its numbered box still needs all evidence in
-the original scope. Keep the 65 baseline IDs fixed. **40 remain open**
-after completing 173.02, 254.09, 259.01–10, 287.06, 290.01–11 and 412.03.
-Of these, 31 are in phase 1 and 9 in phase 2. The [CPU delivery review](solver-delivery.md)
+the original scope. Keep the 65 baseline IDs fixed. **39 remain open**
+after completing 173.02, 254.09, 259.01–10, 287.06–07, 290.01–11 and 412.03.
+Of these, 30 are in phase 1 and 9 in phase 2. The [CPU delivery review](solver-delivery.md)
 for #290 is complete. Its hardware requirements remain separate.
 
 These checks follow the original requirements. Checked examples apply
@@ -142,6 +142,7 @@ The remaining implementation work can proceed in parallel. The completed A40 com
 ### Differentiation · [#294](https://github.com/mcencini/mrlang/issues/294) · [evidence](derivative-acceptance.md)
 
 - [ ] **294.01** M1. Compile requested nested JVPs, VJPs, Hessian products and mixed derivatives through supported compositions without default dense matrices.
+  - [x] [Share compiled CPU signal products](signal-products.md) across contrast partitions, joint tissue and encoding perturbations and Hessian products.
   - [ ] Reuse sparse structure, shared expressions, caches and derivative workspace in native passes with #289.
   - [ ] Compose registered higher rules from #295 and reject missing rules with an actionable diagnostic.
 - [ ] **294.02** M2. Distinguish finite-step derivatives from sensitivities of converged solutions throughout the solver stack.
@@ -154,6 +155,7 @@ The remaining implementation work can proceed in parallel. The completed A40 com
   - [ ] Cover finite proximal and nonlinear iterations, checkpointing, recomputation and the declared treatment of line searches and adaptive steps on CPU and device.
   - [ ] Exercise refusal or explicit solution selection at rank loss, poor conditioning, changing active sets, nonunique roots and nonconvergence.
 - [ ] **294.03** M3. Carry the same derivative request through uncertainty, training, dynamics, partitioning, custom extensions, preconditioners and precision. Report coverage, assumptions, tolerances and fallback. Keep discrete, continuous and event sensitivities distinct.
+  - [x] [Check reuse in training loss, uncertainty, discrete dynamics and preconditioned solves](signal-products.md).
 
 ### Precision · [#254](https://github.com/mcencini/mrlang/issues/254) · [evidence](precision-acceptance.md)
 
@@ -249,9 +251,11 @@ The remaining implementation work can proceed in parallel. The completed A40 com
   - [x] Verify the decimated transpose with clamped and periodic preimages, routed products and coarse coefficients (#929).
 - [ ] **287.04** Integrate TV, TGV and other eligible priors and solver steps. Retain independent comparisons with existing implementations.
 - [ ] **287.05** M2. Propagate reach, fuse and tile with halos. Price overlap, layout, traffic, cache, shared memory and registers. Compare direct, separable and transform routes only for equivalent operators.
+  - [x] [Plan repeated scalar CPU stencils and tiled energy](stencil-planning.md). Compare direct, separable and FFT routes. Broader native fusion remains open.
 - [x] **287.06** Validate #258 halo exchange, ownership, synchronization and time blocking without changing the update order or treating coupled tiles as independent solves.
   - [x] [Exchange owned rows and transpose their communication](stencil-halos.md) for finite CPU Jacobi updates. Check blocking and preserve ordering.
-- [ ] **287.07** Integrate memory, solver and derivative planning with reach, legality, tiling and fallback diagnostics and explicit scheduling controls.
+- [x] **287.07** Integrate memory, solver and derivative planning with reach, legality, tiling and fallback diagnostics and explicit scheduling controls.
+  - [x] [Expose reach, legal schedules, fallback, memory after solver reservations and derivative checks](stencil-planning.md).
 
 ### Compiler verification · [#173](https://github.com/mcencini/mrlang/issues/173) · [evidence](verification-acceptance.md)
 
