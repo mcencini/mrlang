@@ -103,7 +103,7 @@ class LifetimeTests(unittest.TestCase):
         for sizes in itertools.product(range(1, 4), repeat=3):
             # Independent per-byte check over every placement up to a
             # disjoint allocation. Non-neighbouring arrays may overlap.
-            def fits(n):
+            def fits(n, sizes=sizes):
                 choices = [range(n - size + 1) for size in sizes]
                 for a, b, c in itertools.product(*choices):
                     middle = set(range(b, b + sizes[1]))

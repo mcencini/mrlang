@@ -129,7 +129,7 @@ def audit(manifest, files):
     for case in cases:
         if set(case) != {"group", "ordinal", "way", "subset"}:
             raise ValueError("invalid case fields")
-        if not integer(case["ordinal"]) or type(case["subset"]) is not bool:
+        if not integer(case["ordinal"]) or not isinstance(case["subset"], bool):
             raise ValueError("invalid case metadata")
         ids.add((case["group"], case["ordinal"], case["way"]))
     if not cases or len(ids) != len(cases):

@@ -35,7 +35,7 @@ def _check(rows, most):
     if not 1 <= len(rows) <= 12:
         raise ValueError("supply 1 to 12 reductions for exhaustive enumeration")
     for r in rows:
-        if not isinstance(r, Reduction) or type(r.adds) is not bool:
+        if not isinstance(r, Reduction) or not isinstance(r.adds, bool):
             raise ValueError("expected a reduction with a boolean initial add flag")
         if not 2 <= len(r.inputs) <= most:
             raise ValueError("each reduction needs at least two items and must fit")
