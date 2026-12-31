@@ -1282,6 +1282,16 @@ columns in the scalar loop. Its phi node starts at zero on fallback and
 at 32 after vector execution. The extractor reads this resume point,
 the vector exit and the scalar exit independently.
 
+The Ubuntu [job log](https://github.com/mcencini/mrlang/actions/runs/52981318704/job/164057736323)
+showed four independent multiply pairs in the opposite issue order.
+For example, the scalar workers computed the imaginary product before
+the real product and still subtracted imaginary from real. The checker
+accepts the complete original worker or a second exact template generated
+by swapping these four pairs of definitions and remapping their sole
+uses. The operands of each addition and subtraction still name exactly
+the same expressions in the same order. No memory, branch, mask or
+shuffle instructions are relaxed. The masked tests use the same check.
+
 [VectorAccess](../../verification/MriVerification/VectorAccess.lean)
 proves that the vector loop stops on a four-column boundary and the
 scalar tail starts at the first unprocessed column. Each column has a
