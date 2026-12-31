@@ -78,7 +78,14 @@ namespace mrlang_lines MRLANG_LOCAL {
 #ifdef __CUDACC__
 struct alignas(8) cplx { float x, y; };
 #else
-struct cplx { float x, y; };
+/* Written by halves: GCC 12 leaves a loop that writes such a number whole at one number at a
+ * time (0.65 for 0.20 ns a product with AVX-512, 0.65 for 0.24 with AVX2). */
+struct cplx {
+
+	float x, y;
+
+	cplx& operator=(const cplx& v) { x = v.x; y = v.y; return *this; }	/* no constructor: still an aggregate */
+};
 #endif
 
 MRLANG_DEVICE cplx cmul(cplx a, cplx b) { cplx c; c.x = a.x * b.x - a.y * b.y; c.y = a.x * b.y + a.y * b.x; return c; }
