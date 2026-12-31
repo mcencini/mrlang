@@ -7,6 +7,7 @@ share a voxel are then the lanes of a vector."""
 import math
 import os
 import pathlib
+import subprocess
 import sys
 
 import pytest
@@ -437,3 +438,33 @@ def test_ill_formed_simulations_are_refused(tmp_path):
     without = _epg.epg_form((1,), False, False, False, 0)
     with pytest.raises(_compile.CompileError, match="needs a B1 map"):
         run(without.replace("array<i64: 1>", "array<i64: 2>"))
+
+
+def test_a_form_becomes_the_same_code_every_time(tmp_path):
+    """Remembered choices go by the bytes of a library.  Cells of the tape were once
+    gone through by address, which differs from one process to the next."""
+    args = {
+        "pi": "?x?xi32", "pv": "?x?xf32", "si": "?x?xi32", "st": "?x?xf32",
+        "f": "?x?x?xf32", "t1": "?xf32", "t2": "?xf32", "b1": "?xf32", "n": None,
+        "y": "?x?xf32", "ar": "?xf32", "ai": "?xf32", "ch": "?x?xf32",
+        "j": "?x?x?xf32", "to": "?x?xf64", "bt": "?x?xf32", "ke": "?x?xf32",
+        "le": None,
+    }  # fmt: skip
+    types = [f"memref<{t}>" if t else "index" for t in args.values()]
+    taken = ", ".join(f"%{a}: {t}" for a, t in zip(args, types, strict=True))
+    form = tmp_path / "form.mlir"
+    form.write_text(
+        f"func.func @back({taken}) {{\n"
+        "  mri.epg pulses(%pi, %pv) samples(%si, %st, %f) tissue(%t1, %t2, %b1)"
+        " states(%n) signal(%y) jacobian(%ar, %ai, %ch, %j) back(%to, %bt, %ke, %le)"
+        f" {{wrt = array<i64: 0, 1>, capacity = 0 : i64}} : {', '.join(types)}\n"
+        "  return\n}\n"
+    )
+    opt = _compile.tool(
+        "MRLANG_OPT", str(SRC.parent / "build" / "compiler" / "mrlang-opt")
+    )
+    run = [opt, str(form), "--mri-lower-epg=lanes=8"]
+    found = {
+        subprocess.run(run, capture_output=True, check=True).stdout for _ in range(4)
+    }
+    assert len(found) == 1
