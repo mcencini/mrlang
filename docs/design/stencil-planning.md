@@ -107,6 +107,9 @@ Arbitrary mixed operator graphs, native cross-kernel fusion,
 multidimensional partition search and distributed schedule selection
 remain outside this CPU scope.
 
+Arrays on a card are accepted. `cache_bytes` then defaults to 0: tiles are
+chosen for the memory budget only, and each step is a launch of its own.
+
 ## Development measurements
 
 Run `python src/tests/bench_stencil_plan.py` with the CPU compiler and

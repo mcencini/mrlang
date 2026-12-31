@@ -106,6 +106,12 @@ class Pointwise:
             peak = max(peak, len(live) + 1)
         return peak
 
+    def needs_library(self):
+        """Whether a card has no instruction for a part of this, and the compiler no
+        way to write it out."""
+        double = self.dtype in (torch.float64, torch.complex128)
+        return double and any(op in _UNARY - {"sqrt"} for op, *_ in self.ops)
+
     @functools.cached_property
     def _columns(self):
         return tuple(self._partial(i) for i in range(len(self.outputs)))

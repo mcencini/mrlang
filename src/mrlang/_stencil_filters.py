@@ -1,4 +1,4 @@
-"""Correspondence for centred convolutions and learned CPU penalties."""
+"""Correspondence for centred convolutions and learned penalties."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import itertools
 import torch
 from torch import nn
 
+from ._stencil import on_one
 from ._stencil_operators import _Routes
 
 
@@ -24,8 +25,8 @@ def _filter(
     adjoint=False,
 ):
     """Cross-correlation on selected spatial axes, keeping batch fixed."""
-    if x.device.type != "cpu" or w.device.type != "cpu" or x.dtype != w.dtype:
-        raise ValueError("use CPU input and filter with matching dtype")
+    if not on_one(x, w) or x.dtype != w.dtype:
+        raise ValueError("use input and filter of one dtype on one device")
     rank = x.ndim - 2
     outputs, local, *shape = w.shape
     inputs = groups * local
@@ -94,17 +95,17 @@ class Convolution(nn.Module):
 
 
 class LearnedPotential(nn.Module):
-    """WCRR applied on complete CPU volumes using generated filter adjoints."""
+    """WCRR applied on complete volumes using generated filter adjoints."""
 
     def __init__(self, net):
         super().__init__()
         self.net = net
 
     def _run(self, x, sigma, energy, gradient):
-        if x.ndim != 5 or x.dtype != torch.float32 or x.device.type != "cpu":
-            raise ValueError("use real CPU f32 batch, channels and three axes")
-        if self.net.beta.device.type != "cpu":
-            raise ValueError("expected a CPU model")
+        if x.ndim != 5 or x.dtype != torch.float32 or not on_one(x):
+            raise ValueError("use real f32 batch, channels and three axes")
+        if self.net.beta.device != x.device:
+            raise ValueError("expected the model on the field's device")
         net = self.net
         beta, scale = net._levels(x, sigma)
         turns = len(net._turns)

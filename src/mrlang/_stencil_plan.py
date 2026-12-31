@@ -1,4 +1,4 @@
-"""Plan whole or streaming CPU execution of synchronous scalar stencils."""
+"""Plan whole or streaming execution of synchronous scalar stencils."""
 
 from __future__ import annotations
 
@@ -74,7 +74,7 @@ def _derivative(x, w):
 def _fft(x, w, shifts, steps):
     # The gather x[p + d] is convolution by a delta at -d.
     index = tuple(
-        torch.tensor([(-delta) % n for delta in column], device="cpu")
+        torch.tensor([(-delta) % n for delta in column], device=x.device)
         for column, n in zip(zip(*shifts, strict=True), x.shape, strict=True)
     )
     kernel = w.new_zeros(x.shape).index_put(index, w, accumulate=True)
@@ -119,7 +119,7 @@ class StencilPlan:
         if (
             x.shape != self.shape
             or x.dtype != self.dtype
-            or x.device.type != "cpu"
+            or x.device != w.device
             or x.layout != torch.strided
         ):
             raise ValueError("field layout, shape, dtype or device differs from plan")
@@ -129,7 +129,7 @@ class StencilPlan:
             raise ValueError("separable taps must remain fixed")
         if not self.derivative and _derivative(x, w):
             raise ValueError("replan for derivatives")
-        limit = _slab()
+        limit = _slab(x.device)
         if limit is not None and (len(x) + c.parts - 1) // c.parts > limit:
             raise ValueError("stencil plan exceeds memory slab, replan")
         if c.peak_bytes > _stream.budget(x.device):
@@ -157,11 +157,11 @@ class StencilPlan:
             out = x.real.new_zeros(()) if reduce else x.new_empty(x.shape)
             for i in range(c.parts):
                 owner = Part(i, c.parts).range(n)
-                rows = _window(owner, n, left, right, periodic[0], depth)
+                rows = _window(owner, n, left, right, periodic[0], depth, x.device)
                 y = x.index_select(0, rows)
                 for k in reversed(range(depth)):
                     taps = w.index_select(1, rows) if w.ndim > 1 else w
-                    target = _window(owner, n, left, right, periodic[0], k)
+                    target = _window(owner, n, left, right, periodic[0], k, x.device)
                     take = (target - rows[0]).remainder(n)
                     y = stencil(
                         y, taps, self.offsets, periodic, clamp=clamp
@@ -175,14 +175,23 @@ class StencilPlan:
         return x
 
 
-def _slab():
+def _slab(device):
     settings = _stream._SETTINGS.get()
-    if settings.device is not None and torch.device(settings.device).type != "cpu":
-        raise ValueError("stencil plans require CPU memory settings")
+    given = settings.device
+    if given is not None and torch.device(given).type != device.type:
+        raise ValueError("memory settings are for another device than the field's")
     limit = settings.slab
     if limit is not None and (not _integer(limit) or limit < 1):
         raise ValueError("slab must be a positive row limit")
     return limit
+
+
+def _cached(cache_bytes, device):
+    """The bytes a tile may have to stay in a cache.  What a card's cache keeps of a
+    tile between two launches is not known: tiles there are for memory alone."""
+    if cache_bytes is not None:
+        return cache_bytes
+    return 1 << 20 if device.type == "cpu" else 0
 
 
 def _work(n, parts, steps, block, reach, wrap):
@@ -296,10 +305,10 @@ def plan_stencil_steps(
     representation="auto",
     parts=None,
     block=None,
-    cache_bytes=1 << 20,
+    cache_bytes=None,
     reduction="none",
 ):
-    """Choose a CPU scalar stencil schedule without running or compiling it.
+    """Choose a scalar stencil schedule without running or compiling it.
 
     Call the result with a same-shaped field. For a finite stencil use
     reduction="none", or "energy" to return half the squared output norm.
@@ -327,20 +336,21 @@ def plan_stencil_steps(
     if parts is not None and (not _integer(parts) or not 1 <= parts <= len(field)):
         raise ValueError("parts must be between 1 and the number of rows")
     if (
-        not _integer(cache_bytes)
-        or cache_bytes < 1
+        cache_bytes is not None
+        and (not _integer(cache_bytes) or cache_bytes < 1)
         or reduction not in ("none", "energy")
     ):
         raise ValueError("expected positive cache_bytes and reduction none or energy")
     if representation not in ("direct", "fft", "separable", "auto"):
         raise ValueError("unknown stencil representation")
+    cache_bytes = _cached(cache_bytes, field.device)
     reach = tuple(
         (max(0, -min(col)), max(0, max(col))) for col in zip(*shifts, strict=True)
     )
     cap = _stream.budget(field.device)
     ad = _derivative(field, weights)
     n = len(field)
-    limit = _slab()
+    limit = _slab(field.device)
     if limit is not None and parts and (n + parts - 1) // parts > limit:
         raise ValueError("pinned parts exceeds memory slab")
     minimum = 1 if limit is None else (n + limit - 1) // limit
