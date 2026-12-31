@@ -9,7 +9,7 @@ from typing import NamedTuple
 import torch
 
 from . import _least_squares as ls
-from . import _poisson, _stream
+from . import _poisson, _screened, _stream
 from ._autograd import live, tracked
 from ._linop import LinearOperator, Mix, _Adjoint, as_given
 
@@ -28,7 +28,7 @@ class LeastSquares:
 
 
 class Decision(NamedTuple):
-    result: ls.LeastSquaresResult | _poisson.PoissonResult
+    result: ls.LeastSquaresResult | _poisson.PoissonResult | _screened.ScreenedResult
     precision: str | None
     peak_gram_bytes: int
     refusals: tuple[str, ...]
@@ -108,7 +108,7 @@ def _budget(memory):
 
 
 def solve(
-    problem: LeastSquares | _poisson.PeriodicPoisson,
+    problem: LeastSquares | _poisson.PeriodicPoisson | _screened.ScreenedPoisson,
     *,
     memory: int | str | None = None,
     accuracy: float = 1e-5,
@@ -120,7 +120,11 @@ def solve(
     implicit: bool = False,
     precond: str | None = None,
 ) -> Decision:
-    """Solve a LeastSquares or PeriodicPoisson problem on CPU.
+    """Solve a LeastSquares, PeriodicPoisson or ScreenedPoisson problem on CPU.
+
+    ScreenedPoisson runs fixed-data double precision CG with optional
+    Jacobi or two_level scaling. Check .result for the fine residual
+    after rounding to the load dtype, coarse size and product count.
 
     PeriodicPoisson requires an explicit gauge and supports only direct
     double-precision Fourier inversion on fixed data. Inspect .result for
@@ -158,6 +162,37 @@ def solve(
     direct factors, .peak_planned_bytes for the largest modeled attempt
     and .refusals for alternatives rejected during selection.
     """
+    if isinstance(problem, _screened.ScreenedPoisson):
+        ls._settings(0, accuracy, iters, check, None, False, False)
+        if (
+            implicit is not False
+            or method not in ("auto", "cg")
+            or precision not in ("auto", "double")
+        ):
+            raise ValueError(
+                "screened systems require fixed data and double precision CG"
+            )
+        if optimize not in ("memory", "latency"):
+            raise ValueError("expected latency or memory")
+        if precond not in (None, "auto", "jacobi", "two_level"):
+            raise ValueError(
+                "expected screened precond=None, auto, jacobi or two_level"
+            )
+        if method != "cg" and precond not in (None, "auto"):
+            raise ValueError("pin CG to require a screened preconditioner")
+        with _stream.memory(budget=_budget(memory), device="cpu"):
+            result, refusals = _screened.solve(
+                problem,
+                accuracy,
+                iters,
+                check,
+                precond,
+                optimize == "memory",
+                _stream.budget(torch.device("cpu")),
+            )
+        return Decision(
+            result, "double", 0, refusals, peak_planned_bytes=result.state_bytes
+        )
     if isinstance(problem, _poisson.PeriodicPoisson):
         ls._settings(0, accuracy, iters, check, None, False, False)
         if implicit is not False or precond is not None:
@@ -174,7 +209,9 @@ def solve(
             )
         return Decision(result, "double", 0, (), peak_planned_bytes=result.state_bytes)
     if not isinstance(problem, LeastSquares):
-        raise TypeError("expected a LeastSquares or PeriodicPoisson problem")
+        raise TypeError(
+            "expected a LeastSquares, PeriodicPoisson or ScreenedPoisson problem"
+        )
     a, b, damp = problem.encoding, problem.data, problem.damp
     ls._settings(damp, accuracy, iters, check, None, True, implicit)
     if not damp:
