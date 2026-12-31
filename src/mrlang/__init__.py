@@ -24,6 +24,7 @@ from . import design, nets, priors, trains, uncertainty
 from ._across import joint_series
 from ._adam import adam
 from ._adaptive_cg import adaptive_cg
+from ._adaptive_stages import adaptive_echo_fit, adaptive_proximal
 from ._algebra import (
     Identity,
     Zero,
@@ -195,6 +196,8 @@ __all__ = [
     "cg",
     "gmres",
     "adaptive_cg",
+    "adaptive_echo_fit",
+    "adaptive_proximal",
     "cg_plan",
     "field_split",
     "cg_steps",
