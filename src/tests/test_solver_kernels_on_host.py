@@ -46,6 +46,8 @@ def card(library, monkeypatch):
     there = types.SimpleNamespace(**vars(solver_library("cpu")))
     there.mrlang_cpu_layer = on_card("layer")
     there.mrlang_cpu_each = on_card("each")
+    for name in ("descent", "halve", "unhalve"):
+        setattr(there, f"mrlang_cpu_{name}", on_card(name))
     there.mrlang_cpu_least_squares = on_card("least_squares")
     there.mrlang_cpu_least_squares_cg = on_card("least_squares_cg")
     there.mrlang_cpu_small = on_card("small")
@@ -541,3 +543,35 @@ def test_the_timed_choice(least):
     )
     timed = {t.method for t in plan.trials if t.rejection is None}
     assert timed == {"cg", "lsqr", "lsmr"} and plan.method in timed
+
+
+@pytest.mark.parametrize("held", ["whole", "in halves", "tied"])
+def test_adam(card, monkeypatch, held):
+    """Every number by itself, with moments in halves, and those of a ball together."""
+    monkeypatch.setattr(_native, "halved_history", lambda x: held == "in halves")
+    x, y = cplx(2, 700, seed=1), cplx(2, 700, seed=2)
+    prior = P.Ball(0.9, joint_axes=0) if held == "tied" else None
+
+    def solve():
+        def loss(x):
+            return (x - y).abs().square().sum()
+
+        with torch.enable_grad():
+            return mr.adam(loss, x, iters=20, step=0.05, prior=prior)
+
+    want = solve()
+    # Halves: in the last bit of a single, which says what a number is rounded to.
+    limit = 5e-5 if held == "in halves" else 1e-6
+    assert rel(card(solve), want) < limit and rel(x, want) > 0.1
+
+
+def test_halves(card):
+    """Runs of an array in half precision, the last of them short, and back."""
+    x = cplx(1000, seed=1) * torch.logspace(-6, 6, 1000)
+    x[256:512] = 0
+    want = _native.halve(x)
+    got = card(lambda: _native.halve(x))
+    assert torch.equal(got.view(torch.int32), want.view(torch.int32))
+    back = _native.unhalve(want, x.shape)
+    assert torch.equal(card(lambda: _native.unhalve(want, x.shape)), back)
+    assert rel(back, x) < 1e-3
