@@ -6,7 +6,7 @@ import torch
 
 from . import _least_squares as ls
 from . import _stream
-from ._linop import Mix, _Adjoint, as_given
+from ._linop import LinearOperator, Mix, _Adjoint, as_given
 from ._precision_solve import Decision, LeastSquares, _budget, solve
 
 
@@ -55,8 +55,18 @@ def solve_many(
     precision: str = "auto",
     iters: int = 100,
     check: int = 5,
+    recycle: int | None = None,
 ) -> tuple[Decision, ...]:
-    """Solve independent fixed CPU Mix acquisitions with a common damping.
+    """Solve fixed CPU acquisitions with a common positive damping.
+
+    Explicit method="recycled_cg" with recycle=k projects each new
+    acquisition onto at most k prior directions before native CG.
+    This accepts paired least-squares encodings, including Cartesian
+    SENSE. Reuse lasts only for this call. No automatic reuse or AD.
+    Each decision reports the rank used and the next basis action.
+
+    Plain CG, LSQR and LSMR pins run independently on the same supported
+    encodings. Direct and automatic selection require Mix or its adjoint.
 
     Supply data shaped (count, *encoding.oshape). Returns one decision per
     acquisition. Direct solves can share a factorization within the call.
@@ -68,7 +78,16 @@ def solve_many(
         raise TypeError("expected a LeastSquares problem")
     a, b, damp = problem.encoding, problem.data, problem.damp
     matrix = a.op if type(a) is _Adjoint else a
-    if type(matrix) is not Mix:
+    recycled = method == "recycled_cg"
+    if not recycled and recycle is not None:
+        raise ValueError("recycle requires explicit method='recycled_cg'")
+    if not isinstance(a, LinearOperator):
+        raise TypeError("expected a linear encoding")
+    if (
+        not recycled
+        and method not in ("cg", "lsqr", "lsmr")
+        and type(matrix) is not Mix
+    ):
         raise TypeError("solve_many requires a fixed dense Mix or its adjoint")
     if (
         not isinstance(b, torch.Tensor)
@@ -81,6 +100,13 @@ def solve_many(
     ls._settings(damp, accuracy, iters, check, None, True, False)
     if not damp:
         raise ValueError("need positive damping")
+    if recycled:
+        from . import _recycled_cg
+
+        if precision != "auto" or optimize != "latency":
+            raise ValueError("recycled CG uses fixed precision and explicit storage")
+        with _stream.memory(budget=_budget(memory), device="cpu"):
+            return _recycled_cg.solve(problem, recycle, accuracy, iters, check)
     options = dict(
         accuracy=accuracy,
         optimize=optimize,
@@ -89,19 +115,19 @@ def solve_many(
         check=check,
     )
     count = len(b)
-    weights = as_given(matrix)
     pinned = method == "direct" or precision != "auto"
     grouped = (
-        count > 1
+        type(matrix) is Mix
+        and count > 1
         and optimize == "latency"
         and method in ("auto", "direct")
-        and (pinned or min(weights.shape[:2]) <= iters)
+        and (pinned or min(as_given(matrix).shape[:2]) <= iters)
     )
     refusal = ()
     with _stream.memory(budget=_budget(memory), device="cpu"):
         if grouped:
             # Add an independent leading axis without duplicating weights.
-            joint = Mix(weights, (count, *matrix.ishape), axis=matrix.axis + 1)
+            joint = Mix(as_given(matrix), (count, *matrix.ishape), axis=matrix.axis + 1)
             if type(a) is _Adjoint:
                 joint = joint.H
             try:
