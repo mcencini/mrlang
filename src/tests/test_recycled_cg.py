@@ -163,15 +163,9 @@ def test_diagnostics():
 
 if __name__ == "__main__":
     torch.set_num_threads(1)
-    from test_problem_jacobi import problem as imaging
+    from bench_recycled_cg import related
 
     p, _, _ = task()
-    q = imaging()
-    axis = torch.linspace(-1, 1, 64)
-    q2 = q.encoding(torch.exp(-9 * ((axis[:, None] - 0.2) ** 2 + axis**2)).cfloat())
-    related = torch.stack(
-        [q.data, q2, q.data + q2, 1j * q2, 0.3 * q.data - 0.1j * q2, -q.data]
-    )
     for name, problem in (
         ("span", p),
         (
@@ -186,7 +180,7 @@ if __name__ == "__main__":
                 p.damp,
             ),
         ),
-        ("six_coils", mr.LeastSquares(q.encoding, related, q.damp)),
+        ("six_coils", related()),
     ):
         methods = [
             partial(mr.solve_many, problem, method="cg", check=1, iters=300),

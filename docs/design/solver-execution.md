@@ -139,7 +139,8 @@ in control of supported distributed normal products.
 The [multi-RHS contract](block-krylov-contract.md) requires independent
 coefficients and stopping for independent traces. `solve_many` can share
 a fixed direct factorization. Iterative pins preserve independent
-recurrences. No finite trace is batched into a shared Krylov subspace
+recurrences. [Explicit recycled CG](mix-acquisitions.md#explicit-recycled-cg)
+uses a projected start only for fixed, independent systems. No finite trace is batched into a shared Krylov subspace
 or silently substituted by a recycled solve. General distributed Krylov
 vectors, additional derivative modes, GPU and packaged builds require
 separate evidence.
