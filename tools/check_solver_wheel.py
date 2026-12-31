@@ -1,4 +1,4 @@
-"""Run CPU solver checks against an installed wheel with no compiler on PATH.
+"""Check CPU solvers or precision in an installed wheel with no compiler on PATH.
 
 Run with python -I tools/check_solver_wheel.py from a matching source tree.
 The test files come from that tree. Only wheel code and its own native
@@ -34,7 +34,25 @@ SUITES = (
 )
 
 
+PRECISION = (
+    "operator_precision",
+    "jacobian_precision",
+    "precision_solve",
+    "precision_cancellation",
+    "solve_accuracy",
+    "tune_dictionary",
+    "dictionary_storage",
+    "compact_dictionary",
+    "refined_dictionary",
+    "dictionary_calibration",
+)
+
+
 def check():
+    if sys.argv[1:] not in ([], ["--precision"]):
+        sys.exit("Use --precision for the CPU precision tests")
+    precision = bool(sys.argv[1:])
+    suites = PRECISION if precision else SUITES
     if not sys.flags.isolated or not __debug__:
         sys.exit("Run python -I without -O")
     for key in list(os.environ):
@@ -93,6 +111,16 @@ def check():
             str(tests),
         ]
 
+        if precision:
+            # Developer-only compiler lowering tests run outside the wheel.
+            args.extend(
+                [
+                    "-k",
+                    "not test_selected_form_lowers_with_original_arithmetic "
+                    "and not test_block_mlir",
+                ]
+            )
+
         class Coverage:
             def __init__(self):
                 self.skipped = []
@@ -103,15 +131,19 @@ def check():
 
         coverage = Coverage()
         code = pytest.main(
-            args + [str(tests / f"test_{s}.py") for s in SUITES], plugins=[coverage]
+            args + [str(tests / f"test_{s}.py") for s in suites], plugins=[coverage]
         )
         if code:
             sys.exit(code)
         if coverage.skipped:
-            sys.exit(f"Solver checks skipped {coverage.skipped}")
+            sys.exit(f"CPU checks skipped {coverage.skipped}")
         if _runtime.jit_compile_count() or _runtime.jit_enabled():
             sys.exit("Unexpected dynamic compilation")
-        print("Installed CPU solvers passed with zero JIT compilations")
+        print(
+            "Installed CPU",
+            "precision" if precision else "solvers",
+            "passed with zero JIT compilations",
+        )
 
 
 if __name__ == "__main__":
