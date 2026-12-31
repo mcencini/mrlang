@@ -20,6 +20,11 @@ the same number of steps of the same method from the same data:
 ``kernels`` against ``whole`` is what goes away between the parts; ``encoding`` against
 ``whole`` is what a compiler of encodings alone would leave.  Cases in which that is
 little stay in.  Errors are the distance to the result of ``pytorch``, and to the truth.
+``mr.cg`` and ``mr.admm`` solve the places along a sampled readout as
+the problems of their own that they are, each with its own steps of conjugate gradients.
+Stopped after equally many, their image is another one, nearer to the solution: 0.6 % for
+``cg`` on a processor, where cost and residual are lower.  With ``MRLANG_PLACES=0`` it is
+6e-5.
 Time and memory come from processes of their own, memory as in ``ablation.py``: beyond
 the inputs, for a repeated solve with all that is kept between solves.  Simulated data;
 the sizes are none of issue 412's."""
@@ -564,6 +569,8 @@ def run(args) -> None:
         if made:
             raise SystemExit(f"{case}: {made}")
         for stage in args.stages:
+            if case == "cg" and stage == "kernels":
+                continue  # there is no other kernel
             what = (SOLVES | FITS)[case]
             row = {
                 "schemaVersion": 1,
