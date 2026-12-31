@@ -281,3 +281,42 @@ def test_a_real_image_without_a_phase():
     assert torch.equal(R(x), x.real + 0j) and torch.equal(R.H(x), x.real + 0j)
     with pytest.raises(ValueError, match="shape"):
         mr.RealImage(None)
+
+
+def test_native_real_domains():
+    """Compare every short word to an independent domain and slot count."""
+    from itertools import product
+
+    bind = _real_filter.real_filter_library("cpu").mrlang_cpu_real_bind
+    for length in range(1, 8):
+        vector = ctypes.c_int * length
+        for word in product(range(4), repeat=length):
+            slots = vector()
+            got = bind(vector(*word), length, slots)
+            # Split at every inverse. A complete segment must have one
+            # forward, real weights before it and arbitrary weights after.
+            segments = "".join("wzFI"[v] for v in word).split("I")
+            expected = []
+            n = 0
+            valid = not segments[-1].strip("w")
+            for part in segments[:-1]:
+                left, _, right = part.partition("F")
+                if part.count("F") != 1 or left.strip("w"):
+                    valid = False
+                    break
+                expected.extend([2 * n] * len(left) + [-1])
+                expected.extend([2 * n + 1] * len(right) + [-1])
+                n += bool(right)
+            if not valid or not n:
+                assert not got
+            else:
+                assert got == n
+                assert list(slots) == expected + [2 * n] * len(segments[-1])
+
+
+def test_native_real_filter_extent_overflow():
+    lib = _real_filter.real_filter_library("cpu")
+    problem = _real_filter._Problem(images=2**59, axes=3, filters=1)
+    problem.n[:] = (2, 3, 8)
+    assert lib.mrlang_cpu_real_filter(ctypes.byref(problem), None, None, None)
+    assert b"overflows" in lib.mrlang_cpu_real_filter_error()

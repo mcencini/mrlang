@@ -1866,3 +1866,52 @@ def test_voxel_products_row_and_voxel_tile_edges(device, kind):
     expected = (17 * a[0, 0].real.double().square()).float().expand_as(out)
     assert bool((expected > 0).all())
     torch.testing.assert_close(out, expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("units", [(1e-9, 1e3), (1e12, 1e-15), (1e-18, 1e15), (1, 1)])
+def test_the_units_of_data_and_outputs_do_not_matter(device, units):
+    """Probes against sums in double precision of the same draws, and numbers against
+    the covariance itself."""
+    data, made = units
+    g = torch.Generator().manual_seed(3)
+    psi = positive(4) * data**2
+    w = torch.randn(2, 4, dtype=torch.complex128, generator=g) * (made / data)
+    y = torch.randn(4, 30, dtype=torch.complex128, generator=g) * (10 * data)
+    y = Noisy(y.to(torch.complex64).to(device), coils=psi)
+    by = w.to(torch.complex64).to(device)
+
+    def program(y):
+        return torch.tensordot(by, y, 1)
+
+    found = covariance(program, y, space=1, joint=True, method="probes", probes=20)
+    e = torch.stack([y.draw(0, 0, k) for k in range(20)]).cpu().to(w.dtype)
+    e = torch.view_as_real(torch.einsum("ab,kbn->kan", w, e))
+    e = e.movedim(-1, 2).flatten(1, 2)
+    expect = torch.einsum("kin,kjn->ijn", e, e) / 20
+    size = expect.diagonal().mean()
+    for (i, j), m in zip(found.pairs, found.maps.cpu().double(), strict=True):
+        assert float((m - expect[i, j]).abs().max()) < 1e-5 * size
+    assert max(found.linearity) < 1e-5
+
+    one = covariance(lambda y: program(y)[:, 0], y, space=0)
+    expect = (w @ psi @ w.mH).diagonal().real
+    for k in range(2):
+        for part in ("re", "im"):
+            assert float(one.variance((0, k, part))) == pytest.approx(
+                float(expect[k]), rel=1e-5
+            )
+
+
+@pytest.mark.parametrize("recorded", [True, False])
+def test_a_program_that_writes_into_its_data(recorded):
+    def program(y):
+        y *= 2.0
+        return y
+
+    data = torch.ones(3, 5, dtype=torch.complex64)
+    with torch.set_grad_enabled(recorded):
+        with pytest.raises(RuntimeError, match="writes into its data"):
+            covariance(program, Noisy(data, 0.1))
+        found = replicas(program, Noisy(data, 0.1), count=400)
+    assert bool((data == 1).all())
+    assert found.maps.mean() == pytest.approx(0.04, rel=0.1)

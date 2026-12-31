@@ -727,6 +727,18 @@ class Composed(LinearOperator):
         call = getattr(self._lib, "mrlang_lines_any_call", None)
         return None if call is None else (call, [0, 0, self._passes.at, 0, 0], 3)
 
+    @property
+    def in_loop(self):
+        """On a card: what the loop of a solver starts without coming back to Python
+        (``_runtime._Lines``), and as in ``called`` its numbers and the output's place.
+        """
+        step = getattr(self._lib, "mrlang_lines_any_step", None)
+        if step is None:
+            return None
+        if "loop" not in self._kept:
+            self._kept["loop"] = _runtime._lines_of([(self._lib, step)])
+        return self._kept["loop"], [0, 0, self._passes.at, 0, 0], 3
+
     def by_places(self):
         """``called`` for a product in which every place along the first axis of the
         image is a problem of its own, as along the readout: what one place more
