@@ -1,0 +1,151 @@
+Samples of a bin in the order given (samples-in-order.patch on main b876e3a3 = order1) against main b876e3a3 (main2).
+(a) encodings made anew from the same tensors, (b) A, A^H, N: [median, least, most ms, peak MiB], (c) making a plan and the adjoint, then N of one shot by its form.
+A40, driver and card as in the other files; alone on the card.
+
+main2 b876e3a3ccbe77269215aa11ea688e8967cef9d2
+21:25:03
+inactive
+active
+0
+ 21:25:03 up 2 days, 13:17,  2 users,  load average: 1.84, 1.65, 3.57
+== (a) main2
+
+c10-54: 16 encodings of the same tensors, 6 calls each
+  calls to mean of their encoding                median 4.50e-07  min 4.41e-07  max 4.60e-07  above 2e-6: 0 of 96
+  means of two encodings                         median 3.22e-06  min 3.13e-06  max 3.31e-06  above 2e-6: 120 of 120
+  one call to double                             median 2.83e-06  min 2.80e-06  max 2.88e-06  above 2e-6: 96 of 96
+  mean of an encoding to double                  median 2.80e-06  min 2.77e-06  max 2.84e-06  above 2e-6: 16 of 16
+  one call to mean of the other encodings        median 2.39e-06  min 2.36e-06  max 2.45e-06  above 2e-6: 16 of 16
+  mean of all encodings to double                median 1.72e-06  min 1.72e-06  max 1.72e-06  above 2e-6: 0 of 1
+
+c00-55: 16 encodings of the same tensors, 6 calls each
+  calls to mean of their encoding                median 8.28e-07  min 6.69e-07  max 1.17e-06  above 2e-6: 0 of 96
+  means of two encodings                         median 1.61e-06  min 1.24e-06  max 2.14e-06  above 2e-6: 6 of 120
+  one call to double                             median 1.60e-06  min 1.37e-06  max 2.13e-06  above 2e-6: 1 of 96
+  mean of an encoding to double                  median 1.37e-06  min 1.19e-06  max 1.62e-06  above 2e-6: 0 of 16
+  one call to mean of the other encodings        median 1.47e-06  min 1.19e-06  max 1.68e-06  above 2e-6: 0 of 16
+  mean of all encodings to double                median 7.83e-07  min 7.83e-07  max 7.83e-07  above 2e-6: 0 of 1
+
+c10-55: 16 encodings of the same tensors, 6 calls each
+  calls to mean of their encoding                median 7.96e-07  min 6.32e-07  max 1.35e-06  above 2e-6: 0 of 96
+  means of two encodings                         median 1.04e-06  min 8.03e-07  max 1.36e-06  above 2e-6: 0 of 120
+  one call to double                             median 1.37e-06  min 1.20e-06  max 1.69e-06  above 2e-6: 0 of 96
+  mean of an encoding to double                  median 1.10e-06  min 1.03e-06  max 1.17e-06  above 2e-6: 0 of 16
+  one call to mean of the other encodings        median 1.06e-06  min 8.86e-07  max 1.47e-06  above 2e-6: 0 of 16
+  mean of all encodings to double                median 8.31e-07  min 8.31e-07  max 8.31e-07  above 2e-6: 0 of 1
+== (a) order1
+
+c10-54: 16 encodings of the same tensors, 6 calls each
+  calls to mean of their encoding                median 4.51e-07  min 4.42e-07  max 4.60e-07  above 2e-6: 0 of 96
+  means of two encodings                         median 2.85e-07  min 2.78e-07  max 2.92e-07  above 2e-6: 0 of 120
+  one call to double                             median 2.82e-06  min 2.81e-06  max 2.84e-06  above 2e-6: 96 of 96
+  mean of an encoding to double                  median 2.79e-06  min 2.79e-06  max 2.79e-06  above 2e-6: 16 of 16
+  one call to mean of the other encodings        median 4.95e-07  min 4.90e-07  max 5.04e-07  above 2e-6: 0 of 16
+  mean of all encodings to double                median 2.78e-06  min 2.78e-06  max 2.78e-06  above 2e-6: 1 of 1
+
+c00-55: 16 encodings of the same tensors, 6 calls each
+  calls to mean of their encoding                median 8.30e-07  min 6.44e-07  max 1.06e-06  above 2e-6: 0 of 96
+  means of two encodings                         median 5.00e-07  min 4.17e-07  max 5.95e-07  above 2e-6: 0 of 120
+  one call to double                             median 1.49e-06  min 1.26e-06  max 1.79e-06  above 2e-6: 0 of 96
+  mean of an encoding to double                  median 1.25e-06  min 1.20e-06  max 1.32e-06  above 2e-6: 0 of 16
+  one call to mean of the other encodings        median 8.77e-07  min 7.56e-07  max 1.04e-06  above 2e-6: 0 of 16
+  mean of all encodings to double                median 1.21e-06  min 1.21e-06  max 1.21e-06  above 2e-6: 0 of 1
+
+c10-55: 16 encodings of the same tensors, 6 calls each
+  calls to mean of their encoding                median 7.83e-07  min 6.18e-07  max 1.23e-06  above 2e-6: 0 of 96
+  means of two encodings                         median 5.21e-07  min 3.92e-07  max 9.07e-07  above 2e-6: 0 of 120
+  one call to double                             median 1.32e-06  min 1.16e-06  max 1.74e-06  above 2e-6: 0 of 96
+  mean of an encoding to double                  median 1.04e-06  min 9.96e-07  max 1.18e-06  above 2e-6: 0 of 16
+  one call to mean of the other encodings        median 8.68e-07  min 6.93e-07  max 1.24e-06  above 2e-6: 0 of 16
+  mean of all encodings to double                median 9.80e-07  min 9.80e-07  max 9.80e-07  above 2e-6: 0 of 1
+== (b), (c): median, least, most ms (and peak MiB)
+main2 run 0: {"case": "256^2", "samples": 205824, "A": [0.312, 0.31, 0.321, 14.4], "A^H": [0.388, 0.384, 0.399, 2.4], "N": [0.168, 0.166, 0.171, 0.5]}
+main2 run 0: {"case": "192^3", "samples": 2304000, "A": [13.425, 13.407, 13.428, 246.6], "A^H": [18.323, 18.296, 18.34, 159.5], "N": [31.39, 31.362, 31.416, 177.0]}
+main2 run 0: {"case": "256^3", "samples": 6144000, "A": [36.057, 36.047, 36.09, 626.0], "A^H": [46.518, 46.341, 46.535, 378.0], "N": [82.549, 82.262, 82.89, 424.9]}
+main2 run 0: {"plan": "256^2", "samples": 205824, "samples_per_grid_point": 3.14, "plan_ms": [1.765, 1.583, 1.805], "adjoint_ms": [0.147, 0.144, 0.155], "peak_on_card_mib": [32.0, 32.0, 32.0]}
+main2 run 0: {"plan": "256^2", "samples": 20480, "samples_per_grid_point": 0.31, "plan_ms": [1.642, 1.511, 1.7], "adjoint_ms": [0.137, 0.133, 0.141], "peak_on_card_mib": [32.0, 32.0, 32.0]}
+main2 run 0: {"plan": "192^3", "samples": 2304000, "samples_per_grid_point": 0.33, "plan_ms": [7.063, 7.001, 7.141], "adjoint_ms": [2.311, 2.307, 2.321], "peak_on_card_mib": [220.0, 220.0, 220.0]}
+main2 run 0: {"plan": "192^3", "samples": 20736000, "samples_per_grid_point": 2.93, "plan_ms": [12.439, 12.423, 12.551], "adjoint_ms": [7.962, 7.961, 7.966], "peak_on_card_mib": [690.0, 690.0, 690.0]}
+main2 run 0: {"plan": "192^3", "samples": 38400000, "samples_per_grid_point": 5.43, "plan_ms": [25.513, 25.422, 25.592], "adjoint_ms": [13.454, 13.435, 13.469], "peak_on_card_mib": [1254.0, 1254.0, 1254.0]}
+order1 run 0: {"case": "256^2", "samples": 205824, "A": [0.311, 0.308, 0.325, 14.4], "A^H": [0.395, 0.385, 0.404, 2.4], "N": [0.169, 0.166, 0.177, 0.5]}
+order1 run 0: {"case": "192^3", "samples": 2304000, "A": [13.456, 13.383, 13.475, 246.6], "A^H": [18.261, 18.245, 18.287, 159.5], "N": [31.491, 31.489, 31.541, 177.0]}
+order1 run 0: {"case": "256^3", "samples": 6144000, "A": [36.028, 35.994, 36.041, 626.0], "A^H": [46.468, 46.3, 46.545, 378.0], "N": [82.493, 82.403, 83.138, 424.9]}
+order1 run 0: {"plan": "256^2", "samples": 205824, "samples_per_grid_point": 3.14, "plan_ms": [1.807, 1.695, 1.829], "adjoint_ms": [0.151, 0.147, 0.157], "peak_on_card_mib": [32.0, 32.0, 32.0]}
+order1 run 0: {"plan": "256^2", "samples": 20480, "samples_per_grid_point": 0.31, "plan_ms": [1.708, 1.544, 1.747], "adjoint_ms": [0.139, 0.134, 0.147], "peak_on_card_mib": [32.0, 32.0, 32.0]}
+order1 run 0: {"plan": "192^3", "samples": 2304000, "samples_per_grid_point": 0.33, "plan_ms": [7.293, 7.265, 7.354], "adjoint_ms": [2.309, 2.309, 2.311], "peak_on_card_mib": [220.0, 220.0, 220.0]}
+order1 run 0: {"plan": "192^3", "samples": 20736000, "samples_per_grid_point": 2.93, "plan_ms": [14.819, 14.59, 14.863], "adjoint_ms": [7.928, 7.925, 7.933], "peak_on_card_mib": [694.0, 694.0, 694.0]}
+order1 run 0: {"plan": "192^3", "samples": 38400000, "samples_per_grid_point": 5.43, "plan_ms": [28.793, 28.654, 29.251], "adjoint_ms": [13.362, 13.354, 13.437], "peak_on_card_mib": [1260.0, 1260.0, 1260.0]}
+main2 run 1: {"case": "256^2", "samples": 205824, "A": [0.312, 0.309, 0.321, 14.4], "A^H": [0.387, 0.382, 0.397, 2.4], "N": [0.169, 0.167, 0.172, 0.5]}
+main2 run 1: {"case": "192^3", "samples": 2304000, "A": [13.525, 13.47, 13.547, 246.6], "A^H": [18.328, 18.326, 18.353, 159.5], "N": [31.586, 31.561, 31.623, 177.0]}
+main2 run 1: {"case": "256^3", "samples": 6144000, "A": [36.081, 36.063, 36.105, 626.0], "A^H": [46.577, 46.528, 46.61, 378.0], "N": [82.856, 82.541, 83.223, 424.9]}
+main2 run 1: {"plan": "256^2", "samples": 205824, "samples_per_grid_point": 3.14, "plan_ms": [1.789, 1.669, 2.942], "adjoint_ms": [0.148, 0.143, 0.15], "peak_on_card_mib": [32.0, 32.0, 32.0]}
+main2 run 1: {"plan": "256^2", "samples": 20480, "samples_per_grid_point": 0.31, "plan_ms": [1.647, 1.481, 1.686], "adjoint_ms": [0.135, 0.131, 0.16], "peak_on_card_mib": [32.0, 32.0, 32.0]}
+main2 run 1: {"plan": "192^3", "samples": 2304000, "samples_per_grid_point": 0.33, "plan_ms": [6.277, 6.246, 6.292], "adjoint_ms": [2.327, 2.317, 2.333], "peak_on_card_mib": [220.0, 220.0, 220.0]}
+main2 run 1: {"plan": "192^3", "samples": 20736000, "samples_per_grid_point": 2.93, "plan_ms": [12.301, 12.283, 12.527], "adjoint_ms": [8.026, 8.024, 8.033], "peak_on_card_mib": [690.0, 690.0, 690.0]}
+main2 run 1: {"plan": "192^3", "samples": 38400000, "samples_per_grid_point": 5.43, "plan_ms": [24.487, 24.41, 24.923], "adjoint_ms": [13.435, 13.43, 13.454], "peak_on_card_mib": [1254.0, 1254.0, 1254.0]}
+order1 run 1: {"case": "256^2", "samples": 205824, "A": [0.311, 0.31, 0.322, 14.4], "A^H": [0.393, 0.387, 0.405, 2.4], "N": [0.168, 0.166, 0.172, 0.5]}
+order1 run 1: {"case": "192^3", "samples": 2304000, "A": [13.52, 13.459, 13.529, 246.6], "A^H": [18.296, 18.275, 18.306, 159.5], "N": [31.527, 31.486, 31.558, 177.0]}
+order1 run 1: {"case": "256^3", "samples": 6144000, "A": [36.064, 36.037, 36.106, 626.0], "A^H": [46.497, 46.459, 46.541, 378.0], "N": [82.702, 82.446, 82.836, 424.9]}
+order1 run 1: {"plan": "256^2", "samples": 205824, "samples_per_grid_point": 3.14, "plan_ms": [1.831, 1.649, 2.893], "adjoint_ms": [0.151, 0.147, 0.159], "peak_on_card_mib": [32.0, 32.0, 32.0]}
+order1 run 1: {"plan": "256^2", "samples": 20480, "samples_per_grid_point": 0.31, "plan_ms": [1.72, 1.688, 1.748], "adjoint_ms": [0.137, 0.133, 0.149], "peak_on_card_mib": [32.0, 32.0, 32.0]}
+order1 run 1: {"plan": "192^3", "samples": 2304000, "samples_per_grid_point": 0.33, "plan_ms": [7.29, 7.253, 7.352], "adjoint_ms": [2.316, 2.312, 2.33], "peak_on_card_mib": [220.0, 220.0, 220.0]}
+order1 run 1: {"plan": "192^3", "samples": 20736000, "samples_per_grid_point": 2.93, "plan_ms": [14.709, 14.695, 14.749], "adjoint_ms": [7.953, 7.921, 7.986], "peak_on_card_mib": [694.0, 694.0, 694.0]}
+order1 run 1: {"plan": "192^3", "samples": 38400000, "samples_per_grid_point": 5.43, "plan_ms": [28.508, 28.399, 28.92], "adjoint_ms": [13.36, 13.35, 13.395], "peak_on_card_mib": [1260.0, 1260.0, 1260.0]}
+main2 run 2: {"case": "256^2", "samples": 205824, "A": [0.312, 0.31, 0.32, 14.4], "A^H": [0.384, 0.379, 0.395, 2.4], "N": [0.168, 0.167, 0.171, 0.5]}
+main2 run 2: {"case": "192^3", "samples": 2304000, "A": [13.551, 13.454, 13.553, 246.6], "A^H": [18.319, 18.297, 18.334, 159.5], "N": [31.585, 31.555, 31.591, 177.0]}
+main2 run 2: {"case": "256^3", "samples": 6144000, "A": [36.203, 36.067, 36.236, 626.0], "A^H": [46.58, 46.56, 46.706, 378.0], "N": [82.933, 82.548, 83.293, 424.9]}
+main2 run 2: {"plan": "256^2", "samples": 205824, "samples_per_grid_point": 3.14, "plan_ms": [1.784, 1.69, 1.996], "adjoint_ms": [0.149, 0.147, 0.152], "peak_on_card_mib": [32.0, 32.0, 32.0]}
+main2 run 2: {"plan": "256^2", "samples": 20480, "samples_per_grid_point": 0.31, "plan_ms": [1.645, 1.54, 1.684], "adjoint_ms": [0.139, 0.135, 0.145], "peak_on_card_mib": [32.0, 32.0, 32.0]}
+main2 run 2: {"plan": "192^3", "samples": 2304000, "samples_per_grid_point": 0.33, "plan_ms": [6.938, 6.854, 7.186], "adjoint_ms": [2.323, 2.319, 2.333], "peak_on_card_mib": [220.0, 220.0, 220.0]}
+main2 run 2: {"plan": "192^3", "samples": 20736000, "samples_per_grid_point": 2.93, "plan_ms": [12.273, 12.224, 12.294], "adjoint_ms": [8.021, 7.995, 8.035], "peak_on_card_mib": [690.0, 690.0, 690.0]}
+main2 run 2: {"plan": "192^3", "samples": 38400000, "samples_per_grid_point": 5.43, "plan_ms": [24.421, 24.144, 24.664], "adjoint_ms": [13.458, 13.447, 13.467], "peak_on_card_mib": [1254.0, 1254.0, 1254.0]}
+order1 run 2: {"case": "256^2", "samples": 205824, "A": [0.309, 0.307, 0.317, 14.4], "A^H": [0.394, 0.383, 0.405, 2.4], "N": [0.169, 0.167, 0.172, 0.5]}
+order1 run 2: {"case": "192^3", "samples": 2304000, "A": [13.462, 13.444, 13.473, 246.6], "A^H": [18.27, 18.254, 18.292, 159.5], "N": [31.62, 31.512, 31.69, 177.0]}
+order1 run 2: {"case": "256^3", "samples": 6144000, "A": [36.067, 36.034, 36.223, 626.0], "A^H": [46.495, 46.488, 46.648, 378.0], "N": [82.793, 82.492, 82.863, 424.9]}
+order1 run 2: {"plan": "256^2", "samples": 205824, "samples_per_grid_point": 3.14, "plan_ms": [1.857, 1.683, 2.918], "adjoint_ms": [0.15, 0.146, 0.152], "peak_on_card_mib": [32.0, 32.0, 32.0]}
+order1 run 2: {"plan": "256^2", "samples": 20480, "samples_per_grid_point": 0.31, "plan_ms": [1.71, 1.676, 1.748], "adjoint_ms": [0.137, 0.128, 0.142], "peak_on_card_mib": [32.0, 32.0, 32.0]}
+order1 run 2: {"plan": "192^3", "samples": 2304000, "samples_per_grid_point": 0.33, "plan_ms": [6.523, 6.394, 6.623], "adjoint_ms": [2.323, 2.312, 2.327], "peak_on_card_mib": [220.0, 220.0, 220.0]}
+order1 run 2: {"plan": "192^3", "samples": 20736000, "samples_per_grid_point": 2.93, "plan_ms": [14.869, 14.786, 15.4], "adjoint_ms": [7.989, 7.986, 7.998], "peak_on_card_mib": [694.0, 694.0, 694.0]}
+order1 run 2: {"plan": "192^3", "samples": 38400000, "samples_per_grid_point": 5.43, "plan_ms": [28.989, 28.742, 29.378], "adjoint_ms": [13.379, 13.363, 13.401], "peak_on_card_mib": [1260.0, 1260.0, 1260.0]}
+main2 run 3: {"case": "256^2", "samples": 205824, "A": [0.313, 0.31, 0.319, 14.4], "A^H": [0.387, 0.382, 0.402, 2.4], "N": [0.169, 0.167, 0.172, 0.5]}
+main2 run 3: {"case": "192^3", "samples": 2304000, "A": [13.509, 13.495, 13.535, 246.6], "A^H": [18.309, 18.286, 18.326, 159.5], "N": [31.589, 31.561, 31.609, 177.0]}
+main2 run 3: {"case": "256^3", "samples": 6144000, "A": [36.068, 36.059, 36.146, 626.0], "A^H": [46.762, 46.623, 46.87, 378.0], "N": [82.986, 82.679, 83.306, 424.9]}
+main2 run 3: {"plan": "256^2", "samples": 205824, "samples_per_grid_point": 3.14, "plan_ms": [1.778, 1.638, 2.916], "adjoint_ms": [0.147, 0.145, 0.153], "peak_on_card_mib": [32.0, 32.0, 32.0]}
+main2 run 3: {"plan": "256^2", "samples": 20480, "samples_per_grid_point": 0.31, "plan_ms": [1.642, 1.586, 1.701], "adjoint_ms": [0.138, 0.136, 0.142], "peak_on_card_mib": [32.0, 32.0, 32.0]}
+main2 run 3: {"plan": "192^3", "samples": 2304000, "samples_per_grid_point": 0.33, "plan_ms": [6.967, 6.841, 7.052], "adjoint_ms": [2.328, 2.327, 2.335], "peak_on_card_mib": [220.0, 220.0, 220.0]}
+main2 run 3: {"plan": "192^3", "samples": 20736000, "samples_per_grid_point": 2.93, "plan_ms": [12.389, 12.34, 12.542], "adjoint_ms": [8.039, 8.03, 8.056], "peak_on_card_mib": [690.0, 690.0, 690.0]}
+main2 run 3: {"plan": "192^3", "samples": 38400000, "samples_per_grid_point": 5.43, "plan_ms": [25.432, 25.348, 25.46], "adjoint_ms": [13.443, 13.437, 13.451], "peak_on_card_mib": [1254.0, 1254.0, 1254.0]}
+order1 run 3: {"case": "256^2", "samples": 205824, "A": [0.31, 0.307, 0.318, 14.4], "A^H": [0.394, 0.386, 0.409, 2.4], "N": [0.167, 0.165, 0.179, 0.5]}
+order1 run 3: {"case": "192^3", "samples": 2304000, "A": [13.45, 13.442, 13.464, 246.6], "A^H": [18.279, 18.26, 18.291, 159.5], "N": [31.582, 31.506, 31.832, 177.0]}
+order1 run 3: {"case": "256^3", "samples": 6144000, "A": [36.061, 36.011, 36.086, 626.0], "A^H": [46.65, 46.615, 46.773, 378.0], "N": [82.849, 82.755, 83.034, 424.9]}
+order1 run 3: {"plan": "256^2", "samples": 205824, "samples_per_grid_point": 3.14, "plan_ms": [1.853, 1.797, 3.027], "adjoint_ms": [0.15, 0.145, 0.156], "peak_on_card_mib": [32.0, 32.0, 32.0]}
+order1 run 3: {"plan": "256^2", "samples": 20480, "samples_per_grid_point": 0.31, "plan_ms": [1.716, 1.545, 1.759], "adjoint_ms": [0.138, 0.132, 0.147], "peak_on_card_mib": [32.0, 32.0, 32.0]}
+order1 run 3: {"plan": "192^3", "samples": 2304000, "samples_per_grid_point": 0.33, "plan_ms": [6.571, 6.546, 6.612], "adjoint_ms": [2.324, 2.322, 2.329], "peak_on_card_mib": [220.0, 220.0, 220.0]}
+order1 run 3: {"plan": "192^3", "samples": 20736000, "samples_per_grid_point": 2.93, "plan_ms": [14.726, 14.583, 14.773], "adjoint_ms": [7.982, 7.979, 7.996], "peak_on_card_mib": [694.0, 694.0, 694.0]}
+order1 run 3: {"plan": "192^3", "samples": 38400000, "samples_per_grid_point": 5.43, "plan_ms": [29.009, 28.777, 29.23], "adjoint_ms": [13.4, 13.365, 13.407], "peak_on_card_mib": [1260.0, 1260.0, 1260.0]}
+== one shot
+(16, 20) shots 1 auto    median 0.0536 ms, least 0.0528, peak 15.0 KiB, to auto 0.0e+00, Mix: True
+(16, 20) shots 1 basis   median 0.0535 ms, least 0.0523, peak 15.0 KiB, to auto 0.0e+00, Mix: True
+(16, 20) shots 1 chains  median 1.2387 ms, least 1.2210, peak 21.5 KiB, to auto 1.9e-03, Mix: False
+(16, 20) shots 5 auto    median 0.0537 ms, least 0.0528, peak 15.0 KiB, to auto 0.0e+00, Mix: True
+(16, 20) shots 5 basis   median 0.0533 ms, least 0.0516, peak 15.0 KiB, to auto 1.4e-07, Mix: True
+(16, 20) shots 5 chains  median 1.2239 ms, least 1.2134, peak 29.5 KiB, to auto 1.2e-03, Mix: False
+(8, 10, 12) shots 1 auto    median 0.0633 ms, least 0.0625, peak 45.0 KiB, to auto 0.0e+00, Mix: True
+(8, 10, 12) shots 1 basis   median 0.0630 ms, least 0.0624, peak 45.0 KiB, to auto 2.1e-07, Mix: True
+(8, 10, 12) shots 1 chains  median 1.2484 ms, least 1.2337, peak 77.0 KiB, to auto 3.1e-03, Mix: False
+(8, 10, 12) shots 5 auto    median 0.0632 ms, least 0.0625, peak 45.0 KiB, to auto 0.0e+00, Mix: True
+(8, 10, 12) shots 5 basis   median 0.0629 ms, least 0.0622, peak 45.0 KiB, to auto 2.2e-07, Mix: True
+(8, 10, 12) shots 5 chains  median 1.2471 ms, least 1.2341, peak 85.0 KiB, to auto 2.8e-03, Mix: False
+(16, 20) shots 1 auto    median 0.0555 ms, least 0.0536, peak 15.0 KiB, to auto 0.0e+00, Mix: True
+(16, 20) shots 1 basis   median 0.0553 ms, least 0.0538, peak 15.0 KiB, to auto 0.0e+00, Mix: True
+(16, 20) shots 1 chains  median 1.2222 ms, least 1.2082, peak 21.5 KiB, to auto 1.9e-03, Mix: False
+(16, 20) shots 5 auto    median 0.0540 ms, least 0.0531, peak 15.0 KiB, to auto 0.0e+00, Mix: True
+(16, 20) shots 5 basis   median 0.0537 ms, least 0.0527, peak 15.0 KiB, to auto 1.3e-07, Mix: True
+(16, 20) shots 5 chains  median 1.2197 ms, least 1.2055, peak 29.5 KiB, to auto 1.2e-03, Mix: False
+(8, 10, 12) shots 1 auto    median 0.0628 ms, least 0.0619, peak 45.0 KiB, to auto 0.0e+00, Mix: True
+(8, 10, 12) shots 1 basis   median 0.0629 ms, least 0.0620, peak 45.0 KiB, to auto 0.0e+00, Mix: True
+(8, 10, 12) shots 1 chains  median 1.2343 ms, least 1.2233, peak 77.0 KiB, to auto 3.1e-03, Mix: False
+(8, 10, 12) shots 5 auto    median 0.0629 ms, least 0.0620, peak 45.0 KiB, to auto 0.0e+00, Mix: True
+(8, 10, 12) shots 5 basis   median 0.0633 ms, least 0.0624, peak 45.0 KiB, to auto 2.2e-07, Mix: True
+(8, 10, 12) shots 5 chains  median 1.2294 ms, least 1.2175, peak 85.0 KiB, to auto 2.8e-03, Mix: False
+21:29:24

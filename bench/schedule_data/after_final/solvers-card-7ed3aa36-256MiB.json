@@ -1,0 +1,189 @@
+{
+ "budget": "256MiB",
+ "torch": "2.14.1+cu130",
+ "rows": {
+  "random 128 x 192^2": {
+   "lsqr": {
+    "method": "lsqr",
+    "steps": 25,
+    "converged": true,
+    "residual": 4.9913640395971015e-05,
+    "peak_mib": 720.02,
+    "ms": 319.033,
+    "range": [
+     318.809,
+     319.861
+    ]
+   },
+   "lsmr": {
+    "method": "lsmr",
+    "steps": 20,
+    "converged": true,
+    "residual": 9.848352055996656e-05,
+    "peak_mib": 756.02,
+    "ms": 252.727,
+    "range": [
+     252.588,
+     253.328
+    ]
+   },
+   "cg": {
+    "method": "cg",
+    "steps": 25,
+    "converged": true,
+    "residual": 4.991400055587292e-05,
+    "peak_mib": 936.01,
+    "ms": 271.808,
+    "range": [
+     271.595,
+     272.242
+    ]
+   },
+   "direct": {
+    "refused": "no verified direct reduction for this encoding"
+   },
+   "auto": {
+    "method": "cg",
+    "steps": 25,
+    "converged": true,
+    "residual": 4.991400055587292e-05,
+    "peak_mib": 936.01,
+    "ms": 273.847,
+    "range": [
+     273.675,
+     274.01
+    ]
+   },
+   "timed choice": {
+    "method": "lsmr",
+    "tuning_ms": 5060.6,
+    "trials": [
+     {
+      "method": "lsmr",
+      "check": 5,
+      "ms": 252.311771,
+      "peak_bytes": 792746496,
+      "refused": null
+     },
+     {
+      "method": "lsqr",
+      "check": 5,
+      "ms": 318.2892,
+      "peak_bytes": 754997760,
+      "refused": null
+     },
+     {
+      "method": "cg",
+      "check": 5,
+      "ms": 271.618554,
+      "peak_bytes": 981472768,
+      "refused": null
+     },
+     {
+      "method": "direct",
+      "check": 5,
+      "ms": null,
+      "peak_bytes": null,
+      "refused": "no eligible local reduction"
+     }
+    ]
+   }
+  },
+  "2 x 2 128 x 192^2": {
+   "lsqr": {
+    "method": "lsqr",
+    "steps": 10,
+    "converged": true,
+    "residual": 3.507700284899329e-06,
+    "peak_mib": 720.02,
+    "ms": 68.81,
+    "range": [
+     68.709,
+     68.995
+    ]
+   },
+   "lsmr": {
+    "method": "lsmr",
+    "steps": 10,
+    "converged": true,
+    "residual": 3.1202202990243677e-06,
+    "peak_mib": 756.02,
+    "ms": 70.272,
+    "range": [
+     70.164,
+     70.342
+    ]
+   },
+   "cg": {
+    "method": "cg",
+    "steps": 10,
+    "converged": true,
+    "residual": 3.5214518447901355e-06,
+    "peak_mib": 936.01,
+    "ms": 76.234,
+    "range": [
+     76.21,
+     76.289
+    ]
+   },
+   "direct": {
+    "method": "direct",
+    "steps": 0,
+    "converged": true,
+    "residual": 2.316678262559435e-07,
+    "peak_mib": 936.01,
+    "ms": 34.618,
+    "range": [
+     34.599,
+     34.649
+    ]
+   },
+   "auto": {
+    "method": "direct",
+    "steps": 0,
+    "converged": true,
+    "residual": 2.316678262559435e-07,
+    "peak_mib": 936.01,
+    "ms": 34.618,
+    "range": [
+     34.596,
+     34.648
+    ]
+   },
+   "timed choice": {
+    "method": "direct",
+    "tuning_ms": 1507.7,
+    "trials": [
+     {
+      "method": "lsmr",
+      "check": 5,
+      "ms": 70.30052,
+      "peak_bytes": 792746496,
+      "refused": null
+     },
+     {
+      "method": "lsqr",
+      "check": 5,
+      "ms": 68.819563,
+      "peak_bytes": 754997760,
+      "refused": null
+     },
+     {
+      "method": "cg",
+      "check": 5,
+      "ms": 76.223729,
+      "peak_bytes": 981472768,
+      "refused": null
+     },
+     {
+      "method": "direct",
+      "check": 5,
+      "ms": 34.631782,
+      "peak_bytes": 981472768,
+      "refused": null
+     }
+    ]
+   }
+  }
+ }
+}

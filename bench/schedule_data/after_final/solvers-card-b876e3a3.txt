@@ -1,0 +1,113 @@
+solvers_card.py: main b876e3a3, all problems; then two volumes with a budget of 256 and 64 MiB on b876e3a3 and on 7ed3aa36.
+A40, driver and card as in the other files; alone on the card.
+
+main2 b876e3a3ccbe77269215aa11ea688e8967cef9d2
+21:20:35
+inactive
+active
+0
+ 21:20:35 up 2 days, 13:12,  2 users,  load average: 1.21, 1.37, 4.14
+== solvers-card-b876e3a3 21:20:35
+random 256^2
+   lsqr {'method': 'lsqr', 'steps': 25, 'converged': True, 'residual': 5.2931365644326434e-05, 'image': 0.0008298802422359586, 'peak_mib': 10.02, 'ms': 4.371, 'range': [4.352, 4.588]}
+   lsmr {'method': 'lsmr', 'steps': 25, 'converged': True, 'residual': 3.205088069080375e-05, 'image': 0.0014304975047707558, 'peak_mib': 10.52, 'ms': 4.582, 'range': [4.573, 4.643]}
+   cg {'method': 'cg', 'steps': 30, 'converged': True, 'residual': 1.9692442947416566e-05, 'image': 0.0002149576903320849, 'peak_mib': 5.02, 'ms': 4.844, 'range': [4.808, 4.967]}
+   direct {'refused': 'no verified direct reduction for this encoding'}
+   auto {'method': 'cg', 'steps': 30, 'converged': True, 'residual': 1.9692442947416566e-05, 'image': 0.0002149576903320849, 'peak_mib': 5.02, 'ms': 5.215, 'range': [5.164, 5.27]}
+   timed choice {'method': 'lsqr', 'tuning_ms': 87.3}
+every 2nd 256^2
+   lsqr {'method': 'lsqr', 'steps': 10, 'converged': True, 'residual': 3.497572379274061e-06, 'image': 4.181735675956588e-06, 'peak_mib': 10.02, 'ms': 1.987, 'range': [1.959, 2.052]}
+   lsmr {'method': 'lsmr', 'steps': 10, 'converged': True, 'residual': 3.1126019166549668e-06, 'image': 7.621496024512453e-06, 'peak_mib': 10.52, 'ms': 2.012, 'range': [1.998, 2.041]}
+   cg {'method': 'cg', 'steps': 10, 'converged': True, 'residual': 3.5097632462566253e-06, 'image': 4.188827006146312e-06, 'peak_mib': 5.02, 'ms': 2.101, 'range': [2.081, 2.201]}
+   direct {'method': 'direct', 'steps': 0, 'converged': True, 'residual': 3.469540672540461e-07, 'image': 3.40259504127971e-07, 'peak_mib': 5.02, 'ms': 2.058, 'range': [2.038, 2.11]}
+   auto {'method': 'direct', 'steps': 0, 'converged': True, 'residual': 3.469540672540461e-07, 'image': 3.40259504127971e-07, 'peak_mib': 5.02, 'ms': 2.046, 'range': [2.013, 2.086]}
+   timed choice {'method': 'direct', 'tuning_ms': 54.8}
+2 x 2 256^2
+   lsqr {'method': 'lsqr', 'steps': 15, 'converged': True, 'residual': 2.7591366233536974e-05, 'image': 0.00019558404164854437, 'peak_mib': 10.02, 'ms': 2.623, 'range': [2.601, 2.684]}
+   lsmr {'method': 'lsmr', 'steps': 15, 'converged': True, 'residual': 1.5795434592291713e-05, 'image': 0.0002217557339463383, 'peak_mib': 10.52, 'ms': 2.674, 'range': [2.666, 2.719]}
+   cg {'method': 'cg', 'steps': 15, 'converged': True, 'residual': 2.7594023777055554e-05, 'image': 0.0001955824118340388, 'peak_mib': 5.02, 'ms': 2.515, 'range': [2.483, 2.566]}
+   direct {'method': 'direct', 'steps': 0, 'converged': True, 'residual': 2.8791336603717355e-07, 'image': 7.165550414356403e-06, 'peak_mib': 5.02, 'ms': 2.083, 'range': [2.031, 2.13]}
+   auto {'method': 'direct', 'steps': 0, 'converged': True, 'residual': 2.8791336603717355e-07, 'image': 7.165550414356403e-06, 'peak_mib': 5.02, 'ms': 2.089, 'range': [2.039, 2.12]}
+   timed choice {'method': 'direct', 'tuning_ms': 65.5}
+Mix 12 x 4 at each voxel
+   lsqr {'method': 'lsqr', 'steps': 25, 'converged': True, 'residual': 4.6014269173610955e-05, 'image': 0.00027314250473864377, 'peak_mib': 20.02, 'ms': 6.407, 'range': [6.393, 6.492]}
+   lsmr {'method': 'lsmr', 'steps': 25, 'converged': True, 'residual': 2.87295515590813e-05, 'image': 0.00038138366653583944, 'peak_mib': 22.02, 'ms': 6.694, 'range': [6.667, 6.817]}
+   cg {'method': 'cg', 'steps': 25, 'converged': True, 'residual': 4.6012391976546496e-05, 'image': 0.00027314352337270975, 'peak_mib': 10.02, 'ms': 4.75, 'range': [4.71, 4.816]}
+   direct {'method': 'direct', 'steps': 0, 'converged': True, 'residual': 3.9274009822065636e-08, 'image': 1.637799505260773e-05, 'peak_mib': 10.02, 'ms': 2.274, 'range': [2.248, 2.333]}
+   auto {'method': 'direct', 'steps': 0, 'converged': True, 'residual': 3.9274009822065636e-08, 'image': 1.637799505260773e-05, 'peak_mib': 10.02, 'ms': 2.268, 'range': [2.253, 2.337]}
+   timed choice {'method': 'direct', 'tuning_ms': 125.9}
+random 128 x 192^2
+   lsqr {'method': 'lsqr', 'steps': 25, 'converged': True, 'residual': 4.991350942873396e-05, 'peak_mib': 720.02, 'ms': 321.351, 'range': [321.23, 321.847]}
+   lsmr {'method': 'lsmr', 'steps': 20, 'converged': True, 'residual': 9.848352055996656e-05, 'peak_mib': 756.02, 'ms': 256.936, 'range': [256.774, 257.259]}
+   cg {'method': 'cg', 'steps': 25, 'converged': True, 'residual': 3.870591535815038e-05, 'peak_mib': 360.02, 'ms': 112.61, 'range': [112.546, 112.659]}
+   direct {'refused': 'no verified direct reduction for this encoding'}
+   auto {'method': 'cg', 'steps': 25, 'converged': True, 'residual': 3.870591535815038e-05, 'peak_mib': 360.02, 'ms': 114.779, 'range': [114.669, 115.339]}
+   timed choice {'method': 'cg', 'tuning_ms': 4112.9}
+2 x 2 128 x 192^2
+   lsqr {'method': 'lsqr', 'steps': 10, 'converged': True, 'residual': 3.507700284899329e-06, 'peak_mib': 720.02, 'ms': 68.97, 'range': [68.895, 69.026]}
+   lsmr {'method': 'lsmr', 'steps': 10, 'converged': True, 'residual': 3.1202202990243677e-06, 'peak_mib': 756.02, 'ms': 70.424, 'range': [70.365, 70.551]}
+   cg {'method': 'cg', 'steps': 10, 'converged': True, 'residual': 3.5214518447901355e-06, 'peak_mib': 360.02, 'ms': 23.287, 'range': [23.266, 23.318]}
+   direct {'method': 'direct', 'steps': 0, 'converged': True, 'residual': 3.481310955066874e-07, 'peak_mib': 360.02, 'ms': 23.491, 'range': [23.463, 23.53]}
+   auto {'method': 'direct', 'steps': 0, 'converged': True, 'residual': 3.481310955066874e-07, 'peak_mib': 360.02, 'ms': 23.498, 'range': [23.471, 23.526]}
+   timed choice {'method': 'cg', 'tuning_ms': 1124.7}
+== solvers-card-b876e3a3-256MiB 21:21:06
+random 128 x 192^2
+   lsqr {'method': 'lsqr', 'steps': 25, 'converged': True, 'residual': 4.9913640395971015e-05, 'peak_mib': 720.02, 'ms': 318.949, 'range': [318.699, 319.262]}
+   lsmr {'method': 'lsmr', 'steps': 20, 'converged': True, 'residual': 9.848352055996656e-05, 'peak_mib': 756.02, 'ms': 252.721, 'range': [252.497, 253.055]}
+   cg {'method': 'cg', 'steps': 25, 'converged': True, 'residual': 4.991400055587292e-05, 'peak_mib': 360.02, 'ms': 268.626, 'range': [268.519, 269.368]}
+   direct {'refused': 'no verified direct reduction for this encoding'}
+   auto {'method': 'cg', 'steps': 25, 'converged': True, 'residual': 4.991400055587292e-05, 'peak_mib': 360.02, 'ms': 270.681, 'range': [270.564, 270.765]}
+   timed choice {'method': 'lsmr', 'tuning_ms': 5040.8}
+2 x 2 128 x 192^2
+   lsqr {'method': 'lsqr', 'steps': 10, 'converged': True, 'residual': 3.507700284899329e-06, 'peak_mib': 720.02, 'ms': 68.837, 'range': [68.707, 68.966]}
+   lsmr {'method': 'lsmr', 'steps': 10, 'converged': True, 'residual': 3.1202202990243677e-06, 'peak_mib': 756.02, 'ms': 70.272, 'range': [70.192, 70.318]}
+   cg {'method': 'cg', 'steps': 10, 'converged': True, 'residual': 3.5214518447901355e-06, 'peak_mib': 360.02, 'ms': 72.51, 'range': [72.451, 72.968]}
+   direct {'method': 'direct', 'steps': 0, 'converged': True, 'residual': 3.481310955066874e-07, 'peak_mib': 360.02, 'ms': 23.491, 'range': [23.438, 23.532]}
+   auto {'method': 'direct', 'steps': 0, 'converged': True, 'residual': 3.481310955066874e-07, 'peak_mib': 360.02, 'ms': 23.485, 'range': [23.459, 23.513]}
+   timed choice {'method': 'direct', 'tuning_ms': 1419.0}
+== solvers-card-b876e3a3-64MiB 21:21:36
+random 128 x 192^2
+   lsqr {'method': 'lsqr', 'steps': 25, 'converged': True, 'residual': 4.9913640395971015e-05, 'peak_mib': 720.02, 'ms': 318.819, 'range': [318.71, 319.467]}
+   lsmr {'method': 'lsmr', 'steps': 20, 'converged': True, 'residual': 9.848352055996656e-05, 'peak_mib': 756.02, 'ms': 252.938, 'range': [252.728, 253.051]}
+   cg {'method': 'cg', 'steps': 25, 'converged': True, 'residual': 4.991400055587292e-05, 'peak_mib': 360.02, 'ms': 268.024, 'range': [267.861, 268.59]}
+   direct {'refused': 'no verified direct reduction for this encoding'}
+   auto {'method': 'cg', 'steps': 25, 'converged': True, 'residual': 4.991400055587292e-05, 'peak_mib': 360.02, 'ms': 270.112, 'range': [270.015, 270.953]}
+   timed choice {'method': 'lsmr', 'tuning_ms': 5044.7}
+2 x 2 128 x 192^2
+   lsqr {'method': 'lsqr', 'steps': 10, 'converged': True, 'residual': 3.5076775475317845e-06, 'peak_mib': 720.02, 'ms': 89.8, 'range': [89.696, 89.927]}
+   lsmr {'method': 'lsmr', 'steps': 10, 'converged': True, 'residual': 3.1202125683194026e-06, 'peak_mib': 756.02, 'ms': 91.259, 'range': [91.218, 91.327]}
+   cg {'method': 'cg', 'steps': 10, 'converged': True, 'residual': 3.5214302442909684e-06, 'peak_mib': 360.02, 'ms': 75.368, 'range': [75.343, 75.51]}
+   direct {'method': 'direct', 'steps': 0, 'converged': True, 'residual': 3.4805324844455754e-07, 'peak_mib': 360.02, 'ms': 26.698, 'range': [26.652, 26.728]}
+   auto {'method': 'direct', 'steps': 0, 'converged': True, 'residual': 3.4805324844455754e-07, 'peak_mib': 360.02, 'ms': 26.65, 'range': [26.618, 26.686]}
+   timed choice {'method': 'direct', 'tuning_ms': 1705.7}
+== solvers-card-7ed3aa36-256MiB 21:22:07
+random 128 x 192^2
+   lsqr {'method': 'lsqr', 'steps': 25, 'converged': True, 'residual': 4.9913640395971015e-05, 'peak_mib': 720.02, 'ms': 319.033, 'range': [318.809, 319.861]}
+   lsmr {'method': 'lsmr', 'steps': 20, 'converged': True, 'residual': 9.848352055996656e-05, 'peak_mib': 756.02, 'ms': 252.727, 'range': [252.588, 253.328]}
+   cg {'method': 'cg', 'steps': 25, 'converged': True, 'residual': 4.991400055587292e-05, 'peak_mib': 936.01, 'ms': 271.808, 'range': [271.595, 272.242]}
+   direct {'refused': 'no verified direct reduction for this encoding'}
+   auto {'method': 'cg', 'steps': 25, 'converged': True, 'residual': 4.991400055587292e-05, 'peak_mib': 936.01, 'ms': 273.847, 'range': [273.675, 274.01]}
+   timed choice {'method': 'lsmr', 'tuning_ms': 5060.6}
+2 x 2 128 x 192^2
+   lsqr {'method': 'lsqr', 'steps': 10, 'converged': True, 'residual': 3.507700284899329e-06, 'peak_mib': 720.02, 'ms': 68.81, 'range': [68.709, 68.995]}
+   lsmr {'method': 'lsmr', 'steps': 10, 'converged': True, 'residual': 3.1202202990243677e-06, 'peak_mib': 756.02, 'ms': 70.272, 'range': [70.164, 70.342]}
+   cg {'method': 'cg', 'steps': 10, 'converged': True, 'residual': 3.5214518447901355e-06, 'peak_mib': 936.01, 'ms': 76.234, 'range': [76.21, 76.289]}
+   direct {'method': 'direct', 'steps': 0, 'converged': True, 'residual': 2.316678262559435e-07, 'peak_mib': 936.01, 'ms': 34.618, 'range': [34.599, 34.649]}
+   auto {'method': 'direct', 'steps': 0, 'converged': True, 'residual': 2.316678262559435e-07, 'peak_mib': 936.01, 'ms': 34.618, 'range': [34.596, 34.648]}
+   timed choice {'method': 'direct', 'tuning_ms': 1507.7}
+== solvers-card-7ed3aa36-64MiB 21:22:37
+random 128 x 192^2
+   lsqr {'method': 'lsqr', 'steps': 25, 'converged': True, 'residual': 4.9913640395971015e-05, 'peak_mib': 720.02, 'ms': 318.94, 'range': [318.856, 319.1]}
+   lsmr {'method': 'lsmr', 'steps': 20, 'converged': True, 'residual': 9.848352055996656e-05, 'peak_mib': 756.02, 'ms': 252.947, 'range': [252.59, 253.183]}
+   cg {'method': 'cg', 'steps': 25, 'converged': True, 'residual': 4.991400055587292e-05, 'peak_mib': 936.01, 'ms': 271.238, 'range': [271.115, 272.133]}
+   direct {'refused': 'no verified direct reduction for this encoding'}
+   auto {'method': 'cg', 'steps': 25, 'converged': True, 'residual': 4.991400055587292e-05, 'peak_mib': 936.01, 'ms': 273.39, 'range': [273.227, 274.097]}
+   timed choice {'method': 'lsmr', 'tuning_ms': 5065.5}
+2 x 2 128 x 192^2
+   lsqr {'method': 'lsqr', 'steps': 10, 'converged': True, 'residual': 3.5076775475317845e-06, 'peak_mib': 720.02, 'ms': 89.92, 'range': [89.847, 90.008]}
+   lsmr {'method': 'lsmr', 'steps': 10, 'converged': True, 'residual': 3.1202125683194026e-06, 'peak_mib': 756.02, 'ms': 91.441, 'range': [91.378, 91.524]}
+   cg {'method': 'cg', 'steps': 10, 'converged': True, 'residual': 3.5214302442909684e-06, 'peak_mib': 936.01, 'ms': 78.898, 'range': [78.86, 79.061]}
+   direct {'method': 'direct', 'steps': 0, 'converged': True, 'residual': 2.316678262559435e-07, 'peak_mib': 936.01, 'ms': 37.801, 'range': [37.778, 37.83]}
+   auto {'method': 'direct', 'steps': 0, 'converged': True, 'residual': 2.316678262559435e-07, 'peak_mib': 936.01, 'ms': 37.802, 'range': [37.776, 37.831]}
+   timed choice {'method': 'direct', 'tuning_ms': 1796.8}
+21:23:08

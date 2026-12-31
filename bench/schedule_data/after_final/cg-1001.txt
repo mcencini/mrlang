@@ -1,0 +1,60 @@
+mr.cg, 50 iterations, tol 0, general passes: main b876e3a3 (main2) against PR 1001 b9c8b763 (pr1001). ms = median an iteration of the solves of one process.
+Run 0 settles the trials.  kinds: the passes' kinds in the program; calls_of_python: how often lines_ends was called from Python.
+A40, driver and card as in the other files; alone on the card.
+
+main2 b876e3a3ccbe77269215aa11ea688e8967cef9d2
+21:23:17
+inactive
+active
+0
+ 21:23:17 up 2 days, 13:15,  2 users,  load average: 1.83, 1.55, 3.77
+main2 run 0: {"case": "128^2, 8 coils", "ms": 0.06, "least": 0.0597, "most": 0.0606, "peak_mib": 2.52, "calls_of_python": 0, "kinds": [[0, 4, 0]], "first": 29.793, "settled": 0.0599}
+main2 run 0: {"case": "256^2, 8 coils", "ms": 0.2221, "least": 0.2215, "most": 0.2231, "peak_mib": 2.02, "calls_of_python": 50, "kinds": [[1]], "first": 3.037, "settled": 0.2229}
+main2 run 0: {"case": "96 x 128^2, 8 coils", "ms": 1.7783, "least": 1.7773, "most": 1.7806, "peak_mib": 48.02, "calls_of_python": 50, "kinds": [[1]], "first": 7.535, "settled": 1.7719}
+pr1001 run 0: {"case": "128^2, 8 coils", "ms": 0.0595, "least": 0.0589, "most": 0.0598, "peak_mib": 2.52, "calls_of_python": 0, "kinds": [[0, 4, 0]], "first": 19.664, "settled": 0.0597}
+pr1001 run 0: {"case": "256^2, 8 coils", "ms": 0.2162, "least": 0.2157, "most": 0.2445, "peak_mib": 2.02, "calls_of_python": 0, "kinds": [[4]], "first": 3.03, "settled": 0.218}
+pr1001 run 0: {"case": "96 x 128^2, 8 coils", "ms": 1.7778, "least": 1.7772, "most": 1.788, "peak_mib": 48.02, "calls_of_python": 0, "kinds": [[4]], "first": 6.949, "settled": 1.7669}
+== timed, trials settled above
+main2 run 1: {"case": "128^2, 8 coils", "ms": 0.0603, "least": 0.0598, "most": 0.061, "peak_mib": 2.52, "calls_of_python": 0, "kinds": [[0, 4, 0]], "first": 0.71, "settled": 0.0607}
+main2 run 1: {"case": "256^2, 8 coils", "ms": 0.2226, "least": 0.2219, "most": 0.2232, "peak_mib": 2.02, "calls_of_python": 50, "kinds": [[1]], "first": 0.458, "settled": 0.2228}
+main2 run 1: {"case": "96 x 128^2, 8 coils", "ms": 1.7764, "least": 1.7754, "most": 1.7959, "peak_mib": 48.02, "calls_of_python": 50, "kinds": [[1]], "first": 2.41, "settled": 1.7701}
+pr1001 run 1: {"case": "128^2, 8 coils", "ms": 0.0599, "least": 0.0596, "most": 0.0601, "peak_mib": 2.52, "calls_of_python": 0, "kinds": [[0, 4, 0]], "first": 0.707, "settled": 0.0599}
+pr1001 run 1: {"case": "256^2, 8 coils", "ms": 0.2166, "least": 0.2164, "most": 0.2172, "peak_mib": 2.02, "calls_of_python": 0, "kinds": [[4]], "first": 0.453, "settled": 0.2171}
+pr1001 run 1: {"case": "96 x 128^2, 8 coils", "ms": 1.775, "least": 1.7731, "most": 1.7794, "peak_mib": 48.02, "calls_of_python": 0, "kinds": [[4]], "first": 3.056, "settled": 1.7696}
+main2 run 2: {"case": "128^2, 8 coils", "ms": 0.06, "least": 0.0596, "most": 0.0604, "peak_mib": 2.52, "calls_of_python": 0, "kinds": [[0, 4, 0]], "first": 0.706, "settled": 0.0602}
+main2 run 2: {"case": "256^2, 8 coils", "ms": 0.2222, "least": 0.2216, "most": 0.2228, "peak_mib": 2.02, "calls_of_python": 50, "kinds": [[1]], "first": 0.456, "settled": 0.2231}
+main2 run 2: {"case": "96 x 128^2, 8 coils", "ms": 1.7759, "least": 1.7754, "most": 1.7816, "peak_mib": 48.02, "calls_of_python": 50, "kinds": [[1]], "first": 3.056, "settled": 1.7679}
+pr1001 run 2: {"case": "128^2, 8 coils", "ms": 0.06, "least": 0.0596, "most": 0.0604, "peak_mib": 2.52, "calls_of_python": 0, "kinds": [[0, 4, 0]], "first": 0.706, "settled": 0.0601}
+pr1001 run 2: {"case": "256^2, 8 coils", "ms": 0.2174, "least": 0.217, "most": 0.2179, "peak_mib": 2.02, "calls_of_python": 0, "kinds": [[4]], "first": 0.44, "settled": 0.2173}
+pr1001 run 2: {"case": "96 x 128^2, 8 coils", "ms": 1.7757, "least": 1.7748, "most": 1.7867, "peak_mib": 48.02, "calls_of_python": 0, "kinds": [[4]], "first": 2.449, "settled": 1.7673}
+main2 run 3: {"case": "128^2, 8 coils", "ms": 0.0601, "least": 0.0597, "most": 0.0607, "peak_mib": 2.52, "calls_of_python": 0, "kinds": [[0, 4, 0]], "first": 0.706, "settled": 0.0609}
+main2 run 3: {"case": "256^2, 8 coils", "ms": 0.2222, "least": 0.2215, "most": 0.2232, "peak_mib": 2.02, "calls_of_python": 50, "kinds": [[1]], "first": 0.449, "settled": 0.2224}
+main2 run 3: {"case": "96 x 128^2, 8 coils", "ms": 1.7755, "least": 1.7745, "most": 1.7813, "peak_mib": 48.02, "calls_of_python": 50, "kinds": [[1]], "first": 3.054, "settled": 1.77}
+pr1001 run 3: {"case": "128^2, 8 coils", "ms": 0.0599, "least": 0.0594, "most": 0.0606, "peak_mib": 2.52, "calls_of_python": 0, "kinds": [[0, 4, 0]], "first": 0.709, "settled": 0.0596}
+pr1001 run 3: {"case": "256^2, 8 coils", "ms": 0.2167, "least": 0.2163, "most": 0.2171, "peak_mib": 2.02, "calls_of_python": 0, "kinds": [[4]], "first": 0.446, "settled": 0.2164}
+pr1001 run 3: {"case": "96 x 128^2, 8 coils", "ms": 1.7766, "least": 1.776, "most": 1.7839, "peak_mib": 48.02, "calls_of_python": 0, "kinds": [[4]], "first": 2.418, "settled": 1.7705}
+main2 run 4: {"case": "128^2, 8 coils", "ms": 0.0599, "least": 0.0597, "most": 0.0604, "peak_mib": 2.52, "calls_of_python": 0, "kinds": [[0, 4, 0]], "first": 0.711, "settled": 0.0601}
+main2 run 4: {"case": "256^2, 8 coils", "ms": 0.2222, "least": 0.2218, "most": 0.2228, "peak_mib": 2.02, "calls_of_python": 50, "kinds": [[1]], "first": 0.457, "settled": 0.2229}
+main2 run 4: {"case": "96 x 128^2, 8 coils", "ms": 1.7742, "least": 1.7734, "most": 1.7795, "peak_mib": 48.02, "calls_of_python": 50, "kinds": [[1]], "first": 3.061, "settled": 1.77}
+pr1001 run 4: {"case": "128^2, 8 coils", "ms": 0.06, "least": 0.0595, "most": 0.0603, "peak_mib": 2.52, "calls_of_python": 0, "kinds": [[0, 4, 0]], "first": 0.704, "settled": 0.0603}
+pr1001 run 4: {"case": "256^2, 8 coils", "ms": 0.2167, "least": 0.2164, "most": 0.2174, "peak_mib": 2.02, "calls_of_python": 0, "kinds": [[4]], "first": 0.438, "settled": 0.2166}
+pr1001 run 4: {"case": "96 x 128^2, 8 coils", "ms": 1.775, "least": 1.774, "most": 1.7793, "peak_mib": 48.02, "calls_of_python": 0, "kinds": [[4]], "first": 3.054, "settled": 1.769}
+main2 run 5: {"case": "128^2, 8 coils", "ms": 0.0597, "least": 0.0592, "most": 0.0602, "peak_mib": 2.52, "calls_of_python": 0, "kinds": [[0, 4, 0]], "first": 0.706, "settled": 0.0597}
+main2 run 5: {"case": "256^2, 8 coils", "ms": 0.2215, "least": 0.2211, "most": 0.222, "peak_mib": 2.02, "calls_of_python": 50, "kinds": [[1]], "first": 0.451, "settled": 0.2214}
+main2 run 5: {"case": "96 x 128^2, 8 coils", "ms": 1.7766, "least": 1.7757, "most": 1.781, "peak_mib": 48.02, "calls_of_python": 50, "kinds": [[1]], "first": 2.417, "settled": 1.7737}
+pr1001 run 5: {"case": "128^2, 8 coils", "ms": 0.06, "least": 0.0596, "most": 0.0604, "peak_mib": 2.52, "calls_of_python": 0, "kinds": [[0, 4, 0]], "first": 0.704, "settled": 0.0601}
+pr1001 run 5: {"case": "256^2, 8 coils", "ms": 0.2167, "least": 0.2164, "most": 0.2173, "peak_mib": 2.02, "calls_of_python": 0, "kinds": [[4]], "first": 0.441, "settled": 0.2169}
+pr1001 run 5: {"case": "96 x 128^2, 8 coils", "ms": 1.7768, "least": 1.7756, "most": 1.7809, "peak_mib": 48.02, "calls_of_python": 0, "kinds": [[4]], "first": 3.053, "settled": 1.7698}
+== old and new, run 1
+128^2, 8 coils: distance 0, equal bytes True
+256^2, 8 coils: distance 0, equal bytes True
+96 x 128^2, 8 coils: distance 0, equal bytes True
+== old and new, run 5
+128^2, 8 coils: distance 0, equal bytes True
+256^2, 8 coils: distance 0, equal bytes True
+96 x 128^2, 8 coils: distance 0, equal bytes True
+== old against itself
+128^2, 8 coils: distance 0, equal bytes True
+256^2, 8 coils: distance 0, equal bytes True
+96 x 128^2, 8 coils: distance 0, equal bytes True
+21:24:46
