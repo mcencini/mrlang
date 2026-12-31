@@ -40,6 +40,7 @@ def test_gridded_kernel_lines_are_host_float32(monkeypatch):
             mrlang_cuda_nufft_kernel=kernel,
         ),
     )
+    points._framed = lambda: _nufft._Points._framed(points)
     monkeypatch.setattr(_nufft, "_LINES", {})
     monkeypatch.setattr(_nufft, "gridded_takes", lambda *_: True)
     monkeypatch.setattr(torch.cuda, "device", lambda *_: nullcontext())
@@ -116,3 +117,31 @@ def test_unweighted_toeplitz_is_independent_of_default_dtype(schedule):
         torch.set_default_dtype(default)
     assert actual.dtype == expected.dtype == torch.complex64
     torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)
+
+
+def test_a_plane_for_the_passes_has_two_axes(monkeypatch):
+    calls = []
+
+    def grid(_, size):
+        size[:] = (1, 16, 20)
+        return 1
+
+    def kernel(_, d, at):
+        calls.append(d)
+        (ctypes.c_float * 1).from_address(at.value)[0] = d + 1
+        return 0
+
+    points = SimpleNamespace(
+        device=torch.device("cpu"),
+        given=(None, (10, 12), 1e-4, 1.25),
+        handle=1,
+        lib=SimpleNamespace(
+            mrlang_cuda_nufft_plan=lambda *_: 1,
+            mrlang_cuda_nufft_grid=grid,
+            mrlang_cuda_nufft_kernel=kernel,
+        ),
+    )
+    monkeypatch.setattr(_nufft, "_LINES", {})
+    fine, lines = _nufft._Points._framed(points)
+    assert fine == (16, 20) and [len(v) for v in lines] == [6, 7]
+    assert calls == [1, 0] and [float(v[0]) for v in lines] == [2, 1]

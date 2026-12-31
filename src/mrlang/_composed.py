@@ -484,6 +484,12 @@ def _folded(f, device, held: list, adjoint: bool) -> list[list[int]] | None:
     return out[::-1] if adjoint else out
 
 
+def _sorts(f) -> bool:
+    """Whether these are samples off the grid that a card keeps in order."""
+    points = getattr(f, "_points", None)
+    return points is not None and points.kind == "cuda"
+
+
 def _off_grid(f, device, held: list, adjoint: bool) -> list[list[int]] | None:
     """Samples off the grid: the image over the kernel's transform, filled up with zeros
     to a finer grid and transformed, an axis after the other, and only then what is no
@@ -527,7 +533,7 @@ def _off_grid(f, device, held: list, adjoint: bool) -> list[list[int]] | None:
         along = [int(b == a) for b in range(len(fine))]
         given = {"flags": CENTRED, "axes": along}
         out.append(_record(TRANSFORM, adjoint, fine, fine, **given))
-    held += [f._points, points]
+    held += [f, points]
     given = {"flags": CALLED, "weights": (ctypes.addressof(points.told), axes, [])}
     shapes, shape = (fine, (*lead, *made)), (*f.batch, *made)
     out.append(_record(GATHER, adjoint, *shapes, **given, axis=front))
@@ -709,7 +715,7 @@ class Composed(LinearOperator):
         self._passes, self._lib, self._held = _Passes(lib, passes[0]), lib, held
         self.parts, self.passes, self.work, self.launches, self.moved = passes[1:]
         #: Samples off the grid that a card sorts again before a run where it has to.
-        self._sorts = [p for p in held if getattr(p, "kind", None) == "cuda"]
+        self._sorts = [f for f in held if _sorts(f)]
         if ramps := [_rows(f) for f in held if isinstance(f, Ramp)]:
             self.given(torch.cat([n.cpu() for n in ramps]))
 
@@ -864,8 +870,9 @@ class Composed(LinearOperator):
         if x.is_cuda:
             stream = torch.cuda.current_stream(x.device).cuda_stream
             self._lib.mrlang_lines_stream(stream)
-            for points in self._sorts:
-                points.ready(stream)
+            for f in self._sorts:
+                f._take_turn()
+                f._points.ready(stream)
             if _runtime.passes_end(self._lib):
                 _runtime.LINE_CALLS["fused"] += 1  # the one kernel that runs
         else:
@@ -1594,6 +1601,11 @@ def _told_of(op: LinearOperator, device: torch.device):
             return f"{f._name()} is no factor of passes"
         for record in found:
             words += record
+    turns = {id(f._points): f for f in held if _sorts(f)}
+    if len(turns) > 1 and any(
+        f._group is not None and not f._group["resident"] for f in turns.values()
+    ):
+        return "samples whose plans take turns on the card"
     given = (ctypes.c_int64 * len(words))(*words)
     return lib, given, ctypes.c_int64(len(words) // WORDS), held
 
