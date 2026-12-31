@@ -2575,7 +2575,7 @@ inline std::vector<Group> beside(const Plan &plan, const std::vector<Group> &gro
 inline int64_t alongside(const Plan &plan, const Part &part, size_t k, int64_t most) {
   const Pass &a = part.passes[k];
   const int64_t left = std::min<int64_t>(most, int64_t(part.passes.size() - k));
-  if (left < 2)
+  if (left < 2 || a.kind == Pass::CALL)
     return 1;
   const Pass &b = part.passes[k + 1];
   const bool one = a.store.image == b.store.image && a.store.array == b.store.array &&

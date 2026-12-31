@@ -1,9 +1,7 @@
 /* Any product as passes (any.cuh): the entries, and what a processor does with a run. */
 #include "any.cuh"
 #include "pair.cuh"
-#ifdef MRLANG_LINES_LIBRARY
 #include "called.cuh"
-#endif
 #include "expand.cuh"
 #include "finished.cuh"
 #include "registers.cuh"
@@ -2331,15 +2329,13 @@ struct Any {
 	{
 		int64_t most = 0;
 
-#ifdef MRLANG_LINES_LIBRARY
 		for (const compose::Part& part : plan.parts)
 			for (const compose::Pass& p : part.passes)
 				most = std::max(most, (compose::Pass::CALL == p.kind) ? held_by_call(p) : 0);
-#endif
+
 		return most;
 	}
 
-#ifdef MRLANG_LINES_LIBRARY
 	/* Samples that a function reads or spreads, for one place of the axes in front of its grid
 	 * after the other. */
 	bool called(const compose::Pass& p, const compose::Part& part, const cplx* src, cplx* dst, bool adds, cplx* work) const
@@ -2364,6 +2360,12 @@ struct Any {
 			}
 
 		Side side[2];
+#ifdef MRLANG_LINES_LIBRARY
+		std::unique_ptr<Lent> held;
+		const auto room = [&](size_t n) { return (held = std::make_unique<Lent>(n))->p; };
+#else
+		const auto room = [](size_t n) { return (cplx*)scratch(1, sizeof(cplx) * n); };
+#endif
 
 		return sides(p, part, src, dst, adds, work, {}, side) && call(p, side, [&](const Side& in, const Side& out, const compose::Triple& n, bool whole) {
 
@@ -2378,10 +2380,17 @@ struct Any {
 			if (whole)
 				std::copy(p.scale, p.scale + 2, one.scale);
 
-			return across(one, ends, &op) && each(AnyEach{ in, out, op, Divisor((unsigned)n[1]), Divisor((unsigned)n[2]) }, places);
-		});
-	}
+			if (!across(one, ends, &op))
+				return false;
+
+			const AnyEach all{ in, out, op, Divisor((unsigned)n[1]), Divisor((unsigned)n[2]) };
+#ifdef MRLANG_LINES_LIBRARY
+			return each(all, places);
+#else
+			return each(all, all, { 1, 1 }, places);
 #endif
+		}, room);
+	}
 	/* Zeros in the images that a launch of `items` begins: that of the first unless it adds to
 	 * it, those of the others, `out.image` further each, unless they add.  A launch may end one
 	 * image and begin the next. */
@@ -2750,21 +2759,19 @@ struct Any {
 		const compose::Pass mine = strip.any() ? compose::cut(part.passes[which], strip) : compose::Pass{};
 		const compose::Pass& p = strip.any() ? mine : part.passes[which];
 		const int64_t held = strip.held(plan.work);
-#ifdef MRLANG_LINES_LIBRARY
 		if (compose::Pass::CALL == p.kind) {
 
 			bool ok = !strip.any();
 
-			for (int64_t i = 0; ok && (i < group.items); i++) {
+			for (int64_t i = 0; ok && (i < given.items * given.times); i++) {
 
-				const compose::Part& one = plan.parts[(size_t)(group.first + i)];
+				const compose::Part& one = plan.parts[(size_t)(given.first + i)];
 
 				ok = called(one.passes[which], one, src, dst, adds, work + i * held);
 			}
 
 			return ok;
 		}
-#endif
 		const bool blended = !p.matrices.empty() && (nullptr != p.matrices[0].blend.data);
 		cudaStream_t s = stream();
 		Side side[2];
@@ -5448,10 +5455,8 @@ static constexpr std::array<int64_t, 2> (*cut)(const compose::Triple&) = nullptr
  * thread's cache, and what lies between them stays there. */
 #ifdef MRLANG_LINES_LIBRARY
 #define MRLANG_ANY_TABLES false
-#define MRLANG_ANY_CALLS true
 #else
 #define MRLANG_ANY_TABLES true
-#define MRLANG_ANY_CALLS false	/* not yet */
 #endif
 
 static compose::Limits limits_of(void)
@@ -5459,7 +5464,7 @@ static compose::Limits limits_of(void)
 	compose::Limits all = { MRLANG_ANY_MOST, MRLANG_LISTED, takes_length, takes_group, cut, !MRLANG_ANY_TABLES, !MRLANG_ANY_TABLES, MRLANG_ANY_TABLES, MRLANG_ANY_TABLES, true };
 
 	all.groups = all.listed = all.halves = all.orders = MRLANG_ANY_TABLES;
-	all.calls = MRLANG_ANY_CALLS;
+	all.calls = true;
 	all.firsts = !MRLANG_ANY_TABLES;	/* asked for at every value, they cost all kernels of a card registers */
 	return all;
 }

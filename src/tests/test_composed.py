@@ -25,6 +25,7 @@ from mrlang import (
     _lattice,
     _loops,
     _native,
+    _nufft,
     _rigid,
     _runtime,
 )
@@ -1220,14 +1221,71 @@ def test_concurrent_first_use_of_joined_passes(library, monkeypatch, one_thread)
                     job.result()
 
 
+def _as_on_a_card(told):
+    """What reads and spreads samples as a card's kernels do (samples.h), from a
+    processor's, which only write: with weights, and adding to what is there."""
+    place, whole = ctypes.c_void_p, ctypes.c_int64
+    Gather = ctypes.CFUNCTYPE(
+        *(ctypes.c_int, place, place, place, whole, place, place, ctypes.c_int, place)
+    )
+    Spread = ctypes.CFUNCTYPE(
+        *(ctypes.c_int, place, place, place, whole, place, place, place)
+    )
+    reads, spreads = Gather(told.gather), Spread(told.spread)
+    size = math.prod(told.size)
+
+    def there(at, n):
+        given = (ctypes.c_float * (2 * n)).from_address(at)
+        return torch.view_as_complex(torch.frombuffer(given, dtype=torch.float32).view(n, 2))  # fmt: skip # noqa: E501
+
+    def weights(w, row, each):
+        out = torch.ones(told.count, dtype=torch.complex64)
+        if w:
+            out *= there(w, told.count)
+        if row:
+            out *= there(row, -(-told.count // each)).repeat_interleave(each)[: told.count]  # fmt: skip # noqa: E501
+        return out
+
+    def gather(_, w, row, each, grid, samples, add, stream):
+        found = torch.empty(told.count, dtype=torch.complex64)
+        bad = reads(told.self, None, None, 1, grid, found.data_ptr(), 0, None)
+        to = there(samples, told.count)
+        to.copy_(found * weights(w, row, each) + (to if add else 0))
+        return bad
+
+    def spread(_, w, row, each, samples, grid, stream):
+        given = there(samples, told.count) * weights(w, row, each).conj()
+        found = torch.empty(size, dtype=torch.complex64)
+        bad = spreads(told.self, None, None, 1, given.data_ptr(), found.data_ptr(), None)  # fmt: skip # noqa: E501
+        there(grid, size).add_(found)
+        return bad
+
+    told.kept = Gather(gather), Spread(spread)
+    told.gather, told.spread = (ctypes.cast(f, place).value for f in told.kept)
+
+
+@pytest.fixture
+def off_grid(library, monkeypatch):
+    """The samples of products off the grid, read and spread as the library asks."""
+    if library[2] != 10:
+        return
+    made = _nufft._Centred.__init__
+
+    def init(self, points):
+        made(self, points)
+        _as_on_a_card(self.told)
+
+    monkeypatch.setattr(_nufft._Centred, "__init__", init)
+
+
 @pytest.mark.parametrize("some", range(4))
-def test_random_products_with_samples_off_the_grid(some, library, monkeypatch):
+def test_random_products_with_samples_off_the_grid(
+    some, library, off_grid, monkeypatch
+):
     lib, _, longest = library
-    if longest == 10:
-        pytest.skip("no samples off the grid in the passes of a card yet")
-    why, names = [], set()
-    for seed in range(7000 + 60 * some, 7060 + 60 * some):
-        factors = drawn(seed, 12, off=True)
+    why, names, many = [], set(), 60 if longest > 10 else 15
+    for seed in range(7000 + many * some, 7000 + many * (some + 1)):
+        factors = drawn(seed, min(longest, 12), off=True)
         if not any(type(_plain(f)[0]) is mr.NUFFT for f in factors):
             continue
         why.append(_checked(seed, lib, monkeypatch, factors=factors, off=5.0))
@@ -1239,7 +1297,7 @@ def test_random_products_with_samples_off_the_grid(some, library, monkeypatch):
                 assert _checked(seed, lib, monkeypatch, **given) is None
     # The others have grids of one axis and of more, which are several kernels.
     assert why.count(None) >= len(why) // 3, why
-    assert len(names) > 1, names
+    assert longest == 10 or len(names) > 1, names
 
 
 @pytest.mark.parametrize("some", range(4))
