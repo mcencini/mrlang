@@ -34,11 +34,11 @@ and closures into a percentage.
 
 For a requirement that also calls for hardware measurements, check the
 host work independently. Its numbered box still needs all evidence in
-the original scope. Keep the 65 baseline IDs fixed. **22 remain open**
-after completing 173.01–02, 254.01, 254.03–04, 254.06, 254.09, 254.11–12, 254.15, 254.18–19,
+the original scope. Keep the 65 baseline IDs fixed. **20 remain open**
+after completing 173.01–02, 254.01–04, 254.06, 254.09, 254.11–12, 254.15, 254.17–19,
 259.01–10, 287.01, 287.03–04, 287.06–07, 290.01–11,
 294.01, 294.03, 412.03–05.
-Of these, 13 are in phase 1 and 9 in phase 2. The [CPU delivery review](solver-delivery.md)
+Of these, 11 are in phase 1 and 9 in phase 2. The [CPU delivery review](solver-delivery.md)
 for #290 is complete. Its hardware requirements remain separate.
 
 These checks follow the original requirements. Checked examples apply
@@ -163,7 +163,8 @@ The remaining implementation work can proceed in parallel. The completed A40 com
 
 - [x] **254.01** M0. Represent logical, stored, arithmetic and accumulator types in IR with rounding, complex layout, scale granularity, range, overflow and saturation rules.
   - [x] [Lower typed shared operands to generated CPU products](precision-program.md).
-- [ ] **254.02** Audit existing implicit conversions and enforce exact defaults, explicit approximation budgets and user pins through every rewrite. Preserve rank, regularization and solver and NUFFT tolerances.
+- [x] **254.02** Audit existing implicit conversions and enforce exact defaults, explicit approximation budgets and user pins through every rewrite. Preserve rank, regularization and solver and NUFFT tolerances.
+  - [x] [Make legacy operator and solver rounding opt-in](precision-policy.md), including derivative and grouped Toeplitz paths.
 - [x] **254.03** Rank general IR alternatives using measured setup, conversion, scaling, arithmetic, reuse, metadata, temporary lifetimes, memory and device capabilities.
 - [x] **254.04** Expose all four precision roles, approximation sites, choice reasons and fallbacks in the compiler plan.
 - [ ] **254.05** Verify a bounded set of selected CPU and GPU AOT variants in a package that runs without the compiler.
@@ -191,7 +192,8 @@ The remaining implementation work can proceed in parallel. The completed A40 com
   - [x] [Compare native BF16 accumulation into FP32](subspace-arithmetic.md) on three temporal subspaces. Retain FP32. Tensor Core measurements remain open.
 - [x] **254.15** Use conditioning, residuals and cost to adapt precision in eligible ADMM, FISTA and nonlinear steps. Preserve or explicitly renegotiate numerical and derivative contracts.
   - [x] [Check adaptive proximal steps and Look-Locker fits](adaptive-stages.md), keeping stationary derivatives on the original equation.
-- [ ] **254.17** M4. Select storage, arithmetic and accumulation jointly with fusion, layout and scheduling under whole-program accuracy, memory and device constraints.
+- [x] **254.17** M4. Select storage, arithmetic and accumulation jointly with fusion, layout and scheduling under whole-program accuracy, memory and device constraints.
+  - [x] [Select layout, storage, arithmetic and accumulation together](subspace-program.md) for eligible CPU temporal programs. Check drift against the trusted example.
 - [x] **254.18** Propagate error through supported compositions to requested outputs. Distinguish certified, empirical and unsupported estimates, including nonlinear bias and #230 sensitivities.
   - [x] [Propagate fixed-map error to data, loss and correlated noise](precision-propagation.md).
 - [x] **254.19** Expose one accuracy policy and a report of legality, budget use, estimated errors, refusals and actual recovery for the complete program.
