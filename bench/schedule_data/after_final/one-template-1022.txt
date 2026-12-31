@@ -1,0 +1,296 @@
+One template for the joint steps: PR 1022 (86279e75) against its base e613e767, A40, one process a run, the two versions in turn, alone on the card.
+ms an iteration (for the gradient: ms a gradient, 30 steps forward and the run back): median (least to most) over the runs; run 0 of each settles the trials and is not counted.
+The last case of the first list was meant for pairs (images known to be real) but had a complex right-hand side, so no pairs were made; the two cases of the second list are in pairs.
+
+16 x 256^2, 8 coils, FISTA, L1 joint over the images: 9+9 runs, main 0.3424 (0.3417-0.3432), pr 0.3425 (0.3421-0.3429) ms, +0.03%; peak 24.0 / 24.0 MiB; first 54 / 54 ms; clock ['1740']
+192^3, 8 coils, ADMM, total variation: 9+9 runs, main 32.28 (32.26-32.3), pr 32.29 (32.24-32.32) ms, +0.03%; peak 298.0 / 298.0 MiB; first 333 / 333 ms; clock ['1740']
+192^3, 8 coils, primal-dual, total variation: 9+9 runs, main 8.246 (8.242-8.251), pr 8.244 (8.237-8.246) ms, -0.02%; peak 326.0 / 326.0 MiB; first 275 / 276 ms; clock ['1740']
+192^3, 8 coils, primal-dual, TGV: 9+9 runs, main 10.26 (10.25-10.26), pr 10.25 (10.24-10.26) ms, -0.05%; peak 837.0 / 837.0 MiB; first 400 / 400 ms; clock ['1740']
+192^3, 8 coils, gradient through 30 primal-dual steps, total variation: 9+9 runs, main 533.4 (533.1-533.7), pr 533.5 (533.2-533.7) ms, +0.01%; peak 595.0 / 595.0 MiB; first 547 / 547 ms; clock ['1740']
+192^3, 8 coils, image known to be real, ADMM, total variation (pairs): 9+9 runs, main 66.83 (66.77-66.86), pr 66.84 (66.79-66.91) ms, +0.02%; peak 352.0 / 352.0 MiB; first 685 / 685 ms; clock ['1740']
+
+192^3, 8 coils, image known to be real, ADMM, total variation, in pairs: 5+5 runs, main 60.46 (60.45-60.49), pr 60.49 (60.47-60.5) ms, +0.04%; peak 340.5 / 340.5 MiB; first 692 / 666 ms; clock ['1740']
+16 x 256^2, 8 coils, images known to be real, ADMM, total variation, in pairs: 5+5 runs, main 2.167 (2.164-2.17), pr 2.165 (2.163-2.167) ms, -0.09%; peak 48.0 / 48.0 MiB; first 42 / 42 ms; clock ['1740']
+
+All lines of the runs:
+
+main6 e613e767618d3429eedafe64276a20a2a978949b
+pr1022 86279e75a537204820c6c7117466b4603726600d
+22:44:24
+inactive
+active
+ 22:44:24 up 2 days, 14:36,  2 users,  load average: 1.15, 1.37, 3.92
+== trials settled by run 0
+main6 run 0: {"case": "16 x 256^2, 8 coils, FISTA, L1 joint over the images", "ms_an_iteration": 0.3423, "least": 0.3416, "most": 0.3431, "peak_mib": 24.0, "first_solve_ms": 138.1, "clock_mhz_memory_mhz_celsius": "1740, 7251, 38"}
+main6 run 0:     Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape: (16, 256, 256) -> (16, 256, 256) on cuda: 1 fused kernel 1. Reshape((16, 256, 256) -> (16, 256, 256)) [the same memory] 2. Co
+main6 run 0: {"case": "192^3, 8 coils, ADMM, total variation", "ms_an_iteration": 32.3251, "least": 32.3191, "most": 32.3888, "peak_mib": 298.0, "first_solve_ms": 699.3, "clock_mhz_memory_mhz_celsius": "1740, 7251, 46"}
+main6 run 0: {"case": "192^3, 8 coils, primal-dual, total variation", "ms_an_iteration": 8.2045, "least": 8.1911, "most": 8.2057, "peak_mib": 325.0, "first_solve_ms": 275.5, "clock_mhz_memory_mhz_celsius": "1740, 7251, 44"}
+main6 run 0: {"case": "192^3, 8 coils, primal-dual, TGV", "ms_an_iteration": 10.2097, "least": 10.2001, "most": 10.2133, "peak_mib": 837.0, "first_solve_ms": 395.1, "clock_mhz_memory_mhz_celsius": "1740, 7251, 48"}
+main6 run 0: {"case": "192^3, 8 coils, gradient through 30 primal-dual steps, total variation", "ms_an_iteration": 530.7363, "least": 530.5603, "most": 530.8701, "peak_mib": 595.0, "first_solve_ms": 546.4, "clock_mhz_memory_mhz_celsius": "1740, 7251, 50"}
+main6 run 0:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) memory: r
+main6 run 0: {"case": "192^3, 8 coils, image known to be real, ADMM, total variation (pairs)", "ms_an_iteration": 66.5064, "least": 66.4687, "most": 66.5245, "peak_mib": 352.0, "first_solve_ms": 681.4, "clock_mhz_memory_mhz_celsius": "1740, 7251, 53"}
+main6 run 0:     RealPart @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ RealPart: (192, 192, 192) -> (192, 192, 192) on cuda: 3 kernels in sequence 1. RealPart((192, 192, 192) -> (192, 192, 192)) 2. Coils.
+pr1022 run 0: {"case": "16 x 256^2, 8 coils, FISTA, L1 joint over the images", "ms_an_iteration": 0.3418, "least": 0.3408, "most": 0.3452, "peak_mib": 24.0, "first_solve_ms": 138.5, "clock_mhz_memory_mhz_celsius": "1740, 7251, 49"}
+pr1022 run 0:     Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape: (16, 256, 256) -> (16, 256, 256) on cuda: 1 fused kernel 1. Reshape((16, 256, 256) -> (16, 256, 256)) [the same memory] 2. Co
+pr1022 run 0: {"case": "192^3, 8 coils, ADMM, total variation", "ms_an_iteration": 32.3791, "least": 32.3767, "most": 32.4332, "peak_mib": 298.0, "first_solve_ms": 1378.1, "clock_mhz_memory_mhz_celsius": "1740, 7251, 54"}
+pr1022 run 0: {"case": "192^3, 8 coils, primal-dual, total variation", "ms_an_iteration": 8.1941, "least": 8.1922, "most": 8.1954, "peak_mib": 325.0, "first_solve_ms": 276.3, "clock_mhz_memory_mhz_celsius": "1740, 7251, 54"}
+pr1022 run 0: {"case": "192^3, 8 coils, primal-dual, TGV", "ms_an_iteration": 10.2056, "least": 10.2018, "most": 10.2084, "peak_mib": 837.0, "first_solve_ms": 400.5, "clock_mhz_memory_mhz_celsius": "1740, 7251, 55"}
+pr1022 run 0: {"case": "192^3, 8 coils, gradient through 30 primal-dual steps, total variation", "ms_an_iteration": 530.8128, "least": 530.4898, "most": 531.3544, "peak_mib": 595.0, "first_solve_ms": 545.4, "clock_mhz_memory_mhz_celsius": "1740, 7251, 57"}
+pr1022 run 0:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) memory: r
+pr1022 run 0: {"case": "192^3, 8 coils, image known to be real, ADMM, total variation (pairs)", "ms_an_iteration": 66.5205, "least": 66.4762, "most": 66.5291, "peak_mib": 352.0, "first_solve_ms": 681.3, "clock_mhz_memory_mhz_celsius": "1740, 7251, 58"}
+pr1022 run 0:     RealPart @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ RealPart: (192, 192, 192) -> (192, 192, 192) on cuda: 3 kernels in sequence 1. RealPart((192, 192, 192) -> (192, 192, 192)) 2. Coils.
+== timed
+main6 run 1: {"case": "16 x 256^2, 8 coils, FISTA, L1 joint over the images", "ms_an_iteration": 0.3422, "least": 0.34, "most": 0.3447, "peak_mib": 24.0, "first_solve_ms": 54.1, "clock_mhz_memory_mhz_celsius": "1740, 7251, 51"}
+main6 run 1:     Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape: (16, 256, 256) -> (16, 256, 256) on cuda: 1 fused kernel 1. Reshape((16, 256, 256) -> (16, 256, 256)) [the same memory] 2. Co
+main6 run 1: {"case": "192^3, 8 coils, ADMM, total variation", "ms_an_iteration": 32.2713, "least": 32.2596, "most": 32.2809, "peak_mib": 298.0, "first_solve_ms": 332.8, "clock_mhz_memory_mhz_celsius": "1740, 7251, 58"}
+main6 run 1: {"case": "192^3, 8 coils, primal-dual, total variation", "ms_an_iteration": 8.2424, "least": 8.2387, "most": 8.2542, "peak_mib": 326.0, "first_solve_ms": 275.4, "clock_mhz_memory_mhz_celsius": "1740, 7251, 59"}
+main6 run 1: {"case": "192^3, 8 coils, primal-dual, TGV", "ms_an_iteration": 10.26, "least": 10.2572, "most": 10.2711, "peak_mib": 837.0, "first_solve_ms": 395.2, "clock_mhz_memory_mhz_celsius": "1740, 7251, 59"}
+main6 run 1: {"case": "192^3, 8 coils, gradient through 30 primal-dual steps, total variation", "ms_an_iteration": 533.2745, "least": 533.2741, "most": 533.3497, "peak_mib": 595.0, "first_solve_ms": 547.7, "clock_mhz_memory_mhz_celsius": "1740, 7251, 61"}
+main6 run 1:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) memory: r
+main6 run 1: {"case": "192^3, 8 coils, image known to be real, ADMM, total variation (pairs)", "ms_an_iteration": 66.7666, "least": 66.7454, "most": 66.7861, "peak_mib": 352.0, "first_solve_ms": 684.4, "clock_mhz_memory_mhz_celsius": "1740, 7251, 62"}
+main6 run 1:     RealPart @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ RealPart: (192, 192, 192) -> (192, 192, 192) on cuda: 3 kernels in sequence 1. RealPart((192, 192, 192) -> (192, 192, 192)) 2. Coils.
+pr1022 run 1: {"case": "16 x 256^2, 8 coils, FISTA, L1 joint over the images", "ms_an_iteration": 0.3425, "least": 0.3416, "most": 0.3449, "peak_mib": 24.0, "first_solve_ms": 54.3, "clock_mhz_memory_mhz_celsius": "1740, 7251, 55"}
+pr1022 run 1:     Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape: (16, 256, 256) -> (16, 256, 256) on cuda: 1 fused kernel 1. Reshape((16, 256, 256) -> (16, 256, 256)) [the same memory] 2. Co
+pr1022 run 1: {"case": "192^3, 8 coils, ADMM, total variation", "ms_an_iteration": 32.2898, "least": 32.2736, "most": 32.3155, "peak_mib": 298.0, "first_solve_ms": 333.2, "clock_mhz_memory_mhz_celsius": "1740, 7251, 61"}
+pr1022 run 1: {"case": "192^3, 8 coils, primal-dual, total variation", "ms_an_iteration": 8.2373, "least": 8.2256, "most": 8.253, "peak_mib": 326.0, "first_solve_ms": 275.9, "clock_mhz_memory_mhz_celsius": "1740, 7251, 60"}
+pr1022 run 1: {"case": "192^3, 8 coils, primal-dual, TGV", "ms_an_iteration": 10.2482, "least": 10.2438, "most": 10.2607, "peak_mib": 837.0, "first_solve_ms": 401.2, "clock_mhz_memory_mhz_celsius": "1740, 7251, 62"}
+pr1022 run 1: {"case": "192^3, 8 coils, gradient through 30 primal-dual steps, total variation", "ms_an_iteration": 533.6184, "least": 533.4392, "most": 533.6267, "peak_mib": 595.0, "first_solve_ms": 545.6, "clock_mhz_memory_mhz_celsius": "1740, 7251, 63"}
+pr1022 run 1:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) memory: r
+pr1022 run 1: {"case": "192^3, 8 coils, image known to be real, ADMM, total variation (pairs)", "ms_an_iteration": 66.8063, "least": 66.7879, "most": 66.8107, "peak_mib": 352.0, "first_solve_ms": 684.5, "clock_mhz_memory_mhz_celsius": "1740, 7251, 64"}
+pr1022 run 1:     RealPart @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ RealPart: (192, 192, 192) -> (192, 192, 192) on cuda: 3 kernels in sequence 1. RealPart((192, 192, 192) -> (192, 192, 192)) 2. Coils.
+pr1022 run 2: {"case": "16 x 256^2, 8 coils, FISTA, L1 joint over the images", "ms_an_iteration": 0.3423, "least": 0.3409, "most": 0.3447, "peak_mib": 24.0, "first_solve_ms": 54.3, "clock_mhz_memory_mhz_celsius": "1740, 7251, 57"}
+pr1022 run 2:     Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape: (16, 256, 256) -> (16, 256, 256) on cuda: 1 fused kernel 1. Reshape((16, 256, 256) -> (16, 256, 256)) [the same memory] 2. Co
+pr1022 run 2: {"case": "192^3, 8 coils, ADMM, total variation", "ms_an_iteration": 32.2353, "least": 32.2325, "most": 32.3079, "peak_mib": 298.0, "first_solve_ms": 333.0, "clock_mhz_memory_mhz_celsius": "1740, 7251, 63"}
+pr1022 run 2: {"case": "192^3, 8 coils, primal-dual, total variation", "ms_an_iteration": 8.2451, "least": 8.2349, "most": 8.2544, "peak_mib": 326.0, "first_solve_ms": 278.2, "clock_mhz_memory_mhz_celsius": "1740, 7251, 63"}
+pr1022 run 2: {"case": "192^3, 8 coils, primal-dual, TGV", "ms_an_iteration": 10.243, "least": 10.2423, "most": 10.2478, "peak_mib": 837.0, "first_solve_ms": 401.8, "clock_mhz_memory_mhz_celsius": "1740, 7251, 62"}
+pr1022 run 2: {"case": "192^3, 8 coils, gradient through 30 primal-dual steps, total variation", "ms_an_iteration": 533.5024, "least": 533.2414, "most": 533.623, "peak_mib": 595.0, "first_solve_ms": 548.3, "clock_mhz_memory_mhz_celsius": "1740, 7251, 63"}
+pr1022 run 2:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) memory: r
+pr1022 run 2: {"case": "192^3, 8 coils, image known to be real, ADMM, total variation (pairs)", "ms_an_iteration": 66.9087, "least": 66.8009, "most": 66.9283, "peak_mib": 352.0, "first_solve_ms": 684.6, "clock_mhz_memory_mhz_celsius": "1740, 7251, 65"}
+pr1022 run 2:     RealPart @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ RealPart: (192, 192, 192) -> (192, 192, 192) on cuda: 3 kernels in sequence 1. RealPart((192, 192, 192) -> (192, 192, 192)) 2. Coils.
+main6 run 2: {"case": "16 x 256^2, 8 coils, FISTA, L1 joint over the images", "ms_an_iteration": 0.3417, "least": 0.3407, "most": 0.345, "peak_mib": 24.0, "first_solve_ms": 54.3, "clock_mhz_memory_mhz_celsius": "1740, 7251, 59"}
+main6 run 2:     Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape: (16, 256, 256) -> (16, 256, 256) on cuda: 1 fused kernel 1. Reshape((16, 256, 256) -> (16, 256, 256)) [the same memory] 2. Co
+main6 run 2: {"case": "192^3, 8 coils, ADMM, total variation", "ms_an_iteration": 32.2873, "least": 32.2602, "most": 32.447, "peak_mib": 298.0, "first_solve_ms": 333.1, "clock_mhz_memory_mhz_celsius": "1740, 7251, 64"}
+main6 run 2: {"case": "192^3, 8 coils, primal-dual, total variation", "ms_an_iteration": 8.246, "least": 8.2364, "most": 8.2465, "peak_mib": 326.0, "first_solve_ms": 274.3, "clock_mhz_memory_mhz_celsius": "1740, 7251, 64"}
+main6 run 2: {"case": "192^3, 8 coils, primal-dual, TGV", "ms_an_iteration": 10.2602, "least": 10.2478, "most": 10.2608, "peak_mib": 837.0, "first_solve_ms": 398.1, "clock_mhz_memory_mhz_celsius": "1740, 7251, 65"}
+main6 run 2: {"case": "192^3, 8 coils, gradient through 30 primal-dual steps, total variation", "ms_an_iteration": 533.4221, "least": 533.2125, "most": 535.0629, "peak_mib": 595.0, "first_solve_ms": 547.4, "clock_mhz_memory_mhz_celsius": "1740, 7251, 65"}
+main6 run 2:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) memory: r
+main6 run 2: {"case": "192^3, 8 coils, image known to be real, ADMM, total variation (pairs)", "ms_an_iteration": 66.8307, "least": 66.7942, "most": 66.8531, "peak_mib": 352.0, "first_solve_ms": 684.2, "clock_mhz_memory_mhz_celsius": "1740, 7251, 66"}
+main6 run 2:     RealPart @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ RealPart: (192, 192, 192) -> (192, 192, 192) on cuda: 3 kernels in sequence 1. RealPart((192, 192, 192) -> (192, 192, 192)) 2. Coils.
+main6 run 3: {"case": "16 x 256^2, 8 coils, FISTA, L1 joint over the images", "ms_an_iteration": 0.3425, "least": 0.3407, "most": 0.345, "peak_mib": 24.0, "first_solve_ms": 54.6, "clock_mhz_memory_mhz_celsius": "1740, 7251, 60"}
+main6 run 3:     Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape: (16, 256, 256) -> (16, 256, 256) on cuda: 1 fused kernel 1. Reshape((16, 256, 256) -> (16, 256, 256)) [the same memory] 2. Co
+main6 run 3: {"case": "192^3, 8 coils, ADMM, total variation", "ms_an_iteration": 32.2874, "least": 32.2397, "most": 32.3531, "peak_mib": 298.0, "first_solve_ms": 333.2, "clock_mhz_memory_mhz_celsius": "1740, 7251, 65"}
+main6 run 3: {"case": "192^3, 8 coils, primal-dual, total variation", "ms_an_iteration": 8.2494, "least": 8.2432, "most": 8.2603, "peak_mib": 326.0, "first_solve_ms": 273.5, "clock_mhz_memory_mhz_celsius": "1740, 7251, 65"}
+main6 run 3: {"case": "192^3, 8 coils, primal-dual, TGV", "ms_an_iteration": 10.2557, "least": 10.2489, "most": 10.257, "peak_mib": 837.0, "first_solve_ms": 397.5, "clock_mhz_memory_mhz_celsius": "1740, 7251, 64"}
+main6 run 3: {"case": "192^3, 8 coils, gradient through 30 primal-dual steps, total variation", "ms_an_iteration": 533.4857, "least": 533.341, "most": 533.6258, "peak_mib": 595.0, "first_solve_ms": 546.4, "clock_mhz_memory_mhz_celsius": "1740, 7251, 66"}
+main6 run 3:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) memory: r
+main6 run 3: {"case": "192^3, 8 coils, image known to be real, ADMM, total variation (pairs)", "ms_an_iteration": 66.8115, "least": 66.8072, "most": 66.8325, "peak_mib": 352.0, "first_solve_ms": 684.7, "clock_mhz_memory_mhz_celsius": "1740, 7251, 66"}
+main6 run 3:     RealPart @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ RealPart: (192, 192, 192) -> (192, 192, 192) on cuda: 3 kernels in sequence 1. RealPart((192, 192, 192) -> (192, 192, 192)) 2. Coils.
+pr1022 run 3: {"case": "16 x 256^2, 8 coils, FISTA, L1 joint over the images", "ms_an_iteration": 0.3425, "least": 0.3411, "most": 0.3448, "peak_mib": 24.0, "first_solve_ms": 54.4, "clock_mhz_memory_mhz_celsius": "1740, 7251, 59"}
+pr1022 run 3:     Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape: (16, 256, 256) -> (16, 256, 256) on cuda: 1 fused kernel 1. Reshape((16, 256, 256) -> (16, 256, 256)) [the same memory] 2. Co
+pr1022 run 3: {"case": "192^3, 8 coils, ADMM, total variation", "ms_an_iteration": 32.289, "least": 32.282, "most": 32.2924, "peak_mib": 298.0, "first_solve_ms": 333.1, "clock_mhz_memory_mhz_celsius": "1740, 7251, 63"}
+pr1022 run 3: {"case": "192^3, 8 coils, primal-dual, total variation", "ms_an_iteration": 8.2401, "least": 8.2355, "most": 8.2409, "peak_mib": 326.0, "first_solve_ms": 274.8, "clock_mhz_memory_mhz_celsius": "1740, 7251, 65"}
+pr1022 run 3: {"case": "192^3, 8 coils, primal-dual, TGV", "ms_an_iteration": 10.2485, "least": 10.2395, "most": 10.2497, "peak_mib": 837.0, "first_solve_ms": 397.3, "clock_mhz_memory_mhz_celsius": "1740, 7251, 66"}
+pr1022 run 3: {"case": "192^3, 8 coils, gradient through 30 primal-dual steps, total variation", "ms_an_iteration": 533.1734, "least": 532.914, "most": 533.6017, "peak_mib": 595.0, "first_solve_ms": 546.6, "clock_mhz_memory_mhz_celsius": "1740, 7251, 66"}
+pr1022 run 3:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) memory: r
+pr1022 run 3: {"case": "192^3, 8 coils, image known to be real, ADMM, total variation (pairs)", "ms_an_iteration": 66.7981, "least": 66.7729, "most": 66.8923, "peak_mib": 352.0, "first_solve_ms": 685.0, "clock_mhz_memory_mhz_celsius": "1740, 7251, 67"}
+pr1022 run 3:     RealPart @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ RealPart: (192, 192, 192) -> (192, 192, 192) on cuda: 3 kernels in sequence 1. RealPart((192, 192, 192) -> (192, 192, 192)) 2. Coils.
+pr1022 run 4: {"case": "16 x 256^2, 8 coils, FISTA, L1 joint over the images", "ms_an_iteration": 0.3421, "least": 0.3413, "most": 0.3447, "peak_mib": 24.0, "first_solve_ms": 54.6, "clock_mhz_memory_mhz_celsius": "1740, 7251, 61"}
+pr1022 run 4:     Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape: (16, 256, 256) -> (16, 256, 256) on cuda: 1 fused kernel 1. Reshape((16, 256, 256) -> (16, 256, 256)) [the same memory] 2. Co
+pr1022 run 4: {"case": "192^3, 8 coils, ADMM, total variation", "ms_an_iteration": 32.3045, "least": 32.2753, "most": 32.4302, "peak_mib": 298.0, "first_solve_ms": 333.1, "clock_mhz_memory_mhz_celsius": "1740, 7251, 66"}
+pr1022 run 4: {"case": "192^3, 8 coils, primal-dual, total variation", "ms_an_iteration": 8.24, "least": 8.2358, "most": 8.2443, "peak_mib": 326.0, "first_solve_ms": 275.7, "clock_mhz_memory_mhz_celsius": "1740, 7251, 66"}
+pr1022 run 4: {"case": "192^3, 8 coils, primal-dual, TGV", "ms_an_iteration": 10.2506, "least": 10.2488, "most": 10.2636, "peak_mib": 837.0, "first_solve_ms": 397.8, "clock_mhz_memory_mhz_celsius": "1740, 7251, 64"}
+pr1022 run 4: {"case": "192^3, 8 coils, gradient through 30 primal-dual steps, total variation", "ms_an_iteration": 533.2575, "least": 533.0709, "most": 533.6985, "peak_mib": 595.0, "first_solve_ms": 545.6, "clock_mhz_memory_mhz_celsius": "1740, 7251, 67"}
+pr1022 run 4:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) memory: r
+pr1022 run 4: {"case": "192^3, 8 coils, image known to be real, ADMM, total variation (pairs)", "ms_an_iteration": 66.8578, "least": 66.7612, "most": 66.9057, "peak_mib": 352.0, "first_solve_ms": 684.6, "clock_mhz_memory_mhz_celsius": "1740, 7251, 67"}
+pr1022 run 4:     RealPart @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ RealPart: (192, 192, 192) -> (192, 192, 192) on cuda: 3 kernels in sequence 1. RealPart((192, 192, 192) -> (192, 192, 192)) 2. Coils.
+main6 run 4: {"case": "16 x 256^2, 8 coils, FISTA, L1 joint over the images", "ms_an_iteration": 0.3432, "least": 0.3413, "most": 0.3451, "peak_mib": 24.0, "first_solve_ms": 54.1, "clock_mhz_memory_mhz_celsius": "1740, 7251, 60"}
+main6 run 4:     Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape: (16, 256, 256) -> (16, 256, 256) on cuda: 1 fused kernel 1. Reshape((16, 256, 256) -> (16, 256, 256)) [the same memory] 2. Co
+main6 run 4: {"case": "192^3, 8 coils, ADMM, total variation", "ms_an_iteration": 32.2943, "least": 32.2774, "most": 32.4587, "peak_mib": 298.0, "first_solve_ms": 333.6, "clock_mhz_memory_mhz_celsius": "1740, 7251, 66"}
+main6 run 4: {"case": "192^3, 8 coils, primal-dual, total variation", "ms_an_iteration": 8.2439, "least": 8.24, "most": 8.2495, "peak_mib": 326.0, "first_solve_ms": 277.6, "clock_mhz_memory_mhz_celsius": "1740, 7251, 66"}
+main6 run 4: {"case": "192^3, 8 coils, primal-dual, TGV", "ms_an_iteration": 10.2491, "least": 10.2473, "most": 10.2549, "peak_mib": 837.0, "first_solve_ms": 400.1, "clock_mhz_memory_mhz_celsius": "1740, 7251, 66"}
+main6 run 4: {"case": "192^3, 8 coils, gradient through 30 primal-dual steps, total variation", "ms_an_iteration": 533.6656, "least": 533.3346, "most": 533.7544, "peak_mib": 595.0, "first_solve_ms": 547.8, "clock_mhz_memory_mhz_celsius": "1740, 7251, 67"}
+main6 run 4:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) memory: r
+main6 run 4: {"case": "192^3, 8 coils, image known to be real, ADMM, total variation (pairs)", "ms_an_iteration": 66.8548, "least": 66.8124, "most": 66.9143, "peak_mib": 352.0, "first_solve_ms": 684.7, "clock_mhz_memory_mhz_celsius": "1740, 7251, 67"}
+main6 run 4:     RealPart @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ RealPart: (192, 192, 192) -> (192, 192, 192) on cuda: 3 kernels in sequence 1. RealPart((192, 192, 192) -> (192, 192, 192)) 2. Coils.
+main6 run 5: {"case": "16 x 256^2, 8 coils, FISTA, L1 joint over the images", "ms_an_iteration": 0.3425, "least": 0.3414, "most": 0.3448, "peak_mib": 24.0, "first_solve_ms": 53.8, "clock_mhz_memory_mhz_celsius": "1740, 7251, 60"}
+main6 run 5:     Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape: (16, 256, 256) -> (16, 256, 256) on cuda: 1 fused kernel 1. Reshape((16, 256, 256) -> (16, 256, 256)) [the same memory] 2. Co
+main6 run 5: {"case": "192^3, 8 coils, ADMM, total variation", "ms_an_iteration": 32.2565, "least": 32.2396, "most": 32.2606, "peak_mib": 298.0, "first_solve_ms": 333.3, "clock_mhz_memory_mhz_celsius": "1740, 7251, 66"}
+main6 run 5: {"case": "192^3, 8 coils, primal-dual, total variation", "ms_an_iteration": 8.2461, "least": 8.2452, "most": 8.2587, "peak_mib": 326.0, "first_solve_ms": 275.1, "clock_mhz_memory_mhz_celsius": "1740, 7251, 65"}
+main6 run 5: {"case": "192^3, 8 coils, primal-dual, TGV", "ms_an_iteration": 10.2592, "least": 10.2516, "most": 10.2687, "peak_mib": 837.0, "first_solve_ms": 396.5, "clock_mhz_memory_mhz_celsius": "1740, 7251, 65"}
+main6 run 5: {"case": "192^3, 8 coils, gradient through 30 primal-dual steps, total variation", "ms_an_iteration": 533.3446, "least": 533.2145, "most": 533.7218, "peak_mib": 595.0, "first_solve_ms": 547.1, "clock_mhz_memory_mhz_celsius": "1740, 7251, 66"}
+main6 run 5:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) memory: r
+main6 run 5: {"case": "192^3, 8 coils, image known to be real, ADMM, total variation (pairs)", "ms_an_iteration": 66.8233, "least": 66.7911, "most": 66.8242, "peak_mib": 352.0, "first_solve_ms": 685.2, "clock_mhz_memory_mhz_celsius": "1740, 7251, 66"}
+main6 run 5:     RealPart @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ RealPart: (192, 192, 192) -> (192, 192, 192) on cuda: 3 kernels in sequence 1. RealPart((192, 192, 192) -> (192, 192, 192)) 2. Coils.
+pr1022 run 5: {"case": "16 x 256^2, 8 coils, FISTA, L1 joint over the images", "ms_an_iteration": 0.3429, "least": 0.3417, "most": 0.3442, "peak_mib": 24.0, "first_solve_ms": 54.4, "clock_mhz_memory_mhz_celsius": "1740, 7251, 60"}
+pr1022 run 5:     Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape: (16, 256, 256) -> (16, 256, 256) on cuda: 1 fused kernel 1. Reshape((16, 256, 256) -> (16, 256, 256)) [the same memory] 2. Co
+pr1022 run 5: {"case": "192^3, 8 coils, ADMM, total variation", "ms_an_iteration": 32.2801, "least": 32.2734, "most": 32.3129, "peak_mib": 298.0, "first_solve_ms": 333.5, "clock_mhz_memory_mhz_celsius": "1740, 7251, 66"}
+pr1022 run 5: {"case": "192^3, 8 coils, primal-dual, total variation", "ms_an_iteration": 8.2457, "least": 8.2308, "most": 8.2489, "peak_mib": 326.0, "first_solve_ms": 276.8, "clock_mhz_memory_mhz_celsius": "1740, 7251, 66"}
+pr1022 run 5: {"case": "192^3, 8 coils, primal-dual, TGV", "ms_an_iteration": 10.2529, "least": 10.2503, "most": 10.2534, "peak_mib": 837.0, "first_solve_ms": 398.4, "clock_mhz_memory_mhz_celsius": "1740, 7251, 64"}
+pr1022 run 5: {"case": "192^3, 8 coils, gradient through 30 primal-dual steps, total variation", "ms_an_iteration": 533.5064, "least": 533.4637, "most": 533.7328, "peak_mib": 595.0, "first_solve_ms": 546.5, "clock_mhz_memory_mhz_celsius": "1740, 7251, 65"}
+pr1022 run 5:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) memory: r
+pr1022 run 5: {"case": "192^3, 8 coils, image known to be real, ADMM, total variation (pairs)", "ms_an_iteration": 66.8475, "least": 66.8023, "most": 66.8515, "peak_mib": 352.0, "first_solve_ms": 684.4, "clock_mhz_memory_mhz_celsius": "1740, 7251, 67"}
+pr1022 run 5:     RealPart @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ RealPart: (192, 192, 192) -> (192, 192, 192) on cuda: 3 kernels in sequence 1. RealPart((192, 192, 192) -> (192, 192, 192)) 2. Coils.
+pr1022 run 6: {"case": "16 x 256^2, 8 coils, FISTA, L1 joint over the images", "ms_an_iteration": 0.3425, "least": 0.3413, "most": 0.3447, "peak_mib": 24.0, "first_solve_ms": 54.5, "clock_mhz_memory_mhz_celsius": "1740, 7251, 60"}
+pr1022 run 6:     Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape: (16, 256, 256) -> (16, 256, 256) on cuda: 1 fused kernel 1. Reshape((16, 256, 256) -> (16, 256, 256)) [the same memory] 2. Co
+pr1022 run 6: {"case": "192^3, 8 coils, ADMM, total variation", "ms_an_iteration": 32.3174, "least": 32.2687, "most": 32.3496, "peak_mib": 298.0, "first_solve_ms": 333.9, "clock_mhz_memory_mhz_celsius": "1740, 7251, 66"}
+pr1022 run 6: {"case": "192^3, 8 coils, primal-dual, total variation", "ms_an_iteration": 8.2417, "least": 8.234, "most": 8.2558, "peak_mib": 326.0, "first_solve_ms": 277.0, "clock_mhz_memory_mhz_celsius": "1740, 7251, 64"}
+pr1022 run 6: {"case": "192^3, 8 coils, primal-dual, TGV", "ms_an_iteration": 10.256, "least": 10.246, "most": 10.256, "peak_mib": 837.0, "first_solve_ms": 400.4, "clock_mhz_memory_mhz_celsius": "1740, 7251, 66"}
+pr1022 run 6: {"case": "192^3, 8 coils, gradient through 30 primal-dual steps, total variation", "ms_an_iteration": 533.4992, "least": 533.3814, "most": 533.834, "peak_mib": 595.0, "first_solve_ms": 545.5, "clock_mhz_memory_mhz_celsius": "1740, 7251, 67"}
+pr1022 run 6:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) memory: r
+pr1022 run 6: {"case": "192^3, 8 coils, image known to be real, ADMM, total variation (pairs)", "ms_an_iteration": 66.844, "least": 66.8276, "most": 66.9482, "peak_mib": 352.0, "first_solve_ms": 684.8, "clock_mhz_memory_mhz_celsius": "1740, 7251, 67"}
+pr1022 run 6:     RealPart @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ RealPart: (192, 192, 192) -> (192, 192, 192) on cuda: 3 kernels in sequence 1. RealPart((192, 192, 192) -> (192, 192, 192)) 2. Coils.
+main6 run 6: {"case": "16 x 256^2, 8 coils, FISTA, L1 joint over the images", "ms_an_iteration": 0.3423, "least": 0.3412, "most": 0.3452, "peak_mib": 24.0, "first_solve_ms": 54.0, "clock_mhz_memory_mhz_celsius": "1740, 7251, 60"}
+main6 run 6:     Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape: (16, 256, 256) -> (16, 256, 256) on cuda: 1 fused kernel 1. Reshape((16, 256, 256) -> (16, 256, 256)) [the same memory] 2. Co
+main6 run 6: {"case": "192^3, 8 coils, ADMM, total variation", "ms_an_iteration": 32.2715, "least": 32.2567, "most": 32.33, "peak_mib": 298.0, "first_solve_ms": 333.4, "clock_mhz_memory_mhz_celsius": "1740, 7251, 64"}
+main6 run 6: {"case": "192^3, 8 coils, primal-dual, total variation", "ms_an_iteration": 8.2507, "least": 8.242, "most": 8.2529, "peak_mib": 326.0, "first_solve_ms": 271.7, "clock_mhz_memory_mhz_celsius": "1740, 7251, 65"}
+main6 run 6: {"case": "192^3, 8 coils, primal-dual, TGV", "ms_an_iteration": 10.2556, "least": 10.2458, "most": 10.2603, "peak_mib": 837.0, "first_solve_ms": 402.7, "clock_mhz_memory_mhz_celsius": "1740, 7251, 66"}
+main6 run 6: {"case": "192^3, 8 coils, gradient through 30 primal-dual steps, total variation", "ms_an_iteration": 533.6055, "least": 533.4358, "most": 533.7525, "peak_mib": 595.0, "first_solve_ms": 546.9, "clock_mhz_memory_mhz_celsius": "1740, 7251, 67"}
+main6 run 6:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) memory: r
+main6 run 6: {"case": "192^3, 8 coils, image known to be real, ADMM, total variation (pairs)", "ms_an_iteration": 66.8508, "least": 66.8296, "most": 66.8639, "peak_mib": 352.0, "first_solve_ms": 684.6, "clock_mhz_memory_mhz_celsius": "1740, 7251, 67"}
+main6 run 6:     RealPart @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ RealPart: (192, 192, 192) -> (192, 192, 192) on cuda: 3 kernels in sequence 1. RealPart((192, 192, 192) -> (192, 192, 192)) 2. Coils.
+main6 run 7: {"case": "16 x 256^2, 8 coils, FISTA, L1 joint over the images", "ms_an_iteration": 0.3421, "least": 0.3418, "most": 0.3447, "peak_mib": 24.0, "first_solve_ms": 54.7, "clock_mhz_memory_mhz_celsius": "1740, 7251, 60"}
+main6 run 7:     Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape: (16, 256, 256) -> (16, 256, 256) on cuda: 1 fused kernel 1. Reshape((16, 256, 256) -> (16, 256, 256)) [the same memory] 2. Co
+main6 run 7: {"case": "192^3, 8 coils, ADMM, total variation", "ms_an_iteration": 32.2596, "least": 32.2586, "most": 32.2953, "peak_mib": 298.0, "first_solve_ms": 333.2, "clock_mhz_memory_mhz_celsius": "1740, 7251, 66"}
+main6 run 7: {"case": "192^3, 8 coils, primal-dual, total variation", "ms_an_iteration": 8.2445, "least": 8.2406, "most": 8.2482, "peak_mib": 326.0, "first_solve_ms": 268.5, "clock_mhz_memory_mhz_celsius": "1740, 7251, 66"}
+main6 run 7: {"case": "192^3, 8 coils, primal-dual, TGV", "ms_an_iteration": 10.2533, "least": 10.2508, "most": 10.2551, "peak_mib": 837.0, "first_solve_ms": 399.8, "clock_mhz_memory_mhz_celsius": "1740, 7251, 65"}
+main6 run 7: {"case": "192^3, 8 coils, gradient through 30 primal-dual steps, total variation", "ms_an_iteration": 533.5275, "least": 533.1655, "most": 533.6048, "peak_mib": 595.0, "first_solve_ms": 548.1, "clock_mhz_memory_mhz_celsius": "1740, 7251, 66"}
+main6 run 7:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) memory: r
+main6 run 7: {"case": "192^3, 8 coils, image known to be real, ADMM, total variation (pairs)", "ms_an_iteration": 66.815, "least": 66.8015, "most": 66.8529, "peak_mib": 352.0, "first_solve_ms": 685.4, "clock_mhz_memory_mhz_celsius": "1740, 7251, 66"}
+main6 run 7:     RealPart @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ RealPart: (192, 192, 192) -> (192, 192, 192) on cuda: 3 kernels in sequence 1. RealPart((192, 192, 192) -> (192, 192, 192)) 2. Coils.
+pr1022 run 7: {"case": "16 x 256^2, 8 coils, FISTA, L1 joint over the images", "ms_an_iteration": 0.3429, "least": 0.3419, "most": 0.3451, "peak_mib": 24.0, "first_solve_ms": 54.3, "clock_mhz_memory_mhz_celsius": "1740, 7251, 60"}
+pr1022 run 7:     Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape: (16, 256, 256) -> (16, 256, 256) on cuda: 1 fused kernel 1. Reshape((16, 256, 256) -> (16, 256, 256)) [the same memory] 2. Co
+pr1022 run 7: {"case": "192^3, 8 coils, ADMM, total variation", "ms_an_iteration": 32.3092, "least": 32.2943, "most": 32.3257, "peak_mib": 298.0, "first_solve_ms": 333.5, "clock_mhz_memory_mhz_celsius": "1740, 7251, 65"}
+pr1022 run 7: {"case": "192^3, 8 coils, primal-dual, total variation", "ms_an_iteration": 8.2442, "least": 8.2422, "most": 8.2539, "peak_mib": 326.0, "first_solve_ms": 276.0, "clock_mhz_memory_mhz_celsius": "1740, 7251, 65"}
+pr1022 run 7: {"case": "192^3, 8 coils, primal-dual, TGV", "ms_an_iteration": 10.2525, "least": 10.2515, "most": 10.2559, "peak_mib": 837.0, "first_solve_ms": 399.5, "clock_mhz_memory_mhz_celsius": "1740, 7251, 65"}
+pr1022 run 7: {"case": "192^3, 8 coils, gradient through 30 primal-dual steps, total variation", "ms_an_iteration": 533.6585, "least": 533.4205, "most": 534.2365, "peak_mib": 595.0, "first_solve_ms": 547.1, "clock_mhz_memory_mhz_celsius": "1740, 7251, 65"}
+pr1022 run 7:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) memory: r
+pr1022 run 7: {"case": "192^3, 8 coils, image known to be real, ADMM, total variation (pairs)", "ms_an_iteration": 66.8429, "least": 66.8125, "most": 66.8609, "peak_mib": 352.0, "first_solve_ms": 684.8, "clock_mhz_memory_mhz_celsius": "1740, 7251, 65"}
+pr1022 run 7:     RealPart @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ RealPart: (192, 192, 192) -> (192, 192, 192) on cuda: 3 kernels in sequence 1. RealPart((192, 192, 192) -> (192, 192, 192)) 2. Coils.
+pr1022 run 8: {"case": "16 x 256^2, 8 coils, FISTA, L1 joint over the images", "ms_an_iteration": 0.3425, "least": 0.3413, "most": 0.3447, "peak_mib": 24.0, "first_solve_ms": 54.2, "clock_mhz_memory_mhz_celsius": "1740, 7251, 60"}
+pr1022 run 8:     Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape: (16, 256, 256) -> (16, 256, 256) on cuda: 1 fused kernel 1. Reshape((16, 256, 256) -> (16, 256, 256)) [the same memory] 2. Co
+pr1022 run 8: {"case": "192^3, 8 coils, ADMM, total variation", "ms_an_iteration": 32.2608, "least": 32.2596, "most": 32.2679, "peak_mib": 298.0, "first_solve_ms": 333.3, "clock_mhz_memory_mhz_celsius": "1740, 7251, 65"}
+pr1022 run 8: {"case": "192^3, 8 coils, primal-dual, total variation", "ms_an_iteration": 8.2456, "least": 8.2331, "most": 8.2562, "peak_mib": 326.0, "first_solve_ms": 279.4, "clock_mhz_memory_mhz_celsius": "1740, 7251, 65"}
+pr1022 run 8: {"case": "192^3, 8 coils, primal-dual, TGV", "ms_an_iteration": 10.2493, "least": 10.2467, "most": 10.2577, "peak_mib": 837.0, "first_solve_ms": 400.1, "clock_mhz_memory_mhz_celsius": "1740, 7251, 64"}
+pr1022 run 8: {"case": "192^3, 8 coils, gradient through 30 primal-dual steps, total variation", "ms_an_iteration": 533.1973, "least": 533.1704, "most": 533.2019, "peak_mib": 595.0, "first_solve_ms": 548.0, "clock_mhz_memory_mhz_celsius": "1740, 7251, 66"}
+pr1022 run 8:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) memory: r
+pr1022 run 8: {"case": "192^3, 8 coils, image known to be real, ADMM, total variation (pairs)", "ms_an_iteration": 66.7894, "least": 66.7722, "most": 66.8927, "peak_mib": 352.0, "first_solve_ms": 684.5, "clock_mhz_memory_mhz_celsius": "1740, 7251, 66"}
+pr1022 run 8:     RealPart @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ RealPart: (192, 192, 192) -> (192, 192, 192) on cuda: 3 kernels in sequence 1. RealPart((192, 192, 192) -> (192, 192, 192)) 2. Coils.
+main6 run 8: {"case": "16 x 256^2, 8 coils, FISTA, L1 joint over the images", "ms_an_iteration": 0.3424, "least": 0.3414, "most": 0.3454, "peak_mib": 24.0, "first_solve_ms": 54.2, "clock_mhz_memory_mhz_celsius": "1740, 7251, 60"}
+main6 run 8:     Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape: (16, 256, 256) -> (16, 256, 256) on cuda: 1 fused kernel 1. Reshape((16, 256, 256) -> (16, 256, 256)) [the same memory] 2. Co
+main6 run 8: {"case": "192^3, 8 coils, ADMM, total variation", "ms_an_iteration": 32.2795, "least": 32.2635, "most": 32.3075, "peak_mib": 298.0, "first_solve_ms": 333.1, "clock_mhz_memory_mhz_celsius": "1740, 7251, 65"}
+main6 run 8: {"case": "192^3, 8 coils, primal-dual, total variation", "ms_an_iteration": 8.2462, "least": 8.2436, "most": 8.2564, "peak_mib": 326.0, "first_solve_ms": 277.7, "clock_mhz_memory_mhz_celsius": "1740, 7251, 64"}
+main6 run 8: {"case": "192^3, 8 coils, primal-dual, TGV", "ms_an_iteration": 10.2544, "least": 10.2539, "most": 10.2552, "peak_mib": 837.0, "first_solve_ms": 402.2, "clock_mhz_memory_mhz_celsius": "1740, 7251, 65"}
+main6 run 8: {"case": "192^3, 8 coils, gradient through 30 primal-dual steps, total variation", "ms_an_iteration": 533.1416, "least": 533.0356, "most": 533.2982, "peak_mib": 595.0, "first_solve_ms": 547.5, "clock_mhz_memory_mhz_celsius": "1740, 7251, 66"}
+main6 run 8:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) memory: r
+main6 run 8: {"case": "192^3, 8 coils, image known to be real, ADMM, total variation (pairs)", "ms_an_iteration": 66.8502, "least": 66.8145, "most": 66.9041, "peak_mib": 352.0, "first_solve_ms": 684.2, "clock_mhz_memory_mhz_celsius": "1740, 7251, 67"}
+main6 run 8:     RealPart @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ RealPart: (192, 192, 192) -> (192, 192, 192) on cuda: 3 kernels in sequence 1. RealPart((192, 192, 192) -> (192, 192, 192)) 2. Coils.
+main6 run 9: {"case": "16 x 256^2, 8 coils, FISTA, L1 joint over the images", "ms_an_iteration": 0.3427, "least": 0.3414, "most": 0.3446, "peak_mib": 24.0, "first_solve_ms": 54.4, "clock_mhz_memory_mhz_celsius": "1740, 7251, 59"}
+main6 run 9:     Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape: (16, 256, 256) -> (16, 256, 256) on cuda: 1 fused kernel 1. Reshape((16, 256, 256) -> (16, 256, 256)) [the same memory] 2. Co
+main6 run 9: {"case": "192^3, 8 coils, ADMM, total variation", "ms_an_iteration": 32.301, "least": 32.2938, "most": 32.3024, "peak_mib": 298.0, "first_solve_ms": 333.2, "clock_mhz_memory_mhz_celsius": "1740, 7251, 65"}
+main6 run 9: {"case": "192^3, 8 coils, primal-dual, total variation", "ms_an_iteration": 8.2441, "least": 8.2386, "most": 8.2573, "peak_mib": 326.0, "first_solve_ms": 280.0, "clock_mhz_memory_mhz_celsius": "1740, 7251, 65"}
+main6 run 9: {"case": "192^3, 8 coils, primal-dual, TGV", "ms_an_iteration": 10.26, "least": 10.249, "most": 10.2728, "peak_mib": 837.0, "first_solve_ms": 402.3, "clock_mhz_memory_mhz_celsius": "1740, 7251, 65"}
+main6 run 9: {"case": "192^3, 8 coils, gradient through 30 primal-dual steps, total variation", "ms_an_iteration": 533.2471, "least": 533.0789, "most": 533.5446, "peak_mib": 595.0, "first_solve_ms": 547.2, "clock_mhz_memory_mhz_celsius": "1740, 7251, 66"}
+main6 run 9:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) memory: r
+main6 run 9: {"case": "192^3, 8 coils, image known to be real, ADMM, total variation (pairs)", "ms_an_iteration": 66.8614, "least": 66.7897, "most": 66.8638, "peak_mib": 352.0, "first_solve_ms": 685.3, "clock_mhz_memory_mhz_celsius": "1740, 7251, 64"}
+main6 run 9:     RealPart @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ RealPart: (192, 192, 192) -> (192, 192, 192) on cuda: 3 kernels in sequence 1. RealPart((192, 192, 192) -> (192, 192, 192)) 2. Coils.
+pr1022 run 9: {"case": "16 x 256^2, 8 coils, FISTA, L1 joint over the images", "ms_an_iteration": 0.3424, "least": 0.3414, "most": 0.3452, "peak_mib": 24.0, "first_solve_ms": 54.2, "clock_mhz_memory_mhz_celsius": "1740, 7251, 59"}
+pr1022 run 9:     Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape: (16, 256, 256) -> (16, 256, 256) on cuda: 1 fused kernel 1. Reshape((16, 256, 256) -> (16, 256, 256)) [the same memory] 2. Co
+pr1022 run 9: {"case": "192^3, 8 coils, ADMM, total variation", "ms_an_iteration": 32.2887, "least": 32.2685, "most": 32.4684, "peak_mib": 298.0, "first_solve_ms": 333.2, "clock_mhz_memory_mhz_celsius": "1740, 7251, 65"}
+pr1022 run 9: {"case": "192^3, 8 coils, primal-dual, total variation", "ms_an_iteration": 8.2441, "least": 8.2405, "most": 8.2474, "peak_mib": 326.0, "first_solve_ms": 276.4, "clock_mhz_memory_mhz_celsius": "1740, 7251, 65"}
+pr1022 run 9: {"case": "192^3, 8 coils, primal-dual, TGV", "ms_an_iteration": 10.2551, "least": 10.2528, "most": 10.2596, "peak_mib": 837.0, "first_solve_ms": 399.2, "clock_mhz_memory_mhz_celsius": "1740, 7251, 65"}
+pr1022 run 9: {"case": "192^3, 8 coils, gradient through 30 primal-dual steps, total variation", "ms_an_iteration": 533.4118, "least": 533.2309, "most": 533.5591, "peak_mib": 595.0, "first_solve_ms": 546.9, "clock_mhz_memory_mhz_celsius": "1740, 7251, 65"}
+pr1022 run 9:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) memory: r
+pr1022 run 9: {"case": "192^3, 8 coils, image known to be real, ADMM, total variation (pairs)", "ms_an_iteration": 66.8358, "least": 66.8333, "most": 66.8655, "peak_mib": 352.0, "first_solve_ms": 684.5, "clock_mhz_memory_mhz_celsius": "1740, 7251, 66"}
+pr1022 run 9:     RealPart @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ RealPart: (192, 192, 192) -> (192, 192, 192) on cuda: 3 kernels in sequence 1. RealPart((192, 192, 192) -> (192, 192, 192)) 2. Coils.
+== old against new
+16 x 256^2, 8 coils, FISTA, L1 joint over the images: distance 0.00e+00, equal bytes, norm 1528, zeros 0.000 0.000
+192^3, 8 coils, ADMM, total variation: distance 0.00e+00, equal bytes, norm 1027, zeros 0.000 0.000
+192^3, 8 coils, primal-dual, total variation: distance 0.00e+00, equal bytes, norm 768.7, zeros 0.000 0.000
+192^3, 8 coils, primal-dual, TGV: distance 0.00e+00, equal bytes, norm 748.9, zeros 0.000 0.000
+192^3, 8 coils, gradient through 30 primal-dual steps, total variation: distance 0.00e+00, equal bytes, norm 4998, zeros 0.000 0.000
+192^3, 8 coils, image known to be real, ADMM, total variation (pairs): distance 0.00e+00, equal bytes, norm 1254, zeros 0.000 0.000
+== old against itself
+16 x 256^2, 8 coils, FISTA, L1 joint over the images: distance 0.00e+00, equal bytes, norm 1528, zeros 0.000 0.000
+192^3, 8 coils, ADMM, total variation: distance 0.00e+00, equal bytes, norm 1027, zeros 0.000 0.000
+192^3, 8 coils, primal-dual, total variation: distance 0.00e+00, equal bytes, norm 768.7, zeros 0.000 0.000
+192^3, 8 coils, primal-dual, TGV: distance 0.00e+00, equal bytes, norm 748.9, zeros 0.000 0.000
+192^3, 8 coils, gradient through 30 primal-dual steps, total variation: distance 0.00e+00, equal bytes, norm 4998, zeros 0.000 0.000
+192^3, 8 coils, image known to be real, ADMM, total variation (pairs): distance 0.00e+00, equal bytes, norm 1254, zeros 0.000 0.000
+22:52:59
+== native_solvers: src/tests/test_native_solvers.py | exit 0, 115 s
+================= 498 passed, 2 warnings in 113.51s (0:01:53) ==================
+== halves: src/tests/test_halves.py | exit 0, 139 s
+SKIPPED [2] src/tests/test_halves.py:159: it keeps what is held anyway
+================== 88 passed, 2 skipped in 138.18s (0:02:18) ===================
+== joint: src/tests/test_joint.py | exit 0, 147 s
+======================= 175 passed in 145.47s (0:02:25) ========================
+22:59:40
+
+23:00:20
+pr1022 run 0:     in pairs: True
+pr1022 run 0: {"case": "192^3, 8 coils, image known to be real, ADMM, total variation, in pairs", "ms_an_iteration": 60.3892, "least": 60.3507, "most": 60.4919, "peak_mib": 340.5, "first_solve_ms": 657.5, "clock_mhz_memory_mhz_celsius": "1740, 7251, 57"}
+pr1022 run 0:     RealPart @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ RealPart: (192, 192, 192) -> (192, 192, 192) on cuda: 3 kernels in sequence 1. RealPart((192, 192, 192) -> (192, 192, 192)) 2. Coils.
+pr1022 run 0: {"case": "16 x 256^2, 8 coils, images known to be real, ADMM, total variation, in pairs", "ms_an_iteration": 2.1681, "least": 2.1584, "most": 2.2007, "peak_mib": 48.0, "first_solve_ms": 37.0, "clock_mhz_memory_mhz_celsius": "1740, 7251, 55"}
+pr1022 run 0:     RealPart @ Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape @ RealPart: (16, 256, 256) -> (16, 256, 256) on cuda: 3 kernels in sequence 1. Reshape @ RealPart: (16, 256, 256) -
+main6 run 0:     in pairs: True
+main6 run 0: {"case": "192^3, 8 coils, image known to be real, ADMM, total variation, in pairs", "ms_an_iteration": 60.4387, "least": 60.4163, "most": 60.4893, "peak_mib": 340.5, "first_solve_ms": 666.8, "clock_mhz_memory_mhz_celsius": "1740, 7251, 58"}
+main6 run 0:     RealPart @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ RealPart: (192, 192, 192) -> (192, 192, 192) on cuda: 3 kernels in sequence 1. RealPart((192, 192, 192) -> (192, 192, 192)) 2. Coils.
+main6 run 0: {"case": "16 x 256^2, 8 coils, images known to be real, ADMM, total variation, in pairs", "ms_an_iteration": 2.1686, "least": 2.1594, "most": 2.1948, "peak_mib": 48.0, "first_solve_ms": 37.2, "clock_mhz_memory_mhz_celsius": "1740, 7251, 56"}
+main6 run 0:     RealPart @ Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape @ RealPart: (16, 256, 256) -> (16, 256, 256) on cuda: 3 kernels in sequence 1. Reshape @ RealPart: (16, 256, 256) -
+main6 run 1:     in pairs: True
+main6 run 1: {"case": "192^3, 8 coils, image known to be real, ADMM, total variation, in pairs", "ms_an_iteration": 60.4939, "least": 60.4837, "most": 60.5598, "peak_mib": 340.5, "first_solve_ms": 694.1, "clock_mhz_memory_mhz_celsius": "1740, 7251, 59"}
+main6 run 1:     RealPart @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ RealPart: (192, 192, 192) -> (192, 192, 192) on cuda: 3 kernels in sequence 1. RealPart((192, 192, 192) -> (192, 192, 192)) 2. Coils.
+main6 run 1: {"case": "16 x 256^2, 8 coils, images known to be real, ADMM, total variation, in pairs", "ms_an_iteration": 2.1656, "least": 2.1607, "most": 2.1938, "peak_mib": 48.0, "first_solve_ms": 41.7, "clock_mhz_memory_mhz_celsius": "1740, 7251, 58"}
+main6 run 1:     RealPart @ Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape @ RealPart: (16, 256, 256) -> (16, 256, 256) on cuda: 3 kernels in sequence 1. Reshape @ RealPart: (16, 256, 256) -
+pr1022 run 1:     in pairs: True
+pr1022 run 1: {"case": "192^3, 8 coils, image known to be real, ADMM, total variation, in pairs", "ms_an_iteration": 60.4977, "least": 60.4723, "most": 60.5866, "peak_mib": 340.5, "first_solve_ms": 665.4, "clock_mhz_memory_mhz_celsius": "1740, 7251, 61"}
+pr1022 run 1:     RealPart @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ RealPart: (192, 192, 192) -> (192, 192, 192) on cuda: 3 kernels in sequence 1. RealPart((192, 192, 192) -> (192, 192, 192)) 2. Coils.
+pr1022 run 1: {"case": "16 x 256^2, 8 coils, images known to be real, ADMM, total variation, in pairs", "ms_an_iteration": 2.1674, "least": 2.1627, "most": 2.1894, "peak_mib": 48.0, "first_solve_ms": 42.0, "clock_mhz_memory_mhz_celsius": "1740, 7251, 58"}
+pr1022 run 1:     RealPart @ Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape @ RealPart: (16, 256, 256) -> (16, 256, 256) on cuda: 3 kernels in sequence 1. Reshape @ RealPart: (16, 256, 256) -
+pr1022 run 2:     in pairs: True
+pr1022 run 2: {"case": "192^3, 8 coils, image known to be real, ADMM, total variation, in pairs", "ms_an_iteration": 60.488, "least": 60.4437, "most": 60.5457, "peak_mib": 340.5, "first_solve_ms": 693.8, "clock_mhz_memory_mhz_celsius": "1740, 7251, 62"}
+pr1022 run 2:     RealPart @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ RealPart: (192, 192, 192) -> (192, 192, 192) on cuda: 3 kernels in sequence 1. RealPart((192, 192, 192) -> (192, 192, 192)) 2. Coils.
+pr1022 run 2: {"case": "16 x 256^2, 8 coils, images known to be real, ADMM, total variation, in pairs", "ms_an_iteration": 2.1643, "least": 2.1588, "most": 2.191, "peak_mib": 48.0, "first_solve_ms": 41.7, "clock_mhz_memory_mhz_celsius": "1740, 7251, 59"}
+pr1022 run 2:     RealPart @ Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape @ RealPart: (16, 256, 256) -> (16, 256, 256) on cuda: 3 kernels in sequence 1. Reshape @ RealPart: (16, 256, 256) -
+main6 run 2:     in pairs: True
+main6 run 2: {"case": "192^3, 8 coils, image known to be real, ADMM, total variation, in pairs", "ms_an_iteration": 60.4833, "least": 60.4551, "most": 60.552, "peak_mib": 340.5, "first_solve_ms": 692.9, "clock_mhz_memory_mhz_celsius": "1740, 7251, 62"}
+main6 run 2:     RealPart @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ RealPart: (192, 192, 192) -> (192, 192, 192) on cuda: 3 kernels in sequence 1. RealPart((192, 192, 192) -> (192, 192, 192)) 2. Coils.
+main6 run 2: {"case": "16 x 256^2, 8 coils, images known to be real, ADMM, total variation, in pairs", "ms_an_iteration": 2.1668, "least": 2.1605, "most": 2.1881, "peak_mib": 48.0, "first_solve_ms": 41.5, "clock_mhz_memory_mhz_celsius": "1740, 7251, 60"}
+main6 run 2:     RealPart @ Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape @ RealPart: (16, 256, 256) -> (16, 256, 256) on cuda: 3 kernels in sequence 1. Reshape @ RealPart: (16, 256, 256) -
+main6 run 3:     in pairs: True
+main6 run 3: {"case": "192^3, 8 coils, image known to be real, ADMM, total variation, in pairs", "ms_an_iteration": 60.4536, "least": 60.4301, "most": 60.5494, "peak_mib": 340.5, "first_solve_ms": 670.9, "clock_mhz_memory_mhz_celsius": "1740, 7251, 63"}
+main6 run 3:     RealPart @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ RealPart: (192, 192, 192) -> (192, 192, 192) on cuda: 3 kernels in sequence 1. RealPart((192, 192, 192) -> (192, 192, 192)) 2. Coils.
+main6 run 3: {"case": "16 x 256^2, 8 coils, images known to be real, ADMM, total variation, in pairs", "ms_an_iteration": 2.1684, "least": 2.1646, "most": 2.2004, "peak_mib": 48.0, "first_solve_ms": 42.2, "clock_mhz_memory_mhz_celsius": "1740, 7251, 60"}
+main6 run 3:     RealPart @ Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape @ RealPart: (16, 256, 256) -> (16, 256, 256) on cuda: 3 kernels in sequence 1. Reshape @ RealPart: (16, 256, 256) -
+pr1022 run 3:     in pairs: True
+pr1022 run 3: {"case": "192^3, 8 coils, image known to be real, ADMM, total variation, in pairs", "ms_an_iteration": 60.5026, "least": 60.4855, "most": 60.5478, "peak_mib": 340.5, "first_solve_ms": 665.5, "clock_mhz_memory_mhz_celsius": "1740, 7251, 63"}
+pr1022 run 3:     RealPart @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ RealPart: (192, 192, 192) -> (192, 192, 192) on cuda: 3 kernels in sequence 1. RealPart((192, 192, 192) -> (192, 192, 192)) 2. Coils.
+pr1022 run 3: {"case": "16 x 256^2, 8 coils, images known to be real, ADMM, total variation, in pairs", "ms_an_iteration": 2.1632, "least": 2.1526, "most": 2.19, "peak_mib": 48.0, "first_solve_ms": 41.5, "clock_mhz_memory_mhz_celsius": "1740, 7251, 61"}
+pr1022 run 3:     RealPart @ Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape @ RealPart: (16, 256, 256) -> (16, 256, 256) on cuda: 3 kernels in sequence 1. Reshape @ RealPart: (16, 256, 256) -
+pr1022 run 4:     in pairs: True
+pr1022 run 4: {"case": "192^3, 8 coils, image known to be real, ADMM, total variation, in pairs", "ms_an_iteration": 60.4843, "least": 60.4621, "most": 60.5749, "peak_mib": 340.5, "first_solve_ms": 665.8, "clock_mhz_memory_mhz_celsius": "1740, 7251, 64"}
+pr1022 run 4:     RealPart @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ RealPart: (192, 192, 192) -> (192, 192, 192) on cuda: 3 kernels in sequence 1. RealPart((192, 192, 192) -> (192, 192, 192)) 2. Coils.
+pr1022 run 4: {"case": "16 x 256^2, 8 coils, images known to be real, ADMM, total variation, in pairs", "ms_an_iteration": 2.1668, "least": 2.1541, "most": 2.1935, "peak_mib": 48.0, "first_solve_ms": 42.1, "clock_mhz_memory_mhz_celsius": "1740, 7251, 62"}
+pr1022 run 4:     RealPart @ Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape @ RealPart: (16, 256, 256) -> (16, 256, 256) on cuda: 3 kernels in sequence 1. Reshape @ RealPart: (16, 256, 256) -
+main6 run 4:     in pairs: True
+main6 run 4: {"case": "192^3, 8 coils, image known to be real, ADMM, total variation, in pairs", "ms_an_iteration": 60.4625, "least": 60.4293, "most": 60.5394, "peak_mib": 340.5, "first_solve_ms": 692.1, "clock_mhz_memory_mhz_celsius": "1740, 7251, 64"}
+main6 run 4:     RealPart @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ RealPart: (192, 192, 192) -> (192, 192, 192) on cuda: 3 kernels in sequence 1. RealPart((192, 192, 192) -> (192, 192, 192)) 2. Coils.
+main6 run 4: {"case": "16 x 256^2, 8 coils, images known to be real, ADMM, total variation, in pairs", "ms_an_iteration": 2.1644, "least": 2.1571, "most": 2.1923, "peak_mib": 48.0, "first_solve_ms": 41.9, "clock_mhz_memory_mhz_celsius": "1740, 7251, 62"}
+main6 run 4:     RealPart @ Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape @ RealPart: (16, 256, 256) -> (16, 256, 256) on cuda: 3 kernels in sequence 1. Reshape @ RealPart: (16, 256, 256) -
+main6 run 5:     in pairs: True
+main6 run 5: {"case": "192^3, 8 coils, image known to be real, ADMM, total variation, in pairs", "ms_an_iteration": 60.4597, "least": 60.4447, "most": 60.5799, "peak_mib": 340.5, "first_solve_ms": 672.3, "clock_mhz_memory_mhz_celsius": "1740, 7251, 63"}
+main6 run 5:     RealPart @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ RealPart: (192, 192, 192) -> (192, 192, 192) on cuda: 3 kernels in sequence 1. RealPart((192, 192, 192) -> (192, 192, 192)) 2. Coils.
+main6 run 5: {"case": "16 x 256^2, 8 coils, images known to be real, ADMM, total variation, in pairs", "ms_an_iteration": 2.1695, "least": 2.16, "most": 2.1933, "peak_mib": 48.0, "first_solve_ms": 42.1, "clock_mhz_memory_mhz_celsius": "1740, 7251, 62"}
+main6 run 5:     RealPart @ Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape @ RealPart: (16, 256, 256) -> (16, 256, 256) on cuda: 3 kernels in sequence 1. Reshape @ RealPart: (16, 256, 256) -
+pr1022 run 5:     in pairs: True
+pr1022 run 5: {"case": "192^3, 8 coils, image known to be real, ADMM, total variation, in pairs", "ms_an_iteration": 60.4747, "least": 60.4505, "most": 60.5529, "peak_mib": 340.5, "first_solve_ms": 668.7, "clock_mhz_memory_mhz_celsius": "1740, 7251, 63"}
+pr1022 run 5:     RealPart @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ RealPart: (192, 192, 192) -> (192, 192, 192) on cuda: 3 kernels in sequence 1. RealPart((192, 192, 192) -> (192, 192, 192)) 2. Coils.
+pr1022 run 5: {"case": "16 x 256^2, 8 coils, images known to be real, ADMM, total variation, in pairs", "ms_an_iteration": 2.1648, "least": 2.1533, "most": 2.1914, "peak_mib": 48.0, "first_solve_ms": 42.1, "clock_mhz_memory_mhz_celsius": "1740, 7251, 63"}
+pr1022 run 5:     RealPart @ Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape @ RealPart: (16, 256, 256) -> (16, 256, 256) on cuda: 3 kernels in sequence 1. Reshape @ RealPart: (16, 256, 256) -
+== old against new
+192^3, 8 coils, image known to be real, ADMM, total variation, in pairs: distance 0.00e+00, equal bytes, norm 1248, zeros 0.000 0.000
+16 x 256^2, 8 coils, images known to be real, ADMM, total variation, in pairs: distance 0.00e+00, equal bytes, norm 1013, zeros 0.000 0.000
+== old against itself
+192^3, 8 coils, image known to be real, ADMM, total variation, in pairs: distance 0.00e+00, equal bytes, norm 1248, zeros 0.000 0.000
+16 x 256^2, 8 coils, images known to be real, ADMM, total variation, in pairs: distance 0.00e+00, equal bytes, norm 1013, zeros 0.000 0.000
+23:02:49
