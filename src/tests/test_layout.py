@@ -667,8 +667,11 @@ def test_frames_with_lines_of_their_own_at_a_size_where_places_are_listed():
     _close(E.H(E(x)), y, 1e-5)
 
 
+@pytest.mark.parametrize("known", [False, True])
 @pytest.mark.parametrize("solver", ["admm", "fista"])
-def test_real_images_are_turned_on_a_card_as_complex_ones_are(solver, monkeypatch):
+def test_real_images_are_turned_on_a_card_as_complex_ones_are(
+    solver, known, monkeypatch
+):
     """ADMM took twice as long for an image known to be real (A40, 192^3, 60 ms for 32):
     the constraint hid the encoding from the plan, whose kernel then turned the maps in
     every product.  Here the plan of a card with the kernels of a processor."""
@@ -678,7 +681,8 @@ def test_real_images_are_turned_on_a_card_as_complex_ones_are(solver, monkeypatc
     shape = 24, 28, 32
     maps = torch.randn(6, *shape, dtype=torch.complex64, generator=g)
     mask = (torch.rand(24, 28, 1, generator=g) < 0.5).float()
-    A = mr.Sense(maps, mask=mask) @ mr.RealPart(shape, shape[0])
+    turns = torch.polar(torch.ones(shape), 6 * torch.rand(shape, generator=g))
+    A = mr.Sense(maps, mask=mask) @ mr.RealImage(turns if known else None, shape)
     b = A.H(A(torch.randn(shape, generator=g) + 0j))
 
     def solve():
@@ -693,6 +697,10 @@ def test_real_images_are_turned_on_a_card_as_complex_ones_are(solver, monkeypatc
         def maps(self, maps, order):
             return maps.permute(0, *(1 + a for a in order)).contiguous()
 
+        def volume(self, x, order):
+            volumes.append(tuple(x.shape))
+            return x.permute(order).contiguous()
+
     class Extension:
         def __getattr__(self, name):
             return getattr(extension, name)
@@ -701,7 +709,7 @@ def test_real_images_are_turned_on_a_card_as_complex_ones_are(solver, monkeypatc
             return _layout.LENT
 
     extension = _layout.extension()
-    orders, pairs, in_pairs = [], [], _solvers._in_pairs
+    orders, pairs, volumes, in_pairs = [], [], [], _solvers._in_pairs
 
     def plan(normal, priors, b, device, times, lend=None):
         laid = _layout._on_card(normal, priors, b, times, lend)
@@ -725,6 +733,7 @@ def test_real_images_are_turned_on_a_card_as_complex_ones_are(solver, monkeypatc
     monkeypatch.setattr(_solvers, "_in_pairs", seen)
     got = solve()
     assert orders == [(2, 0, 1), None]  # turned once
+    assert volumes == [shape] * known
     if solver == "admm":
         assert pairs == [(32, 24, 14)]
     assert (got - want).norm() < 2e-4 * want.norm()
