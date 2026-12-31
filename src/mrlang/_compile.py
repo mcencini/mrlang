@@ -272,7 +272,13 @@ def _level_flags(level: str, zig: bool = False) -> list[str]:
         return ["-mcpu=" + (level.replace("-", "_") if zig else level)]
     if zig and level == "armv8-a":
         return []  # zig's baseline for the target
-    return ["-march=" + (level.replace("-", "_") if zig else level)]
+    flags = ["-march=" + (level.replace("-", "_") if zig else level)]
+    # GCC moves numbers through MMX registers where it has no better way, as 13 does for
+    # plain x86-64, and never leaves that mode: from then on every `long double` of the
+    # process is NaN, those that the tables of the transforms are made of too.
+    if level.startswith("x86-64") and not zig:
+        flags.append("-mno-mmx")
+    return flags
 
 
 def _zig(tool_name: str, target: Target) -> list[str]:
