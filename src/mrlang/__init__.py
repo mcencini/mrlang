@@ -46,9 +46,11 @@ from ._distributed import distribute
 from ._echoes import InversionMultiEcho, MultiEcho, fat_signal
 from ._encodings import DynamicNUFFT, FieldCorrected, Segmented, Sense
 from ._epg import Train
+from ._field_split import field_split
 from ._files import series
 from ._fixed_point import FixedPoint
 from ._gauss_newton_steps import gauss_newton_steps
+from ._gmres import gmres
 from ._grappa import Grappa, SliceGrappa
 from ._implicit_echo import implicit_echo_fit
 from ._inr import INR
@@ -79,6 +81,7 @@ from ._nufft import NUFFT
 from ._operator_precision import plan_precision
 from ._partial_fourier import RealImage
 from ._pocs import POCSBlock, pocs
+from ._poisson import PeriodicPoisson
 from ._precision_solve import LeastSquares, solve
 from ._precond import Circulant, Voxelwise, cg_plan
 from ._pridu import PRIDUBlock, pridu
@@ -94,6 +97,7 @@ from ._runtime import (
     threads_attached,
 )
 from ._sampled import Sampled
+from ._screened import ScreenedPoisson
 from ._sense_storage import tune_sense_storage
 from ._sequences import FSE, MRF, EPGSequence, SequenceModel
 from ._shape import Convolve, Extract, Permute, Reshape, Roll
@@ -179,13 +183,17 @@ __all__ = [
     "jit_compile_count",
     "threads_attached",
     "cg",
+    "gmres",
     "adaptive_cg",
     "cg_plan",
+    "field_split",
     "cg_steps",
     "elastic_equilibrium",
     "build_stencils",
     "use_stencils",
     "LeastSquares",
+    "PeriodicPoisson",
+    "ScreenedPoisson",
     "solve",
     "solve_many",
     "least_squares",

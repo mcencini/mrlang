@@ -41,8 +41,59 @@ static void checkRegions() {
   assert(!reads(s, tile, Direction::Forward));
 }
 
+// Compare exact per-axis unions with independent sample enumeration,
+// including inverse queries across a periodic seam and repeated endpoints.
+static void checkDecimation() {
+  for (auto mode : {Boundary::Zero, Boundary::Periodic, Boundary::Clamp})
+    for (int64_t n : {1, 2, 5, 6})
+      for (int64_t stride : {2, 3, 7})
+        for (int64_t d : {-9, -2, 0, 1, 8}) {
+          Stencil s{1, 1, 1, {n}, {mode}, {{0, 0, 0, {d}}}, {stride}};
+          int64_t m = 1 + (n - 1) / stride;
+          for (bool back : {false, true}) {
+            auto dir = back ? Direction::Adjoint : Direction::Forward;
+            for (int64_t lo = 0; lo < (back ? n : m); ++lo)
+              for (int64_t hi = lo; hi < (back ? n : m); ++hi) {
+                std::vector<bool> want(back ? m : n), actual(want);
+                for (int64_t p = 0; p < m; ++p) {
+                  int64_t q = stride * p + d;
+                  if (mode == Boundary::Periodic)
+                    q = (q % n + n) % n;
+                  else if (mode == Boundary::Clamp)
+                    q = std::clamp<int64_t>(q, 0, n - 1);
+                  else if (q < 0 || q >= n)
+                    continue;
+                  int64_t here = back ? q : p;
+                  if (lo <= here && here <= hi)
+                    want[back ? p : q] = true;
+                }
+                auto result = reads(s, Region{0, {{{lo, hi}}}}, dir);
+                assert(result);
+                for (auto &read : *result)
+                  for (auto [a, b] : read.source.axes[0])
+                    for (int64_t j = a; j <= b; ++j) {
+                      assert(!actual.at(j));
+                      actual[j] = true;
+                    }
+                assert(want == actual);
+              }
+          }
+        }
+  Stencil s{1, 1, 1, {INT64_MAX}, {Boundary::Clamp},
+            {{0, 0, 0, {INT64_MIN}}}, {INT64_MAX}};
+  Region point{0, {{{0, 0}}}};
+  auto inverse = reads(s, point, Direction::Adjoint);
+  assert(inverse && inverse->at(0).source.axes[0][0].last == 0);
+  assert(!reads(s, Region{0, {{{1, 1}}}}, Direction::Forward));
+  s.strides = {0};
+  assert(!reads(s, point, Direction::Adjoint));
+  s.strides = {1, 2};
+  assert(!reads(s, point, Direction::Forward));
+}
+
 int main() {
   checkRegions();
+  checkDecimation();
   Stencil s;
   std::size_t rank, count;
   while (std::cin >> rank >> s.inputs >> s.outputs >> s.slots >> count) {

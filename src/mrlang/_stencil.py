@@ -36,6 +36,10 @@ class _Spec(NamedTuple):
     offsets: tuple[tuple[int, ...], ...]
     periodic: tuple[bool, ...]
     clamp: tuple[bool, ...]
+    output_shape: tuple[int, ...]
+    routes: tuple[tuple[int, int, int], ...]
+    factor_offsets: tuple[tuple[tuple[int, ...], ...], ...]
+    strides: tuple[int, ...]
 
 
 def _offset(d):
@@ -54,14 +58,33 @@ def stencil(
     periodic: Sequence[bool],
     *,
     clamp: Sequence[bool] | None = None,
+    channels: tuple[int, int] | None = None,
+    routes: Sequence[tuple[int, int, int]] | None = None,
+    factor: torch.Tensor | None = None,
+    factor_offsets: Sequence[Sequence[int]] | None = None,
+    factors: Sequence[tuple[torch.Tensor, Sequence[Sequence[int]]]] = (),
+    strides: Sequence[int] | None = None,
+    input_spatial: Sequence[int] | None = None,
     adjoint: bool = False,
 ) -> torch.Tensor:
     """Sum weights[t,p] * field[p + offsets[t]], or apply the field adjoint.
 
     Nonperiodic axes use zero exterior unless their clamp flag is true.
     Give one weight per term, or one per term and output point.
+    For leading channel axes give channels=(inputs, outputs) and one
+    (output, input, weight slot) route per offset. Slots may repeat and
+    weights have shape (slots,) or (slots, *spatial). The adjoint uses
+    the same forward routes and channel counts.
+    Optional factor and factor_offsets multiply each term by a second
+    sample on the same input channel. Pass field as factor to express
+    a quadratic rule. Each (tensor, offsets) in factors multiplies
+    every term by another shifted sample, supporting higher powers
+    and cross terms. adjoint transposes only the first field with
+    the factors fixed. Autograd differentiates all supplied tensors.
+    With positive spatial strides, sample at strides*p + offset.
+    Sitewise weights use the decimated grid. The decimated adjoint
+    needs the original input_spatial extents without channels.
     Uses a prebuilt CPU bundle or the CPU compiler with MRLANG_JIT=1.
-    Both arguments support PyTorch derivatives.
     """
     for x in (field, weights):
         if x.device.type != "cpu" or x.layout != torch.strided:
@@ -74,23 +97,86 @@ def stencil(
     ):
         raise TypeError("use real or complex f32/f64 and matching or real weights")
     shifts = tuple(tuple(_offset(d) for d in row) for row in offsets)
+    spatial = tuple(field.shape)
+    incoming = outgoing = ()
+    mapping = ()
+    nslots = len(shifts)
+    if channels is not None or routes is not None:
+        if channels is None or routes is None or len(channels) != 2:
+            raise ValueError("supply (inputs, outputs) and channel routes together")
+        inputs, outputs = map(_offset, channels)
+        if min(inputs, outputs) <= 0 or field.ndim < 2:
+            raise ValueError("need positive channel counts and a spatial grid")
+        spatial = tuple(field.shape[1:])
+        incoming, outgoing = (inputs,), (outputs,)
+        if field.shape[0] != (outputs if adjoint else inputs):
+            raise ValueError("field channel count does not match the stencil")
+        mapping = tuple(tuple(_offset(i) for i in row) for row in routes)
+        if len(mapping) != len(shifts) or any(len(row) != 3 for row in mapping):
+            raise ValueError("give one (output, input, slot) route per offset")
+        nslots = weights.shape[0] if weights.ndim else 0
+        for o, i, s in mapping:
+            if not (0 <= o < outputs and 0 <= i < inputs and 0 <= s < nslots):
+                raise ValueError("channel or slot outside its declared extent")
+    rank = len(spatial)
+    steps = (1,) * rank if strides is None else tuple(map(_offset, strides))
+    if len(steps) != rank or any(s <= 0 for s in steps):
+        raise ValueError("give one positive stride per spatial axis")
+    if adjoint and input_spatial is None and any(s != 1 for s in steps):
+        raise ValueError("decimated adjoint needs input_spatial")
+    fine = spatial if input_spatial is None else tuple(map(_offset, input_spatial))
+    if len(fine) != rank or any(n <= 0 for n in fine):
+        raise ValueError("need positive input_spatial extents")
+    coarse = tuple(1 + (n - 1) // s for n, s in zip(fine, steps, strict=True))
+    if spatial != (coarse if adjoint else fine):
+        raise ValueError("field shape is inconsistent with input_spatial and strides")
+    shape, output_shape = (*incoming, *fine), (*outgoing, *coarse)
     flags = tuple(periodic)
-    if not shifts or any(len(row) != field.ndim for row in shifts):
+    if not shifts or any(len(row) != len(spatial) for row in shifts):
         raise ValueError("give one or more full-rank offsets")
-    if len(flags) != field.ndim or any(not isinstance(p, bool) for p in flags):
+    if len(flags) != len(spatial) or any(not isinstance(p, bool) for p in flags):
         raise ValueError("give one boolean periodic flag per grid axis")
-    edges = tuple(clamp) if clamp is not None else (False,) * field.ndim
-    if len(edges) != field.ndim or any(not isinstance(p, bool) for p in edges):
+    edges = tuple(clamp) if clamp is not None else (False,) * len(spatial)
+    if len(edges) != len(spatial) or any(not isinstance(p, bool) for p in edges):
         raise ValueError("give one boolean clamp flag per grid axis")
     if any(wrap and edge for wrap, edge in zip(flags, edges, strict=True)):
         raise ValueError("an axis cannot be both periodic and clamped")
-    shape = tuple(field.shape)
-    if weights.shape not in ((len(shifts),), (len(shifts), *shape)):
-        raise ValueError("weights must have shape (terms,) or (terms, *grid)")
+    if weights.shape not in ((nslots,), (nslots, *coarse)):
+        raise ValueError("weights must have shape (slots,) or (slots, *output_spatial)")
+    if factor is not None or factor_offsets is not None:
+        if factor is None or factor_offsets is None:
+            raise ValueError("supply factor and factor_offsets together")
+        factors = ((factor, factor_offsets), *factors)
+    fields, blocks = [], []
+    for z, displacements in factors:
+        if (
+            not isinstance(z, torch.Tensor)
+            or z.device.type != "cpu"
+            or z.layout != torch.strided
+            or z.dtype != field.dtype
+            or z.shape != shape
+        ):
+            raise ValueError("factor must match the forward input field")
+        extra = tuple(tuple(_offset(d) for d in row) for row in displacements)
+        if len(extra) != len(shifts) or any(len(row) != rank for row in extra):
+            raise ValueError("give one spatial factor offset per term")
+        fields.append(z)
+        blocks.append(extra)
     spec = _Spec(
-        shape, field.dtype, tuple(weights.shape), weights.dtype, shifts, flags, edges
+        shape,
+        field.dtype,
+        tuple(weights.shape),
+        weights.dtype,
+        shifts,
+        flags,
+        edges,
+        output_shape,
+        mapping,
+        tuple(blocks),
+        steps if any(s != 1 for s in steps) else (),
     )
     slots = (None, weights, field) if adjoint else (field, weights, None)
+    slots = (*slots, *fields)
     if fw._current_level >= 0:
         ft = torch._C._functorch
         transforms = [t.key() for t in ft.get_interpreter_stack() or ()]
@@ -139,25 +225,56 @@ def _type(shape, dtype):
 
 @functools.lru_cache(maxsize=256)
 def _form(spec, missing):
-    grid = _type(spec.shape, spec.dtype)
+    field = _type(spec.shape, spec.dtype)
+    grid = _type(spec.output_shape, spec.dtype)
     weights = _type(spec.weight_shape, spec.weight_dtype)
-    domain, fixed = (weights, grid) if missing == 1 else (grid, weights)
+    domain, fixed = (weights, field) if missing == 1 else (field, weights)
     by = "by_weights, " if missing == 1 else ""
-    shifts = ", ".join(str(d) for row in spec.offsets for d in row)
+    # Transpose any factor by swapping its offsets and buffer with the
+    # primary field. All other factors retain their original positions.
+    offsets, extra = spec.offsets, list(spec.factor_offsets)
+    if missing >= 3:
+        offsets, extra[missing - 3] = extra[missing - 3], offsets
+    shifts = ", ".join(str(d) for row in offsets for d in row)
     flags = ", ".join(str(p).lower() for p in spec.periodic)
     clamp = ""
     if any(spec.clamp):
         edges = ", ".join(str(p).lower() for p in spec.clamp)
         clamp = f", clamp = array<i1: {edges}>"
+    routes = ""
+    if spec.routes:
+        entries = ", ".join(str(i) for route in spec.routes for i in route)
+        routes = f", routes = array<i64: {entries}>"
+    strides = ""
+    if spec.strides:
+        entries = ", ".join(map(str, spec.strides))
+        strides = f", strides = array<i64: {entries}>"
     op = f"!mri.linop<{domain} -> {grid}>"
     before, after = (domain, grid) if missing == 2 else (grid, domain)
     tin, given, out = (t.replace("tensor", "memref") for t in (before, fixed, after))
+    operand = factor = attr = ""
+    if extra:
+        memref = field.replace("tensor", "memref")
+        # Keep the original symbol for a single factor.
+        suffixes = [""] + [str(i) for i in range(1, len(extra))]
+        operand = "".join(f", %c{i}: {memref}" for i in suffixes)
+        tensors = ", ".join(f"%z{i}" for i in suffixes)
+        types = ", ".join(field for _ in extra)
+        factor = f" factor {tensors} : {types}"
+        entries = ", ".join(str(d) for block in extra for row in block for d in row)
+        attr = f", factor_offsets = array<i64: {entries}>"
     lines = [
-        f"func.func @mrlang_kernel(%a: {tin}, %b: {given}, %out: {out}) {{",
+        f"func.func @mrlang_kernel(%a: {tin}, %b: {given}{operand}, %out: {out}) {{",
         f"  %x = bufferization.to_tensor %a restrict : {tin}",
         f"  %v = bufferization.to_tensor %b restrict : {given}",
-        f"  %s = mri.stencil %v {{{by}offsets = array<i64: {shifts}>, "
-        f"periodic = array<i1: {flags}>{clamp}}} : {fixed} as {op}",
+    ]
+    if extra:
+        for i in suffixes:
+            lines.append(f"  %z{i} = bufferization.to_tensor %c{i} restrict : {memref}")
+    lines += [
+        f"  %s = mri.stencil %v{factor} {{{by}offsets = array<i64: {shifts}>, "
+        f"periodic = array<i1: {flags}>{clamp}{routes}{attr}{strides}}} "
+        f": {fixed} as {op}",
     ]
     name = "%s"
     if missing != 2:
@@ -192,7 +309,7 @@ def build_stencils(directory):
     """Run representative CPU calls and compile a bundle into a new directory.
 
     Use on the build host with JIT enabled. Each observed form includes
-    both adjoints even if the example only evaluates the forward map.
+    all adjoints even if the example only evaluates the forward map.
     """
     if _bundle.get() is not None:
         raise RuntimeError("cannot nest stencil bundles")
@@ -205,7 +322,13 @@ def build_stencils(directory):
         _bundle.reset(token)
     if not specs:
         raise ValueError("no CPU stencils observed")
-    forms = sorted((_form(spec, slot), False) for spec in specs for slot in range(3))
+    forms = sorted(
+        {
+            (_form(spec, slot), False)
+            for spec in specs
+            for slot in range(3 + len(spec.factor_offsets))
+        }
+    )
     path.parent.mkdir(parents=True, exist_ok=False)
     _compile.build_library(forms, "cpu", path, levels=(_runtime.cpu_level(),))
 
@@ -250,28 +373,34 @@ def _kernel(spec, missing):
 
 
 class _Apply(torch.autograd.Function):
-    """Fill the missing slot of Re <y, A(w)x>. Its three partial gradients
-    are the field adjoint, coefficient adjoint and forward map respectively.
-    """
+    """Fill one missing slot of the real multilinear pairing with y."""
 
     @staticmethod
-    def forward(spec, x, w, y):
-        missing = (x, w, y).index(None)
+    def forward(spec, x, w, y, *factor):
+        missing = (x, w, y, *factor).index(None)
         fn = _kernel(spec, missing)
         source = x if y is None else y
         fixed = x if w is None else w
         source = source.resolve_conj().resolve_neg().contiguous()
         fixed = fixed.resolve_conj().resolve_neg().contiguous()
-        # The two to_tensor operations promise distinct buffers (restrict).
+        # All to_tensor operations promise distinct buffers (restrict).
         if torch._C._overlaps(source, fixed):
             fixed = fixed.clone()
+        args = [source, fixed]
+        for z in factor:
+            if z is None:
+                z = x
+            z = z.resolve_conj().resolve_neg().contiguous()
+            if any(torch._C._overlaps(z, v) for v in args):
+                z = z.clone()
+            args.append(z)
         shape, dtype = (
             (spec.weight_shape, spec.weight_dtype)
             if w is None
-            else (spec.shape, spec.dtype)
+            else (spec.output_shape if y is None else spec.shape, spec.dtype)
         )
         out = torch.empty(shape, dtype=dtype, device="cpu")
-        call(fn, source, fixed, out, kind="cpu")
+        call(fn, *args, out, kind="cpu")
         return out
 
     @staticmethod
@@ -285,10 +414,10 @@ class _Apply(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad):
         if grad is None:
-            return (None,) * 4
+            return (None,) * len(ctx.needs_input_grad)
         slots = list(ctx.saved_tensors)
         slots[ctx.missing] = grad
-        result = [None] * 4
+        result = [None] * len(ctx.needs_input_grad)
         for i, needed in enumerate(ctx.needs_input_grad[1:]):
             if needed:
                 args = slots.copy()
@@ -297,13 +426,13 @@ class _Apply(torch.autograd.Function):
         return tuple(result)
 
     @staticmethod
-    def jvp(ctx, _, dx, dw, dy):
-        return _tangent(ctx.spec, ctx.saved_tensors, (dx, dw, dy))
+    def jvp(ctx, _, *tangents):
+        return _tangent(ctx.spec, ctx.saved_tensors, tangents)
 
     @staticmethod
     def vmap(info, in_dims, spec, *slots):
         # A mapped axis indexes independent calls, never stencil neighbours.
-        # Re-enter the same three-slot rule so outer transforms see each call.
+        # Re-enter the same multilinear rule so outer transforms see each call.
         if not info.batch_size:
             raise ValueError("stencil needs a nonempty mapped batch")
         results = []

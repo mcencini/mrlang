@@ -1151,6 +1151,12 @@ class NUFFT(LinearOperator):
         #: What is transformed together; with a basis, one coefficient of it.
         self.batch = tuple(image_shape[:-ndim])
         self.samples = tuple(traj.shape[:-1])
+        # Preserve parameter domains for explicit sensitivities. The kernel
+        # reads expanded and scaled complex weights even for a real scalar.
+        self._sample_parameter = (
+            None if weights is None else (tuple(weights.shape), weights.dtype)
+        )
+        self._basis_dtype = None if basis is None else basis.dtype
         self.basis = None
         if basis is not None:
             # Along the frames, or along more of the samples' axes, down to

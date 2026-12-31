@@ -155,6 +155,16 @@ def test_draws_are_normal(device, request):
         assert abs(float((u.double() * v.double()).mean())) < 5 / math.sqrt(n)
 
 
+def test_draws_never_repeat_silently():
+    """The counter keeps 44 bits of a draw's number: 2^44 was draw 0 again."""
+    noisy = Noisy(torch.zeros(8), std=1.0)
+    first, last = noisy.draw(1, 0, 0), noisy.draw(1, 0, (1 << 44) - 1)
+    assert not torch.equal(first, last)
+    for number in (-1, 1 << 44, (1 << 64) + 1):
+        with pytest.raises(ValueError, match="number: from 0"):
+            noisy.draw(1, 0, number)
+
+
 def test_a_draw_depends_on_nothing_else(device):
     noise = Noisy(
         torch.zeros(5, 3, 7, dtype=torch.complex64, device=device), 1, positive(3), 1

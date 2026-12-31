@@ -209,6 +209,11 @@ class SignalModel(NonlinearOperator):
         solution: torch.Tensor,
         lam: float,
         encoding: LinearOperator | None = None,
+        dmaps: torch.Tensor | None = None,
+        dmask: torch.Tensor | None = None,
+        dweights: torch.Tensor | None = None,
+        dbasis: torch.Tensor | None = None,
+        dtraj: torch.Tensor | None = None,
         dx0: torch.Tensor | None = None,
         dlam: float = 0.0,
         iters: int = 50,
@@ -217,23 +222,77 @@ class SignalModel(NonlinearOperator):
 
         Supply a detached stationary point of
         ``||E F(x) - y||² + lam ||x - x0||²``, e.g. from gauss_newton.
-        Pass a fixed linear acquisition E as ``encoding`` (default identity).
-        Return its directional derivative for data, prior and penalty
-        changes ``dy, dx0, dlam``. Uses the full Hessian including residual
+        Pass a linear acquisition E as ``encoding`` (default identity).
+        Return the response to data, prior and penalty changes
+        ``dy, dx0, dlam``. For SENSE with full complex64 maps shared over
+        contrasts, pass ``dmaps`` shaped (coils, *spatial) to vary the maps.
+        For Cartesian SENSE pass a float32 ``dmask`` with the original
+        sampling shape to vary continuous real sampling weights. For
+        a dense temporal basis, pass ``dbasis`` with the same dtype and
+        (coefficients, frames) shape. Non-Cartesian SENSE also accepts
+        a basis over leading sample axes, ``dweights`` matching the original
+        sample weights and ``dtraj`` in grid units with the float32 trajectory
+        shape. Directions may be combined.
+
+        Uses the full Hessian including residual
         curvature. Checks stationarity, a conservative positive curvature
         bound and solve accuracy. With an encoding the bound uses only
         the penalty and residual curvature and both residual checks are
         global because voxels can interact.
 
         Smooth CPU signal equations with automatic derivatives only.
-        Inputs are fixed, detached float32 parameters and complex64
+        Supply detached float32 parameters and complex64
         data in acquisition space or contrast-first images. No AD through
         this explicit product.
         """
         from ._signal_sensitivity import response
 
         return response(
-            self, solution, y, x0, dy, lam, iters, encoding=encoding, dx0=dx0, dlam=dlam
+            self,
+            solution,
+            y,
+            x0,
+            dy,
+            lam,
+            iters,
+            encoding=encoding,
+            dmaps=dmaps,
+            dmask=dmask,
+            dweights=dweights,
+            dbasis=dbasis,
+            dtraj=dtraj,
+            dx0=dx0,
+            dlam=dlam,
+        )
+
+    @torch.no_grad()
+    def stationary_mixed(
+        self,
+        y: torch.Tensor,
+        x0: torch.Tensor,
+        first: dict,
+        second: dict,
+        *,
+        solution: torch.Tensor,
+        lam: float,
+        encoding: LinearOperator | None = None,
+        iters: int = 50,
+    ) -> torch.Tensor:
+        """Mixed second response of the stationary point along two straight lines.
+
+        Each direction is a dictionary of the tangent arguments of
+        stationary_jvp (dy, dx0, dlam, dmaps, dmask, dweights, dbasis,
+        dtraj). Omitted directions are zero. Include a direction for each
+        trainable sampling weight and basis in at least one dictionary.
+
+        Uses the same stationarity and curvature checks and three checked
+        Hessian solves. Requires a smooth CPU equation that also admits a
+        third derivative. The explicit product is detached.
+        """
+        from ._signal_sensitivity import mixed_response
+
+        return mixed_response(
+            self, solution, y, x0, first, second, lam, iters, encoding
         )
 
     @torch.no_grad()
@@ -246,14 +305,41 @@ class SignalModel(NonlinearOperator):
         solution: torch.Tensor,
         lam: float,
         encoding: LinearOperator | None = None,
+        map_cotangent: bool = False,
+        mask_cotangent: bool = False,
+        weight_cotangent: bool = False,
+        basis_cotangent: bool = False,
+        traj_cotangent: bool = False,
         iters: int = 50,
-    ) -> tuple[torch.Tensor, torch.Tensor, float]:
+    ) -> (
+        tuple[torch.Tensor, torch.Tensor, float]
+        | tuple[torch.Tensor, torch.Tensor, float, torch.Tensor]
+        | tuple[torch.Tensor, torch.Tensor, float, torch.Tensor, torch.Tensor]
+        | tuple[
+            torch.Tensor, torch.Tensor, float, torch.Tensor, torch.Tensor, torch.Tensor
+        ]
+        | tuple[
+            torch.Tensor,
+            torch.Tensor,
+            float,
+            torch.Tensor,
+            torch.Tensor,
+            torch.Tensor,
+            torch.Tensor,
+        ]
+    ):
         """Real adjoint of stationary_jvp with the same checks and scope.
 
         Give a detached float32 cotangent shaped like the solution.
         Returns cotangents for the complex data, real prior and scalar
-        penalty, in that order. The data pairing takes the real part
-        of the conjugate inner product.
+        penalty, in that order. For SENSE, ``map_cotangent=True``
+        appends the complex map cotangent summed over contrasts.
+        Next, ``mask_cotangent=True`` (Cartesian) or ``weight_cotangent=True``
+        (non-Cartesian) appends a sampling cotangent in the original shape.
+        ``basis_cotangent=True`` appends the temporal basis cotangent.
+        For non-Cartesian SENSE, ``traj_cotangent=True`` appends the real
+        trajectory cotangent last, in trajectory order.
+        Complex pairings take the real part of the conjugate inner product.
         """
         from ._signal_sensitivity import response
 
@@ -267,6 +353,11 @@ class SignalModel(NonlinearOperator):
             iters,
             encoding=encoding,
             adjoint=True,
+            map_cotangent=map_cotangent,
+            mask_cotangent=mask_cotangent,
+            weight_cotangent=weight_cotangent,
+            basis_cotangent=basis_cotangent,
+            traj_cotangent=traj_cotangent,
         )
 
     def _pulled(self, x: torch.Tensor, v: torch.Tensor) -> torch.Tensor | None:

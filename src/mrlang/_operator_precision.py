@@ -110,19 +110,25 @@ class _Group:
     delta: float
     fixed: str
     compact: LinearOperator | None = None
+    full: LinearOperator | None = None
 
     def make(self, narrow):
-        if narrow and self.compact is not None:
-            return self.compact
+        cached = self.compact if narrow else self.full
+        if cached is not None:
+            return cached
         f = self.factor
         # The selected operator owns its storage, even at full precision.
         w = self.w if narrow else self.w.clone(memory_format=torch.contiguous_format)
         storage = torch.bfloat16 if narrow else None
         if type(f) is Mix:
-            return Mix(w, f.ishape, axis=f.axis, storage=storage, packed=f.packed)
-        if f._asked:
-            storage = torch.complex64
-        return type(f)(w, f.ishape, storage=storage)
+            op = Mix(w, f.ishape, axis=f.axis, storage=storage, packed=f.packed)
+        else:
+            if f._asked:
+                storage = torch.complex64
+            op = type(f)(w, f.ishape, storage=storage)
+        if not narrow:
+            self.full = op
+        return op
 
     def report(self, narrow, reason):
         if narrow:
@@ -470,7 +476,7 @@ class _NoKernel(RuntimeError):
     """No qualifying storage assignment could bind all required passes."""
 
 
-def _stage_candidates(ops, max_error, max_bytes, expected_uses):
+def _stage_candidates(ops, max_error, max_bytes, expected_uses, *, prepared=None):
     """Rank stage snapshots jointly by cost and product perturbation.
 
     Stage boundaries may change representation, so callers must justify
@@ -493,7 +499,11 @@ def _stage_candidates(ops, max_error, max_bytes, expected_uses):
         or expected_uses <= 0
     ):
         raise ValueError("need positive integer expected_uses")
-    stages = [_stage(op, expected_uses) for op in ops]
+    # A single solve can search twice over the same private snapshot.
+    # Preserve its FFT tables, measured bounds and coefficient copies.
+    stages = (
+        prepared if prepared is not None else [_stage(op, expected_uses) for op in ops]
+    )
     groups = [g for stage, _ in stages for g in stage]
     if _runtime.cpu_lines() is None:
         raise RuntimeError("generated CPU passes require the lines library")

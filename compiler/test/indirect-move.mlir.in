@@ -1,0 +1,12 @@
+func.func @move(%idx: memref<4xi32>, %src: memref<8xf32>, %dst: memref<32xf32>) {
+  %c0 = arith.constant 0 : index
+  %c8 = arith.constant dense<8> : vector<4xi32>
+  %base = arith.constant dense<[0, 8, 16, 24]> : vector<4xi32>
+  %zero = arith.constant dense<0.0> : vector<4xf32>
+  %v = vector.load %idx[%c0] : memref<4xi32>, vector<4xi32>
+  %on = arith.cmpi ult, %v, %c8 : vector<4xi32>
+  %a = arith.addi %v, %base : vector<4xi32>
+  %x = vector.gather %src[%c0][%v], %on, %zero : memref<8xf32>, vector<4xi32>, vector<4xi1>, vector<4xf32> into vector<4xf32>
+  vector.scatter %dst[%c0][%a], %on, %x : memref<32xf32>, vector<4xi32>, vector<4xi1>, vector<4xf32>
+  return
+}

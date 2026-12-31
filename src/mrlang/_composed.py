@@ -1098,7 +1098,8 @@ def _taken(
         return no
 
     if (name := _choices.remembered("passes", case, among, device)) is not None:
-        found = None if name == PARTS else _way_of(op, device, name)
+        winner, origin = name
+        found = None if winner == PARTS else _way_of(op, device, winner)
         # There may be less room than when it was timed.
         work = works_in(found) if isinstance(found, Composed) else 0
         more = parts is not None and card is not None and most < work <= room // 4
@@ -1106,7 +1107,7 @@ def _taken(
             most = limit(_own_of(parts, op, device))
         fits = work <= most
         if fits and not isinstance(found, str) and (found or parts) is not None:
-            told.update(selected=name, decision="wisdom", most=most)
+            told.update(selected=winner, decision="wisdom", most=most, origin=origin)
             return found
 
     if parts is not None and _choices.tries() and declines():
@@ -1388,13 +1389,16 @@ def force(op: LinearOperator, device: torch.device, way: str) -> None:
     op._kept["choice", device] = {"selected": way, "decision": "forced"}
 
 
-def told(op: LinearOperator, device: torch.device) -> dict:
+def told(op: LinearOperator, device: torch.device, *, observe=None) -> dict:
     """What there was to choose from for ``op`` and what was taken, why and by which
-    numbers, as docs/design/schedule-audit.md asks for it.  None: not known."""
+    numbers, as docs/design/schedule-audit.md asks for it.  None: not known.
+    An optional observer sees only the selected way, after the decision. Its
+    kernel records belong to this report alone."""
     from . import _lattice
 
+    op._renew()
     op = _lattice.stand_in(op, device)
-    chosen(op, device, torch.complex64)
+    picked = chosen(op, device, torch.complex64)
     kept = op._kept.get(("choice", device), {})
     unknown = dict.fromkeys(("moved_bytes", "work_bytes", "launches", "predicted_s"))
     every = {}
@@ -1409,12 +1413,30 @@ def told(op: LinearOperator, device: torch.device) -> dict:
     selected = kept.get("selected")
     if selected is None and kept.get("decision") == "formula":  # the first there is
         selected = next(n for n, w in every.items() if w["state"] == "eligible")
+    skip = {
+        "only": "single choice",
+        "forced": "forced by name",
+        "formula": "used the prediction without timing",
+        "memory": "workspace limit",
+        "wisdom": "remembered choice",
+    }
+    candidates = [{"name": n, **known} for n, known in every.items()]
+    if observe is not None and selected in every:
+        way = parts[0] if selected == PARTS and parts is not None else picked
+        if way is not None and every[selected]["state"] == "eligible":
+            row = next(c for c in candidates if c["name"] == selected)
+            row["kernels"] = observe(device, way)
     return {
         "level": "plan",
         "parent": "passes",
         "case": [[f._name(), list(f.ishape), list(f.oshape)] for f in op._factors()],
-        "candidates": [{"name": n, **known} for n, known in every.items()],
+        "candidates": candidates,
+        "shortlist": kept.get("shortlist"),
+        "preliminary_ms": kept.get("preliminary_ms"),
+        "finalists": kept.get("finalists"),
+        "skip_reason": None if kept.get("trial_ms") else skip.get(kept.get("decision")),
         "trial_ms": kept.get("trial_ms", {}),
+        "origin": kept.get("origin"),
         "selected": selected,
         "decision": kept.get("decision"),
     }

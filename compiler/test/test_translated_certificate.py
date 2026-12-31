@@ -53,7 +53,7 @@ def translate(case):
     return result.stdout, types
 
 
-def descriptors(types):
+def descriptors(types, *, named_entry=False):
     # Rebuild the ABI from the declared shapes. A capture is a pointer to a
     # complete descriptor. The outlined function loads image, weights, output.
     args, decls, values, fields, bases = [], [], [], [], {}
@@ -75,7 +75,7 @@ def descriptors(types):
     for arg, desc in enumerate(decls):
         previous = "undef"
         for value, field in fields[arg]:
-            dest = f"%{len(args)+1+len(lines)}"
+            dest = f"%{len(args)+(not named_entry)+len(lines)}"
             lines.append(f"{dest} = insertvalue {desc} {previous}, {value}, {field}")
             previous = dest
         values.append(previous)
@@ -130,7 +130,14 @@ def extract(text, types):
     )
     if expected.splitlines() != lines:
         raise ValueError("unexpected LLVM ABI, capture or loop")
-    body = deque(lines[begin:end])
+    return accesses(lines[begin:end], dims, ivs, bases)
+
+
+def accesses(lines, dims, ivs, bases):
+    # Early CSE can reuse either the extracted pointer or an offset.
+    # Trace the two chains separately from the actual GEP operands.
+    body = deque(lines)
+    origins = {}
     expressions = {}
     loads = []
 
@@ -148,25 +155,35 @@ def extract(text, types):
         return match.groups()
 
     while body:
-        if "extractvalue { ptr" not in body[0]:
+        if "extractvalue { ptr" in body[0]:
+            base, field = take(r"(%\d+) = extractvalue (.+)")
+            if field not in bases:
+                raise ValueError("unexpected captured field")
+            origins[base] = bases[field]
+            continue
+        if re.match(r"%\d+ = (mul|add) ", body[0]):
+            out, op, a, b = take(r"(%\d+) = (mul|add) i64 (%?\d+), (%?\d+)")
+            if op == "mul":
+                expressions[out] = [(f".iv {ivs.index(a)}", int(b))]
+            else:
+                expressions[out] = terms(a) + terms(b)
+            continue
+        if "getelementptr" not in body[0]:
             # Arithmetic on loaded values cannot be a GEP index or base.
             take(
                 r"%\d+ = (?:fmul|fsub|fadd|fpext|bitcast|shl|zext|extractvalue|"
                 r"insertvalue) [%,{}\w ]+"
             )
             continue
-        base, field = take(r"(%\d+) = extractvalue (.+)")
-        if field not in bases:
-            raise ValueError("unexpected captured field")
-        arg, ty, width = bases[field]
-        while body and "getelementptr" not in body[0]:
-            out, op, a, b = take(r"(%\d+) = (mul|add) i64 (%?\d+), (%?\d+)")
-            if op == "mul":
-                expressions[out] = [(f".iv {ivs.index(a)}", int(b))]
-            else:
-                expressions[out] = terms(a) + terms(b)
+        ptr, element, base, offset = take(
+            r"(%\d+) = getelementptr (.+), ptr (%\d+), i64 (%\d+)"
+        )
+        if base not in origins:
+            raise ValueError("unknown pointer origin")
+        arg, ty, width = origins[base]
+        if element != ty:
+            raise ValueError("unexpected GEP element")
         ty = re.escape(ty)
-        ptr, offset = take(rf"(%\d+) = getelementptr {ty}, ptr {base}, i64 (%\d+)")
         parts = ", ".join(f"({v}, {k})" for v, k in terms(offset))
         pointer = f"⟨{arg}, {width}, [{parts}]⟩"
         destination = rf"ptr {ptr}, align {min(width,4)}"

@@ -50,7 +50,9 @@ dense references, Jacobi and a convolution solve with data derivatives.
 Use `mr.tune_solve(problem, method="cg")` to compare plain and Jacobi
 CG without attempting another solver. LSQR and LSMR have the same
 option. With `method="direct"`, only direct factor policies compete.
-Only CG and auto allow `try_toeplitz=True`. If no permitted choice
+With eligible Cartesian field mixtures, CG can also compare independent
+and [Schur field splits](field-split.md). Only CG and auto allow
+`try_toeplitz=True`. If no permitted choice
 succeeds, calibration raises. Ordinary `mr.solve` calls are unchanged.
 
 ## Check the reconstruction before ranking by speed

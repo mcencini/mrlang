@@ -5,15 +5,18 @@ from dataclasses import dataclass, replace
 
 import torch
 
-from . import _composed
+from . import _composed, _loops, _native, _solvers
 from ._autograd import live, tracked
-from ._linop import LinearOperator, Mix, RealPart, as_given, refilled
+from ._linop import LinearOperator, Mix, RealPart, _Compose, as_given, refilled
 from ._nlop import NonlinearOperator
 from ._operator_precision import (
     PrecisionPlan,
     _bound,
+    _group,
+    _measure,
     _NoKernel,
     _retained,
+    _stage,
     _stage_candidates,
 )
 from ._solvers import cg
@@ -47,6 +50,8 @@ class JacobianPlan:
     error_bound: float
     encoding: PrecisionPlan | None = None
     _encoding_back: _composed.Composed | None = None
+    _encoding_normal: _composed.Composed | None = None
+    _source: torch.Tensor | None = None
 
     @property
     def retained_bytes(self):
@@ -60,7 +65,25 @@ class JacobianPlan:
         y = self._signal(dx)
         return self.encoding.operator(y) if self.encoding else y
 
+    def _tiles(self, v, channels, apply):
+        # Only private compact solves use this mutable tile. Both generated
+        # passes read the same buffer synchronously before the next refill.
+        tile = as_given(self.matrix.operator.op)
+        data = v.view(v.shape[0], -1)
+        result = v.new_empty((channels, data.shape[1]))
+        width = tile.shape[-1]
+        for start in range(0, data.shape[1], width):
+            region = slice(start, start + width)
+            tile.copy_(self._source[..., region])
+            result[:, region].copy_(apply(data[:, region]))
+        return result.view(channels, *self.ishape[1:])
+
     def _signal(self, dx):
+        if self._source is not None:
+            return self._tiles(dx, self._source.shape[0] // 2, self._push)
+        return self._push(dx)
+
+    def _push(self, dx):
         v = dx.clone(memory_format=torch.contiguous_format)
         v[: self.reals].imag.zero_()
         a, b = self.matrix.operator(v).chunk(2)
@@ -72,6 +95,14 @@ class JacobianPlan:
         _check(dy, self.oshape)
         if self._encoding_back is not None:
             dy = self._encoding_back(dy)
+        return self._pullback(dy)
+
+    def _pullback(self, dy):
+        if self._source is not None:
+            return self._tiles(dy, self.ishape[0], self._pull)
+        return self._pull(dy)
+
+    def _pull(self, dy):
         u = dy.new_empty(self._back.ishape)
         a, b = u.chunk(2)
         a.copy_(dy)
@@ -82,7 +113,14 @@ class JacobianPlan:
 
     def normal(self, dx: torch.Tensor) -> torch.Tensor:
         """Apply the Gauss-Newton matrix of the planned derivative."""
-        return self.vjp(self.jvp(dx))
+        if self._encoding_normal is not None:
+            _check(dx, self.ishape)
+            return self._pullback(self._encoding_normal(self._signal(dx)))
+        y = self.jvp(dx)
+        if self._encoding_back is not None:
+            # Drop the encoded data before stacking the adjoint input.
+            y = self._encoding_back(y)
+        return self._pullback(y)
 
 
 def plan_jacobian(
@@ -128,7 +166,8 @@ def plan_jacobian(
         forward, reverse, normals = expected_products
         uses = forward + reverse + 2 * normals
     stage = _linearization(model, x, encoding, max_normal_error)
-    return _bind(stage, max_error, max_bytes, max_normal_error, uses)
+    plan, _, _ = _first_plan(stage, max_error, max_bytes, max_normal_error, uses)
+    return plan
 
 
 def _linearization(model, x, encoding, max_normal_error):
@@ -185,21 +224,229 @@ def _linearization(model, x, encoding, max_normal_error):
     # components. At every voxel the stacked perturbation has exactly the
     # complex Frobenius norm. Projection cannot increase it.
     stacked = Mix(torch.cat((w.real, w.imag)), jac.ishape)
-    return jac, projection, stacked, encoding
+    # Only the shapes are still needed. Release the original complex
+    # matrix before checking dy and planning the stacked snapshot.
+    return model, projection, stacked, encoding
 
 
-def _bind(stage, max_error, max_bytes, max_normal_error, uses=None):
-    jac, projection, stacked, encoding = stage
-    image = 8 * math.prod(jac.ishape)
-    y = 8 * math.prod(jac.oshape)
+def _first_plan(
+    stage,
+    max_error,
+    max_bytes,
+    max_normal_error,
+    uses,
+    pair_encoding=False,
+    *,
+    solve=False,
+):
+    # Mix broadcasts over missing leading sample axes. Detect this on
+    # the actual coefficients, not x: a model can vary even at a uniform
+    # point. Compare bits to preserve signed zero and tiny components.
+    model, projection, stacked, encoding = stage
+    w = as_given(stacked)
+    bits = w.view(torch.int32)
+    while bits.ndim > 2:
+        first = bits.select(2, 0)
+        if not torch.equal(bits, first.unsqueeze(2).expand_as(bits)):
+            break
+        bits = first
+
+    def bind(layout):
+        matrix = layout[2]
+        prepared = [_solve_matrix(matrix, max_bytes) if solve else _stage(matrix, uses)]
+        if encoding is not None:
+            prepared.append(_stage(encoding, uses))
+        plan = _bind(
+            layout,
+            max_error,
+            max_bytes,
+            max_normal_error,
+            uses,
+            prepared,
+            None,
+            pair_encoding,
+        )
+        return plan, layout, prepared
+
+    if bits.ndim < w.ndim:
+        shared = Mix(bits.view(w.dtype).contiguous(), model.ishape)
+        try:
+            return bind((model, projection, shared, encoding))
+        except (_NoKernel, MemoryError):
+            # An installed CPU library may only support the dense layout.
+            pass
+    return bind(stage)
+
+
+def _joint_bytes(reference, compact):
+    def passes(plan):
+        yield plan.matrix.operator
+        yield plan._back
+        if plan.encoding:
+            yield plan.encoding.operator
+            yield plan._encoding_back
+            if plan._encoding_normal is not None:
+                yield plan._encoding_normal
+
+    return _retained(*passes(reference), *passes(compact))
+
+
+def _encoding_workspace(encoded, reverse, work, y, pair_encoding):
+    z = 8 * math.prod(encoded.operator.oshape)
+    split = y + z + max(encoded.workspace_bytes, 8 * reverse.work)
+    if not pair_encoding or split <= work:
+        return None, max(work, split)
+
+    # A solve only uses E* on contiguous caller data and E*E inside
+    # normals. The latter can avoid the intermediate coil stack.
+    op = encoded.operator.op
+    pair = _Compose([op.H, op], simple=True)
+    fused = _composed.composed(pair, torch.device("cpu"))
+    if isinstance(fused, str) or fused.called is None:
+        return None, split
+    peak = max(work, y + 8 * reverse.work, 2 * y + 8 * fused.work)
+    if (
+        peak >= split
+        or _retained(encoded.operator, reverse, fused) != encoded.retained_bytes
+    ):
+        return None, split
+    return fused, peak
+
+
+# Keep the refill cost bounded even for large volumes.
+_TILES = 8
+
+
+def _solve_matrix(matrix, cap):
+    """Prepare a private stacked Mix without a dense rounded candidate."""
+    w = as_given(matrix)
+    samples = math.prod(matrix.ishape[1:])
+    # Encoding weights and workspace are known only after both plans
+    # bind. Defer the physical rounded layout for any capped solve.
+    if (
+        cap is None
+        or w.shape[2:] != matrix.ishape[1:]
+        or not w.is_contiguous()
+        or samples % _TILES
+    ):
+        return _stage(matrix, None)
+
+    group = _group(matrix, w, 0)
+    # The stacked tensor is already a private copy of real and imaginary
+    # parts. Refill from that same contiguous snapshot at setup and replay.
+    group.full = matrix
+    width = samples // _TILES
+    tile = w.new_empty((*w.shape[:2], width), dtype=torch.bfloat16)
+    for block in w.flatten(2).split(width, 2):
+        tile.copy_(block)
+        # Each voxel block is intact, so both global maxima are just the
+        # maxima of the tile norms. Reject NaNs before Python max().
+        norm, delta = _measure(matrix, block, tile)
+        if not math.isfinite(norm):
+            raise ValueError("need finite fixed FP32 or complex64 CPU weights")
+        if not math.isfinite(delta):
+            group.fixed = "BF16 overflow"
+        group.norm = max(group.norm, norm)
+        group.delta = max(group.delta, delta)
+    if not group.fixed:
+        # A nonzero perturbation precludes this tile in the zero-error
+        # reference search. Only the subsequent correction can select it.
+        if group.delta:
+            group.compact = Mix(tile, (w.shape[1], width))
+        else:
+            # One exact BF16 matrix can be the reference itself. Release
+            # the measurement buffer before allocating that snapshot.
+            del tile
+            group.compact = group.make(True)
+    return [group], [(0, False)]
+
+
+def _rounded_matrix(reference, candidate, tile_op, available):
+    """Choose physical storage after accounting for the encoding union."""
+    w = as_given(reference.matrix.operator.op)
+    source = w.flatten(2)
+    tile = as_given(tile_op)
+    if available >= w.nbytes // 2:
+        # Materialize through precisely the conversion used for the bound.
+        # Tiled execution otherwise repeats this sweep twice per normal.
+        rounded = tile.new_empty(w.shape)
+        width = tile.shape[-1]
+        for block, out in zip(
+            source.split(width, 2), rounded.flatten(2).split(width, 2), strict=True
+        ):
+            tile.copy_(block)
+            out.copy_(tile)
+        op = Mix(rounded, candidate.ishape)
+        source = None
+    elif available >= tile.nbytes:
+        op = tile_op
+    else:
+        return None
+    forward = _composed.composed(op, torch.device("cpu"))
+    back = _composed.composed(op.H, torch.device("cpu"))
+    if any(isinstance(p, str) or p.called is None for p in (forward, back)):
+        return None
+    size = as_given(op).nbytes
+    if _retained(forward, back) != size:
+        return None
+
+    x = 8 * math.prod(op.ishape)
+    y = 4 * math.prod(op.oshape)
+    if source is None:
+        work = max(x + 2 * y + 8 * forward.work, 3 * y + 8 * back.work)
+    else:
+        # Signal assembly holds one full signal plus a tile of projected
+        # input and stacked output. The pullback holds the signal, a stacked
+        # tile and a tile of its result. The full result is solver state.
+        work = _TILES * y + max(x + 2 * y + 8 * max(forward.work, back.work), 3 * y)
+    weight = replace(candidate.matrix.weights[0], retained_bytes=size)
+    matrix = replace(
+        candidate.matrix,
+        operator=forward,
+        retained_bytes=size,
+        weights=(weight,),
+        workspace_bytes=8 * forward.work,
+    )
+    return replace(
+        candidate,
+        matrix=matrix,
+        _back=back,
+        workspace_bytes=max(candidate.workspace_bytes, work),
+        _source=source,
+    )
+
+
+def _bind(
+    stage,
+    max_error,
+    max_bytes,
+    max_normal_error,
+    uses=None,
+    prepared=None,
+    reference=None,
+    pair_encoding=False,
+):
+    model, projection, stacked, encoding = stage
+    image = 8 * math.prod(model.ishape)
+    y = 8 * math.prod(model.oshape)
     refusals = []
     over = False
     stages = (stacked,) if encoding is None else (stacked, encoding)
+    pending = None
+    if reference is not None and max_bytes is not None:
+        (group,), factors = prepared[0]
+        if group.compact is not None and group.compact.ishape != model.ishape:
+            # Rank both assignments with their measured errors. For the
+            # byte union, start each with the already owned reference.
+            # A narrow choice must bind its actual matrix before return.
+            pending = group.compact
+            base = replace(group, compact=group.full)
+            prepared = [([base], factors), *prepared[1:]]
     for plans, error, groups, flags in _stage_candidates(
-        stages, max_error, max_bytes, uses
+        stages, max_error, max_bytes, uses, prepared=prepared
     ):
         plan = plans[0]
-        if plan.operator.oshape != (2 * jac.oshape[0], *jac.oshape[1:]):
+        if plan.operator.oshape != (2 * model.oshape[0], *model.oshape[1:]):
             raise ValueError("stacked output does not match model")
         # Stacking preserves the complex block Frobenius norm. Apply
         # the same scalar majorant twice for J* E* E J. The reverse
@@ -211,8 +458,12 @@ def _bind(stage, max_error, max_bytes, max_normal_error, uses=None):
                 f"{storage} normal bound {bound:g} exceeds {max_normal_error:g}"
             )
             # All-full storage always has zero coefficient error.
-            z = 8 * math.prod(encoding.oshape) if encoding is not None else 0
-            minimum = sum(g.w.nbytes for g in groups) + max(image + 2 * y, 3 * y + z)
+            z = (
+                8 * math.prod(encoding.oshape)
+                if encoding is not None and not pair_encoding
+                else 0
+            )
+            minimum = sum(g.w.nbytes for g in groups) + max(image + 2 * y, 3 * y, y + z)
             over |= max_bytes is not None and minimum > max_bytes
             continue
         back = _composed.composed(plan.operator.op.H, torch.device("cpu"))
@@ -224,12 +475,12 @@ def _bind(stage, max_error, max_bytes, max_normal_error, uses=None):
         # result survives until the adjoint has consumed the doubled input.
         work = max(image + 2 * y + plan.workspace_bytes, 3 * y + 8 * back.work)
         retained = plan.retained_bytes
-        encoded = reverse = None
-        shape = jac.oshape
+        encoded = reverse = normal = None
+        shape = model.oshape
         if encoding is not None:
             encoded = plans[1]
             if (
-                encoded.operator.ishape != jac.oshape
+                encoded.operator.ishape != model.oshape
                 or encoded.operator.oshape != encoding.oshape
             ):
                 raise ValueError("encoding snapshot shape mismatch")
@@ -243,15 +494,38 @@ def _bind(stage, max_error, max_bytes, max_normal_error, uses=None):
             )
             retained += encoded.retained_bytes
             shape = encoded.operator.oshape
-            # A normal keeps its encoded output z through the reverse.
-            # The two stages run sequentially and release their scratch.
-            z = 8 * math.prod(shape)
-            work = max(
-                work,
-                z + 3 * y + 8 * back.work,
-                y + z + max(encoded.workspace_bytes, 8 * reverse.work),
-            )
+            normal, work = _encoding_workspace(encoded, reverse, work, y, pair_encoding)
+        candidate = JacobianPlan(
+            model.ishape,
+            shape,
+            projection.count,
+            plan,
+            back,
+            bound,
+            work,
+            error,
+            encoded,
+            reverse,
+            normal,
+        )
         needed = retained + work
+        if reference is not None and max_bytes is not None:
+            # Compacting another factor can *increase* joint storage:
+            # a full factor may already be held by the reference.
+            needed = _joint_bytes(reference, candidate) + max(
+                work, reference.workspace_bytes
+            )
+            if pending is not None and flags[0]:
+                rounded = _rounded_matrix(
+                    reference, candidate, pending, max_bytes - needed
+                )
+                if rounded is None:
+                    refusals.append("no fitting BF16 Jacobian kernels")
+                    continue
+                candidate, plan = rounded, rounded.matrix
+                needed = _joint_bytes(reference, candidate) + max(
+                    candidate.workspace_bytes, reference.workspace_bytes
+                )
         if max_bytes is not None and needed > max_bytes:
             refusals.append(f"{storage} needs {needed} bytes with Jacobian workspace")
             over = True
@@ -263,18 +537,8 @@ def _bind(stage, max_error, max_bytes, max_normal_error, uses=None):
             plan = replace(
                 plan, weights=(weight,), refusals=plan.refusals + tuple(refusals)
             )
-        return JacobianPlan(
-            jac.ishape,
-            shape,
-            projection.count,
-            plan,
-            back,
-            bound,
-            work,
-            error,
-            encoded,
-            reverse,
-        )
+            candidate = replace(candidate, matrix=plan)
+        return candidate
     if over:
         raise MemoryError("no qualifying Jacobian storage and workspace fit max_bytes")
     raise _NoKernel("no qualifying Jacobian plan: " + ", ".join(refusals))
@@ -282,7 +546,10 @@ def _bind(stage, max_error, max_bytes, max_normal_error, uses=None):
 
 @dataclass(frozen=True, eq=False)
 class JacobianStep:
-    """One verified update and the byte charges of the selected solve."""
+    """One verified update and the byte charges of the selected solve.
+
+    compact_bytes counts only allocations additional to the reference.
+    """
 
     step: torch.Tensor
     relative_residual: float
@@ -313,32 +580,58 @@ def _step_plans(model, x, dy, encoding, max_error, max_normal_error, max_bytes):
     cap = None if max_bytes is None else max_bytes - state
     if cap is not None and cap < 0:
         raise MemoryError("CG state exceeds max_bytes")
-    reference = _bind(stage, 0, cap, 0)
-    # Keep the accumulated step and the recomputed residual across CG.
-    extra = 2 * x.nbytes
-    room = None if cap is None else cap - reference.retained_bytes - extra
-    if max_error and (room is None or room >= reference.workspace_bytes):
+    # Both searches have the same reuse policy. Prepare each factor once
+    # so unchanged coefficients and phase tables have one backing store.
+    # A non-contiguous VJP input can require a full data copy.
+    pair_encoding = dy.is_contiguous() and not dy.is_conj() and not dy.is_neg()
+    reference, stage, prepared = _first_plan(
+        stage, 0, cap, 0, None, pair_encoding, solve=True
+    )
+    # The correction consumes its residual as CG's r. With six vectors
+    # we can release the right side during correction and regenerate it.
+    if max_error and (
+        cap is None or cap >= reference.retained_bytes + reference.workspace_bytes
+    ):
         try:
-            compact = _bind(stage, max_error, room, max_normal_error)
+            # The compact plan can use any bytes already charged to
+            # reference weights. Check the actual union after binding.
+            compact = _bind(
+                stage,
+                max_error,
+                cap,
+                max_normal_error,
+                None,
+                prepared,
+                reference,
+                pair_encoding,
+            )
         except (MemoryError, _NoKernel):
             pass  # The reference alone already fits.
         else:
-            # Both snapshots stay live while either plan uses scratch.
-            needed = compact.retained_bytes + max(
-                compact.workspace_bytes, reference.workspace_bytes
-            )
             if (
-                (room is None or needed <= room)
-                and compact.error_bound > 0
+                compact.error_bound > 0
                 and compact.retained_bytes < reference.retained_bytes
             ):
-                return reference, compact, state + extra
-    return reference, None, state
+                joint = _joint_bytes(reference, compact)
+                work = max(compact.workspace_bytes, reference.workspace_bytes)
+                if cap is None or joint + work + x.nbytes <= cap:
+                    state += x.nbytes  # Keep the right side when it fits.
+                return reference, compact, state, joint - reference.retained_bytes
+    return reference, None, state, 0
 
 
 def _size(v):
     # Avoid underflow when measuring small complex64 residuals.
     return float(torch.linalg.vector_norm(torch.view_as_real(v), dtype=torch.float64))
+
+
+@torch.no_grad()
+def _correction(normal, residual, *, lam, tol, check, iters):
+    # This is a private, freshly computed CPU residual. In both paths CG
+    # takes ownership and overwrites it. Preserve public CG's rounding floor.
+    solve = _loops.cg if _native.library(residual) else _solvers._cg_in_python
+    tol = _solvers._above_rounding(tol, residual)
+    return solve(normal, residual, lam, None, iters, tol, check, consume=True)
 
 
 def jacobian_step(
@@ -362,6 +655,12 @@ def jacobian_step(
     at most iters iterations. Raise if the relative normal residual exceeds
     tol. max_bytes covers retained plans, product workspace and solve vectors
     including the returned step. Excludes inputs, setup and library overhead.
+    Contiguous data can enable a lower-workspace encoding normal.
+    Its reduction order can differ from applying the two passes separately.
+    A tight cap can trade more CPU work for less BF16 storage by
+    regenerating matrix tiles from the reference coefficients. It
+    may also require one extra reference VJP to restore the right
+    side after correction. Keep all inputs fixed until the call returns.
     """
     single = torch.finfo(torch.float32)
     if type(lam) not in (int, float) or not single.tiny <= lam <= single.max:
@@ -380,7 +679,7 @@ def jacobian_step(
         not isinstance(max_bytes, int) or isinstance(max_bytes, bool) or max_bytes < 0
     ):
         raise ValueError("need nonnegative integer max_bytes")
-    reference, compact, state = _step_plans(
+    reference, compact, state, added = _step_plans(
         model, x, dy, encoding, max_error, max_normal_error, max_bytes
     )
     target = reference.vjp(dy)
@@ -395,7 +694,7 @@ def jacobian_step(
             ratio,
             tuple(history),
             reference.retained_bytes,
-            compact.retained_bytes if compact else 0,
+            added,
             max(reference.workspace_bytes, compact.workspace_bytes if compact else 0),
             state,
         )
@@ -410,17 +709,22 @@ def jacobian_step(
 
     settings = dict(lam=lam, tol=tol / 10, check=1, iters=iters)
     if compact:
-        step = torch.zeros_like(target)
-        residual, previous = target, 1.0
-        for _ in range(2):
-            step.add_(cg(compact.normal, residual, **settings))
+        step = cg(compact.normal, target, **settings)
+        residual, ratio = check(step)
+        history.append(ratio)
+        if ratio <= tol:
+            return result(step, ratio)
+        if math.isfinite(ratio) and ratio < 1:
+            replay = state == 6 * x.nbytes
+            if replay:
+                del target
+            step.add_(_correction(compact.normal, residual, **settings))
+            if replay:
+                target = reference.vjp(dy)
             residual, ratio = check(step)
             history.append(ratio)
             if ratio <= tol:
                 return result(step, ratio)
-            if not math.isfinite(ratio) or ratio >= previous:
-                break
-            previous = ratio
         del step, residual
     step = cg(reference.normal, target, **settings)
     _, ratio = check(step)

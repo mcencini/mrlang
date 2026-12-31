@@ -18,6 +18,8 @@ class Attempt(NamedTuple):
     peak: int = 0
     adjoints: int = 0
     over_budget: bool = False
+    tile: int = 0
+    gram: int = 0
 
 
 @torch.no_grad()

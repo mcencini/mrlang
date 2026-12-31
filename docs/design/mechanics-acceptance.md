@@ -14,9 +14,15 @@ refer to `src/tests/test_<name>.py` unless qualified.
   `compiler/test/test_local_stencil.py` checks reach.
   `compiler/test/test_local_operator_contract.py` covers masked flux,
   joint derivatives, two-stage halos and remote adjoint contributions.
-- [ ] Audit existing operations and define a common IR. The audit below
-  distinguishes the scalar dialect from larger expressions that still
-  need a common representation.
+- [x] Carry [channel routes and shared coefficient slots](local-sparse-contract.md#channel-routes-and-shared-coefficients)
+  from the local term representation into `mri.stencil`, its CPU
+  lowering and both generated adjoints (`stencil_routes`).
+- [x] [Multiply two shifted field samples](local-sparse-contract.md#products-of-two-local-samples)
+  and support quadratic expressions with tied fields (`stencil_products`).
+- [x] [Generate local polynomial terms](local-sparse-contract.md#local-polynomial-expressions)
+  with decimation and a pullback for every input (`stencil_polynomials`).
+- [ ] Audit existing operations and define a common IR for the
+  remaining local expressions.
 - [x] Separate the discrete operator from the continuous equation.
   [Face flux](face-flux.md) distinguishes closed or periodic interfaces,
   prescribed values and outward Neumann or Robin data. `_face_flux.py`
@@ -35,12 +41,17 @@ refer to `src/tests/test_<name>.py` unless qualified.
 The [local contract](local-sparse-contract.md) specifies arbitrary signed
 offsets and duplicate contributions. A `LocalStencil.h` term carries input
 and output channels and a coefficient slot. The executable `mri.stencil`
-in `MRIOps.td` and `LowerToLinalg.cpp` uses **one scalar field**, static
-shape, shared or sitewise weights and per-axis zero, clamp or periodic
-extension. `_differences.py` expands schemes with constant spacing per
+in `MRIOps.td` and `LowerToLinalg.cpp` uses scalar or routed channel
+fields, static shape, shared or sitewise weights and per-axis zero,
+clamp or periodic extension. `_differences.py` expands schemes with constant spacing per
 axis. `_vector_differences.py` stacks channels. Masks, pointwise nonlinear
 laws and learnable materials compose in Python around generated stencils.
-A general channel and nonlinear compiler IR is still missing.
+Products of multiple shifted samples lower directly for the same
+input channel. Tied fields currently require a private alias copy.
+[Decimated CPU stencils](local-sparse-contract.md#decimated-cpu-stencils)
+support explicit per-axis strides, including one level of Haar analysis
+on odd grids. General nonlinear expressions, multilevel band packing and
+automatic lowering of existing filter banks remain open.
 
 | Existing path | Reuse constraint |
 | --- | --- |
@@ -77,7 +88,7 @@ restriction and transposes. Variable coefficients generally break invariance.
   `finite_strain` and `anisotropic_stvk`.
 - [ ] General CPU/GPU AOT lowering. CPU JIT supports explicit offsets
   in 2D and 3D compositions. [CPU bundles](local-sparse-contract.md#prebuilt-cpu-stencil-bundles)
-  deploy observed forms and both adjoints without a local compiler
+  deploy observed forms and their adjoints without a local compiler
   (`stencil_bundle`). Device deployment and measured choice among direct,
   separable and transform methods remain open.
 - [ ] Generated adjoints and nonlinear derivatives without avoidable
@@ -135,7 +146,7 @@ the repository root. Check for skipped compiler tests.
 export PYTHONPATH="$PWD/src:$PWD/src/tests" MRLANG_JIT=1
 export MRLANG_OPT="$PWD/build/compiler/mrlang-opt" CUDA_VISIBLE_DEVICES=''
 python -m pytest -q src/tests/test_{face_applications,dirichlet_poisson,mixed_poisson}.py
-python -m pytest -q src/tests/test_{stencil,differences,vector_differences,face_flux,smooth_tv}.py
+python -m pytest -q src/tests/test_{stencil,stencil_routes,stencil_products,stencil_polynomials,stencil_strides,differences,vector_differences,face_flux,smooth_tv}.py
 python -m pytest -q src/tests/test_{elastic_steps,elastic_equilibrium,elastic_equilibrium_api}.py
 python -m pytest -q compiler/test/test_{local_stencil,stencil_lowering}.py
 MRLANG_LOCAL_SEED=287 python compiler/test/test_local_operator_contract.py -v
