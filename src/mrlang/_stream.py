@@ -853,7 +853,12 @@ def find_split(op: LinearOperator) -> Split | None:
     # In order of application; the split is kept, so not ``op`` itself.
     order = [bare(f) if f is op else f for f in reversed(op._factors())]
     ways = [(_restrict(f, False), _restrict(f, True)) for f in order]
-    cut = extension().cut(tuple(map(_described, order, ways)))
+    from ._rewrite import slab_loop
+
+    described = tuple(map(_described, order, ways))
+    native = extension()
+    loop = slab_loop(described)
+    cut = native.scheduled_cut(described, loop) if loop else None
     found = None
     if cut is not None:
         begin, end, first, last, count, sliced, summed = cut.places()

@@ -3077,9 +3077,11 @@ def test_segments_along_the_readout(device, spatial):
     E = mr.Sense(maps, traj=traj, weights=w, toeplitz=True)
     A = mr.Segmented(E, b, c, form="basis")
     assert A.ishape == spatial and A.oshape == (coils, shots, read)
-    # One shot has few samples for the voxels: by itself it stays the chains.
+    # One shot has few samples for the voxels: a processor grids them.  A card goes by
+    # its scores, where the convolution of so few voxels can win.
     few = mr.Sense(maps, traj=traj[:1], weights=w[:1], toeplitz=True)
-    assert "Mix" not in mr.Segmented(few, b[:, :1], c).N.plan(device)
+    few = mr.Segmented(few, b[:, :1], c)
+    assert device != "cpu" or "Mix" not in few.N.plan(device)
     assert "Mix" in A.N.plan(device) or "pair" in A.N.plan(device)
     x = torch.randn(spatial, dtype=torch.complex64, generator=g).to(device)
     want = sum(b[i] * E(c[i] * x) for i in range(count))
@@ -3091,8 +3093,9 @@ def test_segments_along_the_readout(device, spatial):
         torch.vdot(A.H(y).flatten(), x.flatten()),
     )
     assert abs(left - right) <= 1e-4 * abs(left)
-    back = A.H(got)
-    assert (A.N(x) - back).norm() <= 2e-2 * back.norm()
+    for op in (A, few):
+        back = op.H(op(x))
+        assert (op.N(x) - back).norm() <= 2e-2 * back.norm()
     # What does not fit the form stays the sum of the chains.
     C = mr.Sense(maps, mask=torch.ones(spatial, device=device))
     bc = torch.randn(count, *spatial, dtype=torch.complex64, generator=g).to(device)

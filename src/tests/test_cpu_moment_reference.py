@@ -1,4 +1,5 @@
-"""Finite CPU moment, partition and solver witnesses. No stochastic sampling."""
+"""Finite moment, partition and solver witnesses. No stochastic sampling.  The moments
+are checked on a card too, where there is one, under the same bounds."""
 
 import math
 
@@ -8,21 +9,23 @@ import torch
 from mrlang import uncertainty as u
 
 
+@pytest.mark.parametrize("device", ["cpu"] + ["cuda"] * torch.cuda.is_available())
 @pytest.mark.parametrize("joint", [False, True])
 @pytest.mark.parametrize("centred", [False, True])
 @pytest.mark.parametrize("offset,scale", [(0.0, 1.0), (1024.0, 0.25), (0.0, 2.0**40)])
-def test_moments(joint, centred, offset, scale):
+def test_moments(joint, centred, offset, scale, device):
     # A partial block after 1024 voxels. Real and imaginary parts are separate
     # channels. Splitting a second group at 32 applies to diagonal mode only.
     g = torch.Generator().manual_seed(173051)
     count, n, channels = 17, 1031, 3 if joint else 17
     values = torch.randn(count, n, channels, dtype=torch.complex64, generator=g)
     values = values * scale + complex(offset, -offset)
-    outputs = u._Outputs([values[0].T], 1, joint)
+    given = values.to(device)
+    outputs = u._Outputs([given[0].T], 1, joint)
 
     def part(a, b):
-        s = u._Moments(outputs, values.device, centred)
-        for t in values[a:b]:
+        s = u._Moments(outputs, given.device, centred)
+        for t in given[a:b]:
             s.add([t.T])
         return s
 
@@ -44,7 +47,7 @@ def test_moments(joint, centred, offset, scale):
     errors = []
     for sums in (together, groups):
         assert sums.count == count
-        discrepancy = (sums.maps().double() - exact).abs()
+        discrepancy = (sums.maps().cpu().double() - exact).abs()
         if not centred:
             # One product, at most count additions including merges, division.
             # Two more units account for the double reference comparison.
@@ -54,7 +57,7 @@ def test_moments(joint, centred, offset, scale):
         err = float(discrepancy.max() / denominator)
         assert err < (0.003 if offset and centred else 3e-6), err
         errors.append(err)
-    print("moment", joint, centred, offset, scale, *errors)
+    print(device, "moment", joint, centred, offset, scale, *errors)
 
 
 @pytest.mark.parametrize("bad", [float("nan"), float("inf"), 2.0**80])

@@ -198,6 +198,25 @@ python -m pytest -qs compiler/test/test_{packed_map,solver_half,cpu_reduction}_n
 lean verification/MriVerification/SourcePartition.lean
 ```
 
+## The same on a card
+
+These have not run on a card yet. They keep the bounds above unchanged:
+
+```bash
+# transforms, reconstruction error and moments (rows 173.04 and 173.05)
+python -m pytest -qs src/tests/test_cpu_transform_envelope.py \
+  src/tests/test_cpu_moment_reference.py -k cuda
+# every way through random products (row 173.03)
+PYTHONPATH=src:src/tests python bench/every_way_on_card.py 0 200
+# the same, with freed memory given back to the driver at once
+PYTORCH_NO_CUDA_MEMORY_CACHING=1 PYTHONPATH=src:src/tests \
+  python bench/every_way_on_card.py 0 50
+```
+
+`every_way_on_card.py` compares each way by its name with the factors written out in
+double precision, in memory that holds nan before. `src/tests/test_every_way.py` does so
+with the card's code on a processor, but there the threads of a block take turns.
+
 ## CPU review
 
 **Accept the CPU evidence for 173.01–05 within the contracts below. Keep
