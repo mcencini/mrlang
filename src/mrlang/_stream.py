@@ -37,6 +37,7 @@ import sys
 import time
 import warnings
 import weakref
+from collections.abc import Sequence
 
 import torch
 
@@ -1060,7 +1061,19 @@ def choose(split: Split, input_device: torch.device, lock: bool = True) -> Choic
         s.headroom, why, state,
     )  # fmt: skip
     if solve is not None:
-        solve.choices[key] = weakref.ref(split), c
+        # A choice owns the staged tensors. Their last consumer may go
+        # away long before an outer solve ends. Do not retain the solve
+        # in its own callback or evict a replacement at a reused address.
+        owner = weakref.ref(solve)
+
+        def expire(ref):
+            active = owner()
+            if active is not None:
+                entry = active.choices.get(key)
+                if entry is not None and entry[0] is ref:
+                    del active.choices[key]
+
+        solve.choices[key] = weakref.ref(split, expire), c
     if lasting:
         split.cache[kept_key] = (now, c)
     return c
@@ -1286,6 +1299,47 @@ def _product(factors: list[LinearOperator]) -> LinearOperator:
     return _mark(factors[0] if len(factors) == 1 else _Compose(list(reversed(factors))))
 
 
+def _moved_version(w: torch.Tensor) -> int | None:
+    return None if w.is_inference() else w._version
+
+
+def _moved_weights(split: Split, device: torch.device) -> dict:
+    """The unsliced weights on this device, valid for this application."""
+    moved = split.cache.setdefault(("moved", device), {})
+    changed = [
+        k
+        for k, (w, _, version) in moved.items()
+        if version is None or _moved_version(w) != version
+    ]
+    if changed:
+        # A slab can hold a row of the copy, or an array made from it (a
+        # broadcast weight, for example). Its native launch can also outlive
+        # the Python callback. Rebind both, rather than update the copy alone.
+        for key in list(split.cache):
+            if isinstance(key, tuple) and key:
+                if key[0] == "slab" and key[3] == device:
+                    del split.cache[key]
+                elif key[0] == "stage" and key[2] == device:
+                    kept = split.cache[key][2]
+                    for name in ("launches", "made"):
+                        kept[name][:] = [None] * len(kept[name])
+        for k in changed:
+            del moved[k]
+    return moved
+
+
+def _whole_weight(moved: dict, w: torch.Tensor, device: torch.device) -> torch.Tensor:
+    """Move a weight once while its value is known unchanged."""
+    if w.device == device:
+        return w
+    key = id(w)
+    if key not in moved:
+        version = _moved_version(w)
+        # Keep w alive, so its id stays its own.
+        moved[key] = (w, w.to(device), version)
+    return moved[key][1]
+
+
 @functools.cache
 def _driver() -> tuple[int, ...]:
     """The addresses of the driver's functions in ``Driver`` (runtime/python/walk.h)."""
@@ -1308,6 +1362,15 @@ def _takes(acc: torch.Tensor | None) -> bool:
     return acc is not None and acc.dtype == torch.complex64 and acc.is_contiguous()
 
 
+def _stage_mark(kept: dict, weights: Sequence[torch.Tensor]) -> int:
+    """Generation of staged weights for Walk.  An unversioned tensor must
+    cross again, since we cannot establish that it has not changed."""
+    versions = [None if w.is_inference() else w._version for w in weights]
+    if None in versions or versions != kept["versions"]:
+        kept["versions"], kept["mark"] = versions, kept["mark"] + 1
+    return kept["mark"]
+
+
 def run(op: LinearOperator, x: torch.Tensor, run_whole, into=None, onto=None):
     """Apply ``op`` in slabs if the plan says so; None if it runs whole.
     ``run_whole(op, x, out=None)`` applies an operator without splitting it.
@@ -1326,6 +1389,7 @@ def run(op: LinearOperator, x: torch.Tensor, run_whole, into=None, onto=None):
     if c.whole:
         return None
     device, home = c.device, x.device
+    moved = _moved_weights(split, device)
     cuda = device.type == "cuda"
     if split.pre or not split.sliced:
         x = x.to(device)
@@ -1387,21 +1451,13 @@ def run(op: LinearOperator, x: torch.Tensor, run_whole, into=None, onto=None):
     def bounds(k):
         return k * c.slab, min((k + 1) * c.slab, split.count)
 
-    def whole(w):  # small weights without the axis: moved once and kept
-        if w.device == device:
-            return w
-        key = ("moved", id(w), device)
-        if key not in split.cache:
-            split.cache[key] = (
-                w,
-                w.to(device),
-            )  # keeps w alive, so its id stays its own
-        return split.cache[key][1]
+    def whole(w):
+        return _whole_weight(moved, w, device)
 
     def slab_op(k):
         a, b = bounds(k)
         buf = k % buffers
-        key = (c.slab, k, device, tuple(id(w) for w in c.host), buffers)
+        key = ("slab", c.slab, k, device, tuple(id(w) for w in c.host), buffers)
         if key not in split.cache:
             taken = {}
 
@@ -1471,9 +1527,7 @@ def run(op: LinearOperator, x: torch.Tensor, run_whole, into=None, onto=None):
     # The weights of a slab are there already, unless they have been written to
     # since (PyTorch counts its own in-place writes; after a write it cannot see,
     # through NumPy for one, call mr.release).
-    versions = [w._version for w in c.host]
-    if versions != kept["versions"]:
-        kept["versions"], kept["mark"] = versions, kept["mark"] + 1
+    mark = _stage_mark(kept, c.host)
     places = tuple(
         (*w, *(stage_x[i : i + 1] if stage_x else ())) for i, w in enumerate(stage_w)
     )
@@ -1488,7 +1542,7 @@ def run(op: LinearOperator, x: torch.Tensor, run_whole, into=None, onto=None):
             places,
             launches,
             slab,
-            kept["mark"],
+            mark,
             torch.cuda.current_stream(device).cuda_stream if cuda else None,
         )
     result = made if split.summed else out

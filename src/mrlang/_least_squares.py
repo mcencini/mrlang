@@ -473,7 +473,7 @@ class _Aliases(NamedTuple):
         angle = -2 * math.pi * (turns % 1)
         return torch.polar(torch.ones_like(angle), angle).flatten()
 
-    def solve(self, b, lam, tol, dual, *, tile=None, single=False):
+    def solve(self, b, rhs, lam, tol, dual, *, tile=None, single=False):
         # In phase-adjusted coordinates the projector averages R copies.
         # At each short-grid site the normal is M.H G² M / R for the coil
         # matrix M and diagonal gains G. See docs/design/least-squares.md.
@@ -482,8 +482,10 @@ class _Aliases(NamedTuple):
             full = b.new_empty(self.coils.oshape)
             self.sites(b, full, asked=_mix_solve.APPLIED, **options)
             return self.mask(self.transform(full))
-        image = self.transform.H(self.mask.H(b))
         x = b.new_empty(self.coils.ishape)
+        if self.sites(rhs, x, asked=_mix_solve.ROUNDED, **options) is not None:
+            return x
+        image = self.transform.H(self.mask.H(b))
         return self.sites(image, x, asked=_mix_solve.RHS, **options)
 
     def sites(self, b, out, *, asked, **options):
@@ -704,6 +706,24 @@ def _cg_on_card(a, rhs, lam, tol, iters, check):
     return x, _native.solves(rhs)[0].most
 
 
+def _measure(a, b, damp, stats, x=None):
+    """``a.H(b)`` and its norm, or, given ``x``, the true residuals, in ``stats``
+    (``measure`` in runtime/least_squares.h): one array like ``b`` and one like ``x``.
+    """
+    out, none = b.new_empty(a.ishape), b.new_empty(0)
+    own = [none, b, none] if x is None else [x, b, torch.empty_like(b)]
+    pool = _native.Pool([*own, out])
+    forward, adjoint = _native.Program(a, pool), _native.Program(a.H, pool)
+    f, h = forward.struct(), adjoint.struct()
+    sizes = out.numel(), b.numel()
+    at = ctypes.byref(f), ctypes.byref(h)
+    end = x is not None
+    if _native._launch("least_squares_measure", pool, *at, *sizes, damp, end, stats):
+        what = "residual" if end else "right side"
+        raise FloatingPointError(f"nonfinite least-squares {what}")
+    return out
+
+
 def _expand_packed(matrix):
     """Expand each distinct triangle once. Keep broadcast axes shared."""
     source = as_given(matrix)
@@ -738,18 +758,16 @@ def _normal_solve(
 ):
     lam = damp**2
     with _stream.reserve(b, size / b.nbytes):
-        # CG overwrites its starting residual. Even an adjoint returning a
-        # view of b must leave the caller's data intact for the final check.
-        rhs = a.H(b).clone(memory_format=torch.contiguous_format)
-        initial = float(torch.linalg.vector_norm(rhs, dtype=torch.complex128))
-        if not math.isfinite(initial):
-            raise FloatingPointError("nonfinite least-squares right side")
+        b = b.resolve_conj().resolve_neg().contiguous()
+        stats = (ctypes.c_double * 5)()
+        rhs = _measure(a, b, damp, stats)  # its own array: CG overwrites it
+        initial = stats[2]
         steps = 0
         if not initial:
             x = torch.zeros_like(rhs)
             reason = "stationary zero start"
         elif isinstance(reduction, _Aliases):
-            x = reduction.solve(b, lam, tol, dual, tile=alias_tile, single=single)
+            x = reduction.solve(b, rhs, lam, tol, dual, tile=alias_tile, single=single)
             reason = f"independent SENSE alias groups of {reduction.count}"
             if reduction.gain is not None:
                 reason += " with sample weights"
@@ -807,16 +825,9 @@ def _normal_solve(
         else:
             x, steps = _cg(a, rhs, lam, tol, iters, check)
         del rhs
-        r = a(x) - b
-        if dual and method == "cg":
-            # Keep x, A.H(r) and g, without another scaled copy of x.
-            g = torch.add(a.H(r), x, alpha=lam)
-        else:
-            g = a.H(r) + lam * x
-        residual = float(torch.linalg.vector_norm(r, dtype=torch.complex128))
-        normal = float(torch.linalg.vector_norm(g, dtype=torch.complex128))
-        if not math.isfinite(residual) or not math.isfinite(normal):
-            raise FloatingPointError("nonfinite least-squares residual")
+        x = x.contiguous()
+        _measure(a, b, damp, stats, x)
+        residual, normal = stats[:2]
     return LeastSquaresResult(
         x,
         method,
