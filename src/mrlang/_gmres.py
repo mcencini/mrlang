@@ -1,11 +1,13 @@
 """Explicit restarted GMRES for fixed complex CPU operators."""
 
+import ctypes
 import math
 from typing import NamedTuple
 
 import torch
 
-from . import _least_squares, _stream
+from . import _least_squares, _native, _stream
+from ._runtime import solver_library
 
 
 class GMRESResult(NamedTuple):
@@ -32,6 +34,13 @@ def _orthogonalize(q, v):
     return h + correction
 
 
+def _project(h, steps, beta):
+    # SVD handles rank loss in the small Hessenberg least-squares problem.
+    rhs = h.new_zeros(steps + 1)
+    rhs[0] = beta
+    return torch.linalg.lstsq(h[: steps + 1, :steps], rhs, driver="gelsd").solution
+
+
 def _cycle(a, x, r, beta, q, h, count):
     q[0].copy_(r / beta)
     h.zero_()
@@ -48,15 +57,12 @@ def _cycle(a, x, r, beta, q, h, count):
             break
         q[j + 1].copy_(v / tail)
     steps = j + 1
-    # SVD handles rank loss in the small Hessenberg least-squares problem.
-    rhs = h.new_zeros(steps + 1)
-    rhs[0] = beta
-    y = torch.linalg.lstsq(h[: steps + 1, :steps], rhs, driver="gelsd").solution
+    y = _project(h, steps, beta)
     x.copy_((x.flatten().cdouble() + y @ q[:steps]).view_as(x))
     return steps, breakdown
 
 
-def _run(a, b, restart, width, iters, tol, state):
+def _python(a, b, restart, width, iters, tol, state):
     x = torch.zeros_like(b, memory_format=torch.contiguous_format)
     r = b.flatten().cdouble()
     initial = residual = float(r.norm())
@@ -79,6 +85,12 @@ def _run(a, b, restart, width, iters, tol, state):
                 raise FloatingPointError("GMRES encountered a nonfinite residual")
             if residual <= tol * initial or breakdown:
                 break
+    return _result(
+        x, restart, tol, state, iterations, cycles, breakdown, residual, initial
+    )
+
+
+def _result(x, restart, tol, state, iterations, cycles, breakdown, residual, initial):
     converged = residual <= tol * initial
     status = "breakdown" if breakdown else "iteration_limit"
     return GMRESResult(
@@ -93,6 +105,75 @@ def _run(a, b, restart, width, iters, tol, state):
         initial,
         iterations + cycles,
         state,
+    )
+
+
+class _Stats(ctypes.Structure):
+    _fields_ = [
+        ("initial", ctypes.c_double),
+        ("residual", ctypes.c_double),
+        ("cycles", ctypes.c_int64),
+        ("breakdown", ctypes.c_int64),
+    ]
+
+
+_PROJECT = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_int64, ctypes.c_double)
+
+
+def _run(a, b, restart, width, iters, tol, state):
+    fn = getattr(solver_library("cpu"), "mrlang_cpu_gmres", None)
+    if fn is None or not b.count_nonzero():
+        # Older CPU modules can still execute the operator. A zero load
+        # requires neither an operator plan nor an Arnoldi basis.
+        return _python(a, b, restart, width, iters, tol, state)
+    ptr, i64, f64 = ctypes.c_void_p, ctypes.c_int64, ctypes.c_double
+    fn.argtypes = [ptr, i64, i64, i64, f64, ptr, ptr, ptr, _PROJECT, ptr, ctypes.c_int]
+    fn.restype = i64
+
+    b = b.detach().resolve_conj().resolve_neg().contiguous()
+    x = torch.zeros_like(b)
+    pool = _native.Pool([x, b, torch.empty_like(x), torch.empty_like(x)])
+    forward = _native.Program(a, pool)
+    program = forward.struct()
+    basis = b.new_empty((width + 1, b.numel()), dtype=torch.complex128)
+    h = basis.new_empty((width + 1, width))
+    coeff = basis.new_empty(width)
+
+    @_PROJECT
+    def project(steps, beta):
+        return pool.guard(lambda: coeff[:steps].copy_(_project(h, steps, beta)))
+
+    stats = _Stats()
+    code = fn(
+        ctypes.byref(program),
+        b.numel(),
+        width,
+        iters,
+        tol,
+        basis.data_ptr(),
+        h.data_ptr(),
+        coeff.data_ptr(),
+        project,
+        ctypes.byref(stats),
+        torch.get_num_threads(),
+    )
+    if code == -2:
+        raise ValueError("GMRES requires finite data")
+    if code == -3:
+        raise FloatingPointError("GMRES encountered a nonfinite product")
+    if code == -4:
+        raise FloatingPointError("GMRES encountered a nonfinite residual")
+    iterations = pool.finish(code)
+    return _result(
+        x,
+        restart,
+        tol,
+        state,
+        iterations,
+        stats.cycles,
+        bool(stats.breakdown),
+        stats.residual,
+        stats.initial,
     )
 
 
@@ -113,6 +194,8 @@ def gmres(a, b, *, restart: int, iters: int, tol: float = 1e-5, max_state_bytes=
     operator and returned iterate complex64. max_state_bytes bounds the
     modeled solver arrays, excluding inputs, operator and library scratch.
     The operator shares the enclosing memory budget with solver state.
+    The CPU loop binds one forward program per solve. Older CPU libraries
+    without native GMRES retain the PyTorch loop with the same checks.
     """
     _least_squares._settings(0, tol, iters, 1, max_state_bytes, False, False)
     if (
