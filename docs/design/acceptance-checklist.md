@@ -161,6 +161,7 @@ The remaining implementation work can proceed in parallel. The completed A40 com
 - [ ] **254.03** Rank general IR alternatives using measured setup, conversion, scaling, arithmetic, reuse, metadata, temporary lifetimes, memory and device capabilities.
 - [ ] **254.04** Expose all four precision roles, approximation sites, choice reasons and fallbacks in the compiler plan.
 - [ ] **254.05** Verify a bounded set of selected CPU and GPU AOT variants in a package that runs without the compiler.
+  - [x] [Verify installed CPU precision paths](precision-acceptance.md#compiler-free-cpu-precision-deployment) without JIT or a compiler. GPU deployment remains open.
 - [ ] **254.06** M1. Lower matching and dictionary priors through common passes. Preserve complex correlation, normalization, amplitude, phase, ties and active-set derivatives.
   - [x] [Expose CPU refinement](dictionary-refined.md) through matching, projection, saved-label derivatives and accuracy-constrained automatic selection. General compiler lowering remains open.
 - [ ] **254.07** Compare exhaustive FP32, FP16, BF16 and scaled INT8 at fixed rank, including Tensor Core matching. Consider INT4 only with supporting evidence.

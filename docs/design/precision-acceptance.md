@@ -40,7 +40,7 @@ below are under [src/mrlang](../../src/mrlang), tests under
 | Separate exact rewrites from approximation | **Partial.** [Operator planning](operator-precision.md) defaults to zero coefficient error, permits exact masks and respects full pins. Compact solvers and approximate dictionary selection require opt-in. This does not audit every existing implicit storage choice, including the slice path documented on `_linop.Multiply`. |
 | Extend the cost model | **Partial.** `expected_uses` accounts for setup and repeated coefficient reads. Byte caps check actual retained allocations and pass scratch. `test_operator_precision.py` enumerates constrained choices. Calibration, conversions, lifetime overlap, hardware arithmetic and device capabilities lack one shared cost model. |
 | Expose chosen precisions and fallback | **Partial.** Inspect `PrecisionPlan.weights`, `arithmetic`, `accumulation`, `error_bound`, `refusals` and adaptive correction histories. These reports are local to the APIs. A combined compiler trace remains open. |
-| Keep AOT deployment, CPU and GPU | **Partial.** CPU plans bind existing generated passes and export MLIR. The lowering checks require a developer compiler. GPU coverage and compiler-free package deployment across all selected combinations remain unverified. |
+| Keep AOT deployment, CPU and GPU | **Partial.** CPU plans bind existing generated passes and export MLIR. The lowering checks require a developer compiler. [Compiler-free CPU deployment](#compiler-free-cpu-precision-deployment) passes for a bounded set. GPU coverage remains unverified. |
 
 ## M1 — Quantized dictionary matching
 
@@ -133,3 +133,32 @@ formats into automatic production choices.
   remaining formats are open. Continue with scoped PRs and numerical
   checks before adopting each optimization. A substantial matched
   latency or peak-memory win remains a separate completion gate.
+
+## Compiler-free CPU precision deployment
+
+The development wheel built from cc65ca73 on Linux x86-64-v4
+passed 277 execution checks with the compiler absent from PATH,
+no JIT, an empty cache and zero skipped tests. The
+[isolated runner](../../tools/check_solver_wheel.py) checks imports
+against wheel metadata. Use the same targeted host libraries and
+[package procedure](solver-delivery.md#installed-execution) as the
+solver suite. No operator catalogue additions were needed.
+
+```bash
+python -I tools/check_solver_wheel.py --precision
+```
+
+The check covers operator snapshots, shared and packed blocks,
+Jacobian actions, cancellation and recovery, local factor precision,
+solve accuracy, FP16 matching and projection, borrowed-row refinement,
+and dictionary calibration and storage. It excludes five developer
+lowering checks. On the build machine these five passed separately
+with the CPU compiler and the following command.
+
+```bash
+python -m pytest -q src/tests/test_operator_precision.py \
+  -k 'test_selected_form_lowers_with_original_arithmetic or test_block_mlir'
+```
+
+The test establishes deployment for this bounded CPU set. It does not
+establish GPU, other ISA levels or arbitrary format combinations.
