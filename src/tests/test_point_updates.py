@@ -5,10 +5,9 @@ import weakref
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
+import mrlang as mr
 import pytest
 import torch
-
-import mrlang as mr
 from mrlang import _nufft, _runtime
 
 

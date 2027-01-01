@@ -11,9 +11,8 @@ import time
 from contextlib import nullcontext
 from unittest.mock import patch
 
-import torch
-
 import mrlang as mr
+import torch
 from mrlang import _nufft, _runtime
 
 _tests = str(pathlib.Path(__file__).parents[1] / "src" / "tests")
