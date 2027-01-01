@@ -1,0 +1,227 @@
+src/tests/random_on_card.py on main 7981b70c, A40: 9 of 76 cases fail, all by one endless loop while ways are timed.
+0 slices 9.3 s {'encoding': 4.5, 'solve': 0.2, 'gradient': 2.8, 'long': 1.8} 5313 by line kernels
+1 cine 5.8 s {'encoding': 5.7, 'solve': 0.1} 5516 by line kernels
+2 volume 5.9 s {'encoding': 1.6, 'solve': 4.0} 198 by line kernels
+3 stack 0.9 s {} 0 by line kernels
+  FAILED {'RecursionError': '_linop.py:537 maximum recursion depth exceeded while calling a Python object'} 
+   case 3: {'what': 'stack', 'spatial': (16, 64, 16), 'kind': 'traj', 'sets': 0, 'image': (16, 64, 16), 'single': False, 'same': False, 'kernels': False, 'samples': (64, 32), 'fine': True, 'toeplitz': True, 'half': True, 'form': 'auto', 'budget': None, 'lines': '', 'places': '2', 'short': '', 'threads': 4, 'scattered': None, 'together': None} {'maps': (8, 16, 64, 16), 'traj': (64, 32, 3), 'weights': (64, 32), 'basis': []} {'most': 7.306482088060027, 'solver': 'fista', 'iters': 8, 'alpha': 1.6, 'tol': False, 'network': True, 'start': False, 'falling': False, 'pqr': 'optimized'} [LocallySparse(axes=(-1,), weight=0.02, block=(2,), randshift=True, overlapping=False, joint_axes=(-3, -2), basis=dct)]
+4 lines 1.1 s {'encoding': 0.7, 'solve': 0.3} 0 by line kernels
+5 basis 3.1 s {'encoding': 1.8, 'solve': 1.3} 0 by line kernels
+6 cine 7.6 s {'encoding': 5.2, 'solve': 0.1, 'gradient': 1.2, 'long': 1.1} 4493 by line kernels
+7 radial 2.4 s {} 176 by line kernels
+  FAILED {'ValueError': '_linop.py:745 weights of shape (16, 1, 1) do not broadcast with an input of shape (2, 8, 16, 82, 82)'} 
+   case 7: {'what': 'radial', 'spatial': (16, 82, 82), 'kind': 'traj', 'sets': 0, 'image': (8, 16, 82, 82), 'single': True, 'same': False, 'kernels': False, 'samples': (2, 16), 'fine': True, 'toeplitz': 'lines', 'half': False, 'form': 'auto', 'budget': None, 'lines': '', 'places': '0', 'short': '', 'threads': 4, 'scattered': None, 'together': None} {'maps': (8, 16, 82, 82), 'traj': (9, 2, 16, 3), 'weights': (9, 2, 16), 'basis': [(8, 9)]} {'most': 2.1539329395160305, 'solver': 'fista', 'iters': 2, 'alpha': 1.6, 'tol': False, 'network': True, 'start': True, 'falling': False, 'pqr': 'optimized'} [Wavelet(axes=(-4, -1), weight=0.5, edges=mirror, family=dau2, levels=None, randshift=False)]
+8 slices 3.9 s {'encoding': 3.7, 'solve': 0.1} 466 by line kernels
+9 wave 1.8 s {'encoding': 0.4, 'solve': 0.2, 'gradient': 1.2} 0 by line kernels
+10 lines 8.9 s {'encoding': 3.6, 'solve': 4.9} 632 by line kernels
+11 coefficients 1.5 s {'encoding': 1.3, 'solve': 0.2} 17 by line kernels
+12 shots 3.6 s {'encoding': 2.0, 'solve': 0.4, 'long': 1.2} 790 by line kernels
+13 stack 2.5 s {} 178 by line kernels
+  FAILED {'RecursionError': '_linop.py:537 maximum recursion depth exceeded while calling a Python object'} 
+   case 13: {'what': 'stack', 'spatial': (6, 48, 112), 'kind': 'traj', 'sets': 0, 'image': (6, 48, 112), 'single': False, 'same': False, 'kernels': False, 'samples': (30, 32), 'fine': True, 'toeplitz': True, 'half': False, 'form': 'auto', 'budget': None, 'lines': '0', 'places': '2', 'short': '1', 'threads': 4, 'scattered': None, 'together': None} {'maps': (33, 6, 48, 112), 'traj': (30, 32, 3), 'weights': (30, 32), 'basis': []} {'most': 5.134234130598413, 'solver': 'fista', 'iters': 5, 'alpha': 1.0, 'tol': False, 'network': False, 'start': True, 'falling': False, 'pqr': 'optimized'} [L1(weight=0.02, joint_axes=(-2, -1))]
+14 volume 1.0 s {'encoding': 0.7, 'solve': 0.3} 0 by line kernels
+15 flat 1.0 s {'encoding': 0.9, 'solve': 0.1} 79 by line kernels
+16 slices 2.6 s {'encoding': 1.8, 'solve': 0.7} 116 by line kernels
+17 cine 0.3 s {'encoding': 0.1, 'solve': 0.1} 0 by line kernels
+18 volume 2.7 s {'encoding': 1.1, 'solve': 0.4, 'gradient': 0.4, 'long': 0.8} 4368 by line kernels
+19 stack 1.3 s {} 176 by line kernels
+  FAILED {'RecursionError': '_linop.py:537 maximum recursion depth exceeded while calling a Python object'} 
+   case 19: {'what': 'stack', 'spatial': (16, 32, 82), 'kind': 'traj', 'sets': 0, 'image': (4, 16, 32, 82), 'single': True, 'same': True, 'kernels': False, 'samples': (16, 32), 'fine': True, 'toeplitz': 'grid', 'half': False, 'form': 'auto', 'budget': None, 'lines': '', 'places': '0', 'short': '', 'threads': 4, 'scattered': None, 'together': None} {'maps': (4, 16, 32, 82), 'traj': (5, 16, 32, 3), 'weights': (5, 16, 32), 'basis': [(4, 5)]} {'most': 2.3738964472541917, 'solver': 'fista', 'iters': 2, 'alpha': 1.6, 'tol': False, 'network': True, 'start': False, 'falling': False, 'pqr': (1.0, 1.0, 4.0)} [L1(weight=0.5)]
+20 lines 8.0 s {'encoding': 1.6, 'solve': 6.4} 391 by line kernels
+21 basis 3.3 s {'encoding': 3.1, 'solve': 0.1} 159 by line kernels
+22 cine 10.2 s {'encoding': 9.9, 'solve': 0.3} 1718 by line kernels
+23 radial 1.6 s {} 176 by line kernels
+  FAILED {'ValueError': '_linop.py:745 weights of shape (64, 1, 1) do not broadcast with an input of shape (4, 3, 64, 32, 64)'} 
+   case 23: {'what': 'radial', 'spatial': (64, 32, 64), 'kind': 'traj', 'sets': 0, 'image': (3, 64, 32, 64), 'single': True, 'same': False, 'kernels': False, 'samples': (5, 16), 'fine': True, 'toeplitz': True, 'half': False, 'form': 'auto', 'budget': None, 'lines': '', 'places': '0', 'short': '', 'threads': 4, 'scattered': None, 'together': None} {'maps': (12, 64, 32, 64), 'traj': (3, 5, 16, 3), 'basis': [(3, 3)]} {'most': 3.103777949083595, 'solver': 'admm', 'iters': 1, 'alpha': 1.0, 'tol': False, 'network': True, 'start': False, 'falling': True, 'pqr': 'optimized'} [TotalVariation(axes=(0, 1, 2), scales=None, weight=0.0620755589816719, isotropic=False), L2(weight=0.1)]
+24 slices 2.0 s {'encoding': 0.2, 'solve': 0.1, 'gradient': 0.4, 'long': 1.3} 748 by line kernels
+25 wave 3.5 s {'encoding': 3.4, 'solve': 0.1} 918 by line kernels
+26 lines 2.3 s {'encoding': 2.0, 'solve': 0.2} 16 by line kernels
+27 coefficients 0.8 s {'encoding': 0.7, 'solve': 0.1} 40 by line kernels
+28 shots 1.3 s {'encoding': 0.8, 'solve': 0.5} 0 by line kernels
+29 stack 0.9 s {} 178 by line kernels
+  FAILED {'RecursionError': '_linop.py:537 maximum recursion depth exceeded while calling a Python object'} 
+   case 29: {'what': 'stack', 'spatial': (15, 128, 33), 'kind': 'traj', 'sets': 0, 'image': (15, 128, 33), 'single': False, 'same': False, 'kernels': False, 'samples': (30, 16), 'fine': True, 'toeplitz': 'grid', 'half': False, 'form': 'auto', 'budget': None, 'lines': '1', 'places': '0', 'short': '', 'threads': 4, 'scattered': None, 'together': None} {'maps': (8, 15, 128, 33), 'traj': (30, 16, 3), 'weights': (30, 16), 'basis': []} {'most': 2.5020812344333057, 'solver': 'admm', 'iters': 1, 'alpha': 1.0, 'tol': False, 'network': False, 'start': False, 'falling': False, 'pqr': (1.0, 1.0, 4.0)} [TotalVariation(axes=(-3,), scales=None, weight=1.2510406172166528, isotropic=True), L2(weight=0.1)]
+30 volume 5.5 s {'encoding': 1.5, 'solve': 0.8, 'long': 2.9} 210 by line kernels
+31 flat 6.1 s {'encoding': 0.5, 'solve': 5.6} 657 by line kernels
+32 slices 1.1 s {'encoding': 0.6, 'solve': 0.4} 298 by line kernels
+33 cine 0.6 s {'encoding': 0.2, 'solve': 0.1, 'gradient': 0.3} 0 by line kernels
+34 volume 2.9 s {'encoding': 1.8, 'solve': 1.0} 549 by line kernels
+35 stack 0.6 s {} 0 by line kernels
+  FAILED {'RecursionError': '_linop.py:537 maximum recursion depth exceeded while calling a Python object'} 
+   case 35: {'what': 'stack', 'spatial': (6, 64, 64), 'kind': 'traj', 'sets': 0, 'image': (1, 6, 64, 64), 'single': True, 'same': True, 'kernels': False, 'samples': (6, 32), 'fine': True, 'toeplitz': 'lines', 'half': False, 'form': 'auto', 'budget': None, 'lines': '', 'places': '1', 'short': '0', 'threads': 4, 'scattered': None, 'together': None} {'maps': (1, 6, 64, 64), 'traj': (5, 6, 32, 3), 'weights': (5, 6, 32), 'basis': [(1, 5)]} {'most': 1.9783646304602414, 'solver': 'fista', 'iters': 1, 'alpha': 1.6, 'tol': True, 'network': True, 'start': True, 'falling': False, 'pqr': (1.0, 1.0, 4.0)} [LocallyLowRank(axes=(-4, -2, -1), weight=0.02, block=(2, 2, 2), randshift=True, overlapping=False, joint_axes=None, window=None, scaled=True)]
+36 lines 3.3 s {'encoding': 0.8, 'solve': 0.2, 'gradient': 1.3, 'long': 1.1} 2092 by line kernels
+37 basis 6.5 s {'encoding': 5.8, 'solve': 0.6} 239 by line kernels
+38 cine 1.9 s {'encoding': 1.4, 'solve': 0.5} 1386 by line kernels
+39 radial 1.7 s {} 176 by line kernels
+  FAILED {'RecursionError': '_linop.py:537 maximum recursion depth exceeded while calling a Python object'} 
+   case 39: {'what': 'radial', 'spatial': (128, 80, 112), 'kind': 'traj', 'sets': 0, 'image': (1, 128, 80, 112), 'single': True, 'same': False, 'kernels': False, 'samples': (1, 16), 'fine': True, 'toeplitz': 'lines', 'half': True, 'form': 'auto', 'budget': None, 'lines': '', 'places': '1', 'short': '1', 'threads': 4, 'scattered': None, 'together': None} {'maps': (1, 128, 80, 112), 'traj': (5, 1, 16, 3), 'weights': (5, 1, 16), 'basis': [(1, 5)]} {'most': 1.1208656253488922, 'solver': 'fista', 'iters': 8, 'alpha': 1.0, 'tol': False, 'network': False, 'start': True, 'falling': False, 'pqr': (1.0, 1.0, 4.0)} [LocallyLowRank(axes=(-4,), weight=0.5, block=(2,), randshift=True, overlapping=True, joint_axes=None, window=None, scaled=True)]
+40 slices 0.9 s {'encoding': 0.7, 'solve': 0.2} 0 by line kernels
+41 wave 0.6 s {'encoding': 0.5, 'solve': 0.1} 824 by line kernels
+42 lines 4.0 s {'encoding': 2.4, 'solve': 0.3, 'long': 1.2} 171 by line kernels
+43 coefficients 4.1 s {'encoding': 2.1, 'solve': 2.0} 250 by line kernels
+44 shots 3.8 s {'encoding': 3.2, 'solve': 0.5} 43 by line kernels
+45 stack 8.9 s {'encoding': 6.4, 'solve': 2.5} 2557 by line kernels
+46 volume 1.0 s {'encoding': 0.9, 'solve': 0.1} 1250 by line kernels
+47 flat 2.7 s {'encoding': 2.5, 'solve': 0.1} 341 by line kernels
+48 slices 7.8 s {'encoding': 0.2, 'solve': 0.0, 'gradient': 0.5, 'long': 7.1} 4991 by line kernels
+49 cine 2.8 s {'encoding': 2.7, 'solve': 0.1} 2838 by line kernels
+50 volume 2.8 s {'encoding': 1.8, 'solve': 0.7} 42 by line kernels
+main11/src/mrlang/_encodings.py:959: UserWarning: Converting a tensor with requires_grad=True to a scalar may lead to unexpected behavior.
+Consider using tensor.detach() first. (Triggered internally at /__w/pytorch/pytorch/torch/csrc/autograd/generated/python_variable_methods.cpp:820.)
+  if float((per_shot[:, 0] - whole).abs().max()) > _ON_GRID:
+51 stack 5.1 s {'encoding': 2.0, 'solve': 0.1, 'gradient': 3.0} 786 by line kernels
+52 lines 1.8 s {'encoding': 1.2, 'solve': 0.6} 198 by line kernels
+53 basis 9.8 s {'encoding': 8.3, 'solve': 1.5} 495 by line kernels
+54 cine 5.5 s {'encoding': 0.1, 'solve': 0.2, 'gradient': 0.4, 'long': 4.9} 732 by line kernels (243 products to the plain kernel, 732 not: lengths [82, 262])
+55 radial 12.3 s {'encoding': 9.5, 'solve': 2.8} 142 by line kernels
+56 slices 5.4 s {'encoding': 0.1, 'solve': 5.3} 286 by line kernels
+57 wave 3.2 s {'encoding': 1.8, 'solve': 1.2} 282 by line kernels
+58 lines 1.4 s {'encoding': 1.0, 'solve': 0.4} 1198 by line kernels
+59 coefficients 1.6 s {'encoding': 1.3, 'solve': 0.3} 0 by line kernels
+60 shots 2.2 s {'encoding': 1.2, 'solve': 0.0, 'gradient': 0.5, 'long': 0.5} 488 by line kernels
+61 stack 3.6 s {'encoding': 2.6, 'solve': 1.0} 2 by line kernels
+62 volume 1.0 s {'encoding': 0.8, 'solve': 0.1} 1136 by line kernels
+63 flat 6.8 s {'encoding': 4.9, 'solve': 0.1, 'gradient': 1.8} 1927 by line kernels
+64 slices 0.8 s {'encoding': 0.6, 'solve': 0.2} 582 by line kernels
+65 cine 0.2 s {'encoding': 0.1, 'solve': 0.1} 0 by line kernels
+66 volume 1.1 s {'encoding': 0.1, 'solve': 0.4, 'long': 0.6} 0 by line kernels
+67 stack 2.7 s {} 176 by line kernels
+  FAILED {'RecursionError': '_linop.py:537 maximum recursion depth exceeded while calling a Python object'} 
+   case 67: {'what': 'stack', 'spatial': (15, 96, 80), 'kind': 'traj', 'sets': 0, 'image': (2, 15, 96, 80), 'single': True, 'same': False, 'kernels': False, 'samples': (15, 32), 'fine': True, 'toeplitz': True, 'half': True, 'form': 'auto', 'budget': None, 'lines': '', 'places': '', 'short': '', 'threads': 4, 'scattered': None, 'together': None} {'maps': (17, 15, 96, 80), 'traj': (2, 15, 32, 3), 'weights': (2, 15, 32), 'basis': [(2, 2)]} {'most': 2.5056134572701945, 'solver': 'fista', 'iters': 5, 'alpha': 1.0, 'tol': False, 'network': True, 'start': False, 'falling': True, 'pqr': (1.0, 1.0, 4.0)} [L1(weight=0.1)]
+68 lines 0.6 s {'encoding': 0.2, 'solve': 0.4} 0 by line kernels
+69 basis 17.0 s {'encoding': 3.1, 'solve': 13.8} 58 by line kernels
+70 cine 1.0 s {'encoding': 0.4, 'solve': 0.6} 0 by line kernels (467 products to the plain kernel, 0 not: lengths [74])
+71 radial 19.1 s {'encoding': 12.7, 'solve': 6.4} 15 by line kernels
+615166 volume 8.8 s {'encoding': 7.1, 'solve': 1.4} 235 by line kernels
+615164 shots 3.1 s {'encoding': 1.2, 'solve': 1.9} 392 by line kernels
+700043 coefficients 2.8 s {'encoding': 2.7, 'solve': 0.1} 1 by line kernels (298 products to the plain kernel, 1 not: 17 coefficients)
+700652 with {'MRLANG_PLANES': '0'}:
+700652 shots 5.3 s {'encoding': 1.2, 'solve': 3.9} 0 by line kernels
+1034 MiB at most
+1 cases in 0.1 minutes, 0 failed: []
+3524 MiB at most
+76 cases in 4.8 minutes, 9 failed: [3, 7, 13, 19, 23, 29, 35, 39, 67]
+
+The encoding alone against the plain sum over all voxels (double precision), and cases 7, 13, 39 on older commits:
+01:56:29
+##### the plain sum, main11 7981b70c9d67c5ed260a99dd3ebb382d842778df
+== 128^2, one image, against the plain sum (turned signs: 1.42e+00)
+    processor, 1e-6, upsampling 2 5.23e-06 again 5.23e-06
+    processor, as it is 1.50e-03 again 1.50e-03
+    card, as it is ['1.43e+00', '1.43e+00', '1.43e+00'] took 2d 8*[line1(2|0) line2(1|0) call(0|1)] / launches 8
+    card, 1e-6, upsampling 2 ['5.19e-06', '5.19e-06', '5.19e-06'] took None
+    processor, 1e-6 2.40e-05
+    processor, upsampling 2 5.42e-04
+   four coefficients, against the processor as it is: {'processor, 1e-6, upsampling 2': '1.49e-03', 'processor, as it is': '0.00e+00', 'card, as it is': '1.42e+00'}
+== 192^2, one image, against the plain sum (turned signs: 1.41e+00)
+    processor, 1e-6, upsampling 2 1.22e-05 again 1.22e-05
+    processor, as it is 1.45e-03 again 1.45e-03
+    card, as it is ['1.40e+00', '1.40e+00', '1.40e+00'] took 2d 8*[line1(2|0) line2(1|0) call(0|1)] / launches 8
+    card, 1e-6, upsampling 2 ['1.51e-05', '1.51e-05', '1.51e-05'] took None
+    processor, 1e-6 6.65e-05
+    processor, upsampling 2 5.40e-04
+   four coefficients, against the processor as it is: {'processor, 1e-6, upsampling 2': '1.46e-03', 'processor, as it is': '0.00e+00', 'card, as it is': '9.43e-05'}
+== 256^2, one image, against the plain sum (turned signs: 1.41e+00)
+    processor, 1e-6, upsampling 2 1.45e-05 again 1.45e-05
+    processor, as it is 1.43e-03 again 1.43e-03
+    card, as it is ['1.41e+00', '1.41e+00', '1.41e+00'] took 2d 8*[line1(2|0) line2(1|0) call(0|1)] / launches 8
+    card, 1e-6, upsampling 2 ['1.03e-05', '1.03e-05', '1.03e-05'] took None
+    processor, 1e-6 7.58e-05
+    processor, upsampling 2 5.42e-04
+   four coefficients, against the processor as it is: {'processor, 1e-6, upsampling 2': '1.44e-03', 'processor, as it is': '0.00e+00', 'card, as it is': '1.42e+00'}
+##### the plain sum, main10 477755b4136cba004ce62fba5bdbe04902ca920a
+== 128^2, one image, against the plain sum (turned signs: 1.42e+00)
+    processor, 1e-6, upsampling 2 5.23e-06 again 5.23e-06
+    processor, as it is 1.50e-03 again 1.50e-03
+    card, as it is ['1.51e-03', '1.51e-03', '1.51e-03'] took None
+    card, 1e-6, upsampling 2 ['5.19e-06', '5.19e-06', '5.19e-06'] took None
+    processor, 1e-6 2.40e-05
+    processor, upsampling 2 5.42e-04
+   four coefficients, against the processor as it is: {'processor, 1e-6, upsampling 2': '1.49e-03', 'processor, as it is': '0.00e+00', 'card, as it is': '8.79e-05'}
+== 192^2, one image, against the plain sum (turned signs: 1.41e+00)
+    processor, 1e-6, upsampling 2 1.22e-05 again 1.22e-05
+    processor, as it is 1.45e-03 again 1.45e-03
+    card, as it is ['1.47e-03', '1.47e-03', '1.47e-03'] took None
+    card, 1e-6, upsampling 2 ['1.51e-05', '1.51e-05', '1.51e-05'] took None
+    processor, 1e-6 6.65e-05
+    processor, upsampling 2 5.40e-04
+   four coefficients, against the processor as it is: {'processor, 1e-6, upsampling 2': '1.46e-03', 'processor, as it is': '0.00e+00', 'card, as it is': '9.43e-05'}
+== 256^2, one image, against the plain sum (turned signs: 1.41e+00)
+    processor, 1e-6, upsampling 2 1.45e-05 again 1.45e-05
+    processor, as it is 1.43e-03 again 1.43e-03
+    card, as it is ['1.45e-03', '1.45e-03', '1.45e-03'] took None
+    card, 1e-6, upsampling 2 ['1.03e-05', '1.03e-05', '1.03e-05'] took None
+    processor, 1e-6 7.58e-05
+    processor, upsampling 2 5.42e-04
+   four coefficients, against the processor as it is: {'processor, 1e-6, upsampling 2': '1.44e-03', 'processor, as it is': '0.00e+00', 'card, as it is': '9.04e-05'}
+##### why no passes, pr1039 f380d9e8576e1f79a5092e9c6189a9ec345f4cbb
+== maps (18, 16, 20) line kernel: True
+no passes
+== phase (18, 16, 20) line kernel: True
+no passes
+== basis (18, 3, 16, 20) line kernel: True
+no passes
+
+== what stands in the way
+maps | no_passes None | forms [''] | at waists False | staged None
+   form '' -> passes | factors ['_Adjoint', '_Adjoint', 'Diagonal', 'FFT', '_Placed']
+   taken None | choice {'candidates': {}, 'rules': (54, 162, 2560, 162, 921600), 'rules_s': 1.5416404572545695e-05, 'limit': Limit(usual=33574912, least=46080, budget=None), 'selected': 'kernels', 'decision': 'wisdom', 'most': 33574912, 'origin': {'wisdom_key': '539e8dca999dfeadbd63a550', 'trial_id': '56e85203104547f597c8b11f40ef6651', 'libraries': 'fa419370427a90d1'}}
+phase | no_passes None | forms [''] | at waists False | staged None
+   form '' -> passes | factors ['_Adjoint', '_Adjoint', 'Diagonal', 'FFT', '_Placed']
+   taken None | choice {'candidates': {}, 'rules': (54, 162, 2560, 162, 921600), 'rules_s': 1.5416404572545695e-05, 'limit': Limit(usual=33574912, least=46080, budget=None), 'selected': 'kernels', 'decision': 'wisdom', 'most': 33574912, 'origin': {'wisdom_key': '42fb8bc1083ce5a303e1e77c', 'trial_id': '6105ef8d2cb34e2fb134bf826f3b8896', 'libraries': 'fa419370427a90d1'}}
+basis | no_passes None | forms [''] | at waists False | staged None
+   form '' -> passes | factors ['_Adjoint', '_Adjoint', 'Mix', 'FFT', '_Placed']
+   taken None | choice {'candidates': {}, 'rules': (54, 378, 7680, 378, 2764800), 'rules_s': 4.624921371763708e-05, 'limit': Limit(usual=33615872, least=138240, budget=None), 'selected': 'kernels', 'decision': 'wisdom', 'most': 33615872, 'origin': {'wisdom_key': '92d9fbbae69fe4304bcc6257', 'trial_id': 'b9c94bbfa5f445aa96b872ddff31ac53', 'libraries': 'fa419370427a90d1'}}
+##### random cases 3 7 13 39, main10 477755b4136cba004ce62fba5bdbe04902ca920a
+main10/src/mrlang/_encodings.py:959: UserWarning: Converting a tensor with requires_grad=True to a scalar may lead to unexpected behavior.
+Consider using tensor.detach() first. (Triggered internally at /__w/pytorch/pytorch/torch/csrc/autograd/generated/python_variable_methods.cpp:820.)
+  if float((per_shot[:, 0] - whole).abs().max()) > _ON_GRID:
+7 radial 16.1 s {'encoding': 13.6, 'solve': 2.4} 87 by line kernels
+1377 MiB at most
+1 cases in 0.3 minutes, 0 failed: []
+13 stack 7.8 s {'encoding': 6.5, 'solve': 1.2} 10 by line kernels
+1026 MiB at most
+1 cases in 0.1 minutes, 0 failed: []
+39 radial 22.5 s {'encoding': 5.9, 'solve': 16.5} 183 by line kernels
+3172 MiB at most
+1 cases in 0.4 minutes, 0 failed: []
+##### random cases 3 7 13 39, main9 f47bf3fb55888ade426971d4fed649933396f0fd
+main9/src/mrlang/_encodings.py:959: UserWarning: Converting a tensor with requires_grad=True to a scalar may lead to unexpected behavior.
+Consider using tensor.detach() first. (Triggered internally at /__w/pytorch/pytorch/torch/csrc/autograd/generated/python_variable_methods.cpp:820.)
+  if float((per_shot[:, 0] - whole).abs().max()) > _ON_GRID:
+7 radial 13.8 s {'encoding': 11.3, 'solve': 2.4} 87 by line kernels
+1377 MiB at most
+1 cases in 0.2 minutes, 0 failed: []
+13 stack 5.6 s {'encoding': 4.2, 'solve': 1.2} 10 by line kernels
+1026 MiB at most
+1 cases in 0.1 minutes, 0 failed: []
+39 radial 20.6 s {'encoding': 4.0, 'solve': 16.6} 183 by line kernels
+3172 MiB at most
+1 cases in 0.3 minutes, 0 failed: []
+##### random cases 3 7 13 39, main8 c77e59eae61837503e21941903817f95b9243b38
+main8/src/mrlang/_encodings.py:959: UserWarning: Converting a tensor with requires_grad=True to a scalar may lead to unexpected behavior.
+Consider using tensor.detach() first. (Triggered internally at /__w/pytorch/pytorch/torch/csrc/autograd/generated/python_variable_methods.cpp:820.)
+  if float((per_shot[:, 0] - whole).abs().max()) > _ON_GRID:
+7 radial 16.8 s {'encoding': 14.3, 'solve': 2.4} 87 by line kernels
+1377 MiB at most
+1 cases in 0.3 minutes, 0 failed: []
+13 stack 7.9 s {'encoding': 6.5, 'solve': 1.2} 10 by line kernels
+1026 MiB at most
+1 cases in 0.1 minutes, 0 failed: []
+39 radial 25.5 s {'encoding': 8.9, 'solve': 16.5} 183 by line kernels
+3172 MiB at most
+1 cases in 0.4 minutes, 0 failed: []
+##### random cases 3 7 13 39, main5 35ec2ae0f93af0076793df97818f24014eceff2b
+main5/src/mrlang/_encodings.py:959: UserWarning: Converting a tensor with requires_grad=True to a scalar may lead to unexpected behavior.
+Consider using tensor.detach() first. (Triggered internally at /__w/pytorch/pytorch/torch/csrc/autograd/generated/python_variable_methods.cpp:820.)
+  if float((per_shot[:, 0] - whole).abs().max()) > _ON_GRID:
+7 radial 15.9 s {'encoding': 13.4, 'solve': 2.4} 87 by line kernels
+1377 MiB at most
+1 cases in 0.3 minutes, 0 failed: []
+13 stack 7.8 s {'encoding': 6.5, 'solve': 1.2} 10 by line kernels
+1026 MiB at most
+1 cases in 0.1 minutes, 0 failed: []
+39 radial 23.3 s {'encoding': 6.7, 'solve': 16.6} 183 by line kernels
+3172 MiB at most
+1 cases in 0.4 minutes, 0 failed: []
+02:01:17

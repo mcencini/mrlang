@@ -1,0 +1,155 @@
+{"shape": [128, 128], "coils": 8, "rank": 1, "op": "A", "way": "by itself", "seconds": 0.00015400402480736375, "memory": 0, "error": 1.4265613555908203, "took": "2d 8*[line1(2|0) line2(1|0) call(0|1)] / launches 8"}
+{"shape": [128, 128], "coils": 8, "rank": 1, "op": "A", "way": "kernels", "seconds": 0.00015059197903610766, "memory": 0, "error": 1.4265613555908203}
+{"shape": [128, 128], "coils": 8, "rank": 1, "op": "A", "way": "2d 8*[line1(2|0) line2(1|0) call(0|1)] / launches 8", "seconds": 0.00015070600784383714, "memory": 0, "error": 1.4265613555908203}
+{"shape": [128, 128], "coils": 8, "rank": 1, "op": "A", "way": "2d 8*[line1(2|0) line2(1|0) call(0|1)] / launches 1", "seconds": 0.00014830598956905305, "memory": 0, "error": 1.4265613555908203}
+{"shape": [128, 128], "coils": 8, "rank": 1, "op": "A", "way": "2d 8*[line1(2|0) line2(1|0) call(0|1)] / launches 2", "seconds": 0.00014945000293664634, "memory": 0, "error": 1.4265613555908203}
+{"shape": [128, 128], "coils": 8, "rank": 1, "op": "A", "way": "2d 8*[line1(2|0) line2(1|0) call(0|1)] / launches 4", "seconds": 0.00014709000242874026, "memory": 0, "error": 1.4265613555908203}
+{"shape": [128, 128], "coils": 8, "rank": 1, "op": "A.H", "way": "by itself", "seconds": 0.00016930900164879858, "memory": 1638400, "error": 0.001505357795394957, "took": "kernels"}
+{"shape": [128, 128], "coils": 8, "rank": 1, "op": "A.H", "way": "kernels", "seconds": 0.00016981398221105337, "memory": 1638400, "error": 0.001505357795394957}
+{"shape": [128, 128], "coils": 8, "rank": 1, "op": "A.H", "way": "2d 8*[call(1|0) line2 line1(1|2)] / launches 8", "seconds": 0.0001672519720159471, "memory": 1638400, "error": 0.001505357795394957}
+{"shape": [128, 128], "coils": 8, "rank": 1, "op": "A.H", "way": "2d 8*[call(1|0) line2 line1(1|2)] / launches 1", "seconds": 0.0001656860113143921, "memory": 1638400, "error": 0.0015053576789796352}
+{"shape": [128, 128], "coils": 8, "rank": 1, "op": "A.H", "way": "2d 8*[call(1|0) line2 line1(1|2)] / launches 2", "seconds": 0.00017049600137397647, "memory": 1638400, "error": 0.0015053575625643134}
+{"shape": [128, 128], "coils": 8, "rank": 1, "op": "A.H", "way": "2d 8*[call(1|0) line2 line1(1|2)] / launches 4", "seconds": 0.00016224102000705898, "memory": 1638400, "error": 0.0015053576789796352}
+{"shape": [128, 128], "coils": 8, "rank": 1, "op": "A.H A", "way": "by itself", "seconds": 6.553798448294401e-05, "memory": 0, "error": 0.0009659791830927134, "took": "kernels"}
+{"shape": [128, 128], "coils": 8, "rank": 1, "op": "A.H A", "way": "kernels", "seconds": 6.516199209727347e-05, "memory": 0, "error": 0.0009659791830927134}
+{"shape": [128, 128], "coils": 8, "rank": 1, "op": "A.H A", "way": "2d 8*[line1(1|0) round2 line1(0|1)] / launches 8", "seconds": 6.544901407323778e-05, "memory": 0, "error": 0.0009659791830927134}
+{"shape": [128, 128], "coils": 8, "rank": 1, "op": "A.H A", "way": "2d 8*[line1(1|0) round2 line1(0|1)] / launches 1", "seconds": 6.468698848038912e-05, "memory": 0, "error": 0.0009659791830927134}
+{"shape": [128, 128], "coils": 8, "rank": 1, "op": "A.H A", "way": "2d 8*[line1(1|0) round2 line1(0|1)] / launches 2", "seconds": 6.53240131214261e-05, "memory": 0, "error": 0.0009659791830927134}
+{"shape": [128, 128], "coils": 8, "rank": 1, "op": "A.H A", "way": "2d 8*[line1(1|0) round2 line1(0|1)] / launches 4", "seconds": 6.442301673814654e-05, "memory": 0, "error": 0.0009659791830927134}
+{"shape": [128, 128], "coils": 8, "rank": 1, "op": "A.H A", "way": "2d 8*[line1(1|0) line2 line2(1|0) line1(0|1)] / launches 1", "seconds": 6.507500074803829e-05, "memory": 0, "error": 0.0009659791830927134}
+{"shape": [128, 128], "coils": 8, "rank": 1, "op": "A.H A", "way": "2d 8*[line1(1|0) line2 line2(1|0) line1(0|1)] / launches 2", "seconds": 6.457700510509312e-05, "memory": 0, "error": 0.0009659791830927134}
+{"shape": [128, 128], "coils": 8, "rank": 1, "op": "A.H A", "way": "2d 8*[line1(1|0) line2 line2(1|0) line1(0|1)] / launches 4", "seconds": 6.507299258373678e-05, "memory": 0, "error": 0.0009659791830927134}
+{"shape": [128, 128], "coils": 8, "rank": 1, "op": "A.H A", "way": "2d 8*[line1(1|0) line2 line2(1|0) line1(0|1)] / launches 8", "seconds": 6.482398021034896e-05, "memory": 0, "error": 0.0009659791830927134}
+{"shape": [128, 128], "coils": 8, "rank": 4, "op": "A", "way": "by itself", "seconds": 0.0003939099842682481, "memory": 0, "error": 1.4162348508834839, "took": "2d 32*[line1(2|0) line2(1|0) call(0|2)] / launches 32"}
+{"shape": [128, 128], "coils": 8, "rank": 4, "op": "A", "way": "kernels", "seconds": 0.0003936600114684552, "memory": 0, "error": 1.4162348508834839}
+{"shape": [128, 128], "coils": 8, "rank": 4, "op": "A", "way": "2d 32*[line1(2|0) line2(1|0) call(0|2)] / launches 32", "seconds": 0.00039520900463685393, "memory": 0, "error": 1.4162348508834839}
+{"shape": [128, 128], "coils": 8, "rank": 4, "op": "A", "way": "2d 32*[line1(2|0) line2(1|0) call(0|2)] / launches 1", "seconds": 0.00039405899588018656, "memory": 0, "error": 1.4162348508834839}
+{"shape": [128, 128], "coils": 8, "rank": 4, "op": "A", "way": "2d 32*[line1(2|0) line2(1|0) call(0|2)] / launches 2", "seconds": 0.00039387401193380356, "memory": 0, "error": 1.4162348508834839}
+{"shape": [128, 128], "coils": 8, "rank": 4, "op": "A", "way": "2d 32*[line1(2|0) line2(1|0) call(0|2)] / launches 4", "seconds": 0.00039530699723400176, "memory": 0, "error": 1.4162348508834839}
+{"shape": [128, 128], "coils": 8, "rank": 4, "op": "A", "way": "2d 32*[line1(2|0) line2(1|0) call(0|2)] / launches 8", "seconds": 0.0003955839783884585, "memory": 0, "error": 1.4162348508834839}
+{"shape": [128, 128], "coils": 8, "rank": 4, "op": "A", "way": "2d 32*[line1(2|0) line2(1|0) call(0|2)] / launches 16", "seconds": 0.00039288599509745836, "memory": 0, "error": 1.4162348508834839}
+{"shape": [128, 128], "coils": 8, "rank": 4, "op": "A.H", "way": "by itself", "seconds": 0.0004470470012165606, "memory": 1671168, "error": 0.0014761262573301792, "took": "kernels"}
+{"shape": [128, 128], "coils": 8, "rank": 4, "op": "A.H", "way": "kernels", "seconds": 0.0004551790188997984, "memory": 1671168, "error": 0.0014761261409148574}
+{"shape": [128, 128], "coils": 8, "rank": 4, "op": "A.H", "way": "2d 32*[call(2|0) line2 line1(1|2)] / launches 4", "seconds": 0.0004468820116017014, "memory": 1671168, "error": 0.0014761262573301792}
+{"shape": [128, 128], "coils": 8, "rank": 4, "op": "A.H", "way": "2d 32*[call(2|0) line2 line1(1|2)] / launches 1", "seconds": 0.00044962900574319065, "memory": 1671168, "error": 0.0014761262573301792}
+{"shape": [128, 128], "coils": 8, "rank": 4, "op": "A.H", "way": "2d 32*[call(2|0) line2 line1(1|2)] / launches 2", "seconds": 0.0004480130155570805, "memory": 1671168, "error": 0.0014761262573301792}
+{"shape": [128, 128], "coils": 8, "rank": 4, "op": "A.H A", "way": "by itself", "seconds": 0.0004035610181745142, "memory": 524288, "error": 7.293729140656069e-05, "took": null}
+{"shape": [128, 128], "coils": 8, "rank": 4, "op": "A.H A", "way": "kernels", "seconds": 0.0004040240019094199, "memory": 524288, "error": 7.29365783627145e-05}
+{"shape": [128, 128], "coils": 8, "rank": 4, "op": "A.H A", "way": "2d 32*[4*line1(3|0) inner 4*line1(0|3)] / launches 8", "seconds": 0.0004024019872304052, "memory": 524288, "error": 7.293729140656069e-05}
+{"shape": [128, 128], "coils": 8, "rank": 4, "op": "A.H A", "way": "2d 32*[4*line1(3|0) inner 4*line1(0|3)] / launches 1", "seconds": 0.00040254800114780664, "memory": 524288, "error": 7.293689122889191e-05}
+{"shape": [128, 128], "coils": 8, "rank": 4, "op": "A.H A", "way": "2d 32*[4*line1(3|0) inner 4*line1(0|3)] / launches 2", "seconds": 0.0004033129953313619, "memory": 524288, "error": 7.29371458874084e-05}
+{"shape": [128, 128], "coils": 8, "rank": 4, "op": "A.H A", "way": "2d 32*[4*line1(3|0) inner 4*line1(0|3)] / launches 4", "seconds": 0.0004050710122101009, "memory": 524288, "error": 7.293695671251044e-05}
+{"shape": [128, 128], "coils": 8, "rank": 4, "op": "A.H A", "way": "2d 32*[4*line1(3|0) inner 4*line1(0|3)] / images", "seconds": 0.00040199700742959976, "memory": 524288, "error": 7.293718954315409e-05}
+{"shape": [128, 128], "coils": 8, "rank": 4, "op": "A.H A", "way": "2d 32*[4*line1(3|0) inner 4*line1(0|3)] / images 2", "seconds": 0.0004031420103274286, "memory": 524288, "error": 7.293700036825612e-05}
+{"shape": [128, 128], "coils": 8, "rank": 4, "op": "A.H A", "way": "2d 32*[4*line1(3|0) inner 4*line1(0|3)] / images 4", "seconds": 0.00040271200123243034, "memory": 524288, "error": 7.293745875358582e-05}
+{"shape": [128, 128], "coils": 8, "rank": 4, "op": "A.H A", "way": "2d 32*[4*line1(3|0) inner 4*line1(0|3)] / images 8", "seconds": 0.00040422199526801705, "memory": 524288, "error": 7.293694216059521e-05}
+{"shape": [128, 128], "coils": 8, "rank": 4, "op": "A.H A", "way": "2d 32*[4*line1(3|0) 4*line2 matrix= 4*line2 4*line1(0|3)] / launches 1", "seconds": 0.00040191502193920314, "memory": 524288, "error": 7.293710223166272e-05}
+{"shape": [128, 128], "coils": 8, "rank": 4, "op": "A.H A", "way": "2d 32*[4*line1(3|0) 4*line2 matrix= 4*line2 4*line1(0|3)] / launches 2", "seconds": 0.0004015279992017895, "memory": 524288, "error": 7.293678936548531e-05}
+{"shape": [128, 128], "coils": 8, "rank": 4, "op": "A.H A", "way": "2d 32*[4*line1(3|0) 4*line2 matrix= 4*line2 4*line1(0|3)] / launches 4", "seconds": 0.0004012770077679306, "memory": 524288, "error": 7.293699309229851e-05}
+{"shape": [128, 128], "coils": 8, "rank": 4, "op": "A.H A", "way": "2d 32*[4*line1(3|0) 4*line2 matrix= 4*line2 4*line1(0|3)] / launches 8", "seconds": 0.0004016570164822042, "memory": 524288, "error": 7.293664384633303e-05}
+{"shape": [128, 128], "coils": 8, "rank": 4, "op": "A.H A", "way": "2d 32*[4*line1(3|0) 4*line2 matrix= 4*line2 4*line1(0|3)] / images", "seconds": 0.0004021280037704855, "memory": 524288, "error": 7.293694943655282e-05}
+{"shape": [128, 128], "coils": 8, "rank": 4, "op": "A.H A", "way": "2d 32*[4*line1(3|0) 4*line2 matrix= 4*line2 4*line1(0|3)] / images 2", "seconds": 0.0004008730174973607, "memory": 524288, "error": 7.293733506230637e-05}
+{"shape": [128, 128], "coils": 8, "rank": 4, "op": "A.H A", "way": "2d 32*[4*line1(3|0) 4*line2 matrix= 4*line2 4*line1(0|3)] / images 4", "seconds": 0.000401900993892923, "memory": 524288, "error": 7.293680391740054e-05}
+{"shape": [192, 192], "coils": 8, "rank": 1, "op": "A", "way": "by itself", "seconds": 0.00017659500008448958, "memory": 0, "error": 1.4045169353485107, "took": "2d 8*[line1(2|0) line2(1|0) call(0|1)] / launches 8"}
+{"shape": [192, 192], "coils": 8, "rank": 1, "op": "A", "way": "kernels", "seconds": 0.00017340001068077981, "memory": 0, "error": 1.4045169353485107}
+{"shape": [192, 192], "coils": 8, "rank": 1, "op": "A", "way": "2d 8*[line1(2|0) line2(1|0) call(0|1)] / launches 8", "seconds": 0.00017475400818511844, "memory": 0, "error": 1.4045169353485107}
+{"shape": [192, 192], "coils": 8, "rank": 1, "op": "A", "way": "2d 8*[line1(2|0) line2(1|0) call(0|1)] / launches 1", "seconds": 0.00017740801558829844, "memory": 0, "error": 1.4045169353485107}
+{"shape": [192, 192], "coils": 8, "rank": 1, "op": "A", "way": "2d 8*[line1(2|0) line2(1|0) call(0|1)] / launches 2", "seconds": 0.00017245300114154816, "memory": 0, "error": 1.4045169353485107}
+{"shape": [192, 192], "coils": 8, "rank": 1, "op": "A", "way": "2d 8*[line1(2|0) line2(1|0) call(0|1)] / launches 4", "seconds": 0.00017467798897996545, "memory": 0, "error": 1.4045169353485107}
+{"shape": [192, 192], "coils": 8, "rank": 1, "op": "A.H", "way": "by itself", "seconds": 0.00019106001127511263, "memory": 1843200, "error": 0.0014940995024517179, "took": "kernels"}
+{"shape": [192, 192], "coils": 8, "rank": 1, "op": "A.H", "way": "kernels", "seconds": 0.0001845619990490377, "memory": 2359296, "error": 0.0014940989203751087}
+{"shape": [192, 192], "coils": 8, "rank": 1, "op": "A.H", "way": "2d 8*[call(1|0) line2 line1(1|2)] / launches 8", "seconds": 0.00018408498726785183, "memory": 1843200, "error": 0.0014940995024517179}
+{"shape": [192, 192], "coils": 8, "rank": 1, "op": "A.H", "way": "2d 8*[call(1|0) line2 line1(1|2)] / launches 1", "seconds": 0.00018455699319019914, "memory": 2359296, "error": 0.001494098803959787}
+{"shape": [192, 192], "coils": 8, "rank": 1, "op": "A.H", "way": "2d 8*[call(1|0) line2 line1(1|2)] / launches 2", "seconds": 0.0001813229755498469, "memory": 1843200, "error": 0.0014940995024517179}
+{"shape": [192, 192], "coils": 8, "rank": 1, "op": "A.H", "way": "2d 8*[call(1|0) line2 line1(1|2)] / launches 4", "seconds": 0.0001845050137490034, "memory": 2359296, "error": 0.0014940990367904305}
+{"shape": [192, 192], "coils": 8, "rank": 1, "op": "A.H A", "way": "by itself", "seconds": 0.00013255301746539772, "memory": 0, "error": 0.00011752685531973839, "took": "kernels"}
+{"shape": [192, 192], "coils": 8, "rank": 1, "op": "A.H A", "way": "kernels", "seconds": 0.00013153700274415314, "memory": 0, "error": 0.00011752685531973839}
+{"shape": [192, 192], "coils": 8, "rank": 1, "op": "A.H A", "way": "2d 8*[line1(1|0) inner line1(0|1)] / launches 8", "seconds": 0.0001315130211878568, "memory": 0, "error": 0.00011752685531973839}
+{"shape": [192, 192], "coils": 8, "rank": 1, "op": "A.H A", "way": "2d 8*[line1(1|0) inner line1(0|1)] / planes 16", "seconds": 0.0001313159882556647, "memory": 0, "error": 0.00011752685531973839}
+{"shape": [192, 192], "coils": 8, "rank": 1, "op": "A.H A", "way": "2d 8*[line1(1|0) inner line1(0|1)] / planes 8", "seconds": 0.00013162801042199135, "memory": 0, "error": 0.00011752685531973839}
+{"shape": [192, 192], "coils": 8, "rank": 1, "op": "A.H A", "way": "2d 8*[line1(1|0) inner line1(0|1)] / planes 6", "seconds": 0.00013207801384851336, "memory": 0, "error": 0.00011752685531973839}
+{"shape": [192, 192], "coils": 8, "rank": 1, "op": "A.H A", "way": "2d 8*[line1(1|0) inner line1(0|1)] / planes 4", "seconds": 0.00013285098248161376, "memory": 0, "error": 0.00011752685531973839}
+{"shape": [192, 192], "coils": 8, "rank": 1, "op": "A.H A", "way": "2d 8*[line1(1|0) inner line1(0|1)] / launches 1", "seconds": 0.0001314590044785291, "memory": 0, "error": 0.00011752685531973839}
+{"shape": [192, 192], "coils": 8, "rank": 1, "op": "A.H A", "way": "2d 8*[line1(1|0) inner line1(0|1)] / launches 2", "seconds": 0.00013213098281994462, "memory": 0, "error": 0.00011752685531973839}
+{"shape": [192, 192], "coils": 8, "rank": 1, "op": "A.H A", "way": "2d 8*[line1(1|0) inner line1(0|1)] / launches 4", "seconds": 0.0001317060086876154, "memory": 0, "error": 0.00011752685531973839}
+{"shape": [192, 192], "coils": 8, "rank": 1, "op": "A.H A", "way": "2d 8*[line1(1|0) line2 line2(1|0) line1(0|1)] / launches 1", "seconds": 0.00013243002467788756, "memory": 0, "error": 0.00011752685531973839}
+{"shape": [192, 192], "coils": 8, "rank": 1, "op": "A.H A", "way": "2d 8*[line1(1|0) line2 line2(1|0) line1(0|1)] / launches 2", "seconds": 0.00013269699411466718, "memory": 0, "error": 0.00011752685531973839}
+{"shape": [192, 192], "coils": 8, "rank": 1, "op": "A.H A", "way": "2d 8*[line1(1|0) line2 line2(1|0) line1(0|1)] / launches 4", "seconds": 0.00013192498590797186, "memory": 0, "error": 0.00011752685531973839}
+{"shape": [192, 192], "coils": 8, "rank": 1, "op": "A.H A", "way": "2d 8*[line1(1|0) line2 line2(1|0) line1(0|1)] / launches 8", "seconds": 0.0001313250104431063, "memory": 0, "error": 0.00011752685531973839}
+{"shape": [192, 192], "coils": 8, "rank": 4, "op": "A", "way": "by itself", "seconds": 0.00045043599675409496, "memory": 1916928, "error": 0.0014690080424770713, "took": "kernels"}
+{"shape": [192, 192], "coils": 8, "rank": 4, "op": "A", "way": "kernels", "seconds": 0.00044818499009124935, "memory": 2433024, "error": 0.0014690080424770713}
+{"shape": [192, 192], "coils": 8, "rank": 4, "op": "A", "way": "2d 32*[line1(2|0) line2(1|0) call(0|2)] / launches 32", "seconds": 0.00045347100240178406, "memory": 1916928, "error": 0.0014690080424770713}
+{"shape": [192, 192], "coils": 8, "rank": 4, "op": "A", "way": "2d 32*[line1(2|0) line2(1|0) call(0|2)] / launches 1", "seconds": 0.0004464049998205155, "memory": 2433024, "error": 0.0014690080424770713}
+{"shape": [192, 192], "coils": 8, "rank": 4, "op": "A", "way": "2d 32*[line1(2|0) line2(1|0) call(0|2)] / launches 2", "seconds": 0.0004478490154724568, "memory": 1916928, "error": 0.0014690080424770713}
+{"shape": [192, 192], "coils": 8, "rank": 4, "op": "A", "way": "2d 32*[line1(2|0) line2(1|0) call(0|2)] / launches 4", "seconds": 0.00044971200986765325, "memory": 2433024, "error": 0.0014690080424770713}
+{"shape": [192, 192], "coils": 8, "rank": 4, "op": "A", "way": "2d 32*[line1(2|0) line2(1|0) call(0|2)] / launches 8", "seconds": 0.00045126001350581646, "memory": 1916928, "error": 0.0014690080424770713}
+{"shape": [192, 192], "coils": 8, "rank": 4, "op": "A", "way": "2d 32*[line1(2|0) line2(1|0) call(0|2)] / launches 16", "seconds": 0.000451634987257421, "memory": 2433024, "error": 0.0014690080424770713}
+{"shape": [192, 192], "coils": 8, "rank": 4, "op": "A.H", "way": "by itself", "seconds": 0.000491804996272549, "memory": 1916928, "error": 0.0014813070883974433, "took": "kernels"}
+{"shape": [192, 192], "coils": 8, "rank": 4, "op": "A.H", "way": "kernels", "seconds": 0.00048053398495540023, "memory": 2301952, "error": 0.001481307321228087}
+{"shape": [192, 192], "coils": 8, "rank": 4, "op": "A.H", "way": "2d 32*[call(2|0) line2 line1(1|2)] / launches 4", "seconds": 0.0004941499792039394, "memory": 1916928, "error": 0.0014813075540587306}
+{"shape": [192, 192], "coils": 8, "rank": 4, "op": "A.H", "way": "2d 32*[call(2|0) line2 line1(1|2)] / launches 1", "seconds": 0.0004909669805783778, "memory": 2301952, "error": 0.0014813072048127651}
+{"shape": [192, 192], "coils": 8, "rank": 4, "op": "A.H", "way": "2d 32*[call(2|0) line2 line1(1|2)] / launches 2", "seconds": 0.0004916049947496504, "memory": 1916928, "error": 0.0014813070883974433}
+{"shape": [192, 192], "coils": 8, "rank": 4, "op": "A.H A", "way": "by itself", "seconds": 0.0007962000090628862, "memory": 1048576, "error": 0.00011393571185180917, "took": null}
+{"shape": [192, 192], "coils": 8, "rank": 4, "op": "A.H A", "way": "kernels", "seconds": 0.0007919689815025777, "memory": 1048576, "error": 0.0001139357773354277}
+{"shape": [192, 192], "coils": 8, "rank": 4, "op": "A.H A", "way": "2d 32*[4*line1(3|0) inner 4*line1(0|3)] / launches 8", "seconds": 0.0007925329846329987, "memory": 1048576, "error": 0.00011393601744202897}
+{"shape": [192, 192], "coils": 8, "rank": 4, "op": "A.H A", "way": "2d 32*[4*line1(3|0) inner 4*line1(0|3)] / launches 1", "seconds": 0.0007909949927125126, "memory": 1048576, "error": 0.00011393546446925029}
+{"shape": [192, 192], "coils": 8, "rank": 4, "op": "A.H A", "way": "2d 32*[4*line1(3|0) inner 4*line1(0|3)] / launches 2", "seconds": 0.000790354999480769, "memory": 1048576, "error": 0.00011393563181627542}
+{"shape": [192, 192], "coils": 8, "rank": 4, "op": "A.H A", "way": "2d 32*[4*line1(3|0) inner 4*line1(0|3)] / launches 4", "seconds": 0.0007935439934954047, "memory": 1048576, "error": 0.00011393596651032567}
+{"shape": [192, 192], "coils": 8, "rank": 4, "op": "A.H A", "way": "2d 32*[4*line1(3|0) inner 4*line1(0|3)] / images", "seconds": 0.0007933829911053181, "memory": 1048576, "error": 0.00011393638851586729}
+{"shape": [192, 192], "coils": 8, "rank": 4, "op": "A.H A", "way": "2d 32*[4*line1(3|0) inner 4*line1(0|3)] / images 2", "seconds": 0.0007910140266176313, "memory": 1048576, "error": 0.00011393555178074166}
+{"shape": [192, 192], "coils": 8, "rank": 4, "op": "A.H A", "way": "2d 32*[4*line1(3|0) inner 4*line1(0|3)] / images 4", "seconds": 0.0007927909900899976, "memory": 1048576, "error": 0.00011393569729989395}
+{"shape": [192, 192], "coils": 8, "rank": 4, "op": "A.H A", "way": "2d 32*[4*line1(3|0) inner 4*line1(0|3)] / images 8", "seconds": 0.0007932040025480092, "memory": 1048576, "error": 0.00011393645399948582}
+{"shape": [192, 192], "coils": 8, "rank": 4, "op": "A.H A", "way": "2d 32*[4*line1(3|0) 4*line2 matrix= 4*line2 4*line1(0|3)] / launches 1", "seconds": 0.0007912559958640486, "memory": 1048576, "error": 0.00011393511522328481}
+{"shape": [192, 192], "coils": 8, "rank": 4, "op": "A.H A", "way": "2d 32*[4*line1(3|0) 4*line2 matrix= 4*line2 4*line1(0|3)] / launches 2", "seconds": 0.0007955169712658972, "memory": 1048576, "error": 0.00011393518798286095}
+{"shape": [192, 192], "coils": 8, "rank": 4, "op": "A.H A", "way": "2d 32*[4*line1(3|0) 4*line2 matrix= 4*line2 4*line1(0|3)] / launches 4", "seconds": 0.0007956239860504866, "memory": 1048576, "error": 0.00011393596651032567}
+{"shape": [192, 192], "coils": 8, "rank": 4, "op": "A.H A", "way": "2d 32*[4*line1(3|0) 4*line2 matrix= 4*line2 4*line1(0|3)] / launches 8", "seconds": 0.0007928140112198889, "memory": 1048576, "error": 0.00011393544991733506}
+{"shape": [192, 192], "coils": 8, "rank": 4, "op": "A.H A", "way": "2d 32*[4*line1(3|0) 4*line2 matrix= 4*line2 4*line1(0|3)] / images", "seconds": 0.0007911050051916391, "memory": 1048576, "error": 0.00011393674503779039}
+{"shape": [192, 192], "coils": 8, "rank": 4, "op": "A.H A", "way": "2d 32*[4*line1(3|0) 4*line2 matrix= 4*line2 4*line1(0|3)] / images 2", "seconds": 0.0007905199890956283, "memory": 1048576, "error": 0.00011393548629712313}
+{"shape": [192, 192], "coils": 8, "rank": 4, "op": "A.H A", "way": "2d 32*[4*line1(3|0) 4*line2 matrix= 4*line2 4*line1(0|3)] / images 4", "seconds": 0.0007894480077084154, "memory": 1048576, "error": 0.00011393544991733506}
+{"shape": [256, 256], "coils": 8, "rank": 1, "op": "A", "way": "by itself", "seconds": 0.0002197010035160929, "memory": 0, "error": 1.4092024564743042, "took": "2d 8*[line1(2|0) line2(1|0) call(0|1)] / launches 8"}
+{"shape": [256, 256], "coils": 8, "rank": 1, "op": "A", "way": "kernels", "seconds": 0.00021590598043985665, "memory": 0, "error": 1.4092024564743042}
+{"shape": [256, 256], "coils": 8, "rank": 1, "op": "A", "way": "2d 8*[line1(2|0) line2(1|0) call(0|1)] / launches 8", "seconds": 0.00021648200345225632, "memory": 0, "error": 1.4092024564743042}
+{"shape": [256, 256], "coils": 8, "rank": 1, "op": "A", "way": "2d 8*[line1(2|0) line2(1|0) call(0|1)] / launches 1", "seconds": 0.00021421699784696102, "memory": 0, "error": 1.4092024564743042}
+{"shape": [256, 256], "coils": 8, "rank": 1, "op": "A", "way": "2d 8*[line1(2|0) line2(1|0) call(0|1)] / launches 2", "seconds": 0.00021412401110865176, "memory": 0, "error": 1.4092024564743042}
+{"shape": [256, 256], "coils": 8, "rank": 1, "op": "A", "way": "2d 8*[line1(2|0) line2(1|0) call(0|1)] / launches 4", "seconds": 0.0002142799785360694, "memory": 0, "error": 1.4092024564743042}
+{"shape": [256, 256], "coils": 8, "rank": 1, "op": "A.H", "way": "by itself", "seconds": 0.0002587839844636619, "memory": 1638400, "error": 0.001454582205042243, "took": "kernels"}
+{"shape": [256, 256], "coils": 8, "rank": 1, "op": "A.H", "way": "kernels", "seconds": 0.00025753400404937565, "memory": 1638400, "error": 0.001454582903534174}
+{"shape": [256, 256], "coils": 8, "rank": 1, "op": "A.H", "way": "2d 8*[call(1|0) line2 line1(1|2)] / launches 8", "seconds": 0.00025567301781848073, "memory": 1638400, "error": 0.001454582903534174}
+{"shape": [256, 256], "coils": 8, "rank": 1, "op": "A.H", "way": "2d 8*[call(1|0) line2 line1(1|2)] / launches 1", "seconds": 0.000256214989349246, "memory": 1638400, "error": 0.0014545833691954613}
+{"shape": [256, 256], "coils": 8, "rank": 1, "op": "A.H", "way": "2d 8*[call(1|0) line2 line1(1|2)] / launches 2", "seconds": 0.0002565640024840832, "memory": 1638400, "error": 0.001454583485610783}
+{"shape": [256, 256], "coils": 8, "rank": 1, "op": "A.H", "way": "2d 8*[call(1|0) line2 line1(1|2)] / launches 4", "seconds": 0.0002561079745646566, "memory": 1638400, "error": 0.0014545826707035303}
+{"shape": [256, 256], "coils": 8, "rank": 1, "op": "A.H A", "way": "by itself", "seconds": 0.00017059402307495475, "memory": 0, "error": 6.456051778513938e-05, "took": "kernels"}
+{"shape": [256, 256], "coils": 8, "rank": 1, "op": "A.H A", "way": "kernels", "seconds": 0.00017098800162784755, "memory": 0, "error": 6.456051778513938e-05}
+{"shape": [256, 256], "coils": 8, "rank": 1, "op": "A.H A", "way": "2d 8*[line1(1|0) inner line1(0|1)] / launches 8", "seconds": 0.00017211600788868964, "memory": 0, "error": 6.456051778513938e-05}
+{"shape": [256, 256], "coils": 8, "rank": 1, "op": "A.H A", "way": "2d 8*[line1(1|0) inner line1(0|1)] / planes 8", "seconds": 0.00016997900092974305, "memory": 0, "error": 6.456051778513938e-05}
+{"shape": [256, 256], "coils": 8, "rank": 1, "op": "A.H A", "way": "2d 8*[line1(1|0) inner line1(0|1)] / planes 6", "seconds": 0.00016993700410239398, "memory": 0, "error": 6.456051778513938e-05}
+{"shape": [256, 256], "coils": 8, "rank": 1, "op": "A.H A", "way": "2d 8*[line1(1|0) inner line1(0|1)] / planes 4", "seconds": 0.00016985900583676994, "memory": 0, "error": 6.456051778513938e-05}
+{"shape": [256, 256], "coils": 8, "rank": 1, "op": "A.H A", "way": "2d 8*[line1(1|0) inner line1(0|1)] / launches 1", "seconds": 0.0001700189895927906, "memory": 0, "error": 6.456051778513938e-05}
+{"shape": [256, 256], "coils": 8, "rank": 1, "op": "A.H A", "way": "2d 8*[line1(1|0) inner line1(0|1)] / launches 2", "seconds": 0.00017056099022738636, "memory": 0, "error": 6.456051778513938e-05}
+{"shape": [256, 256], "coils": 8, "rank": 1, "op": "A.H A", "way": "2d 8*[line1(1|0) inner line1(0|1)] / launches 4", "seconds": 0.0001699299900792539, "memory": 0, "error": 6.456051778513938e-05}
+{"shape": [256, 256], "coils": 8, "rank": 1, "op": "A.H A", "way": "2d 8*[line1(1|0) line2 line2(1|0) line1(0|1)] / launches 1", "seconds": 0.00017011398449540138, "memory": 0, "error": 6.456051778513938e-05}
+{"shape": [256, 256], "coils": 8, "rank": 1, "op": "A.H A", "way": "2d 8*[line1(1|0) line2 line2(1|0) line1(0|1)] / launches 2", "seconds": 0.00016972998855635524, "memory": 0, "error": 6.456051778513938e-05}
+{"shape": [256, 256], "coils": 8, "rank": 1, "op": "A.H A", "way": "2d 8*[line1(1|0) line2 line2(1|0) line1(0|1)] / launches 4", "seconds": 0.00017045301501639187, "memory": 0, "error": 6.456051778513938e-05}
+{"shape": [256, 256], "coils": 8, "rank": 1, "op": "A.H A", "way": "2d 8*[line1(1|0) line2 line2(1|0) line1(0|1)] / launches 8", "seconds": 0.00017106899758800864, "memory": 0, "error": 6.456051778513938e-05}
+{"shape": [256, 256], "coils": 8, "rank": 4, "op": "A", "way": "by itself", "seconds": 0.0005741690110880882, "memory": 0, "error": 1.4158457517623901, "took": "2d 32*[line1(2|0) line2(1|0) call(0|2)] / launches 32"}
+{"shape": [256, 256], "coils": 8, "rank": 4, "op": "A", "way": "kernels", "seconds": 0.0005733020079787821, "memory": 0, "error": 1.4158457517623901}
+{"shape": [256, 256], "coils": 8, "rank": 4, "op": "A", "way": "2d 32*[line1(2|0) line2(1|0) call(0|2)] / launches 32", "seconds": 0.0005735509912483394, "memory": 0, "error": 1.4158457517623901}
+{"shape": [256, 256], "coils": 8, "rank": 4, "op": "A", "way": "2d 32*[line1(2|0) line2(1|0) call(0|2)] / launches 1", "seconds": 0.0005717079911846668, "memory": 0, "error": 1.4158457517623901}
+{"shape": [256, 256], "coils": 8, "rank": 4, "op": "A", "way": "2d 32*[line1(2|0) line2(1|0) call(0|2)] / launches 2", "seconds": 0.00057490702602081, "memory": 0, "error": 1.4158457517623901}
+{"shape": [256, 256], "coils": 8, "rank": 4, "op": "A", "way": "2d 32*[line1(2|0) line2(1|0) call(0|2)] / launches 4", "seconds": 0.000573257013456896, "memory": 0, "error": 1.4158457517623901}
+{"shape": [256, 256], "coils": 8, "rank": 4, "op": "A", "way": "2d 32*[line1(2|0) line2(1|0) call(0|2)] / launches 8", "seconds": 0.0005766179820057005, "memory": 0, "error": 1.4158457517623901}
+{"shape": [256, 256], "coils": 8, "rank": 4, "op": "A", "way": "2d 32*[line1(2|0) line2(1|0) call(0|2)] / launches 16", "seconds": 0.0005744809750467539, "memory": 0, "error": 1.4158457517623901}
+{"shape": [256, 256], "coils": 8, "rank": 4, "op": "A.H", "way": "by itself", "seconds": 0.0007345330086536705, "memory": 1769472, "error": 0.0014555638190358877, "took": "kernels"}
+{"shape": [256, 256], "coils": 8, "rank": 4, "op": "A.H", "way": "kernels", "seconds": 0.0007365359924733639, "memory": 2228224, "error": 0.0014555639354512095}
+{"shape": [256, 256], "coils": 8, "rank": 4, "op": "A.H", "way": "2d 32*[call(2|0) line2 line1(1|2)] / launches 4", "seconds": 0.0007343410106841475, "memory": 1769472, "error": 0.0014555638190358877}
+{"shape": [256, 256], "coils": 8, "rank": 4, "op": "A.H", "way": "2d 32*[call(2|0) line2 line1(1|2)] / launches 1", "seconds": 0.00073549899389036, "memory": 2228224, "error": 0.0014555638190358877}
+{"shape": [256, 256], "coils": 8, "rank": 4, "op": "A.H", "way": "2d 32*[call(2|0) line2 line1(1|2)] / launches 2", "seconds": 0.0007347700011450797, "memory": 1769472, "error": 0.0014555637026205659}
+{"shape": [256, 256], "coils": 8, "rank": 4, "op": "A.H A", "way": "by itself", "seconds": 0.0014787070103920996, "memory": 0, "error": 0.001340291230008006, "took": "2d 8*[4*line1(1|0) 4*line2 matrix= 4*line2 4*line1(0|1)] / images 4"}
+{"shape": [256, 256], "coils": 8, "rank": 4, "op": "A.H A", "way": "kernels", "seconds": 0.0014779049961362034, "memory": 0, "error": 0.0013402915792539716}
+{"shape": [256, 256], "coils": 8, "rank": 4, "op": "A.H A", "way": "2d 8*[4*line1(1|0) 4*line2 matrix= 4*line2 4*line1(0|1)] / launches 8", "seconds": 0.0014791169960517436, "memory": 0, "error": 0.001340291928499937}
+{"shape": [256, 256], "coils": 8, "rank": 4, "op": "A.H A", "way": "2d 8*[4*line1(1|0) 4*line2 matrix= 4*line2 4*line1(0|1)] / launches 1", "seconds": 0.0014773420116398484, "memory": 0, "error": 0.0013402909971773624}
+{"shape": [256, 256], "coils": 8, "rank": 4, "op": "A.H A", "way": "2d 8*[4*line1(1|0) 4*line2 matrix= 4*line2 4*line1(0|1)] / launches 2", "seconds": 0.0014764050138182938, "memory": 0, "error": 0.0013402915792539716}
+{"shape": [256, 256], "coils": 8, "rank": 4, "op": "A.H A", "way": "2d 8*[4*line1(1|0) 4*line2 matrix= 4*line2 4*line1(0|1)] / launches 4", "seconds": 0.0014772730064578354, "memory": 0, "error": 0.001340290647931397}
+{"shape": [256, 256], "coils": 8, "rank": 4, "op": "A.H A", "way": "2d 8*[4*line1(1|0) 4*line2 matrix= 4*line2 4*line1(0|1)] / images", "seconds": 0.0014775180025026202, "memory": 0, "error": 0.0013402914628386497}
+{"shape": [256, 256], "coils": 8, "rank": 4, "op": "A.H A", "way": "2d 8*[4*line1(1|0) 4*line2 matrix= 4*line2 4*line1(0|1)] / images 2", "seconds": 0.0014775980089325458, "memory": 0, "error": 0.001340291230008006}
+{"shape": [256, 256], "coils": 8, "rank": 4, "op": "A.H A", "way": "2d 8*[4*line1(1|0) 4*line2 matrix= 4*line2 4*line1(0|1)] / images 4", "seconds": 0.0014818259805906564, "memory": 0, "error": 0.0013402908807620406}
