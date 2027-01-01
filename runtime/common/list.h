@@ -1756,6 +1756,63 @@ public:
     return true;
   }
 
+  // Identify the original image axes of an independent frame and, when
+  // legal, expand an operator's grouped axes back to the image layout.
+  // The view is supplied in operator order with its frame axis first.
+  struct Frames {
+    Shape axes, image, stride;
+    int at = 0;
+  };
+  static Frames separate(const Shape &image, const Shape &shape, const Shape &stride, int at) {
+    if (shape.empty() || at < 0 || size_t(at) >= shape.size() || shape[0] < 2 ||
+        !entries(image) || entries(shape) != entries(image) || !dense_frames(shape, stride))
+      return {};
+    Frames f{{}, shape, stride, at};
+    const int64_t step = stride[0], end = step * shape[0];
+    Shape rest;
+    int64_t remaining = entries(image), count = 1;
+    for (size_t i = 0; i < image.size(); ++i) {
+      remaining /= image[i];
+      if (image[i] > 1 && remaining >= step && remaining < end) {
+        if (!f.axes.empty() && f.axes.back() + 1 != int64_t(i))
+          return {};
+        f.axes.push_back(i);
+        count *= image[i];
+      } else {
+        rest.push_back(image[i]);
+      }
+    }
+    if (count != shape[0])
+      return {};
+    if (std::equal(rest.begin(), rest.end(), shape.begin() + 1, shape.end()) ||
+        !std::is_sorted(stride.rbegin(), stride.rend() - 1))
+      return f;
+
+    // A reshape may split a group, but may not move the frame axis
+    // through one. Match all suffix boundaries, ignoring singleton axes.
+    Shape suffix(rest.size() + 1, 1);
+    for (size_t i = rest.size(); i; --i)
+      suffix[i - 1] = suffix[i] * rest[i - 1];
+    int64_t joined = 1, cut = 1;
+    for (size_t i = shape.size() - 1; i; --i) {
+      joined *= shape[i];
+      if (std::find(suffix.begin(), suffix.end(), joined) == suffix.end())
+        return f;
+      if (i > size_t(at))
+        cut = joined;
+    }
+    auto where = std::find(suffix.rbegin() + 1, suffix.rend(), cut);
+    if (where == suffix.rend())
+      return f;
+    f.at = int(suffix.rend() - where - 1);
+    f.image = {count};
+    f.image.insert(f.image.end(), rest.begin(), rest.end());
+    f.stride = {step};
+    for (size_t i = 0; i < rest.size(); ++i)
+      f.stride.push_back(suffix[i + 1] * (suffix[i] > step ? count : 1));
+    return dense_frames(f.image, f.stride) ? f : Frames{};
+  }
+
   /// The loop over frames has four indices. Collapse adjacent dimensions
   /// whenever both the image and the frame operator see them as one. In the
   /// result image still has all frames, while near describes just the batch.
@@ -1804,6 +1861,59 @@ public:
       t.near.push_back(few);
     }
     return t;
+  }
+
+  // Apply one coordinate system to the frame loop, the prior and the
+  // gradient terms. Keep operator order for uncoupled solves. Equal
+  // lengths alone are not proof that a prior sees its original axes.
+  struct Local {
+    Tile tile;
+    Shape order, local, part;
+  };
+  static Local local_frames(const Shape &image, const Shape &axes, const Shape &shape,
+                            const Shape &stride, int at, int64_t size, bool coupled,
+                            const Shape &reads) {
+    if (axes.empty() || !entries(image) || entries(shape) != entries(image))
+      return {};
+    Local p;
+    p.tile = frames(shape, stride, at, size);
+    if (p.tile.image.empty())
+      return {};
+    // Check axis provenance even for caller-supplied descriptors.
+    // Two frame axes of the same length need not own the same samples.
+    if (separate(image, shape, stride, at).axes != axes)
+      return {};
+    p.order = axes;
+    p.local.resize(image.size(), -1);
+    for (auto axis : axes)
+      p.local[axis] = -2;
+    int64_t next = 0, last = std::numeric_limits<int64_t>::max();
+    for (size_t i = 0; i < image.size(); ++i) {
+      if (p.local[i] == -2)
+        continue;
+      p.order.push_back(i);
+      if (coupled) {
+        size_t k = size_t(next + 1);
+        if (k >= shape.size() || shape[k] != image[i])
+          return {};
+        if (image[i] > 1) {
+          if (stride[k] >= last)
+            return {};
+          last = stride[k];
+        }
+      }
+      p.local[i] = next + (size > 1 && next >= at);
+      ++next;
+    }
+    if (coupled && size_t(next + 1) != shape.size())
+      return {};
+    for (auto axis : reads)
+      if (axis < 0 || size_t(axis) >= image.size() || p.local[axis] < 0)
+        return {};
+    p.part.assign(shape.begin() + 1, shape.end());
+    if (size > 1)
+      p.part.insert(p.part.begin() + at, size);
+    return p;
   }
 
   Tile by_places(const std::vector<int> &order, int64_t size, Shape strides = {},

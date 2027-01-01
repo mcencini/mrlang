@@ -125,3 +125,23 @@ the finite iterations. Report cold and warm synchronized wall time,
 paired medians, allocated and reserved peaks and RSS in separate arms.
 The transformation preserves the selected width and solver budget.
 No new performance or hardware acceptance threshold is implied.
+
+## Frames and local coordinates
+
+The native list now matches a candidate frame view to consecutive
+axes of the original image, including a frame flattened from several
+axes. It splits grouped dimensions only at existing boundaries and
+checks the strides as well as the lengths. The same plan selects the
+width, builds the carry descriptors and maps the axes seen by priors
+and gradient terms. Unsupported prior contracts, non-dense views and
+reads across frames decline this split. Python still supplies the
+operator view, binds tensor arguments and instantiates the chosen prior.
+Older host extensions without these methods decline the optimization.
+Rebuild the call module with the package.
+
+Run `python -m pytest -q src/tests/test_{step_layout,items,places,few_places}.py`.
+The frame controls include all permutations of joined axes for three
+asymmetric shapes, swapped equal extents, overlapping strides and
+ineligible dependencies. The integrated CPU run passed 834 tests
+with 54 physical-device skips. Use the same command with the CUDA
+libraries and compare complete solves under the criteria above.

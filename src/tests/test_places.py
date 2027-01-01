@@ -814,6 +814,10 @@ def test_a_card_keeps_a_regular_pattern_whole_unless_asked(asked, size, of_a_fit
 
 def test_the_choice_of_a_card_is_made_once_for_an_operator(monkeypatch):
     """With a phase the operator without it is another object in every solve."""
+    # Simulate both inputs of the card rule. Host tensors do not
+    # identify a CUDA device whose memory rate can be queried.
+    card = next(iter(_places._choices._known()["MACHINES"].values()))
+    monkeypatch.setattr(_places._choices, "machine", lambda _: card)
     made = []
     monkeypatch.setattr(
         _places._choices, "predicted", lambda op, *_: made.append(op) or 1e-3
