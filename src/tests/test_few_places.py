@@ -5,6 +5,7 @@ import mrlang as mr
 import pytest
 import torch
 from mrlang import _composed, _items, _places
+from mrlang._algebra import _Block
 from mrlang._linop import FFT, Diagonal, Gradient, RealPart
 from test_one_place import _complex, _product
 
@@ -326,17 +327,20 @@ def test_a_solve_makes_its_maps_once_where_they_fit(budget, monkeypatch):
 
 def _sum_or_frames(kind, shape=(10, 12, 14), coils=3, frames=4, kernels=False):
     """Shots with a phase and a pattern each, or frames with a pattern each, both alike
-    along the last axis."""
+    along the last axis; or frames with maps of their own too, an encoding each."""
     g = torch.Generator().manual_seed(3)
     image = (frames, *shape) if kind == "frames" else shape
+    if kind == "series":
+        terms = [(1.0, _sum_or_frames("one", shape, n)[0]) for n in (2, 3, 4, 3)]
+        return _Block(terms, 0, 0, True, True), _complex((4, *shape), g)
     full = (coils, *image)
     if kernels:
         C = mr.CoilKernels(_complex((coils, 5, 6, 7), g), image)
     else:
         C = mr.Coils(_complex((coils, *shape), g), image)
     right = FFT(full, axes=(-3, -2, -1)) @ C
-    if kind == "frames":
-        pattern = (torch.rand((frames, *shape[:2], 1), generator=g) > 0.4).float()
+    if kind != "shots":
+        pattern = (torch.rand((*image[:-1], 1), generator=g) > 0.4).float()
         return right.H @ Diagonal(pattern, full) @ right, _complex(image, g)
     N = None
     for _ in range(3):
@@ -349,7 +353,7 @@ def _sum_or_frames(kind, shape=(10, 12, 14), coils=3, frames=4, kernels=False):
 
 
 @pytest.mark.parametrize("size", [1, 4])
-@pytest.mark.parametrize("kind", ["frames", "shots"])
+@pytest.mark.parametrize("kind", ["frames", "series", "shots"])
 @pytest.mark.parametrize("kernels", [False, True])
 def test_sums_and_frames_go_a_few_places_at_a_time(kind, size, kernels, monkeypatch):
     """Frames with a pattern each together, and a sum term by term: cg and a network's

@@ -94,32 +94,21 @@ the last bit:
 | `fista`, wavelets joint over the series, 5 iterations | 2.7 s, 942 MiB | 1.9 s, 348 MiB |
 | `admm`, total variation along the series, 3 x 4 iterations | 9.3 s, 1079 MiB | 6.6 s, 533 MiB |
 
-### A product on its own, a few places at a time
+### A product on its own
 
-Where the pattern is alike along the readout, a solve has all its arrays with that axis in
-front, and its products are planes that stay in a core's cache (`_layout.py`). A product that
-a step of a network or a loop in PyTorch asks for has no such solve around it. On a processor
-it goes a few places after others all the same (`_places.alone`; the loop is `each` in
-`runtime/solvers.h`): the maps and the image of these places are brought into arrays that all
-operators share, 16 MiB of maps at most but a place for each thread (`cost::alone_at_once`),
-and the answer is written, or added, where it belongs. A solver whose arrays stay as they
-lie, as with a prior of one's own, takes its products so where there are coefficients.
-One encoding goes this way by the general passes (`places` in [passes.md](passes.md)), which
-need no such arrays: 128 x 256^2 with maps from kernels of 16^3 took 119 ms and works in 2 MiB,
-148 ms and 20 MiB before. The loop here is for sums of several encodings.
+Where the pattern is alike along the readout, a solve runs all its steps on a few places of it
+before the next. A product that a step of a network or a loop in PyTorch asks for has no such solve
+around it. On a processor the general passes still go through it a place at a time where that is
+faster (`places` in [passes.md](passes.md)): 128 x 256^2 with maps from kernels of 16^3 took 119 ms
+and works in 2 MiB. A sum of encodings, such as shots with a phase each, is that of its terms. A
+loop over places that wrote out the maps of every shot was slower, ms a product:
 
-Four cores, 8 coils, first the volume as it lies:
-
-| | as it lies | a few places at a time |
-| --- | --- | --- |
-| 160^3 | 89 ms | 47 ms |
-| rank 4, 48 x 96^2 | 46 ms, 14 MiB | 16 ms, under 1 MiB |
-| rank 4, 64 x 192^2, bfloat16 maps | 301 ms, 322 MiB | 112 ms, under 1 MiB |
-| the same, maps as k-space kernels | 315 ms, 564 MiB | 125 ms, under 1 MiB |
-| two shots with a phase each, 96 x 128^2 | 66 ms, 95 MiB | 38 ms, 16 MiB |
-| rank 4, 48 x 96^2, `fista`, a prior of one's own, 8 iterations | 463 ms | 173 ms |
-
-`MRLANG_PLACES=0` leaves every product as it lies.
+| shots | coils | threads | that loop | term by term |
+| --- | --- | --- | --- | --- |
+| 3, 96^3 | 6 | 4 | 1308 | 92 |
+| 3, 128 x 144 x 160 | 4 | 4 | 2527 | 441 |
+| 2, 96 x 128^2 | 6 | 1 | 215 | 171 |
+| 3, 32 x 64^2 | 6 | 1 | 13.0 | 13.0 |
 
 ### Which of a solver's arrays wait on the host
 
