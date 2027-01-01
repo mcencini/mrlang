@@ -276,16 +276,23 @@ def to_come(like: torch.Tensor, *ops) -> float:
 def needed(op, device: torch.device) -> int:
     """Bytes that ``op`` takes on a card beside its input and output, where they are
     counted: samples gridded back and forth, a coil and a coefficient at a time on one
-    fine grid.  Otherwise -1, and two arrays of the solver are assumed.  That is far
-    more than a grid with a basis of rank 4 needs."""
+    fine grid; and the general passes, by their plan.  Otherwise -1, and two arrays of
+    the solver are assumed.  That is far more than a grid with a basis of rank 4 needs,
+    or transforms of a volume, which work in a MiB or so."""
+    from . import _composed
     from ._nufft import NUFFT
 
-    split = find_split(op) if isinstance(op, LinearOperator) else None
-    if device.type != "cuda" or split is None:
+    if device.type != "cuda" or not isinstance(op, LinearOperator):
+        return -1
+    if op.__dict__.get("_whole"):  # never in slabs
+        return _composed.needed(op, device)
+    if (split := find_split(op)) is None:
         return -1
     core = list(_plain(split.core))
     grids = [f for f in core if isinstance(f, NUFFT)]
     maps = [f for f in core if isinstance(f, Coils)]
+    if not grids:
+        return _composed.needed(op, device) if whole(split, device) else -1
     if len(grids) != 2 or len(core) > len(grids) + len(maps):
         return -1
     if any(len(f.spatial) < 3 for f in grids):  # planes: many in one call

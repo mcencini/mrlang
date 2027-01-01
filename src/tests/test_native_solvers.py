@@ -122,7 +122,7 @@ def test_a_card_that_grids_leaves_less_to_the_host(monkeypatch):
     one, need = 8 * b.numel(), _stream.needed(N, card)
     assert 8 * (1.25 * n) ** 3 <= need < one
     assert _stream.needed(N, torch.device("cpu")) == -1
-    flat = mr.Sense(torch.ones(2, n, n) + 0j, traj=traj[..., :2])
+    flat = mr.Sense(torch.ones(2, n, n) + 0j, traj=traj[..., :2], toeplitz=False)
     assert _stream.needed(flat.N, card) == -1  # planes: many at a time
     monkeypatch.setattr(_stream, "_own", lambda _: 0)
     monkeypatch.setattr(_stream, "free_memory", lambda _: 100 * one)

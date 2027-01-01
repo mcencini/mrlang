@@ -183,6 +183,11 @@ def plan(
     budget = _stream.budget(device) if card else 0
     rank, seen = b.dim(), [_layout._bits(g.axes, b.dim()) for g in terms]
     solve = card, torch.get_num_threads(), applications, float(vectors), budget
+    if type(flat) is _layout.Flat and extension().crowded(b.numel(), solve):
+        # Any other axis will do before arrays of the solver wait in host memory: slices
+        # behind a prior in their plane go a few at a time.
+        rest = [a for a in (2, 1, 0) if a != flat.order[0] - flat.lead]
+        flats += [f for a in rest if (f := _layout._flat(inner, (a,))) is not None]
     while flats and found is None:
         k, size = extension().places(
             tuple(f.said(weight is not None, folds) for f in flats),

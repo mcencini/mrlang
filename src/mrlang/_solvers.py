@@ -1726,7 +1726,8 @@ def admm(
     _, parts = _native.movable(priors, G, balance, x0, precond, b, rough, paired)
     if not native:
         parts = []
-    apart = _stream.apart(b, vectors, device, parts)
+    need = -1 if precond is not None else _stream.needed(normal, device)
+    apart = _stream.apart(b, vectors, device, parts, need)
     vectors -= sum(parts[:apart])
     where = {"device": device, "apart": apart, "places": few}
     with _stream.reserve(b, vectors, device), torch.no_grad():

@@ -97,6 +97,11 @@ PyObject *arrange_items(int64_t count, int64_t each, bool whole, bool brought,
     return nullptr;
   return object(arrange::items(count, each, whole, brought, solve, asked));
 }
+PyObject *arrange_crowded(int64_t points, arrange::Solve solve) {
+  if (PyErr_Occurred())
+    return nullptr;
+  return object(arrange::crowded(points, solve));
+}
 PyObject *arrange_turned(int64_t applications, int64_t copy, int64_t points, int64_t spare,
                          bool copies, bool lend, int asked) {
   return object(int(

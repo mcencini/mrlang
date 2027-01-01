@@ -980,6 +980,8 @@ PyMethodDef functions[] = {
                                                "may go a few places at a time at all"),
     python<arrange_items>("items", "items(count, each, whole, brought, solve, asked): so many "
                                    "frames, phases or contrasts at a time; 0 for all"),
+    python<arrange_crowded>("crowded", "crowded(points, solve): whether the vectors of a solve "
+                                       "of so many points are more than its budget holds"),
     python<arrange_fits>("fits", "fits(product, solve, asked, order): so many places of a fit "
                                  "of a signal model at a time; 0 for all"),
     python<arrange_turned>("turned_on_card", "turned_on_card(applications, copy, points, spare, "

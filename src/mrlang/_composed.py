@@ -1562,6 +1562,24 @@ def chosen(op: LinearOperator, device: torch.device, dtype) -> Composed | None:
     return op._kept[key]
 
 
+def needed(op: LinearOperator, device: torch.device) -> int:
+    """Bytes that ``op`` works in beside its input and output, by the rules and without
+    a trial; -1 where it is not known, and never more than is assumed then."""
+    most = 2 * 8 * math.prod(op.ishape)
+    if op.__dict__.get("_whole") and "_around" not in op.__dict__:
+        # Turned for a solve: a few planes of every coil (``_layout._on_card``).
+        plane = max(math.prod(f.oshape) for f in op._factors()) // op.ishape[0]
+        return min(8 * 8 * plane, most)
+    if op.__dict__.get("_no_passes"):
+        return -1
+    key = "needed", device
+    if key not in op._kept:
+        found = (composed(f, device) for f in _forms(op, device).values())
+        made = next((f for f in found if isinstance(f, Composed)), None)
+        op._kept[key] = -1 if made is None else min(8 * made.work, most)
+    return op._kept[key]
+
+
 def _limit(op: LinearOperator, device: torch.device) -> _stream.Limit | None:
     return op._kept.get(("choice", device), {}).get("limit")
 
