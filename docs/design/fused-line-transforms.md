@@ -458,6 +458,31 @@ of storage precision. Device timings for the separate catalogue entries
 in [#186](https://github.com/mcencini/mrlang/pull/186) do not measure
 this shared form.
 
+The same sample boundary can be emitted independently of image transforms.
+`--mri-emit-lines` accepts a fine grid to samples, its adjoint, or a
+gather followed by a spread. The [boundary](../../runtime/cuda/lines/sample_pass.cuh)
+takes packed complex64 grids, sample rows and optional basis rows. The
+two sides can have different weights, ranks and frame lengths. The
+composition holds one coil's samples in the caller's `between` storage.
+Gather accumulates coefficients there. Spread clears each destination
+grid on the supplied stream unless adding to an existing result. The
+standalone form has no catalogue rows or public dispatch of its own.
+
+A build of the NUFFT module with `MRLANG_SEPARABLE_POINTS=1` uses the
+[native separable pass](../../runtime/cuda/sample_window.cuh) for the
+callbacks and direct transforms. Each rank and kernel width instantiates
+one periodic contraction and its transpose into a halo tile. The load
+and accumulation operations stay with the caller. Sorting, per-block
+fixed-point scaling, atomic additions, halo writeback and sample weights
+retain their original implementation. The existing traversal remains
+the default pending device validation.
+
+CPU replay with a matching `build/compiler/mrlang-opt` and g++ uses
+`python -m pytest -q src/tests/test_nufft_on_host.py::test_separable_sampling_pass src/tests/test_gridded.py::test_standalone_sample_pass`.
+The first test compares against direct Fourier sums and the original
+sampling kernels over one to three axes. The second uses dense periodic
+interpolation matrices to check the generated boundary itself.
+
 The volume-only map synthesis in these passes requires three spatial axes.
 A 2-D encoding with coil kernels is left to the existing native transform
 and coil-slab path, before any maps are copied or synthesized for this
