@@ -353,19 +353,13 @@ def without_ones(op: LinearOperator, device, dtype) -> LinearOperator | None:
     factors = op._factors()
     if len(factors) < 2 or op.__dict__.get("_whole") or live(op):
         return None
-    turned = [axes for f in factors if (axes := _transformed(f))]
-    if not turned:
-        return None
-    shapes = [s for f in factors for s in (f.ishape, f.oshape)]
-    ones = [
-        back
-        for back in range(1, min(map(len, shapes)) + 1)
-        if all(s[-back] == 1 for s in shapes)
-    ]
-    if not ones or any(set(axes) <= set(ones) for axes in turned):
+    turned = tuple(tuple(axes) for f in factors if (axes := _transformed(f)))
+    shapes = tuple(s for f in factors for s in (f.ishape, f.oshape))
+    ones = extension().unit_axes(shapes, turned)
+    if not ones:
         return None
     fewer = factors
-    for back in reversed(ones):
+    for back in ones:
         fewer = _cut(fewer, back, 0, 0)
         if fewer is None:
             return None

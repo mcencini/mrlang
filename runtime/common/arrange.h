@@ -23,6 +23,30 @@ namespace mrlang::arrange {
 
 using cost::Shape;
 
+/// Unit axes common to every edge of a product, counted from the right
+/// because maps can introduce leading coil axes. Strip outer axes first so
+/// subsequent offsets remain valid. No transform may lose its last axis.
+inline std::vector<int> unit_axes(const std::vector<Shape> &edges,
+                                  const std::vector<std::vector<int>> &transforms) {
+  if (edges.empty() || transforms.empty())
+    return {};
+  size_t rank = edges.front().size();
+  for (const auto &edge : edges)
+    rank = std::min(rank, edge.size());
+  std::vector<int> drop;
+  for (size_t back = rank; back; --back)
+    if (std::all_of(edges.begin(), edges.end(), [back](const Shape &edge) {
+          return edge[edge.size() - back] == 1;
+        }))
+      drop.push_back(int(back));
+  for (const auto &axes : transforms)
+    if (std::all_of(axes.begin(), axes.end(), [&](int axis) {
+          return std::find(drop.begin(), drop.end(), axis) != drop.end();
+        }))
+      return {};
+  return drop;
+}
+
 /// Independent item axes, largest first to minimize the bytes of a
 /// single place. Ties keep their source order. The binding probe checks
 /// legality against the actual operators before any view is used.
