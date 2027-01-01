@@ -143,10 +143,12 @@ def generators(tissue: dict[str, torch.Tensor], letters: str, bound: int):
 def _table(tissue, lengths, letters: str, bound: int) -> torch.Tensor:
     """``(1 + lengths, voxels, entries)``; see ``operators``."""
     tau = lengths.to(tissue["T1"].device, torch.float64)[:, None, None, None]
-    A, C, rest = generators(tissue, letters, bound)
+    return _intervals(tau, *generators(tissue, letters, bound), _decay(tissue, bound))
+
+
+def _intervals(tau, A, C, rest, decay):
     E, F = torch.linalg.matrix_exp(A * tau), torch.linalg.matrix_exp(C * tau)
     grown = rest - (E @ rest[..., None])[..., 0]
-    decay = _decay(tissue, bound)
     rows = [E.flatten(-2), grown, torch.view_as_real(F).flatten(-3)]
     rows = torch.cat(
         [*rows, torch.exp(decay * tau[..., 0]).expand(*grown.shape[:2], -1)], -1
@@ -184,15 +186,26 @@ class _Problem(ctypes.Structure):
     ]
 
 
-def _compiled(tissue, lengths, letters, bound, along=(), rates=False, grad=None):
+def _compiled(
+    tissue,
+    lengths,
+    letters,
+    bound,
+    along=(),
+    rates=False,
+    grad=None,
+    *,
+    generated=False,
+):
     """The operators as ``operators`` returns them, with their derivatives
     along the directions ``along``; given ``grad``, that by them, the gradient by
     the tissue ``(parts, properties, voxels)`` instead.  None where C++ has no
     such pools."""
     kind = tissue["T1"].device.type
-    lib = pools_library(kind) if (len(letters), bound) in COMPILED else None
-    if lib is None:
-        return None
+    if not generated:
+        lib = pools_library(kind) if (len(letters), bound) in COMPILED else None
+        if lib is None:
+            return None
     names = _properties(letters, bound)
     zero = torch.zeros_like(tissue["T1"])
 
@@ -225,6 +238,8 @@ def _compiled(tissue, lengths, letters, bound, along=(), rates=False, grad=None)
             raise ValueError("invalid pool gradient buffer")
         grad, padded = grad.resolve_neg().contiguous(), grad.shape[-1]
         shape = (parts, len(names), voxels)
+    if generated and voxels:
+        return _generated(given.mT, moved, times, letters, bound, rates, grad)
     out = torch.empty(shape, dtype=torch.float32, device=given.device)
     if not voxels:
         return out
@@ -242,6 +257,70 @@ def _compiled(tissue, lengths, letters, bound, along=(), rates=False, grad=None)
     if failed:
         raise RuntimeError("the pools' operators failed")
     return out
+
+
+@torch.inference_mode(False)
+def _generated(x, moved, times, letters, bound, rates, grad):
+    """Compile the point-local rates and their derivatives. Keep dense
+    exponentials and their Fréchet derivatives in the matrix library, in
+    double precision. This is a private comparison route for formed tables.
+    """
+    from . import _formula
+
+    names = _properties(letters, bound)
+    voxels = len(x)
+    m = 1 + len(letters)
+    n = m + (bound > 0)
+
+    def equation(point):
+        tissue = dict(zip(names, point.unbind(-1), strict=True))
+        a, c, rest = generators(tissue, letters, bound)
+        fields = a.reshape(voxels, -1), c.reshape(voxels, -1), rest
+        return (*fields, _decay(tissue, bound)) if bound > 1 else fields
+
+    def intervals(z):
+        a, c, rest, decay = z.split((n * n, m * m, n, int(bound > 1)), -1)
+        a = a.real.reshape(voxels, n, n)
+        c = c.reshape(voxels, m, m)
+        rest, decay = rest.real, decay.real
+        table = _intervals(times[:, None, None, None], a, c, rest, decay)
+        if rates and grad is None:
+            table = torch.cat((table, _line(a, torch.zeros_like(rest), c, decay)))
+        return table
+
+    if not _formula.serves(x):
+        raise NotImplementedError("generated pool rates require the formula runtime")
+    program = _formula._read(equation, x)
+    z = program.signal(x).mT.cdouble().contiguous()
+    ways = () if moved is None else moved.transpose(1, 2)
+    if grad is None:
+        parts = [intervals(z)]
+        for d in ways:
+            dz = program.product(x, d).mT.cdouble().contiguous()
+            parts.append(torch.func.jvp(intervals, (z,), (dz,))[1])
+        return _padded(torch.cat(parts, -1))
+
+    # The optional final rate row is metadata for time derivatives, not a source
+    # of tissue cotangents. Ignore any padding after the actual voxels.
+    g = grad[:, : 1 + len(times), :, :voxels].movedim(-1, 2).double()
+    with torch.enable_grad():
+        z.requires_grad_()
+        table = intervals(z)
+        (v,) = torch.autograd.grad(table, z, g[0], create_graph=bool(len(ways)))
+        by = v.detach().mT.cfloat()
+        parts = [program.adjoint(x, by).mT]
+        # d(J^H v) = (dJ)^H v + J^H dv. The second term includes
+        # both movement through the exponential and the moving cotangent.
+        for i, d in enumerate(ways):
+            _, tangent = _formula.directional(equation, x, d, None)
+            dz = tangent.signal(x).mT.cdouble().contiguous()
+            (dv,) = torch.autograd.grad(
+                (v, table), z, (dz, g[i + 1]), retain_graph=i + 1 < len(ways)
+            )
+            parts.append(
+                (tangent.adjoint(x, by) + program.adjoint(x, dv.mT.cfloat())).mT
+            )
+    return torch.stack(parts)
 
 
 def _properties(letters: str, bound: int) -> list[str]:
