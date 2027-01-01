@@ -141,24 +141,29 @@ int main() {return exercise(point_kernel);}
         metal.load(tmp_path)
 
 
-def test_host_dispatch_and_calibration_record(tmp_path, monkeypatch):
+@pytest.mark.parametrize("n", [19, 24])
+def test_host_dispatch_and_calibration_record(tmp_path, monkeypatch, n):
     """Synchronous stand-ins for the PyObjC selectors used at submission."""
     import contextlib
     import sys
 
     import numpy as np
 
-    n, threads = 19, 8
+    threads = 8
     image = dict(n=n, threads=threads, id="fixture")
     monkeypatch.setattr(metal, "load", lambda _: (image, "generated"))
     monkeypatch.setattr(metal.subprocess, "check_output", lambda *a, **kw: "fixture OS")
     monkeypatch.setattr(metal.platform, "version", lambda: "fixture runtime")
     bound = {}
 
+    corrupt = False
+
     def submit(groups, local):
         assert groups == (3, 1, 1) and local == (threads, 1, 1)
         x, w, y = (np.frombuffer(bound[i].data, np.complex64) for i in range(3))
         y[:n] = x[:n] * w[:n]
+        if corrupt:
+            x[-1] = 0
 
     def buffer(size, mode):
         data = bytearray(size)
@@ -218,6 +223,12 @@ def test_host_dispatch_and_calibration_record(tmp_path, monkeypatch):
     metal.run(tmp_path, 3, report)
     assert report["command_gpu_ns"]["median"] == 2000
     assert report["relative_l2"] < 2e-6
-    assert report["buffer_bytes"] == 24 * 24
+    assert report["buffer_bytes"] == max(n + 1, 24) * 24
     assert report["key"][1] == "metal"
     assert report["resources"]["unified"] is None
+
+    assert report["warm_gpu_ns"] == [2000] * 3
+    assert len(report["warm_ns"]) == 3
+    corrupt = True
+    with pytest.raises(RuntimeError, match="modified Metal input"):
+        metal.run(tmp_path, 3, {})

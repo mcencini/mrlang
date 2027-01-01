@@ -1,4 +1,22 @@
-"""Cross-compile the common MRI outline and optionally replay on ROCm (#590)."""
+"""Cross-compile the common MRI outline and optionally replay on ROCm (#590).
+
+With LLVM 18, AMDGPU, LLD and mrlang-opt on the compiler host:
+
+    python -m bench.hip_image /tmp/diag --chip gfx90a --n 527 --threads 128
+
+Copy only image.json and point.hsaco from that folder to /tmp/diag on
+the matching ROCm host. Use a trusted build. Hashes catch mismatches,
+they do not authenticate code. Replay from the checkout with ROCm PyTorch,
+without an MRLang installation, compiler or writable image directory:
+
+    python -m bench.hip_image /tmp/diag --replay >hip-report.json
+
+Repeat with 64, 128 and 256 threads and n = 1048589 in separate folders.
+Require both guards and inputs intact, relative L2 below 2e-6 and successful
+device checks. Compare nine warm synchronized calls on the same host.
+Tensor peaks exclude driver and module memory. Missing device identity
+precludes calibration reuse. This is one operation, not a general backend.
+"""
 
 import argparse
 import ctypes as ct
@@ -10,13 +28,14 @@ import subprocess
 import time
 from pathlib import Path
 
-from mrlang import _compile
+from bench.schedule_resources import Fact, check_limits, evidence_key, integer
 
-from bench.portable_image import opt, outline
-from bench.schedule_resources import Fact, check_limits
+SCHEMA = "hip-diagonal-v1"
 
 
 def tool(name):
+    from mrlang import _compile
+
     return _compile.tool(
         name.upper().replace("-", "_").replace(".", "_"), name + "-18", name
     )
@@ -50,6 +69,8 @@ def metadata(text):
 
 
 def build(dest, chip, n, threads):
+    from bench.portable_image import opt, outline
+
     if not re.fullmatch("gfx[0-9][0-9a-f]{2,3}", chip):
         raise ValueError("expected one LLVM AMDGPU chip")
     llc, linker, read = map(tool, ("llc", "ld.lld", "llvm-readobj"))
@@ -116,7 +137,8 @@ def build(dest, chip, n, threads):
     ):
         raise ValueError("unexpected kernel arguments or group size")
     digest = hashlib.sha256(image.read_bytes()).hexdigest()
-    return dict(
+    row = dict(
+        schema=SCHEMA,
         chip=chip,
         n=n,
         threads=threads,
@@ -129,6 +151,38 @@ def build(dest, chip, n, threads):
         flags=flags,
         metadata=info,
     )
+    row["id"] = fingerprint(row)
+    (dest / "image.json").write_text(json.dumps(row, indent=2))
+    return row
+
+
+def fingerprint(record):
+    return hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest()
+
+
+def load(dest):
+    """Match the image and its static launch ABI before loading any device code."""
+    row = json.loads((dest / "image.json").read_text())
+    identity = row.pop("id")
+    if row["schema"] != SCHEMA or identity != fingerprint(row):
+        raise ValueError("launch metadata changed")
+    row["id"] = identity
+    n, threads = row["n"], row["threads"]
+    info = row["metadata"]
+    if (
+        not integer(n)
+        or not 1 <= n <= 2**30
+        or not integer(threads)
+        or not 1 <= threads <= 1024
+        or info["max_flat_workgroup_size"] != threads
+        or info["kernarg_segment_size"] != 120
+        or not re.fullmatch("gfx[0-9][0-9a-f]{2,3}", row["chip"])
+    ):
+        raise ValueError("invalid static launch")
+    data = (dest / "point.hsaco").read_bytes()
+    if len(data) != row["bytes"] or hashlib.sha256(data).hexdigest() != row["sha256"]:
+        raise ValueError("wrong HIP image")
+    return row, data
 
 
 def limits(row):
@@ -145,6 +199,24 @@ def limits(row):
     for key in ("subgroup", "max_threads", "max_group_memory"):
         facts[key] = Fact(device.get(key), "ROCm device properties", "queried")
     return check_limits("hip", facts)
+
+
+def calibration(row):
+    """Do not pool measurements when the device identity is unavailable."""
+    props = row["device"]
+    if not props["uuid"]:
+        return None
+    return evidence_key(
+        backend="hip",
+        architecture=props["architecture"],
+        device=props["uuid"],
+        compiler=" / ".join(row["tools"]),
+        flags=row["flags"],
+        driver=str(props["driver"]),
+        runtime=str(props["runtime"]) + " / torch " + props["torch"],
+        variant=row["id"],
+        calibration=fingerprint(row["warm_ns"]),
+    )
 
 
 def run(image, row):
@@ -169,7 +241,10 @@ def run(image, row):
         return number.value
 
     n, threads = row["n"], row["threads"]
+    uuid = getattr(gpu, "uuid", None)
     props = dict(
+        uuid=str(uuid) if uuid else None,
+        torch=str(torch.__version__),
         name=gpu.name,
         architecture=gpu.gcnArchName,
         subgroup=gpu.warp_size,
@@ -203,7 +278,7 @@ def run(image, row):
             ]
         )
     args = (ptr * len(values))(*(ct.addressof(v) for v in values))
-    call("hipModuleLoad", ct.byref(module), str(image).encode())
+    call("hipModuleLoadData", ct.byref(module), ct.c_char_p(image))
     try:
         call("hipModuleGetFunction", ct.byref(fn), module, b"point_kernel")
         if hasattr(lib, "hipModuleOccupancyMaxActiveBlocksPerMultiprocessor"):
@@ -260,6 +335,7 @@ def run(image, row):
             median_ns=statistics.median(times[1:]),
             warm_ns=times[1:],
         )
+        row["key"] = calibration(row)
     finally:
         call("hipModuleUnload", module)
 
@@ -267,17 +343,34 @@ def run(image, row):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("dest", type=Path)
-    parser.add_argument("--chip", required=True)
-    parser.add_argument("--n", type=int, default=527)
-    parser.add_argument("--threads", type=int, default=256)
-    parser.add_argument("--device", action="store_true")
+    parser.add_argument("--chip")
+    parser.add_argument("--n", type=int)
+    parser.add_argument("--threads", type=int)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--device", action="store_true")
+    mode.add_argument(
+        "--replay", action="store_true", help="use a prebuilt image as is"
+    )
     args = parser.parse_args()
-    row = build(args.dest, args.chip, args.n, args.threads)
-    if args.device:
-        run(args.dest / "point.hsaco", row)
+    if args.replay:
+        if any(v is not None for v in (args.chip, args.n, args.threads)):
+            parser.error("replay uses the packaged chip and dimensions")
+    else:
+        if args.chip is None:
+            parser.error("--chip is required for build")
+        row = build(
+            args.dest,
+            args.chip,
+            527 if args.n is None else args.n,
+            256 if args.threads is None else args.threads,
+        )
+    if args.device or args.replay:
+        row, data = load(args.dest)
+        run(data, row)
     row["limits"] = limits(row)
     text = json.dumps(row, indent=2, allow_nan=False)
-    (args.dest / "evidence.json").write_text(text)
+    if not args.replay:
+        (args.dest / "evidence.json").write_text(text)
     print(text)
 
 
