@@ -89,6 +89,7 @@ inline cudaError_t cudaEventCreateWithFlags(cudaEvent_t *event, int) {
   static int one;
   return *event = &one, cudaSuccess;
 }
+inline cudaError_t cudaEventDestroy(cudaEvent_t) { return cudaSuccess; }
 inline cudaError_t cudaStreamWaitEvent(cudaStream_t, cudaEvent_t, int) { return cudaSuccess; }
 inline cudaError_t cudaEventRecord(cudaEvent_t, cudaStream_t) { return cudaSuccess; }
 template <class F> cudaError_t cudaFuncSetAttribute(F &, int, int) { return cudaSuccess; }

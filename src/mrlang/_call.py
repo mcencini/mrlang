@@ -18,6 +18,7 @@ Where the extension cannot be loaded (free-threaded Python has no stable ABI)
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import functools
 import importlib.machinery
@@ -94,7 +95,91 @@ def current_card() -> int:
     return card
 
 
-def launch(steps, ishape, dtype: torch.dtype, device: torch.device, passes=None):
+def _uses_driver(fn):
+    # Plain MLIR entry points and their cuFFT scratch use the default
+    # stream (runtime/cuda/{driver,fft}.c). A line may fall back to one.
+    lines = getattr(fn, "lines", None)
+    return lines is None or bool(lines.plain or lines.other)
+
+
+def _borrow(device, owners, driver, x, out):
+    """Called for *every* launch including cached Ready calls. Return the
+    cleanup to run even after a partial submission, or None in the common
+    case. The caller still orders producers before the calling stream."""
+    switch = device.index != current_card()
+    caller = torch.cuda.current_stream(device)
+    bridge = driver and caller.cuda_stream != 0
+    if not switch and not bridge:
+        record_stream(caller, x, out, *owners)
+        return None
+    with contextlib.ExitStack() as stack:
+        if switch:
+            stack.enter_context(torch.cuda.device(device))
+        target = caller
+        if bridge:
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError(
+                    "generated default-stream kernels cannot bridge CUDA graph capture"
+                )
+            target = torch.cuda.default_stream(device)
+            target.wait_stream(caller)
+            stack.enter_context(torch.cuda.stream(target))
+        record_stream(target, x, out, *owners)
+        cleanup = stack.pop_all()
+
+    def finish(result):
+        with cleanup:
+            if bridge:
+                caller.wait_stream(target)
+                record_stream(caller, result)
+
+    return finish
+
+
+def _bound(bindings, before):
+    # Split calls temporarily replace the address table. The packed fast
+    # path must wait for the same lock as Composed._apply_native. Hold the
+    # native handles here, not the operators that cache this launch.
+    handles = sorted(set(bindings), key=id)
+    if len(handles) == 1 and before is None:
+        handle = handles[0]
+
+        def release(_):
+            handle.binding.release()
+
+        def acquire(x, out):
+            handle.binding.acquire()
+            return release
+
+        return acquire
+
+    def enter(x, out):
+        with contextlib.ExitStack() as stack:
+            for handle in handles:
+                stack.enter_context(handle.binding)
+            finish = None if before is None else before(x, out)
+            locks = stack.pop_all()
+
+        def leave(result):
+            with locks:
+                if finish is not None:
+                    finish(result)
+
+        return leave
+
+    return enter
+
+
+def launch(
+    steps,
+    ishape,
+    dtype: torch.dtype,
+    device: torch.device,
+    passes=None,
+    *,
+    owners=(),
+    bindings=(),
+):
     """Kernels applied one after the other to an array of ``ishape`` on
     ``device``.  Each of ``steps`` is a function, its arguments with zeros for
     the addresses of the input and the output, where the output's begin, and
@@ -106,12 +191,21 @@ def launch(steps, ishape, dtype: torch.dtype, device: torch.device, passes=None)
         (fn.line, fn.plain) if hasattr(fn, "line") else (fn, None) for fn, *_ in steps
     ]
     lines = [hasattr(fn, "line") for fn, *_ in steps]
+    before = None
+    if device.type == "cuda":
+        if device.index is None:
+            device = torch.device("cuda", current_card())
+        driver = passes is None and any(_uses_driver(fn) for fn, *_ in steps)
+        tensors = tuple(v for v in owners if isinstance(v, torch.Tensor) and v.is_cuda)
+        before = functools.partial(_borrow, device, tensors, driver)
+    if bindings:
+        before = _bound(bindings, before)
     cards = [_card_lines(fn, words, device) for fn, words, *_ in steps]
     if fast is None or any(
         card is None and not isinstance(fn, ctypes._CFuncPtr) or len(words) > MAX_ARGS
         for (fn, _), (_, words, *_), card in zip(pairs, steps, cards, strict=True)
     ):
-        return Launch(steps, dtype, device)
+        return Launch(steps, dtype, device, before)
     clear = error = 0
     settings = host_settings() if device.type == "cpu" else None
     if device.type == "cuda":
@@ -119,7 +213,7 @@ def launch(steps, ishape, dtype: torch.dtype, device: torch.device, passes=None)
         clear, error = map(
             _address, (lib.mrlang_cuda_clear_error, lib.mrlang_cuda_last_error)
         )
-    return fast.Launch(
+    made = fast.Launch(
         tuple(
             (
                 0 if card else _address(fn),
@@ -144,6 +238,11 @@ def launch(steps, ishape, dtype: torch.dtype, device: torch.device, passes=None)
         current_card if device.type == "cuda" else None,
         passes,
     )
+    if before is not None:
+        if not hasattr(made, "borrow"):  # old packaged extension
+            return Launch(steps, dtype, device, before, made)
+        made.borrow(before)
+    return made
 
 
 def _stream(device: torch.device) -> tuple:
@@ -165,7 +264,7 @@ def _card_lines(fn, words, device: torch.device) -> tuple | None:
     return ctypes.addressof(lines), adds, can, *_stream(device), fn
 
 
-def passes_launch(lib, passes, ishape, oshape, device: torch.device):
+def passes_launch(lib, passes, ishape, oshape, device: torch.device, owners=()):
     """Passes put together for a product, whose place in ``lib`` is ``passes.at``,
     called like a ``launch``: one kernel, and no plain function of its arrays."""
     given = _address(lib.mrlang_lines_any_run), passes.at, passes
@@ -178,7 +277,15 @@ def passes_launch(lib, passes, ishape, oshape, device: torch.device):
         )
     # The function here is never called: the step says the shapes.
     step = lib.mrlang_lines_any_run, [0, 0, 0, 0], 2, tuple(oshape)
-    return launch([step], ishape, torch.complex64, device, given)
+    return launch(
+        [step],
+        ishape,
+        torch.complex64,
+        device,
+        given,
+        owners=owners,
+        bindings=(passes,),
+    )
 
 
 def ready(made, counts, whole, settings, solve):
@@ -236,6 +343,21 @@ def record_stream(stream, *given) -> None:
 def call(fn, *given, kind: str) -> None:
     """A compiled kernel once, with these tensors and integers: for one whose
     arguments differ from call to call."""
+    if kind == "cuda":
+        card = torch.device("cuda", current_card())
+        device = next(
+            (v.device for v in given if isinstance(v, torch.Tensor) and v.is_cuda), card
+        )
+        finish = _borrow(device, given, _uses_driver(fn), None, None)
+        try:
+            return _invoke(fn, given, kind)
+        finally:
+            if finish is not None:
+                finish(None)
+    return _invoke(fn, given, kind)
+
+
+def _invoke(fn, given, kind):
     fast = extension()
     if fast is not None and isinstance(fn, ctypes._CFuncPtr):
         return fast.kernel(_address(fn), *_error_state(kind), *given)
@@ -279,7 +401,8 @@ class Launch:
     """What the extension's ``Launch`` does, for what is not a plain function
     of pointers and integers, and where there is no extension."""
 
-    def __init__(self, steps, dtype, device) -> None:
+    def __init__(self, steps, dtype, device, before=None, legacy=None) -> None:
+        self.before, self.legacy = before, legacy
         self.stages = [
             (fn, [ctypes.c_int64(w) for w in words], at, tuple(oshape))
             for fn, words, at, oshape in steps
@@ -296,7 +419,9 @@ class Launch:
             self.over[i] = same and ask(*args)
         return self.over[i]
 
-    def attempt(self, x: torch.Tensor) -> None:
+    def attempt(self, x: torch.Tensor) -> torch.Tensor | None:
+        if self.legacy is not None and self.legacy.takes(x):
+            return self.run(x, None)
         return None
 
     def _added(self, fn, args, out: torch.Tensor) -> bool:
@@ -314,6 +439,19 @@ class Launch:
         spend: bool = False,
         add: bool = False,
     ) -> torch.Tensor:
+        finish = self.before(x, out) if self.before is not None else None
+        result = None
+        try:
+            if self.legacy is not None:
+                result = self.legacy.run(x, out, spend, add)
+            else:
+                result = self._submit(x, out, spend, add)
+            return result
+        finally:
+            if finish is not None:
+                finish(result)
+
+    def _submit(self, x, out, spend, add):
         cuda = self.device.type == "cuda"
         if cuda:
             lib = runtime("cuda")

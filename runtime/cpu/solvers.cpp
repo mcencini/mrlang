@@ -409,7 +409,7 @@ struct Cpu : Passes<Cpu> {
     return bad;
   }
 
-  static constexpr void *queue() { return nullptr; } // the card's
+  template <class F> static int ordered(const Step &, F run) { return run(nullptr); }
 
   /// A is one kernel that has the places along the image's first axis apart.
   static bool apart(const Program &A) {
