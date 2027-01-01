@@ -21,6 +21,7 @@ import torch
 from . import _drawn, _fits, _formula, _native, _stream
 from ._algebra import Identity
 from ._autograd import Once, recorded, tracked
+from ._call import extension
 from ._joint import FrameByFrame
 from ._linop import Diagonal, LinearOperator, Mix, RealPart
 from ._nlop import (
@@ -437,9 +438,33 @@ def _each_fit(solve: Callable, lead, y, *starts) -> torch.Tensor:
     """``solve(y, *starts)`` of every fit of a series, one after another."""
     n = len(lead)
     flat = [None if v is None else v.flatten(0, n - 1) for v in (y, *starts)]
-    items = range(flat[0].shape[0])
-    out = [solve(*(None if v is None else v[i] for v in flat)) for i in items]
-    return torch.stack(out).unflatten(0, lead)
+    count = flat[0].shape[0]
+    out, saved = None, []
+
+    def step(first, owned, i):
+        nonlocal out
+        value = solve(*(None if v is None else v[i] for v in flat))
+        # Keep a single StackBackward for recorded fits. Inference writes
+        # directly to the final result instead of retaining a second series.
+        if i == 0 and not torch.is_grad_enabled():
+            out = value.new_empty((count, *value.shape))
+        if out is not None and (
+            out.dtype != value.dtype or out.shape[1:] != value.shape
+        ):
+            saved.extend(out[:i].unbind())
+            out = None
+        if out is None:
+            saved.append(value)
+        else:
+            out[i].copy_(value)
+
+    native = extension()
+    if native is None:
+        for i in range(count):
+            step(0, 1, i)
+    else:
+        native.visit_parts(1, 1, count, True, step)
+    return (out if out is not None else torch.stack(saved)).unflatten(0, lead)
 
 
 def gauss_newton(
@@ -1261,10 +1286,27 @@ def irgnm(
         # A derivative is that of the last step, which then runs apart.
         state = block._run(state, iters - recorded)
         return block(state).x if recorded else state.x
+    if iters <= 0:
+        return x0.clone()
+
+    enabled = torch.is_grad_enabled()
+
+    def last(current):
+        final = block
+        if isinstance(precond, Voxelwise) and current.k > 0 and not recorded:
+            ending = precond.ending(x0.shape[1:])
+            if ending:
+                final = block._last(ending)
+        with torch.set_grad_enabled(enabled):
+            return final(current)
+
+    # The derivative and the variable-size inner solve own disjoint
+    # temporary storage. Keep only the state alive across the boundary.
+    native = extension()
     with torch.no_grad():
-        for _ in range(iters - 1):
-            state = block(state)
-    if isinstance(precond, Voxelwise) and first + iters > 1 and not recorded:
-        ending = precond.ending(x0.shape[1:])
-        block = block._last(ending) if ending else block
-    return block(state).x if iters > 0 else x0.clone()
+        if native is None:
+            for _ in range(iters - 1):
+                state = block(state)
+        else:
+            return native.recurrence(iters, state, block, last).x
+    return last(state).x

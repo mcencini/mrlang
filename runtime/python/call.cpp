@@ -982,6 +982,7 @@ PyMethodDef functions[] = {
                                                "may go a few places at a time at all"),
     python<plan_frames>("plan_frames", "plan_frames(image, axes, shape, stride, at, coupled, "
                                      "reads, whole, brought, solve, asked): frame program"),
+    python<recurrence>("recurrence", "recurrence(steps, initial, step, last): final carry"),
     python<visit_parts>("visit_parts", "visit_parts(count, width, copies, reuse, run): "
                                        "execute run(first, committed, image) for each slab"),
     python<separate_frames>("separate_frames", "separate_frames(image, shape, stride, at): "

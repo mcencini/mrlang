@@ -248,3 +248,31 @@ takes the whole volume at once.
 WCRR's (22 KB, MIT) are in the package, with the licence beside them. DRUNet's are not:
 their page states neither a licence nor the training data. WCRR was trained on
 Calgary-Campinas brain volumes scaled to values of order one: set `scale` for others.
+
+### Native operand and lifetime checks (#173, #287)
+
+Group statistics, reductions and attention scores use FP32 storage even
+when the ambient tensor default is half or double. Shared scale and shift
+are expanded to every batch row before the raw call. The potential kernel
+requires FP32 parameters. Its CUDA wrapper checks tap and bank bounds,
+grid arithmetic and the permutation used for concurrent gradient writes.
+These checks assume the native caller provides valid buffers of the
+declared lengths. Host tap tables are read synchronously or copied before
+return. Device storage is recorded on the consuming stream before raw
+launches. The caller must order the producer before the consumer.
+
+Run on the card with the matching networks library, LLVM 18 and optimizer:
+
+```bash
+python -m pytest -q -rs src/tests/test_denoiser.py -k 'norm or network_raw or neighbourhood_attention or native_storage or half_filters'
+python -m pytest -q -rs src/tests/test_stencil_filters.py src/tests/test_pretrained_nets.py -k 'the_kernel_of_a_card or test_wcrr or test_convolution'
+```
+
+The learned stencil test builds CPU and CUDA together, then disables JIT.
+Compare the energy, slope, smooth prior and the image, scale and parameter
+pullbacks against PyTorch. Require relative error at most 1e-4 with 2e-6
+absolute allowance for values and 2e-5 for pullbacks. The two-stream norm
+case requires 2e-5 relative and absolute even under allocator reuse.
+Host emulation cannot exercise allocator retirement or driver ordering.
+Retain existing implementations pending whole-network time and peak
+comparisons under the same budgets.

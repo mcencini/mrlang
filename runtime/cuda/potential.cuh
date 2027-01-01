@@ -318,6 +318,16 @@ struct Filter3 {
   }
 };
 
+// x and y advance by up to eight in the device loops. Keep even
+// the unblocked voxel count within the grid limit before narrowing.
+constexpr int64_t MAX_VOXELS = int64_t(INT32_MAX) * VOXELS;
+bool valid_planes(const int64_t *shape) {
+  const int64_t z = shape[2], y = shape[3], x = shape[4];
+  return z > 0 && y > 0 && x > 0 && z <= INT32_MAX &&
+         y <= INT32_MAX - 8 && x <= INT32_MAX - 8 &&
+         z <= MAX_VOXELS / y / x;
+}
+
 /// Whose filters are in constant memory, on every card.
 std::mutex held;
 std::vector<int64_t> version;
@@ -329,11 +339,15 @@ std::vector<int64_t> version;
 const char *place(const float *filters, const int32_t *taps, int64_t wanted,
                   cudaStream_t stream) {
   int card = 0;
-  cudaGetDevice(&card);
+  if (cudaError_t status = cudaGetDevice(&card); status != cudaSuccess)
+    return cudaGetErrorString(status);
   if ((int)version.size() <= card)
     version.resize(card + 1, 0);
   if (version[card] == wanted)
     return nullptr;
+  for (int i = 0; i < 4 * 27; ++i)
+    if (taps[i] < 0 || taps[i] >= 27)
+      return cudaGetErrorString(cudaErrorInvalidValue);
   version[card] = 0;
   cudaError_t error = cudaDeviceSynchronize();
   if (error == cudaSuccess)
@@ -363,6 +377,12 @@ extern "C" MRLANG_API const char *mrlang_cuda_filter3(
     ,
     const int32_t *taps /* 4 x 27 */, const float *settings, float *energy,
     float share, int add, cudaStream_t stream) {
+  if (!shape || !valid_planes(shape) || !in || (!out && !settings) ||
+      !filters || !taps || shape[7] <= 0 || shape[6] < 0 || shape[6] >= 4 ||
+      shape[0] <= 0 || shape[0] > 16 || shape[1] <= 0 || shape[1] > 16 ||
+      shape[5] < 0 || shape[5] > int64_t(sizeof(FILTERS) / sizeof(float)) -
+                                     27 * shape[0] * ((shape[1] + 3) / 4 * 4))
+    return cudaGetErrorString(cudaErrorInvalidValue);
   const std::lock_guard<std::mutex> lock(held); // until the kernel is launched
   if (const char *failed = place(filters, taps, shape[7], stream))
     return failed;
@@ -390,9 +410,18 @@ extern "C" MRLANG_API const char *mrlang_cuda_weights3(
     const float *in, const float *back,
     const int64_t *shape /* channels in, out; z of back, y, x */,
     const int32_t *turn, float *partial, int rows, cudaStream_t stream) {
+  if (!shape || !valid_planes(shape) || !in || !back || !turn || !partial ||
+      rows <= 0 || shape[2] * shape[3] * shape[4] > INT64_MAX / rows)
+    return cudaGetErrorString(cudaErrorInvalidValue);
   mrlang_networks::Turn to;
-  for (int i = 0; i < 27; i++)
+  unsigned seen = 0;
+  for (int i = 0; i < 27; i++) {
+    // Duplicate destinations would race within a block.
+    if (turn[i] < 0 || turn[i] >= 27 || (seen & (1u << turn[i])))
+      return cudaGetErrorString(cudaErrorInvalidValue);
+    seen |= 1u << turn[i];
     to.to[i] = turn[i];
+  }
   const int ny = shape[3], nx = shape[4];
   const Weights3 step{in,   back,  shape[2] * ny * nx, ny, nx, to, partial,
                       rows, stream};
@@ -408,7 +437,8 @@ extern "C" MRLANG_API const char *
 mrlang_cuda_bend_and_sum(float *u, float *v, int64_t count,
                          const float *settings, float energy, float share,
                          float *partial, int rows, cudaStream_t stream) {
-  if (rows % VOXELS)
+  if (rows <= 0 || rows % VOXELS || count <= 0 || count > MAX_VOXELS ||
+      !u || !settings || !partial)
     return cudaGetErrorString(cudaErrorInvalidValue);
   k_bend<16><<<rows / VOXELS, VOXELS, 0, stream>>>(u, v, count, settings,
                                                    energy, share, partial);
@@ -421,6 +451,8 @@ mrlang_cuda_bend_and_sum(float *u, float *v, int64_t count,
 extern "C" MRLANG_API const char *
 mrlang_cuda_turn_on(float *u, float *v, uint32_t *noted, int64_t count,
                     const float *settings, cudaStream_t stream) {
+  if (count <= 0 || count > MAX_VOXELS || !v || (!u && !noted) || !settings)
+    return cudaGetErrorString(cudaErrorInvalidValue);
   const int blocks = (count + VOXELS - 1) / VOXELS;
   k_turn_on<16><<<blocks, VOXELS, 0, stream>>>(reinterpret_cast<float4 *>(u),
                                                reinterpret_cast<float4 *>(v),

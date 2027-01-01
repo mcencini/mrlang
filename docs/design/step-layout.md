@@ -166,3 +166,11 @@ suite above. All 11 host tests passed, including every width through 31,
 both loop orders, prior rejection, exceptions and both derivatives against
 an unsplit complex polynomial. Check actual device ownership and peak
 memory for overlapping tails on a CUDA build.
+
+[SlabExecution.lean](../../verification/MriVerification/SlabExecution.lean)
+proves that the committed prefixes give precisely one owner per valid
+position, none outside the axis, and that advancing the start is safe for
+positive widths through signed 64-bit counts. This assumes independent
+places, successful calls and the stated storage layout. It does not show
+that a particular prior is separable or that different streams synchronize.
+The executable order and derivative tests above check the native binding.

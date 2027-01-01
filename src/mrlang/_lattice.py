@@ -1158,7 +1158,17 @@ def _shortened(
         ]
         if any(isinstance(f, Reshape) for f in core):  # weights behind the samples
             return None
-        plain, lines = _runtime.has_kernel(_Compose(core), device)
+        candidate = _Compose(core)
+        if device.type == "cpu" and _runtime.jit_enabled():
+            from . import _apply
+
+            # Avoid compiling a single folded kernel across a planned cut.
+            # Each part can still shorten its own regular transforms.
+            if _apply.at_waists(op, device, torch.complex64) is not None and not (
+                _apply._there(candidate, device, torch.complex64, allow_jit=False)
+            ):
+                return None
+        plain, lines = _runtime.has_kernel(candidate, device)
         if not (_runtime.jit_enabled() or plain):
             return None
         one_pass = lines and _in_one_pass([f for f in some if id(f) not in kept])

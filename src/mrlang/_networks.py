@@ -94,10 +94,15 @@ def _settings(x, *tensors):
     """Weights as the kernels take them: float32, contiguous, on the device."""
     n, c = x.shape[:2]
     out = []
-    for t in tensors:
+    for index, t in enumerate(tensors):
         if t is not None:
-            t = t.detach().to(x.device, torch.float32)
-            t = (t if t.dim() == 1 else t.expand(n, c)).contiguous()
+            t = t.detach().to(x.device, torch.float32).resolve_neg()
+            if index in (2, 3):
+                # scale and shift are addressed by batch * channels + c
+                t = t.expand(n, c)
+            elif t.shape != (c,):
+                raise ValueError(f"expected a vector of {c} affine channels")
+            t = t.contiguous()
         out.append(t)
     return out
 
@@ -108,9 +113,20 @@ def _check(error) -> None:
 
 
 @contextlib.contextmanager
-def _stream(device: torch.device):
+def _stream(device: torch.device, *owners):
+    """Keep raw tensor arguments live on the launch stream.
+
+    As with PyTorch operators the caller orders producers before this use.
+    Recording before submission also covers a failure after a partial launch.
+    """
     with torch.cuda.device(device):
-        yield torch.cuda.current_stream(device).cuda_stream
+        stream = torch.cuda.current_stream(device)
+        for owner in owners:
+            if owner is not None:
+                if owner.device != stream.device:
+                    raise ValueError("network arguments must be on the launch device")
+                owner.record_stream(stream)
+        yield stream.cuda_stream
 
 
 def _forward(lib, x, groups, affine, eps, silu, stats=None):
@@ -122,15 +138,15 @@ def _forward(lib, x, groups, affine, eps, silu, stats=None):
     out = torch.empty_like(x)
     known = stats is not None
     if not known:
-        stats = torch.empty(n * groups, 2, device=x.device)
+        stats = torch.empty(n * groups, 2, device=x.device, dtype=torch.float32)
     if _is_fake(x):
         return out, stats
     call = (x.data_ptr(), out.data_ptr(), shape, *map(_pointer, affine))
     call = (*call, eps, int(silu), int(known), stats.data_ptr())
     if x.is_cuda:
         size = lib.mrlang_cuda_group_norm_workspace(shape)
-        room = torch.empty(size, device=x.device)
-        with _stream(x.device) as s:
+        room = torch.empty(size, device=x.device, dtype=torch.float32)
+        with _stream(x.device, x, out, *affine, stats, room) as s:
             _check(lib.mrlang_cuda_group_norm(*call, int(last), _ELEMENTS[x.dtype], room.data_ptr(), s))  # fmt: skip # noqa: E501
     else:
         lib.mrlang_cpu_group_norm(*call, int(last), _ELEMENTS[x.dtype], torch.get_num_threads())  # fmt: skip # noqa: E501
@@ -147,8 +163,8 @@ def _backward(x, g, dx, affine, groups, silu, stats, sums, last) -> None:
     call = (*call, stats.data_ptr(), sums.data_ptr())
     if x.is_cuda:
         size = lib.mrlang_cuda_group_norm_workspace(shape)
-        room = torch.empty(size, device=x.device)
-        with _stream(x.device) as s:
+        room = torch.empty(size, device=x.device, dtype=torch.float32)
+        with _stream(x.device, x, g, dx, *affine, stats, sums, room) as s:
             _check(lib.mrlang_cuda_group_norm_vjp(*call, int(last), _ELEMENTS[x.dtype], room.data_ptr(), s))  # fmt: skip # noqa: E501
     else:
         lib.mrlang_cpu_group_norm_vjp(*call, int(last), _ELEMENTS[x.dtype], torch.get_num_threads())  # fmt: skip # noqa: E501
@@ -426,9 +442,9 @@ class _GroupNormSilu(Once):
         last = _channels_last(x)
         layout = torch.channels_last if x.dim() == 4 else torch.channels_last_3d
         layout = layout if last else torch.contiguous_format
-        g = g.to(x.dtype).contiguous(memory_format=layout)
+        g = g.to(x.dtype).resolve_neg().contiguous(memory_format=layout)
         dx = torch.empty_like(x)
-        sums = torch.empty(n, c, 2, device=x.device)
+        sums = torch.empty(n, c, 2, device=x.device, dtype=torch.float32)
         if not _is_fake(x):
             _backward(x, g, dx, affine, ctx.groups, ctx.silu, stats, sums, last)
 
@@ -477,8 +493,9 @@ def group_norm_silu(
     apply (float16 on the CPU, forward-mode derivatives), PyTorch does the
     same arithmetic.
     """
-    if x.shape[1] % groups:
+    if groups <= 0 or x.shape[1] % groups:
         raise ValueError(f"{x.shape[1]} channels do not split into {groups} groups")
+    x = x.resolve_neg()
     given = (x, weight, bias, scale, shift, offset)
     lib = _library(x)
     forward_mode = fwAD._current_level >= 0 and any(
@@ -1078,7 +1095,7 @@ def _attention_pass(name: str, first, second, out, extent, window: int):
     groups, _, channels = second.shape
     shape = (ctypes.c_int64 * 5)(groups, *extent, channels)
     fn = getattr(network_library("cuda"), f"mrlang_cuda_attention_{name}")
-    with _stream(second.device) as s:
+    with _stream(second.device, first, second, out) as s:
         _check(fn(first.data_ptr(), second.data_ptr(), out.data_ptr(), shape, window, _ELEMENTS[second.dtype], s))  # fmt: skip # noqa: E501
     return out
 
@@ -1088,14 +1105,17 @@ class _Attend(Once):
 
     @staticmethod
     def _gather_dot(a, b, extent, window):
-        out = torch.empty(*a.shape[:2], window**3, device=a.device)
+        out = torch.empty(*a.shape[:2], window**3, device=a.device, dtype=torch.float32)
         return _attention_pass("gather_dot", a, b, out, extent, window)
 
     @staticmethod
     def forward(ctx, q, k, v, bias, extent, window, heads):
         scale = q.shape[-1] ** -0.5
         qs = (q * scale).contiguous()
-        k, v = k.to(q.dtype).contiguous(), v.to(q.dtype).contiguous()
+        k, v = (
+            k.to(q.dtype).resolve_neg().contiguous(),
+            v.to(q.dtype).resolve_neg().contiguous(),
+        )
         logits = _Attend._gather_dot(qs, k, extent, window)
         if bias is not None:
             by_head = logits.view(-1, heads, *logits.shape[1:])
@@ -1112,7 +1132,7 @@ class _Attend(Once):
     def backward(ctx, g):
         qs, k, v, weights = ctx.saved_tensors
         how = ctx.extent, ctx.window
-        g = g.to(qs.dtype).contiguous()
+        g = g.to(qs.dtype).resolve_neg().contiguous()
         by = _Attend._gather_dot(g, v, *how)
         by = weights * (by - (by * weights).sum(-1, keepdim=True))
         dq = _attention_pass("gather_sum", by, k, torch.empty_like(k), *how) * ctx.scale

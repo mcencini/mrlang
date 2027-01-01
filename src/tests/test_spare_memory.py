@@ -214,3 +214,29 @@ def test_solvers_hold_no_array_for_a_term(spares, monkeypatch):
         rr, was = r.abs().square().sum(), rr
         p = r + rr / was * p
     assert far(x, slow) < 1e-3
+
+
+@pytest.mark.parametrize("regular", [False, True])
+def test_cpu_waist_probe_never_compiles_the_whole(monkeypatch, regular):
+    from mrlang import _lattice, _runtime
+
+    op = normal(0, regular) @ normal(1, regular)
+    order = _apply._in_order(op)[0]
+    whole = _apply._product(order)
+    text = _apply.form(whole, device=CPU, defer_phases=True)[0]
+    requested = []
+
+    def compiler(source, even, kind):
+        requested.append(source)
+        raise _runtime.NotOneKernel("probe")
+
+    monkeypatch.setenv("MRLANG_JIT", "1")
+    monkeypatch.setattr(_runtime, "_jit", compiler)
+    monkeypatch.setattr(_runtime, "_SEVERAL_STEPS", set())
+    ran = _lattice.stand_in(op, CPU)
+    parts = _apply.at_waists(ran, CPU, torch.complex64)
+    assert text not in requested
+    assert len(parts) == 2
+    # A real request for a missing form still reaches the compiler.
+    assert not _apply._there(whole, CPU, torch.complex64)
+    assert text in requested
