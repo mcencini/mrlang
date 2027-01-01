@@ -14,6 +14,7 @@ import ctypes
 import hashlib
 import itertools
 import math
+import threading
 import warnings
 import weakref
 from collections.abc import Sequence
@@ -90,6 +91,7 @@ class _Transform(ctypes.Structure):
 #: second of the same samples in a row, another coil's or the way back, finds out which
 #: parts of the fine grid they touch, and those after it are told.
 _LAST: dict[tuple[int, int], list[weakref.ref]] = {}
+_SEEN = threading.RLock()
 #: So many samples are remembered at a time, such as the images of a series that a fit
 #: goes through again and again: each takes 1/256 of a fine grid (0.4 MiB at 192^3).
 REMEMBERED = 64
@@ -242,26 +244,32 @@ class _Points:
             if self._apply(self.handle, ctypes.byref(how)):
                 raise RuntimeError(self._error().decode())
 
-    def _look(self, stream: int) -> tuple[int | None, bool]:
-        """Which parts of the fine grid the samples touch, from the second transform
-        in a row on: where that is kept, and whether it was found before."""
+    def _look(self, stream: int) -> tuple[torch.Tensor | None, bool]:
+        """Borrow initialized touch bits on this stream, or prepare a private
+        buffer for publication after marking is successfully enqueued."""
         now = (self.device.index or 0, stream)
-        last = [r for r in _LAST.get(now, ()) if r() is not None]
-        again = bool(last) and last[-1]() is self
-        if not again:
-            last = [r for r in last if r() is not self] + [weakref.ref(self)]
-            for r in last[:-REMEMBERED]:
-                r().touched = None
-            _LAST[now] = last[-REMEMBERED:]
-        if self.seen_on != now:  # found on another stream, perhaps not yet
-            self.touched, self.seen_on = None, now
-        known = self.touched is not None
-        if not known:
-            size = self.lib.mrlang_cuda_nufft_bits(self.handle)
-            if not again or not size:
-                return None, False
-            self.touched = torch.empty(size, dtype=torch.uint8, device=self.device)
-        return self.touched.data_ptr(), known
+        with _SEEN:
+            last = [r for r in _LAST.get(now, ()) if r() is not None]
+            again = bool(last) and last[-1]() is self
+            if not again:
+                last = [r for r in last if r() is not self] + [weakref.ref(self)]
+                for r in last[:-REMEMBERED]:
+                    old = r()
+                    if old is not None and old.seen_on == now:
+                        old.touched, old.seen_on = None, None
+                _LAST[now] = last[-REMEMBERED:]
+            if self.seen_on != now:
+                self.touched, self.seen_on = None, now
+            if self.touched is not None:
+                return self.touched, True
+        if not again or not (size := self.lib.mrlang_cuda_nufft_bits(self.handle)):
+            return None, False
+        return torch.empty(size, dtype=torch.uint8, device=self.device), False
+
+    def _remember(self, stream: int, touched: torch.Tensor) -> None:
+        with _SEEN:
+            if self.seen_on == (self.device.index or 0, stream):
+                self.touched = touched
 
     def grid(self) -> tuple[tuple[int, ...], list[torch.Tensor]] | None:
         """The fine grid of a volume, (z, y, x), and the kernel's transform along each
@@ -335,10 +343,18 @@ class _Points:
             room = _runtime.room(size, self.device)
         touched, known = self._look(stream)
         told, held = SamplesOfGrid(), [room]
+        bits = None
+        if touched is not None:
+            # Even a cache hit must live through submission. Another producer
+            # can evict it while ctypes releases the GIL.
+            held.append(touched)
+            bits = touched.data_ptr()
         if not self.lib.mrlang_cuda_nufft_samples(
-            self.handle, ctypes.byref(told), touched, known, stream
+            self.handle, ctypes.byref(told), bits, known, stream
         ):
             return None
+        if touched is not None and not known:
+            self._remember(stream, touched)
         told.grid = room.data_ptr()
         if both:
             told.between = told.grid + grid
@@ -385,7 +401,9 @@ class _Points:
     def release(self) -> None:
         if self.kind == "cuda":
             self.lib.mrlang_cuda_nufft_release(self.handle)
-            self.radians = self.touched = None
+            self.radians = None
+            with _SEEN:
+                self.touched = self.seen_on = None
 
     def take(self, other: _Points) -> int:
         """Take the plans of ``other``, pointed at these samples: the number
@@ -403,6 +421,9 @@ class _Points:
                     # Kept where cuFINUFFT goes on reading it.
                     kept = self.lib.mrlang_cuda_nufft_plan(self.handle, None, stream)
                     self.radians, other.radians = room if kept else None, None
+                    with _SEEN:
+                        self.touched = self.seen_on = None
+                        other.touched = other.seen_on = None
                 return int(taken)
         return int(take(self.handle, other.handle))
 

@@ -859,6 +859,8 @@ def test_the_samples_of_a_series_are_remembered(monkeypatch):
 
         def run(self, stream=1):
             at, known = self._look(stream)
+            if at is not None and not known:
+                self._remember(stream, at)
             return at is not None, known
 
     monkeypatch.setattr(_nufft, "_LAST", {})
@@ -922,3 +924,78 @@ def test_separable_sampling_pass(lib, separable_points, modes, sigma, tolerance,
             np.testing.assert_array_equal(got, want)
         else:  # Threaded emulation can add contributions in another order.
             assert off(got, want) < 1e-6
+
+
+def test_pending_touch_bits_cannot_be_borrowed_or_retired(monkeypatch):
+    """Interrupt before enqueue, fail, retry, then evict while still in use."""
+    import types
+    import weakref
+
+    import torch
+    from mrlang import _nufft
+
+    stream = types.SimpleNamespace(cuda_stream=1)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: stream)
+    monkeypatch.setattr(_nufft, "_LAST", {})
+    published = []
+
+    class Image(_nufft._Points):
+        def __init__(self):
+            self.device, self.handle = torch.device("cpu"), None
+            self.touched = self.seen_on = None
+            self.lib = types.SimpleNamespace(
+                mrlang_cuda_nufft_bits=lambda _: 128,
+                mrlang_cuda_nufft_samples=self.mark,
+            )
+
+        def mark(self, handle, told, bits, known, on):
+            published.append((bits, known, on))
+            if len(published) == 2:
+                # A nested producer still needs its own buffer, even on the
+                # same stream: this call has not enqueued any writes yet.
+                other, ready = self._look(on)
+                assert not ready and other.data_ptr() != bits
+                return 0
+            return 1
+
+        def grid(self):
+            return (3, 5, 7), ()
+
+        def _sorted(self, stream, size):
+            return None
+
+        def __del__(self):
+            pass
+
+    image = Image()
+    image.between(False)
+    assert published == [(None, False, 1)]
+    assert image.between(False) is None and image.touched is None
+    image.between(False)
+    bits = weakref.ref(image.touched)
+    assert published[-1] == (bits().data_ptr(), False, 1)
+    _, kept = image.between(False)
+    assert published[-1] == (bits().data_ptr(), True, 1)
+    stream.cuda_stream = 2
+    image.between(False)
+    assert published[-1] == (None, False, 2)
+    assert image.touched is None and kept[-1] is bits()
+    del kept
+    assert bits() is None
+
+    # Retargeting transfers a plan, never the masks keyed by old coordinates.
+    from contextlib import nullcontext
+
+    monkeypatch.setattr(torch.cuda, "device", lambda _: nullcontext())
+    donor = Image()
+    donor.lib = image.lib
+    image.lib.mrlang_cuda_nufft_take = lambda *args: 1
+    image.lib.mrlang_cuda_nufft_plan = lambda *args: 0
+    image.kind = donor.kind = "cuda"
+    image._room = lambda: torch.empty(16)
+    image.between(False)
+    donor.between(False)
+    donor.between(False)
+    assert image.touched is not None and donor.touched is not None
+    assert image.take(donor) == 1
+    assert image.touched is donor.touched is image.seen_on is donor.seen_on is None
