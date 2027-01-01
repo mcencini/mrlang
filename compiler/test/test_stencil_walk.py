@@ -150,3 +150,41 @@ def test_steps_of_one_launch_are_the_steps(some):
 
 def test_a_chain_without_a_tile_is_the_same():
     assert not wrong([Chain(seed, tiled=False) for seed in range(6)])
+
+
+def test_three_steps_at_volume_tile_edges():
+    """#1052. Last partial tiles in both directions, wrapping and clamping."""
+    cases = []
+    for index, edge in enumerate(("periodic", "clamp")):
+        case = object.__new__(Chain)
+        case.seed = 10520 + index
+        rng = np.random.default_rng(case.seed)
+        n = (7, 17, 35)
+        offsets = ((0, 0, 0),) + tuple(
+            tuple(sign * (i == j) for j in range(3))
+            for i in range(3)
+            for sign in (-1, 1)
+        )
+        spec = _stencil._Spec(
+            n,
+            torch.complex64,
+            (7,),
+            torch.float32,
+            offsets,
+            (edge == "periodic",) * 3,
+            (edge == "clamp",) * 3,
+            n,
+            (),
+            (),
+            (),
+            kind="cuda",
+        )
+        case.x = noise(rng, n, torch.complex64)
+        case.onto, case.output_kind, case.double = n, np.complex64, False
+        case.steps = [(spec, False)] * 3
+        case.weights = case.values = [np.array([0.4] + [0.1] * 6, np.float32)] * 3
+        case.tile, case.threads = (7, 16, 32), 256
+        assert case.fits()
+        case.write()
+        cases.append(case)
+    assert not wrong(cases)
