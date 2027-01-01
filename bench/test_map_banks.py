@@ -3,13 +3,13 @@
 import sys
 from pathlib import Path
 
+import mrlang as mr
 import pytest
 import torch
-
-import mrlang as mr
-from bench import map_banks as banks
 from mrlang import _composed, _gridded, _nufft, _runtime
 from mrlang._linop import form
+
+from bench import map_banks as banks
 
 
 @pytest.mark.parametrize("layout", ["shared", "varying", "transposed"])
