@@ -102,3 +102,41 @@ export MRLANG_JIT=1 MRLANG_WISDOM=0 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS
 taskset -c 4 python -m bench.subspace_arithmetic
 taskset -c 4 python -m pytest -q bench/test_subspace_arithmetic.py
 ```
+
+## CUDA handoff (#254.14)
+
+[Device replay](../../bench/subspace_cuda.py) uses the same three
+shapes, stored inputs, CPU complex128 reference and two accuracy gates.
+Compare the existing Mix kernels, BF16 storage, FP32 matmul and native
+FP16/BF16 inputs with FP32 reduction **and output**. Keep autocast, TF32
+and reduced-precision reductions off. The timed pipeline includes fresh
+input conversion, temporal analysis and a complex128 synthesis and
+log-linear rate fit on the card. The worse of device and independent
+host RMS rate drift determines eligibility alongside coefficient error.
+Rank does not change.
+
+With installed AOT wheels, Ampere or later and CUDA PyTorch supporting
+`torch.mm(..., out_dtype=torch.float32)` for the two low formats, run
+
+```sh
+export MRLANG_JIT=0 MRLANG_WISDOM=0
+python -m pytest -q bench/test_subspace_cuda.py
+python -m bench.subspace_cuda --rounds 9
+for mode in fp32 fp16 bf16; do
+  ncu --metrics sm__inst_executed_pipe_tensor.sum -o "subspace-$mode" \
+    python -m bench.subspace_cuda --mode "$mode" --frames 128 --rounds 1
+done
+```
+
+Check HMMA and Tensor Core counters on the analysis GEMM itself. Use
+unprofiled times for decisions. Compare setup, first, warm contraction
+and warm full pipeline milliseconds. Peaks are absolute PyTorch allocator
+bytes, with the resident baseline and logical fresh pack size reported
+separately. Check external allocations before claiming a memory benefit.
+A faster contraction alone cannot justify deployment if the full pipeline
+loses, accuracy fails, or the memory budget is exceeded.
+
+The three-shape software replay on CPU admitted Mix and FP32 alone at
+the strict gate and all five methods at the relaxed gate. This verifies
+the comparison and its thresholds. Physical GPU arithmetic, peak memory,
+launch attribution and performance remain outstanding.

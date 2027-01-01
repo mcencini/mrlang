@@ -191,3 +191,12 @@ Portable replay of one pass at 4,096 atoms across all 16 combinations
 gave zero guarded label misses and maximum relative scale norm error
 1.17e-7. The INT8 prefix omitted 50/64 near and 55/64 clustered winners.
 These are CPU checks of the recovery logic, with no CUDA timing evidence.
+
+For each method the untimed audit normalizes the original atoms and
+queries independently in CPU complex128, one score tile at a time.
+`min_ceiling_slack` measures the smallest gap between the reported
+exclusion ceiling and the highest omitted score. Check for zero
+`ceiling_violations` across all queries and zero `accepted_violations`
+among those returned without fallback. A negative gap invalidates the
+empirical bound even when the final label happens to agree. Finite
+replay still supplies no machine-level certificate.

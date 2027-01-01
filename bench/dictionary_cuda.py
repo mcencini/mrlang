@@ -156,6 +156,39 @@ class Screen:
         )
 
 
+def audit(atoms, x, result):
+    """Check all omitted directions against the diagnostic bound, outside timings.
+
+    Start with original CPU atoms, not precomputed normalized or packed data.
+    One tile of correlations at a time. This empirical check cannot certify
+    unseen calls or the reduction order of a different hardware kernel.
+    """
+    prefix = result["prefix"].cpu()
+    query = x.cpu().cdouble()
+    length = query.norm(dim=0)
+    query /= length.masked_fill(length == 0, 1)
+    columns = torch.arange(query.size(1)).expand_as(prefix)
+    omitted = torch.zeros_like(length)
+    for start in range(0, len(atoms), TILE):
+        rows = atoms[start : start + TILE].cpu().cdouble()
+        unit = rows / rows.norm(dim=1, keepdim=True)
+        scores = (unit.conj() @ query).abs()
+        local = prefix - start
+        inside = (local >= 0) & (local < len(rows))
+        scores[local[inside], columns[inside]] = 0
+        omitted = torch.maximum(omitted, scores.max(dim=0).values)
+    slack = result["ceiling"].cpu() - omitted
+    if not torch.isfinite(slack).all():
+        raise ArithmeticError("nonfinite exclusion audit")
+    accepted = ~result["fallback"].cpu()
+    return dict(
+        ceiling_violations=int((slack < 0).sum()),
+        accepted_violations=int(((slack < 0) & accepted).sum()),
+        min_ceiling_slack=float(slack.min()),
+        min_accepted_slack=float(slack[accepted].min()) if accepted.any() else None,
+    )
+
+
 def measured(run):
     torch.cuda.synchronize()
     torch.cuda.reset_peak_memory_stats()
@@ -233,6 +266,7 @@ def compare(family, count, rounds, modes):
             guarded_misses=int((got["final"] != ref).sum()),
             fallback=int(got["fallback"].sum()),
             exact_fallback=int(checked["fallback"].sum()),
+            **audit(a, x, got),
         )
         del trial, screen, got, checked
 
