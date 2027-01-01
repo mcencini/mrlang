@@ -2895,8 +2895,8 @@ def _rel_of(got, want) -> float:
 
 
 def test_a_way_forced_on_a_card_without_its_number_is_the_one_that_runs(monkeypatch):
-    """An array says cuda:0.  Under ``cuda`` the choice was kept where no call looks, and
-    a comparison of ways timed the same one in each of its rows."""
+    """An array says cuda:0.  Under ``cuda`` the choice was kept where no call looks,
+    and a comparison of ways timed the same one in each of its rows."""
     from mrlang import _lattice
 
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
