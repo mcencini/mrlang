@@ -131,7 +131,13 @@ inline int64_t items(int64_t count, int64_t each, bool whole, bool brought, cons
   if (!open(s.applications, asked))
     return 0;
   return cost::items_at_once(s.card, count, each, whole, brought, s.vectors, s.threads,
-                             asked > 1 ? asked : 0);
+                             asked > 1 ? asked : 0, s.budget);
+}
+
+/// Whether the vectors of a solve of the whole are more than the budget of a card holds, so
+/// that some of them would wait in host memory and cross in every iteration.
+inline bool crowded(int64_t points, const Solve &s) {
+  return s.card && s.budget > 0 && s.vectors * cost::COMPLEX * double(points) > double(s.budget);
 }
 
 /// A solve on a card, one way or the other: seconds of its products, all places of the

@@ -14,18 +14,18 @@ def transformed(normal, b, lam, *, iters, tol, check, precond):
 
     if (
         not isinstance(normal, LinearOperator)
-        or b.device.type != "cpu"
+        or b.device.type not in ("cpu", "cuda")
         or b.dtype not in (torch.float32, torch.complex64)
     ):
         raise NotImplementedError(
-            "torch.func CG needs a linear operator and float32 or complex64 CPU data"
+            "torch.func CG needs a linear operator and CPU or CUDA float32/complex64"
         )
     if isinstance(lam, torch.Tensor):
         if lam.ndim or not lam.is_floating_point() or lam.device != b.device:
-            raise ValueError("need a scalar real CPU shift")
+            raise ValueError("need a scalar real shift on the image device")
     else:
         if not isinstance(lam, int | float):
-            raise ValueError("need a scalar real CPU shift")
+            raise ValueError("need a scalar real shift on the image device")
         lam = b.real.new_tensor(lam, dtype=torch.float64)
     if precond is not None and (
         not isinstance(precond, LinearOperator) or live(precond)

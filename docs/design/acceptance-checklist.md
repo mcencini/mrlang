@@ -30,6 +30,120 @@ and closures into a percentage.
 | #412 Scheduling | 01–06 | 07 | 7 |
 | **Total** | **53** | **12** | **65** |
 
+## Completion mandate and CPU/GPU handoff (1 January 2027)
+
+Matteo's current assignment: Claude is unavailable until Monday morning
+(4 January, Rome). Codex owns the active development lane in the interim.
+The broader [#151 roadmap](https://github.com/mcencini/mrlang/issues/151)
+defines the architectural scope; this section is the shared execution and
+handoff ledger, not a second acceptance baseline. It supersedes earlier
+ownership instructions for the duration of this assignment.
+
+**Status at handoff:** 53/53 phase 1 CPU scopes, 12/12 phase 2 CPU scopes,
+and 7/7 CPU reviews have evidence on their stated domains. Full original
+requirements remain 42/53 implementation and 8/12 evaluation (50/65);
+15 are open. This does not certify arbitrary programs or all CUDA paths.
+Do not reset, broaden or tick the original IDs merely because the host
+scope is complete.
+
+### One continuous completion plan — Codex
+
+- [ ] Inventory current #151 architecture, linked outstanding issues, open
+  PRs and the component gaps below; maintain one dependency-ordered TODO
+  list here or in a linked versioned ledger. Assign each action an owner,
+  evidence and blocker, update it as work lands, and execute until exhausted.
+- [ ] Complete CPU-verifiable #151 architecture: general composable passes
+  and generated alternatives to handwritten kernels, native application of
+  layout and execution-order decisions, native iteration/slab execution
+  (reuse existing `mri.each`, do not reimplement completed work), whole-program
+  optimization across encoding, signal model, solvers and priors, and shared
+  scheduling, cost and memory planning. Verify actual current code before
+  treating earlier gaps as still open.
+- [ ] Complete the CPU-executable or compile-only portions of the residual
+  matrix below. Develop CUDA-targeted code and tests offline when possible;
+  compile, inspect generated IR/PTX, run emulation, independent references,
+  static proofs and negative controls. Do not equate CUDA-targeted code with
+  work requiring a GPU. Do not add handwritten kernels or kernel-catalogue
+  entries.
+- [ ] Review open PRs and subordinate trackers, repair regressions, and merge
+  validated CPU-only work under the established review/CI rules. GPU-sensitive
+  changes lacking required hardware acceptance must remain clearly marked
+  and staged for that check; no bypass of required checks. Parallelize
+  independent work and keep progressing while CI or another task is blocked.
+- [ ] Close each tracker as soon as its **original** acceptance criteria have
+  merged evidence or an agreed scope decision. Prioritize #259 and #290
+  (all numbered requirements checked, final parent gates still open), and
+  review other in-scope trackers independently of #151. A justified negative
+  result may close a conditional investigation, not erase a required feature.
+  No premature closure, no new roadmap expansion, no redundant experiments.
+- [ ] Prepare executable GPU workloads and exact commands for the four
+  remaining phase 2 cross-target rows (294.04, 173.04, 173.05, 412.07),
+  including reference, tolerance, cold/warm timing, device peaks, provenance
+  and failures. Reuse shared CPU checks; leave final #412 cases untouched.
+- [ ] Produce the Monday handoff: for every remaining item, link the exact
+  commit/PR, implementation status, reason physical hardware is indispensable,
+  runnable command, workload, numerical/memory/performance acceptance criteria
+  and known limitation. Explicitly identify unsupported targets. Only
+  conclude CPU completion when no known in-scope offline implementation,
+  static verification or experiment preparation remains.
+
+Treat the list as a single ongoing assignment. Use focused commits and PRs,
+not separate requests for permission after each microchunk. Continue
+autonomously across the list; pause only for genuinely unavailable resources,
+scientific/scope decisions or a required approval. Until the GPU returns,
+do not start speculative new features, public API redesign or broad docs work.
+
+### Residual phase 1 ownership matrix
+
+The classification below is a **starting audit**, not proof every applicable
+device path is implemented. Codex must inspect current code and close
+offline gaps or document existing evidence. Claude owns the actual GPU
+observations, not known missing offline implementation.
+
+| ID | Codex before handoff | Claude on physical hardware |
+|---|---|---|
+| 294.02 | Complete/verify device-compatible finite and stationary products, branch/checkpoint/replay test parametrization and native tape gaps within scope. | Execute device products, independent derivative references, replay and branch checks. |
+| 254.05 | Extend CPU-only installed-package checker to CUDA; inspect exported AOT symbols, bounded variant coverage and compiler-free package contents. | Install/run CUDA wheel without compiler or JIT, verify real device results and peak. |
+| 254.07 | Extend CPU-only four-format dictionary benchmark to GPU-compatible FP32/FP16/BF16/scaled INT8 contractions, using vendor libraries or general generated passes, with independent references and bounded memory. | Verify actual Tensor Core arithmetic, accurate outputs, synchronized time, peak and any benefit; retain wide path when not justified. |
+| 254.08 | Audit/complete GPU candidate exclusion, near-tie FP32 rescoring, conservative guard and exhaustive fallback; test ranking and adversarial ties offline. | Measure device-specific omissions, actual fallback, arithmetic and performance. |
+| 254.14 | Prepare native low-precision GPU experiment with wide accumulation and matched-accuracy reference; do not assume storage-only conversion is native arithmetic. | Measure Tensor Core/other native arithmetic, full-program impact and whether a rewrite is justified. |
+| 287.02 | Generated CUDA stencils/adjoints, offline build and emulation already exist; complete only missing static/test/package coverage. | Run generated 2D/3D routes/adjoints on GPU; numerical, timing and peak checks. |
+| 287.05 | Existing halo/time-blocking generation, formula and benchmark: preserve offline checks, coordinate with #1052 and avoid duplicating it. | Run and validate changed tiles, resource use and measured direct/separable/FFT or repeated-step comparisons; hardware tuning. |
+| 173.03 | Extend applicable static correspondence for emitted device memory access, ownership, synchronization, atomics, stream visibility and retirement; state premises and refusals. Hardware stress tests alone do not prove ordering. | Run concurrent, multi-stream and asynchronous lifetime tests with real driver/runtime; confirm actual execution and investigate observed defects. |
+| 412.01 | Complete/verify offline codegen resource extraction, plan identity/trace linkage, ordered finalists and launch attribution. Retain unknowns explicitly. | Verify actual library, launched symbols, registers, stack, shared memory and execution against the plan. |
+| 412.02 | Complete CUDA target facts, cache/calibration identity and invalidation on architecture, compiler/flags, driver/runtime, variant and calibration changes; remove unjustified fixed resource assumptions, mock queries offline. | Measure hardware calibration and verify live queries, choices and cross-run invalidation. |
+| 412.06 | Audit/complete offline backend lowering, packaging, library and regression coverage. Track AMD/Metal gaps in #590 without claiming hardware evidence. | Verify physical CUDA lowering/runtime, numerical, capacity, calibration and performance; other targets only with hardware or agreed scope. |
+
+The precision experiments must preserve the original error contract,
+explicit user locks, reference checks and no voxel-by-atom score array
+requirement. A low-precision path need not become a production default if
+matched-accuracy measurements do not justify it. Existing CPU evidence
+and scoped negative results remain intact.
+
+### Claude's return — residual physical GPU lane
+
+Claude owns the A40 and physical device validation, hardware-dependent
+failure repair, calibration, profiling and tuning, plus the outstanding
+experimental gates and kernel retirement when permitted. On return,
+consume the current ledger and exact runnable workloads rather than repeat
+CPU work or expand requirements. Coordinate files and shared interfaces
+with Codex if the CPU list is not yet exhausted. A new GPU failure may
+require implementation repair; that does not make a known offline gap
+an acceptable handoff.
+
+### #412 independence and closure
+
+The first final verdict remains **not passed**. The second test is deferred
+pending the independent judge; main is open for development as announced
+in [8262181014](https://github.com/mcencini/mrlang/issues/412#issuecomment-8262181014).
+Do not time or tune on 104, 112, 208 or 232, inspect unreleased cases,
+draw a seed/manifest or acknowledge a freeze on the judge's behalf.
+Do not delete handwritten kernels before the required independent
+acceptance. Preserve previous records, criteria and exact artifact
+provenance; the next candidate needs its own three-start development
+qualification and judge-approved freeze. Runner/scorer proposals require
+independent review; no change to frozen artifacts is authorized here.
+
 ### CPU ownership and next decisions
 
 For a requirement that also calls for hardware measurements, check the

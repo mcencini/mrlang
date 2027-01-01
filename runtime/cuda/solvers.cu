@@ -374,6 +374,9 @@ struct Cuda : Passes<Cuda> {
   double *scalars; // PARTS of each slot
   cudaStream_t stream;
 
+  // A buffer move has no reduction and needs no scalar workspace.
+  explicit Cuda(void *q) : scalars(nullptr), stream(static_cast<cudaStream_t>(q)) {}
+
   Cuda(void *s, void *q) : scalars(static_cast<double *>(s)), stream(static_cast<cudaStream_t>(q)) {
     // Sums over different sizes fill different numbers of parts.
     clear(0, SLOTS);
@@ -824,7 +827,18 @@ template <int KIND> struct BySymbol : Plain {
   }
 };
 
-/// Called as a kernel is.
+
+/// Advertise PROX_TENSOR_BOX and TENSOR_BOX to the Python bindings.
+EXPORT int64_t mrlang_cuda_tensor_bounds(void) { return sizeof(TensorBounds); }
+
+EXPORT int64_t mrlang_cuda_solver_copy(const cx *in, const cx *, cx *out, cx *,
+                                       const SolverCopy *copy, void *queue) {
+  Cuda v(queue);
+  solver_copy(v, *copy, in, out);
+  return checked(int64_t(0));
+}
+
+/// out = d in, for a `Symbol` d.  Called as a kernel is.
 EXPORT int64_t mrlang_cuda_symbol(const cx *in, const cx *, cx *out, cx *, const Symbol<real> *s,
                                   void *queue) {
   int64_t count = 1;

@@ -15,12 +15,12 @@
 
 namespace mrlang_solvers {
 
-enum Constraint : int32_t { BETWEEN = 0, BALL = 1, HOST_SIDE = 2 };
+enum Constraint : int32_t { BETWEEN = 0, BALL = 1, HOST_SIDE = 2, TENSOR_BOX = 3 };
 
 /// One of the unknowns.  Mirrors _native.Unknown in Python.
 struct Unknown {
   void *x, *m, *v;     // m is like x;  v too, or for BALL one real number a group
-  const void *g, *w;   // for this iteration; g null: it does not depend on x
+  const void *g, *w;   // g null: no update. w: tied sizes, or TensorBounds for TENSOR_BOX
   const double *steps; // for every iteration; read after the gradient is there
   int64_t n, t;        // real numbers;  updates so far
   Layout at;           // BALL
@@ -75,7 +75,7 @@ void moved(V &v, const Unknown &u, Gradients<T, Fit> slope, const Moments<T> &by
   } else if (u.halves) {
     if constexpr (sizeof(T) == sizeof(float))
       v.halved(x, u.m, u.v, slope, by, Rounding{uint32_t(u.t)}, u.n / 2);
-  } else if (u.w) {
+  } else if (u.w && u.constraint != TENSOR_BOX) {
     v.numbers(Adam<T, Fit, true>{x, m, s, slope, static_cast<const T *>(u.w), by}, u.n);
   } else {
     v.numbers(Adam<T, Fit>{x, m, s, slope, nullptr, by}, u.n);
@@ -133,11 +133,19 @@ template <class V> int64_t descent(V &v, Descent &f) {
                 by(u, i, float(0)));
       }
     }
-    if (f.project)
-      for (int64_t k = 0; k < f.count; ++k)
-        if (f.of[k].constraint == HOST_SIDE && (f.normal || f.of[k].g) &&
-            f.project(f.context, i, int32_t(k)))
-          return -1;
+    for (int64_t k = 0; k < f.count; ++k) {
+      const Unknown &u = f.of[k];
+      if (!f.normal && !u.g)
+        continue;
+      if (u.constraint == TENSOR_BOX) {
+        const TensorBounds &b = *static_cast<const TensorBounds *>(u.w);
+        if (u.wide)
+          v.numbers(Projected<double>{static_cast<double *>(u.x), b}, u.n);
+        else
+          v.numbers(Projected<float>{static_cast<float *>(u.x), b}, u.n);
+      } else if (u.constraint == HOST_SIDE && f.project && f.project(f.context, i, int32_t(k)))
+        return -1;
+    }
     if (v.failed)
       return -1;
   }

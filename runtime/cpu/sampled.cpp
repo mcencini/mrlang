@@ -51,6 +51,18 @@ extern "C" __attribute__((visibility("default"))) int64_t mrlang_cpu_sampled(con
   return 0;
 }
 
+/// A gather or scatter within a solver's program (runtime/solvers.h). The
+/// program supplies the two buffers anew each iteration. A recycled output
+/// must be cleared by the scatter itself, even when the table is sparse.
+extern "C" __attribute__((visibility("default"))) int64_t
+mrlang_cpu_sampled_step(const cx *in, const cx *, cx *out, cx *, const Problem *given) {
+  Problem p = *given;
+  p.in = in;
+  p.out = out;
+  p.adjoint = p.adjoint != 0;
+  return mrlang_cpu_sampled(&p);
+}
+
 
 // 0: keep the original product; 1: a dense function; 2: a packed sparse
 // function and its int32 table. The budget counts the function's construction,

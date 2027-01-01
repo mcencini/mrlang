@@ -18,7 +18,7 @@ def projected(w, b, start, lam, steps):
 
 @pytest.mark.parametrize("steps", [1, 2, 3])
 @pytest.mark.parametrize("every", [None, 1, 2, 5])
-def test_krylov_curvature(steps, every):
+def test_krylov_curvature(steps, every, derivative_device):
     w = cplx(8, 6, seed=10) / 3
     b = cplx(2, 6, seed=11)
     start = cplx(2, 6, seed=12) / 4
@@ -48,7 +48,7 @@ def test_krylov_curvature(steps, every):
         loss = (x[0] + 0.3j * x[1]).abs().square().mean()
         g = torch.autograd.grad(loss, args, create_graph=True)
         along = sum(
-            (a.conj() * d).real.sum() for a, d in zip(g, directions, strict=True)
+            (a.conj() * d.to(a)).real.sum() for a, d in zip(g, directions, strict=True)
         )
         return x, *g, *torch.autograd.grad(along, args)
 
@@ -59,7 +59,13 @@ def test_krylov_curvature(steps, every):
         torch.tensor(0.8, dtype=torch.float64),
         True,
     )
-    got = products(w, b, start, torch.tensor(0.8), False)
+    got = products(
+        w.to(derivative_device),
+        b.to(derivative_device),
+        start.to(derivative_device),
+        torch.tensor(0.8, device=derivative_device),
+        False,
+    )
     for result, ref in zip(got, want, strict=True):
         torch.testing.assert_close(result, ref.to(result), atol=2e-4, rtol=3e-4)
 

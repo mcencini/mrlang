@@ -20,7 +20,7 @@ def check_products(product, reference, params, x, *, tol=2e-7):
     g = torch.Generator().manual_seed(294)
 
     def random(t):
-        return torch.randn(t.shape, dtype=t.dtype, generator=g) / 5
+        return torch.randn(t.shape, dtype=t.dtype, generator=g).to(t.device) / 5
 
     p, q = (tuple(map(random, params)) for _ in range(2))
     v = random(x)
@@ -39,9 +39,9 @@ def check_products(product, reference, params, x, *, tol=2e-7):
     def shifted(i, j):
         return reference(
             *(
-                a.to(torch.complex128 if a.is_complex() else torch.float64)
-                + i * u.to(torch.complex128 if u.is_complex() else torch.float64)
-                + j * w.to(torch.complex128 if w.is_complex() else torch.float64)
+                a.cpu().to(torch.complex128 if a.is_complex() else torch.float64)
+                + i * u.cpu().to(torch.complex128 if u.is_complex() else torch.float64)
+                + j * w.cpu().to(torch.complex128 if w.is_complex() else torch.float64)
                 for a, u, w in zip(params, p, q, strict=True)
             )
         )
@@ -107,7 +107,7 @@ def shrinkage(diagonal, b, weight):
 
 
 @pytest.mark.parametrize("dtype", [torch.complex64, torch.complex128])
-def test_joint_ist(dtype):
+def test_joint_ist(dtype, derivative_device):
     b = torch.tensor([[2j, 0, 1.3, 0.01j], [0.6, 0, 2j, -0.01]], dtype=dtype)
     d = torch.tensor([[1.1, 1, 1.3, 1], [0.8, 1, 1.05, 1]], dtype=b.real.dtype)
     w = b.real.new_tensor(0.3)
@@ -123,6 +123,8 @@ def test_joint_ist(dtype):
     else:
         x = shrinkage(*params)
         tol, accuracy = 1e-12, 2e-7
+    params = tuple(a.to(derivative_device) for a in params)
+    x = x.to(derivative_device)
     f = partial(ist_response, *params, step=0.8, joint_axes=(0,), solution=x, tol=tol)
     check_products(f, shrinkage, params, x, tol=accuracy)
 
@@ -136,7 +138,7 @@ def fit(s, t, r):
 
 
 @pytest.mark.parametrize("dtype", [torch.complex64, torch.complex128])
-def test_grappa_calibration(dtype):
+def test_grappa_calibration(dtype, derivative_device):
     data = torch.randn(2, 27, dtype=dtype, generator=torch.Generator().manual_seed(295))
     r = data.real.new_tensor(1.2)
     s = torch.stack([data[:, :-2], data[:, 2:]], 1).flatten(0, 1)
@@ -149,6 +151,8 @@ def test_grappa_calibration(dtype):
     else:
         x = fit(*params)
         tol, accuracy = 1e-12, 2e-7
+    params = tuple(a.to(derivative_device) for a in params)
+    x = x.to(derivative_device)
     f = partial(calibration_response, *params, solution=x, tol=tol)
     check_products(f, fit, params, x, tol=accuracy)
 
@@ -195,12 +199,15 @@ def test_refusals():
 
 
 @pytest.mark.parametrize("checkpoint", [True, False])
-def test_one_finite_step_vs_stationary(checkpoint):
+def test_one_finite_step_vs_stationary(checkpoint, derivative_device):
     b = torch.tensor([[2j, 1.3], [0.6, 2j]], dtype=torch.complex64)
     direction = torch.tensor([[0.7, 1j], [-1j, -0.2]], dtype=b.dtype)
     weight = torch.tensor(0.3)
     diagonal = torch.full_like(b.real, 1.2)
     point = shrinkage(diagonal, b, weight)
+    b, diagonal, point, direction, weight = (
+        a.to(derivative_device) for a in (b, diagonal, point, direction, weight)
+    )
     left = (torch.zeros_like(diagonal), direction, torch.zeros_like(weight))
     right = (torch.zeros_like(diagonal), torch.zeros_like(b), torch.ones_like(weight))
     root = ist_response(

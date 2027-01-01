@@ -14,6 +14,7 @@ import math
 import os
 import types
 import weakref
+from collections.abc import Sequence
 from itertools import pairwise
 
 import torch
@@ -688,10 +689,10 @@ def _entries(lib):
     if hasattr(lib, "mrlang_lines_any_cut"):
         lib.mrlang_lines_any_cut.argtypes = [place] * 8
         lib.mrlang_lines_any_cut.restype = place
-    if hasattr(lib, "mrlang_lines_any_few"):
-        lib.mrlang_lines_any_few.argtypes = [place, count, count, place, place]
-        lib.mrlang_lines_any_few.restype = place
-        lib.mrlang_lines_any_at.argtypes = [place, count]
+    if hasattr(lib, "mrlang_lines_any_few_v2"):
+        lib.mrlang_lines_any_few_v2.argtypes = [place, *[count] * 3, *[place] * 2]
+        lib.mrlang_lines_any_few_v2.restype = place
+        lib.mrlang_lines_any_at_v2.argtypes = [place, count, place, count]
     if hasattr(lib, "mrlang_lines_any_rest"):
         lib.mrlang_lines_any_rest.argtypes = [place]
         lib.mrlang_lines_any_rest.restype = None
@@ -899,7 +900,7 @@ class Few(Composed):
 
     _made_of_others = True  # its adjoint may be itself
 
-    def __init__(self, whole: Composed, axis: int, size: int, passes, device) -> None:
+    def __init__(self, whole: Composed, axis, size: int, passes, device, most) -> None:
         rest, some = list(whole.ishape), (size,) if size > 1 else ()
         del rest[axis]
         #: Where the places are in its images.
@@ -909,11 +910,15 @@ class Few(Composed):
         self._passes, self._lib = passes[0], whole._lib
         self._held, self._size = [whole], size
         self._along, self._device, self._first = axis, device, 0
+        self._most = most
         self._refilled = True  # what is found out about it holds for these places alone
         self.parts, self.passes, self.work, self.launches, self.moved = passes[1:]
 
-    def at(self, first: int) -> Few:
-        self._lib.mrlang_lines_any_at(self._passes.at, first)
+    def at(self, first: int, others: Sequence[Few] = ()) -> Few:
+        """``others``: of the same places already, whose weights are read and not packed
+        again where they are those of these passes too.  They outlive this one."""
+        there = (ctypes.c_void_p * len(others))(*(o._passes.at for o in others))
+        self._lib.mrlang_lines_any_at_v2(self._passes.at, first, there, len(others))
         self._first = first
         if (back := self._kept.get("H")) is not None:
             back.at(first)
@@ -927,7 +932,7 @@ class Few(Composed):
         back = composed(self.op.H, self._device)
         made = None
         if isinstance(back, Composed):
-            made = few(back, self._along, self._size, self._device)
+            made = few(back, self._along, self._size, self._device, self._most)
         if made is None:
             raise NotImplementedError(f"the adjoint of some places of {self.op!r}")
         return made.at(self._first)
@@ -947,22 +952,24 @@ class Few(Composed):
         return *self.called, [*[each] * 4, PLACES, 0, 1], None, None
 
 
-def few(passes: Composed, axis: int, size: int, device) -> Few | None:
+def few(passes: Composed, axis: int, size: int, device, most: int = 0) -> Few | None:
     """The rule is runtime/common/cut.h.  The passes wait for the next solve, as putting
-    them together takes as long as some of its steps; what they packed does not."""
+    them together takes as long as some of its steps; what they packed does not.  Maps
+    that are made are made once for all runs on the same places where they take no more
+    than ``most`` bytes, and in every run otherwise."""
     lib, idle = passes._lib, passes._kept.setdefault("few", {})
-    ask = getattr(lib, "mrlang_lines_any_few", None)
+    ask = getattr(lib, "mrlang_lines_any_few_v2", None)
     if ask is None or passes.oshape != passes.ishape:
         return None
-    made = idle.pop((axis, size), None)  # nobody else's meanwhile
+    made = idle.pop((axis, size, most), None)  # nobody else's meanwhile
     if made is None:
         found, why = (ctypes.c_int64 * 5)(), ctypes.c_char_p()
-        at = ask(passes._passes.at, axis, size, found, ctypes.byref(why))
+        at = ask(passes._passes.at, axis, size, most, found, ctypes.byref(why))
         if not at:
             return None
         made = _Passes(lib, at), *found
-    some = Few(passes, axis, size, made, device)
-    weakref.finalize(some, _rest, idle, (axis, size), made).atexit = False
+    some = Few(passes, axis, size, made, device, most)
+    weakref.finalize(some, _rest, idle, (axis, size, most), made).atexit = False
     return some if some.called else some.at(0)  # a card packs nothing
 
 
@@ -1559,6 +1566,24 @@ def chosen(op: LinearOperator, device: torch.device, dtype) -> Composed | None:
                 op._kept[key] = _taken(op, found, device)
                 break
         _leave(before, op, op._kept[key], device)
+    return op._kept[key]
+
+
+def needed(op: LinearOperator, device: torch.device) -> int:
+    """Bytes that ``op`` works in beside its input and output, by the rules and without
+    a trial; -1 where it is not known, and never more than is assumed then."""
+    most = 2 * 8 * math.prod(op.ishape)
+    if op.__dict__.get("_whole") and "_around" not in op.__dict__:
+        # Turned for a solve: a few planes of every coil (``_layout._on_card``).
+        plane = max(math.prod(f.oshape) for f in op._factors()) // op.ishape[0]
+        return min(8 * 8 * plane, most)
+    if op.__dict__.get("_no_passes"):
+        return -1
+    key = "needed", device
+    if key not in op._kept:
+        found = (composed(f, device) for f in _forms(op, device).values())
+        made = next((f for f in found if isinstance(f, Composed)), None)
+        op._kept[key] = -1 if made is None else min(8 * made.work, most)
     return op._kept[key]
 
 
