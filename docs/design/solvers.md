@@ -640,6 +640,32 @@ less to write, 0.48 ms at 256^3 by count. Where the kernel has no such store, th
 pass with the sum before it. On a processor, whose passes share their trips through the
 cache, nothing is gained but for a volume of one coil (2.0 to 1.8 ms). Not timed on a card.
 
+With optimized momentum, the native update (`LEAP`) also takes any such
+proximal step as it writes the image. Its other output, for the momentum
+of the next step, still uses the value before thresholding. Check both
+the fused update and a joint prior that must stay separate with
+`python -m pytest -q src/tests/test_native_solvers.py -k optimized_prox`.
+
+For a gradient sum with a single output, composed launches on a card can
+include the proximal step in the product. After the last coil, the store
+of a complete image can replace the input with the step if all reads
+of the product's input finished in earlier launches on the same stream.
+The compiler checks that the last pass of every part in that launch reads
+an intermediate, and that no work array borrows the input. A single-pass
+product, fused planes, interleaved passes, split arrays, a partial output or
+an additive call keep the separate step. Coupled proximal maps still run
+after the product. Both the composed store and the optimized momentum
+fusion on a card require `MRLANG_STEP_INSIDE=1` until device measurements
+are available. Leave it unset for the baseline. This gate preserves the
+existing behavior of the specialized line kernels and CPU loops.
+
+Run `python -m pytest -q src/tests/test_composed.py -k composed_step` with
+the lines and solver libraries built. The emulated and physical card tests
+compare the stores against double-precision NumPy transforms for one coil
+and for three with BF16 maps. The physical test also compares six FISTA
+iterations with the separate passes (absolute and relative tolerances
+`2e-5`). Device timing and register pressure remain to be measured.
+
 With products by planes the same ADMM is about 46 ms an iteration: products 37, conjugate
 gradients 6.2, the prior 2.3. A step of conjugate gradients moves 11 to 12 images at 0.10
 ms each. Joining any two of its passes, or the prior's with the first of them, saves 1 to
