@@ -32,6 +32,13 @@
 
 namespace {
 
+/// Native code may throw (e.g. allocating host workspace). Restore the GIL
+/// before unwinding Python references or calling the stream cleanup.
+struct Unlocked {
+  PyThreadState *state = PyEval_SaveThread();
+  ~Unlocked() { PyEval_RestoreThread(state); }
+};
+
 /// What is asked of tensors, by name; made once.
 struct Names {
   PyObject *is_contiguous, *is_conj, *is_neg, *get_device, *requires_grad, *dtype, *shape, *stride,
@@ -136,15 +143,16 @@ struct CardLines {
     const bool before = learns && heard();
     int answer;
     // The driver is called, and what gives memory back or hears the news is Python.
-    Py_BEGIN_ALLOW_THREADS;
-    if (add) {
-      tell(KEEP, 1);
-      tell(SPEND, 0);
+    {
+      Unlocked unlocked;
+      if (add) {
+        tell(KEEP, 1);
+        tell(SPEND, 0);
+      }
+      answer = mrlang_lines_call::run(*at, args, count, on, ends, !add);
+      if (add)
+        tell(KEEP, 0);
     }
-    answer = mrlang_lines_call::run(*at, args, count, on, ends, !add);
-    if (add)
-      tell(KEEP, 0);
-    Py_END_ALLOW_THREADS;
     if (learns) {
       const bool can = heard();
       if (can && at->ran[1] == plain)
@@ -272,9 +280,10 @@ struct Passes {
       if (asked)
         ends(asked);
       int answer;
-      Py_BEGIN_ALLOW_THREADS;
-      answer = start(at, reinterpret_cast<const void *>(from), reinterpret_cast<void *>(to), add);
-      Py_END_ALLOW_THREADS;
+      {
+        Unlocked unlocked;
+        answer = start(at, reinterpret_cast<const void *>(from), reinterpret_cast<void *>(to), add);
+      }
       if (answer != NO_ROOM || again || !stream)
         return answer;
       if (Ref given(PyObject_CallNoArgs(room.get())); !given)
@@ -329,15 +338,25 @@ struct Plan {
       return nullptr;
     if (finish.get() == Py_None)
       return submit(x, out, spend, add);
-    Ref result(submit(x, out, spend, add));
+
     // A side stream may need to wait for work already queued even on failure.
-    if (!result) {
+    auto unwind = [&] {
       PyObject *type, *value, *trace;
       PyErr_Fetch(&type, &value, &trace);
       Ref done(PyObject_CallFunctionObjArgs(finish.get(), Py_None, nullptr));
       if (!done)
         PyErr_Clear();
       PyErr_Restore(type, value, trace);
+    };
+    Ref result;
+    try {
+      result = Ref(submit(x, out, spend, add));
+    } catch (...) {
+      unwind();
+      throw;
+    }
+    if (!result) {
+      unwind();
       return nullptr;
     }
     Ref done(PyObject_CallFunctionObjArgs(finish.get(), result.get(), nullptr));
@@ -368,9 +387,10 @@ struct Plan {
         if (failed)
           return nullptr;
         int answer;
-        Py_BEGIN_ALLOW_THREADS;
-        answer = s.alone(from, to, spent, adds);
-        Py_END_ALLOW_THREADS;
+        {
+          Unlocked unlocked;
+          answer = s.alone(from, to, spent, adds);
+        }
         if (!count(answer, false)) // it has said that it takes the product
           return nullptr;
         if (adds)
@@ -383,9 +403,10 @@ struct Plan {
       if (!y || failed)
         return nullptr;
       int answer;
-      Py_BEGIN_ALLOW_THREADS;
-      answer = s(from, to, spent);
-      Py_END_ALLOW_THREADS;
+      {
+        Unlocked unlocked;
+        answer = s(from, to, spent);
+      }
       if (s.line && !count(answer, s.plain != nullptr))
         return nullptr;
       at = std::move(y);
@@ -590,11 +611,18 @@ PyObject *kernel(PyObject *, PyObject *const *args, Py_ssize_t count) {
     if (!words.add(args[i]))
       return nullptr;
   const Caller how = caller(std::size_t(words.count), std::make_index_sequence<MAX_ARGS + 1>{});
-  Py_BEGIN_ALLOW_THREADS;
-  if (at[1])
-    reinterpret_cast<void (*)()>(at[1])();
-  how(at[0], words.a, false);
-  Py_END_ALLOW_THREADS;
+  try {
+    Unlocked unlocked;
+    if (at[1])
+      reinterpret_cast<void (*)()>(at[1])();
+    how(at[0], words.a, false);
+  } catch (const std::bad_alloc &) {
+    return PyErr_NoMemory();
+  } catch (const std::exception &e) {
+    return PyErr_Format(PyExc_RuntimeError, "%s", e.what());
+  } catch (...) {
+    return PyErr_Format(PyExc_RuntimeError, "generated kernel failed");
+  }
   const char *said = at[2] ? reinterpret_cast<const char *(*)()>(at[2])() : nullptr;
   if (said && *said) {
     PyErr_Format(PyExc_RuntimeError, "mrlang CUDA kernel failed: %s", said);

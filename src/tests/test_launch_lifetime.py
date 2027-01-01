@@ -156,71 +156,67 @@ def test_solver_marks_only_steps_requiring_the_default_stream(monkeypatch):
 def test_native_solver_event_protocol(tmp_path):
     """Trace device API calls, including errors after a partially submitted kernel."""
     import pathlib
+    import runpy
+    import shutil
+
+    if not (shutil.which("c++") or shutil.which("g++")):
+        pytest.skip("needs a C++ compiler")
+    diagnostics = (
+        pathlib.Path(__file__).resolve().parents[2] / "verification" / "diagnostics"
+    )
+    probe = runpy.run_path(str(diagnostics / "check_solver_order.py"))
+    assert len(list(probe["native"](tmp_path))) == 768
+    assert len(list(probe["direct"]())) == 64
+
+
+def test_foreign_exception_restores_gil_and_launch_guard(tmp_path):
     import shutil
     import subprocess
+    import sys
 
     cxx = shutil.which("c++") or shutil.which("g++")
-    if cxx is None:
-        pytest.skip("needs a C++ compiler")
-    (tmp_path / "cuda_runtime.h").write_text(
-        """
-#include <cassert>
-#include <string>
-using cudaStream_t = void *;
-using cudaEvent_t = int;
-constexpr int cudaSuccess = 0, cudaEventDisableTiming = 2;
-std::string logbook;
-char fail;
-int action(char c) { logbook += c; return c == fail; }
-int cudaEventCreateWithFlags(int *event, int flags) {
-  assert(flags == cudaEventDisableTiming);
-  *event = 7;
-  return action('C');
-}
-int cudaEventRecord(int event, void *s) {
-  assert(event == 7);
-  return action(s ? 'P' : 'D');
-}
-int cudaStreamWaitEvent(void *s, int event, int flags) {
-  assert(event == 7 && flags == 0);
-  return action(s ? 'F' : 'W');
-}
-int cudaStreamSynchronize(void *s) { assert(!s); return action('S'); }
-int cudaEventDestroy(int event) { assert(event == 7); return action('X'); }
-"""
-    )
-    source = tmp_path / "trace.cpp"
+    module = _call.extension()
+    if (
+        sys.platform != "linux"
+        or cxx is None
+        or module is None
+        or not hasattr(module.Launch, "borrow")
+    ):
+        pytest.skip("requires a Linux C++ compiler and rebuilt call extension")
+    source = tmp_path / "fail.cpp"
+    library = tmp_path / "libfail.so"
     source.write_text(
         """
-#include "solver_order.cuh"
-int main() {
-  using mrlang_order::submit;
-  void *side = &fail;
-  auto launch = [](void *s) { action(s ? 'B' : 'K'); return 3; };
-  assert(submit(nullptr, true, launch) == 3 && logbook == "K");
-  logbook.clear();
-  assert(submit(side, false, launch) == 3 && logbook == "B");
-  logbook.clear();
-  assert(submit(side, true, launch) == 3 && logbook == "CPWKDFX");
-  for (auto c : std::string("CPWDFX")) {
-    fail = c;
-    logbook.clear();
-    assert(submit(side, true, launch) == -2);
-    if (c == 'C' || c == 'P' || c == 'W')
-      assert(logbook.find('K') == std::string::npos);
-    if (c == 'D' || c == 'F') assert(logbook.find("SX") != std::string::npos);
-    if (c != 'C') assert(logbook.back() == 'X');
-  }
+#include <cstdint>
+#include <stdexcept>
+using I = int64_t;
+extern "C" void fail(I,I,I,I,I, I,I,I,I,I) {
+  throw std::runtime_error("generated kernel failed after enqueue");
 }
 """
     )
-    includes = pathlib.Path(__file__).resolve().parents[2] / "runtime" / "cuda"
-    binary = tmp_path / "trace"
     subprocess.run(
-        [cxx, "-std=c++17", f"-I{tmp_path}", f"-I{includes}", source, "-o", binary],
-        check=True,
+        [cxx, "-std=c++17", "-fPIC", "-shared", source, "-o", library], check=True
     )
-    subprocess.run([binary], check=True)
+    fn = ctypes.CDLL(str(library)).fail
+    x = torch.ones(7, dtype=torch.complex64)
+    words = _call.blank(x.shape)
+    launch = _call.launch(
+        [(fn, words * 2, len(words), x.shape)], x.shape, x.dtype, x.device
+    )
+    events = []
+
+    def finish(result):
+        events.append(result)
+        raise ValueError("cleanup failed as well")
+
+    launch.borrow(lambda given, out: finish)
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="failed after enqueue"):
+            launch.run(x, None, False, False)
+    assert events == [None, None]
+    with pytest.raises(RuntimeError, match="failed after enqueue"):
+        _call.call(fn, x, x, kind="cpu")
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a CUDA device")

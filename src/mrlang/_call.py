@@ -112,7 +112,8 @@ def _borrow(device, owners, driver, x, out):
     if not switch and not bridge:
         record_stream(caller, x, out, *owners)
         return None
-    with contextlib.ExitStack() as stack:
+    stack = contextlib.ExitStack()
+    try:
         if switch:
             stack.enter_context(torch.cuda.device(device))
         target = caller
@@ -125,15 +126,33 @@ def _borrow(device, owners, driver, x, out):
             target.wait_stream(caller)
             stack.enter_context(torch.cuda.stream(target))
         record_stream(target, x, out, *owners)
-        cleanup = stack.pop_all()
 
-    def finish(result):
-        with cleanup:
-            if bridge:
-                caller.wait_stream(target)
-                record_stream(caller, result)
+        def finish(result):
+            with stack:
+                if bridge:
+                    try:
+                        caller.wait_stream(target)
+                    except BaseException:
+                        # Even a failed call may already have enqueued writes.
+                        try:
+                            target.synchronize()
+                        except BaseException:
+                            torch.cuda.synchronize(device)
+                        raise
+                    record_stream(caller, result)
 
-    return finish
+        return finish
+    except BaseException:
+        stack.close()
+        raise
+
+
+def _unwind(finish, error):
+    if finish is not None:
+        try:
+            finish(None)
+        except BaseException as cleanup:
+            raise error from cleanup
 
 
 def _bound(bindings, before):
@@ -154,18 +173,21 @@ def _bound(bindings, before):
         return acquire
 
     def enter(x, out):
-        with contextlib.ExitStack() as stack:
+        locks = contextlib.ExitStack()
+        try:
             for handle in handles:
-                stack.enter_context(handle.binding)
+                locks.enter_context(handle.binding)
+
+            def leave(result):
+                with locks:
+                    if finish is not None:
+                        finish(result)
+
             finish = None if before is None else before(x, out)
-            locks = stack.pop_all()
-
-        def leave(result):
-            with locks:
-                if finish is not None:
-                    finish(result)
-
-        return leave
+            return leave
+        except BaseException:
+            locks.close()
+            raise
 
     return enter
 
@@ -350,10 +372,13 @@ def call(fn, *given, kind: str) -> None:
         )
         finish = _borrow(device, given, _uses_driver(fn), None, None)
         try:
-            return _invoke(fn, given, kind)
-        finally:
-            if finish is not None:
-                finish(None)
+            answer = _invoke(fn, given, kind)
+        except BaseException as error:
+            _unwind(finish, error)
+            raise
+        if finish is not None:
+            finish(None)
+        return answer
     return _invoke(fn, given, kind)
 
 
@@ -440,16 +465,17 @@ class Launch:
         add: bool = False,
     ) -> torch.Tensor:
         finish = self.before(x, out) if self.before is not None else None
-        result = None
         try:
             if self.legacy is not None:
                 result = self.legacy.run(x, out, spend, add)
             else:
                 result = self._submit(x, out, spend, add)
-            return result
-        finally:
-            if finish is not None:
-                finish(result)
+        except BaseException as error:
+            _unwind(finish, error)
+            raise
+        if finish is not None:
+            finish(result)
+        return result
 
     def _submit(self, x, out, spend, add):
         cuda = self.device.type == "cuda"
