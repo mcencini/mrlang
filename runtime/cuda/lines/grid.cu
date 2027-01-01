@@ -74,6 +74,12 @@ bool grid_columns_back(const Grid& a, cplx* grid, cudaStream_t s)
 
 bool grid_of(const size_t* n, const int64_t* N, const unsigned* touched, Grid* a)
 {
+	/* Public dimensions are untrusted. Bound both products before forming
+	 * them, including the signed fine-grid volume. */
+	for (int d = 0; d < 3; d++)
+		if ((N[d] < 2) || (N[d] > 1024) || (n[d] < 2) || (n[d] > (size_t)N[d]))
+			return false;
+
 	const size_t all = (size_t)(N[0] * N[1] * N[2]);
 
 	if ((all < MRLANG_GRID_LEAST) && (3 * n[0] * n[1] * n[2] > all))
@@ -83,7 +89,7 @@ bool grid_of(const size_t* n, const int64_t* N, const unsigned* touched, Grid* a
 
 		Length l;
 
-		if ((N[d] > 1024) || (n[d] < 2) || (n[d] > (size_t)N[d]) || !length_of((unsigned)N[d], &l) || !is_light(l)
+		if (!length_of((unsigned)N[d], &l) || !is_light(l)
 				|| (0 == tile_of((unsigned)N[d])) || (nullptr == twiddles((unsigned)N[d])))
 			return false;
 

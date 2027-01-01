@@ -102,8 +102,11 @@ inline int sample_pass(SampleArray from, SampleArray to, SampleSide first, Sampl
 		|| left.overlaps(scratch) || right.overlaps(scratch)))
 		return 1;
 
-	/* The packed side checked all three dimensions and their product. */
+	/* Packed checks the int64 product. The point callbacks flatten their
+	 * grid to signed int cells and round up 128-wide touched rows. */
 	const int64_t volume = s->size[0] * s->size[1] * s->size[2];
+	if ((volume > INT32_MAX) || (s->size[2] > INT32_MAX - 127))
+		return 1;
 	auto stream_ = stream();
 	const bool add = keeps();
 	for (int64_t c = 0; c < from.n[0]; ++c) {

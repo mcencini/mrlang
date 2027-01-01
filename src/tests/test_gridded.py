@@ -1,5 +1,5 @@
 """Non-uniform transforms by the compiler's own kernels (runtime/cuda/lines/grid.cuh)
-around the spreading of nufft_points.cuh, on the CPU, against direct sums."""
+around the spreading of nufft_points.cuh, against direct sums."""
 
 import ctypes
 import math
@@ -552,15 +552,9 @@ def test_grid_bank_dispatch_without_new_forms(forms, monkeypatch):
                     assert isinstance(steps[0], _gridded.Gridded)
 
 
-def test_standalone_sample_pass(tmp_path):
-    """No FFT or padding required. Include different bases on the two sides."""
+def _sample_cases(scan):
     from test_nufft_on_host import kernel_at
 
-    source = card_on_host.RUNTIME / "cuda"
-    lib = card_on_host.library(
-        "nufft_points.cuh", tmp_path, f"-I{source}", "-DMRLANG_SEPARABLE_POINTS"
-    )
-    scan = Scan(lib, (7, 8, 9), count=60, seed=151186)
     plan, count, coils = scan.plan, scan.count, 2
     # Dense periodic interpolation by independent one-dimensional kernels.
     p = plan.points
@@ -590,15 +584,26 @@ def test_standalone_sample_pass(tmp_path):
     B, right = side(3, 6)
     C, unit = side(0, 1)
     product = _gridded.product([B.H, A])
-    for i, (op, actions) in enumerate(
-        [
-            (A, [left]),
-            (B.H, [right.H]),
-            (product, [left, right.H]),
-            (C, [unit]),
-            (C.H, [unit.H]),
-        ]
-    ):
+    return [
+        (A, [left]),
+        (B.H, [right.H]),
+        (product, [left, right.H]),
+        (C, [unit]),
+        (C.H, [unit.H]),
+    ]
+
+
+def test_standalone_sample_pass(tmp_path):
+    """No FFT or padding required. Include different bases on the two sides."""
+
+    source = card_on_host.RUNTIME / "cuda"
+    lib = card_on_host.library(
+        "nufft_points.cuh", tmp_path, f"-I{source}", "-DMRLANG_SEPARABLE_POINTS"
+    )
+    scan = Scan(lib, (7, 13, 16), count=60, seed=151186)
+    cases, coils = _sample_cases(scan), 2
+    A, B, product = cases[0][0], cases[1][0].H, cases[2][0]
+    for i, (op, actions) in enumerate(cases):
         folder = tmp_path / str(i)
         folder.mkdir()
         unit_file, weights = card_on_host.emitted(op, folder)
@@ -630,6 +635,14 @@ def test_standalone_sample_pass(tmp_path):
 
             _, calls = scan.run(bad_rows, op, x, refused=True)
             assert not calls
+
+            # Check dimensions before forming a volume, including inputs to
+            # the public planning predicate that would overflow signed int64.
+            extent = ctypes.c_int64 * 3
+            for bad in (-1, 0, 1025, 2**62):
+                assert not compiled.mrlang_lines_grid_takes(
+                    extent(8, 8, 8), extent(16, 16, bad)
+                )
 
             # Writes must not overlap any live input or the other destination.
             # Even an offset of one element matters. No clear or callback on refusal.
@@ -699,3 +712,124 @@ def test_reentrant_grid_arguments(monkeypatch):
         (token, x.data_ptr(), x.data_ptr(), 57, out.data_ptr(), out.data_ptr())
         for token, (x, out) in [(2, inner), (1, outer)]
     ]
+
+
+def _cuda_samples(tmp_path, nvcc, arch):
+    """Emit the same five kernels. Can also be compiled without a driver."""
+    import subprocess
+
+    scan = Scan(None, (7, 13, 16), count=60, seed=151186)
+    forms = []
+    units = []
+    for i, (op, actions) in enumerate(_sample_cases(scan)):
+        folder = tmp_path / str(i)
+        folder.mkdir()
+        unit, weights = card_on_host.emitted(op, folder)
+        name = f"sample_{i}"
+        units.append(
+            unit.read_text().replace('extern "C" int k(', f'extern "C" int {name}(')
+        )
+        forms.append((name, op, actions, weights))
+    cuda = card_on_host.RUNTIME / "cuda"
+    lines = cuda / "lines"
+    driver = card_on_host.HERE / "sampling.cu"
+    unit = tmp_path / "forms.cu"
+    unit.write_text("\n".join(units))
+    library = tmp_path / "samples.so"
+    subprocess.run(
+        [
+            nvcc,
+            "-std=c++17",
+            f"-arch={arch}",
+            "--shared",
+            "-Xcompiler=-fPIC",
+            "-DMRLANG_SEPARABLE_POINTS",
+            f"-I{lines}",
+            f"-I{cuda}",
+            lines / "support.cu",
+            lines / "grid.cu",
+            unit,
+            driver,
+            "-o",
+            library,
+        ],
+        check=True,
+    )
+    return scan, forms, library
+
+
+def test_cuda_standalone_sample_pass(tmp_path):
+    """Replay the direct matrices on two nondefault streams with private scratch."""
+    import shutil
+
+    from test_nufft_on_host import touched
+
+    if not torch.cuda.is_available() or not (nvcc := shutil.which("nvcc")):
+        pytest.skip("requires a physical card and nvcc")
+    major, minor = torch.cuda.get_device_capability()
+    scan, forms, path = _cuda_samples(tmp_path, nvcc, f"sm_{major}{minor}")
+    lib = ctypes.CDLL(str(path))
+    # Independently emulate the mask. Only this oracle uses host pointers.
+    source = card_on_host.RUNTIME / "cuda"
+    host = card_on_host.library("nufft_points.cuh", tmp_path, f"-I{source}")
+    mask, _ = touched(host, scan.plan)
+    pending = []
+    for stream in (torch.cuda.Stream(), torch.cuda.Stream()):
+        token = ctypes.c_void_p(stream.cuda_stream)
+        with torch.cuda.stream(stream):
+            plan = scan.plan.points
+            device_plan = type(plan).from_buffer_copy(plan)
+            held = []
+            for name, value in plan.kept.items():
+                if isinstance(value, np.ndarray):
+                    held.append(torch.from_numpy(value).cuda())
+                    setattr(device_plan, name, held[-1].data_ptr())
+            scratch = torch.empty(scan.count, dtype=torch.cfloat, device="cuda")
+            bits = torch.zeros(mask.shape, dtype=torch.int32, device="cuda")
+            samples = _gridded.Samples(
+                ctypes.addressof(device_plan),
+                None,
+                None,
+                scan.count,
+                scan.fine,
+                None,
+                None,
+                scratch.data_ptr(),
+            )
+            assert lib.prepare(
+                ctypes.byref(samples), token, ctypes.c_void_p(bits.data_ptr())
+            )
+            lib.mrlang_lines_stream(token)
+            results = []
+            for name, op, actions, weights in forms:
+                kernel = getattr(lib, name)
+                args = []
+                for tensor in map(resolved, weights):
+                    # The zero stride encodes the implicit unit weight.
+                    data = (
+                        tensor.cuda()
+                        if tensor.stride(0)
+                        else tensor[:1].cuda().expand_as(tensor)
+                    )
+                    held.append(data)
+                    args.extend(_memref(data))
+                x = scan.noise(*op.ishape)
+                want = x.cdouble().reshape(2, -1)
+                for action in actions:
+                    want = want @ action.T
+                data = x.cuda()
+                for add in (False, True):
+                    initial = scan.noise(*op.oshape)
+                    y = initial.cuda()
+                    lib.mrlang_lines_tune(6, int(add))
+                    lib.mrlang_lines_samples(ctypes.byref(samples))
+                    assert kernel(*_memref(data), *args, *_memref(y)) == 0
+                    results.append(
+                        (y, want.reshape_as(initial) + (initial if add else 0))
+                    )
+            pending.append((stream, bits, results, held, scratch))
+    for stream, bits, results, _, _ in pending:
+        stream.synchronize()
+        assert np.array_equal(bits.cpu().numpy().view(np.uint32), mask)
+        for actual, expected in results:
+            assert off(actual.cpu(), expected) < 3e-4
