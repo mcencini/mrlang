@@ -1112,8 +1112,10 @@ def _held_back(times: dict, held: dict, most: int, widest: int) -> bool:
 
 def _own_of(parts: tuple, op: LinearOperator, device: torch.device) -> int:
     """The bytes that the kernels of ``parts`` (``_apart_from``) work in beside the
-    arrays between them, read from what they keep after a run; 0 where there is no room
-    to try.  They take it from the driver, so no count of arrays knows of it."""
+    arrays between them, read from a run: what they keep of the driver's memory, and the
+    most that one of them took of PyTorch's (``_runtime.room``); 0 where there is no
+    room to try.  Without the second the adjoint of samples off the grid passed for
+    leaner than passes by the 250 MiB of a grid that both hold (256^3, A40)."""
     from . import _apply, _choices
 
     beside = 8 * math.prod(op.oshape) + parts[1]
@@ -1122,8 +1124,9 @@ def _own_of(parts: tuple, op: LinearOperator, device: torch.device) -> int:
         return 0
     _apply._run(parts[0], x)  # which may try ways through a part
     _choices._give_back(device)
-    _apply._run(parts[0], x)
-    return _choices._give_back(device)
+    with _runtime.measuring_room(x.device) as peak:
+        _apply._run(parts[0], x)
+        return _choices._give_back(device) + peak()
 
 
 def case_of(op: LinearOperator) -> tuple:

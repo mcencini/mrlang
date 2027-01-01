@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import ctypes
 import functools
 import hashlib
@@ -1334,6 +1335,31 @@ def release_scratch(device=None) -> int:
                 lib.mrlang_cuda_release_cache()
             freed += held - kept()
     return freed
+
+
+# Trial allocations are local to the current execution context. Other
+# devices, nested trials and unsuccessful calls cannot reset this peak.
+_ROOM = contextvars.ContextVar("kernel_room", default=None)
+
+
+@contextlib.contextmanager
+def measuring_room(device):
+    token = _ROOM.set((device, 0))
+    try:
+        yield lambda: _ROOM.get()[1]
+    finally:
+        _ROOM.reset(token)
+
+
+def room(size: int, device):
+    """Allocate temporary storage and charge the active trial after success."""
+    import torch
+
+    out = torch.empty(size, dtype=torch.uint8, device=device)
+    trial = _ROOM.get()
+    if trial is not None and out.device == trial[0] and size > trial[1]:
+        _ROOM.set((out.device, size))
+    return out
 
 
 def line_length(need: int) -> int:
