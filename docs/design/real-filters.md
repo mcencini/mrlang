@@ -124,9 +124,17 @@ the row length. Reflected bins recover the full complex spectrum.
 The reverse sums both halves even for non-Hermitian cotangents.
 Scaling and transforms that omit the last axis keep the ordinary path.
 
-This route materializes the full spectrum for intervening operators.
-It does not yet have the in-place half-spectrum storage advantage of
-the specialized chain above. No production form requests it.
+For a diagonal between the same transform and its dual, the compiler
+keeps both FFTs at the packed shape. It projects the diagonal onto
+Hermitian symmetry because the final projection discards the imaginary
+part. This is valid for non-Hermitian weights too. With U the packed
+transform and V its conjugate at the reflected frequency, the even
+and odd components are (U + V)/2 and (U − V)/(2i). The two diagonal
+values a half-row apart therefore act in one pointwise pass reading
+U and V. This still needs a distinct packed destination for the reflected
+reads. Scaled pairs, repeated-row or pair-stored weights, and unrelated
+intervening operators do not take this compact rule. The individual
+transforms may still expose full spectra. No production form requests it.
 Run with LLVM 18, the current optimizer and ptxas in PATH.
 
 ```bash

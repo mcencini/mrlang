@@ -1872,6 +1872,158 @@ Data emitEchoes(OpBuilder &b, Location loc, ArrayRef<Value> factors, Data x,
               sizes);
 }
 
+std::pair<Value, Value> packedWave(OpBuilder &nb, Location l, FloatType real,
+                                   Value k, Value m, bool inverse) {
+  auto number = [&](Value i) -> Value {
+    Value j = nb.create<arith::IndexCastOp>(l, nb.getI64Type(), i);
+    return nb.create<arith::SIToFPOp>(l, real, j);
+  };
+  Value phase = nb.create<arith::DivFOp>(l, number(k), number(m));
+  Value pi = nb.create<arith::ConstantOp>(
+      l, nb.getFloatAttr(real, inverse ? M_PI : -M_PI));
+  Value angle = nb.create<arith::MulFOp>(l, phase, pi);
+  Math math{nb, l, real, 1};
+  auto wave = [&]() -> std::pair<Value, Value> {
+    if (real.isF32())
+      return math.sincos(angle);
+    // Device PTX is loaded without libdevice. Here |angle| <= 2pi.
+    // Evaluate through degree 17 on [-pi/4, pi/4] (first omitted
+    // term < 3e-18), then double three times.
+    Value a = math.mul(angle, math.cst(0.125));
+    Value t = math.mul(a, a);
+    Value s = math.cst(1), c = s;
+    for (int j = 16; j >= 2; j -= 2) {
+      s = math.add(math.cst(1),
+                   math.mul(math.mul(t, s), math.cst(-1.0 / (j * (j + 1)))));
+      c = math.add(math.cst(1),
+                   math.mul(math.mul(t, c), math.cst(-1.0 / (j * (j - 1)))));
+    }
+    s = math.mul(s, a);
+    for (int j = 0; j < 3; ++j) {
+      Value next = math.mul(math.add(s, s), c);
+      c = math.sub(math.mul(c, c), math.mul(s, s));
+      s = next;
+    }
+    return {s, c};
+  };
+  return wave();
+}
+
+/// In a transform, diagonal, inverse transform chain the full spectrum
+/// is never observed. If U is the transform of adjacent pairs, the
+/// even and odd spectra are (U+V)/2 and (U-V)/(2i), V=conj(U[-k]).
+/// For weights H0,H1 a half-row apart (projected onto Hermitian
+/// symmetry), the packed output is
+///   (H0+H1)/2 U + (H0-H1)/2 (sin(theta) U + i cos(theta) V).
+/// Centering shifts the weights. The two spatial phases cancel.
+Data compactFilter(OpBuilder &b, Location loc, ArrayRef<Value> order, Data x,
+                   bool adjoint) {
+  bool back[5];
+  Operation *defs[5];
+  for (int i = 0; i < 5; ++i) {
+    auto v = order[i];
+    back[i] = adjoint;
+    while (auto op = v.getDefiningOp<AdjointOp>()) {
+      back[i] = !back[i];
+      v = op.getInput();
+    }
+    defs[i] = v.getDefiningOp();
+  }
+  auto pairs = dyn_cast_or_null<PairsOp>(defs[0]);
+  auto fft = dyn_cast_or_null<FFTOp>(defs[1]);
+  auto diag = dyn_cast_or_null<MultiplyOp>(defs[2]);
+  if (!pairs || pairs.getScale() || back[0] || !back[4] ||
+      defs[4] != pairs.getOperation() || !fft ||
+      !fft->hasAttr("mri.packed_real") || defs[3] != fft.getOperation() ||
+      back[3] == back[1] || !diag || diag.getEach() || diag.getPairs() ||
+      diag.getType().getDomain() != diag.getType().getCodomain())
+    return {};
+  const int64_t d = x.sizes.size() - 1;
+  auto axes = fft.getAxes();
+  if (!llvm::is_contained(axes, d))
+    return {};
+  auto weights = diag.getWeights();
+  auto type = cast<RankedTensorType>(weights.getType());
+  auto elem = cast<RankedTensorType>(x.value.getType()).getElementType();
+  auto real = cast<FloatType>(realTypeOf(elem));
+  const bool inverse = fft.getInverse() != back[1];
+  x = settle(b, loc, x);
+  x.value = b.create<FFTKernelOp>(loc, x.value, axes, inverse, false, true);
+  SmallVector<Value> sizes;
+  for (auto size : x.sizes)
+    sizes.push_back(getValueOrCreateConstantIndexOp(b, loc, size));
+  Value init = b.create<tensor::EmptyOp>(loc, x.sizes, elem);
+  SmallVector<utils::IteratorType> parallel(d + 1,
+                                            utils::IteratorType::parallel);
+  auto op = b.create<linalg::GenericOp>(
+      loc, TypeRange{init.getType()}, ValueRange{}, ValueRange{init},
+      b.getMultiDimIdentityMap(d + 1), parallel,
+      [&](OpBuilder &nb, Location l, ValueRange) {
+        auto add = [&](Value a, Value z) -> Value {
+          return nb.create<arith::AddIOp>(l, a, z);
+        };
+        auto reflect = [&](Value a, Value n) -> Value {
+          return nb.create<arith::RemUIOp>(l, nb.create<arith::SubIOp>(l, n, a),
+                                           n);
+        };
+        Value two = nb.create<arith::ConstantIndexOp>(l, 2);
+        Value zero = nb.create<arith::ConstantIndexOp>(l, 0);
+        SmallVector<Value> at, mirror;
+        for (int i = 0; i <= d; ++i) {
+          Value a = nb.create<linalg::IndexOp>(l, i);
+          at.push_back(a);
+          mirror.push_back(llvm::is_contained(axes, i) ? reflect(a, sizes[i])
+                                                       : a);
+        }
+        Value u = nb.create<tensor::ExtractOp>(l, x.value, at);
+        Value v = nb.create<tensor::ExtractOp>(l, x.value, mirror);
+        Math math{nb, l, real, 1};
+        auto complex = [&](Value a, Value z) -> Value {
+          return nb.create<complex::CreateOp>(l, elem, a, z);
+        };
+        auto sum = [&](Value a, Value z) { return emitSum(nb, l, a, z, elem); };
+        auto times = [&](Value a, Value z) {
+          return emitProduct(nb, l, a, z, elem, false);
+        };
+        auto weight = [&](bool high, bool reflected) {
+          SmallVector<Value> indices;
+          for (int j = 0; j < type.getRank(); ++j) {
+            int i = d + 1 - type.getRank() + j;
+            Value a = at[i], n = sizes[i];
+            if (i == d) {
+              if (high)
+                a = add(a, n);
+              n = add(n, n);
+            }
+            if (llvm::is_contained(axes, i)) {
+              if (reflected)
+                a = reflect(a, n);
+              if (fft.getCentered()) {
+                Value half = nb.create<arith::DivUIOp>(l, n, two);
+                a = nb.create<arith::RemUIOp>(l, add(a, half), n);
+              }
+            }
+            indices.push_back(type.getDimSize(j) == 1 ? zero : a);
+          }
+          Value w = nb.create<tensor::ExtractOp>(l, weights, indices);
+          return emitProduct(nb, l, w, complex(math.cst(0.25), math.cst(0)),
+                             elem, reflected != back[2]);
+        };
+        Value a = sum(weight(false, false), weight(false, true));
+        Value z = sum(weight(true, false), weight(true, true));
+        auto [s, c] = packedWave(nb, l, real, at[d], sizes[d], inverse);
+        Value iv = complex(nb.create<complex::ImOp>(l, v),
+                           nb.create<complex::ReOp>(l, v));
+        Value delta = sum(times(s, u), times(c, iv));
+        Value diff = sum(a, times(math.cst(-1), z));
+        nb.create<linalg::YieldOp>(
+            l, sum(times(sum(a, z), u), times(diff, delta)));
+      });
+  x.value =
+      b.create<FFTKernelOp>(loc, op.getResult(0), axes, !inverse, false, true);
+  return x;
+}
+
 /// A real transform consumes adjacent even/odd pairs. Transform only the
 /// packed row, then separate its real sequences by reflection. The dual
 /// sums both halves of an arbitrary complex input before the shorter FFT.
@@ -1972,39 +2124,7 @@ Data packedTransform(OpBuilder &b, Location loc, Value a, Value z, Data x,
           u = emitSum(nb, l, u, v, elem);
           v = emitSum(nb, l, read(add(k, m)), conj(read(sub(m, k))), elem);
         }
-        auto number = [&](Value i) -> Value {
-          Value j = nb.create<arith::IndexCastOp>(l, nb.getI64Type(), i);
-          return nb.create<arith::SIToFPOp>(l, real, j);
-        };
-        Value phase = nb.create<arith::DivFOp>(l, number(k), number(m));
-        Value pi = nb.create<arith::ConstantOp>(
-            l, nb.getFloatAttr(real, inverse ? M_PI : -M_PI));
-        Value angle = nb.create<arith::MulFOp>(l, phase, pi);
-        Math math{nb, l, real, 1};
-        auto wave = [&]() -> std::pair<Value, Value> {
-          if (real.isF32())
-            return math.sincos(angle);
-          // Device PTX is loaded without libdevice. Here |angle| <= 2pi.
-          // Evaluate through degree 17 on [-pi/4, pi/4] (first omitted
-          // term < 3e-18), then double three times.
-          Value a = math.mul(angle, math.cst(0.125));
-          Value t = math.mul(a, a);
-          Value s = math.cst(1), c = s;
-          for (int j = 16; j >= 2; j -= 2) {
-            s = math.add(math.cst(1), math.mul(math.mul(t, s),
-                                               math.cst(-1.0 / (j * (j + 1)))));
-            c = math.add(math.cst(1), math.mul(math.mul(t, c),
-                                               math.cst(-1.0 / (j * (j - 1)))));
-          }
-          s = math.mul(s, a);
-          for (int j = 0; j < 3; ++j) {
-            Value next = math.mul(math.add(s, s), c);
-            c = math.sub(math.mul(c, c), math.mul(s, s));
-            s = next;
-          }
-          return {s, c};
-        };
-        auto [s, c] = wave();
+        auto [s,c]=packedWave(nb,l,real,k,m,inverse);
         Value wr = s, wi = c;
         if (dual)
           wr = nb.create<arith::NegFOp>(l, s);
@@ -2043,6 +2163,13 @@ Data emitApply(OpBuilder &b, Location loc, Value linop, Data x, bool adjoint,
     if (!adjoint)
       std::reverse(order.begin(), order.end());
     for (size_t i = 0; i < order.size(); ++i) {
+      if (i + 5 <= order.size())
+        if (Data y = compactFilter(b, loc, ArrayRef<Value>(order).slice(i, 5),
+                                   x, adjoint)) {
+          x = y;
+          i += 4;
+          continue;
+        }
       if (i + 1 < order.size())
         if (Data y = packedTransform(b, loc, order[i], order[i + 1], x, adjoint)) {
           x = y;
