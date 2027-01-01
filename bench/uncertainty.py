@@ -28,9 +28,8 @@ import threading
 import time
 from unittest.mock import patch
 
-import torch
-
 import mrlang as mr
+import torch
 from mrlang.uncertainty import Noisy, _estimate, covariance, replicas
 
 

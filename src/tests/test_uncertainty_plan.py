@@ -2,10 +2,9 @@
 
 import weakref
 
+import mrlang as mr
 import pytest
 import torch
-
-import mrlang as mr
 from mrlang import uncertainty as u
 from mrlang._call import extension
 
@@ -46,9 +45,9 @@ def test_native_panels_cover_the_upper_triangle_once():
 def test_native_guards_locks_and_scaling():
     plan = extension().uncertainty_plan
     for mode in (2, 3):
-        a, b = [
+        a, b = (
             plan(mode, 5, 21, True, m, 0, 96, 60, False, 8192) for m in (2, 1 << 44)
-        ]
+        )
         assert a == b
         kind, checks, pulls, live, sums, _, panels = a
         assert kind == mode and not checks and not panels and live == 0
