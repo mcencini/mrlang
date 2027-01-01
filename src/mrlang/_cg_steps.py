@@ -24,7 +24,7 @@ def cg_steps(
 ) -> torch.Tensor:
     """Take exactly ``iters`` CG steps on ``normal + lam I``.
 
-    Supply a Hermitian positive definite shifted system and complex64 CPU
+    Supply a Hermitian positive definite shifted system and complex64 CPU or CUDA
     images. Leading batch entries run independently. Derivatives follow the
     finite recurrence, including the initial guess, shift and operator weights.
     Optional ``precond`` is a Hermitian positive definite linear operator
@@ -54,11 +54,11 @@ def cg_steps(
             raise ValueError("precond must map one image to the same shape")
     _check_steps(iters, checkpoint_every)
     if (
-        b.device.type != "cpu"
+        b.device.type not in ("cpu", "cuda")
         or b.dtype != torch.complex64
         or b.layout != torch.strided
     ):
-        raise TypeError("cg_steps needs complex64 CPU images")
+        raise TypeError("cg_steps needs complex64 CPU or CUDA images")
     if x0 is not None and (
         x0.shape != b.shape
         or x0.dtype != b.dtype
@@ -122,27 +122,30 @@ def cg_steps(
             [solve(y, s) for y, s in zip(images, starts, strict=True)]
         ).reshape_as(b)
     if x.requires_grad:
-        check = _replay_check(normal, precond, shift)
+        check = _replay_check(
+            "cg_steps", {"normal": normal, "preconditioner": precond}, {"shift": shift}
+        )
         x.register_hook(lambda grad: check())
     return x
 
 
-def _replay_check(normal, precond, lam):
+def _replay_check(solver, operators, inputs):
     # A fixed operator can be called back in reverse without its tensors
     # appearing as saved PyTorch inputs. A renewed op may have *new*
     # counters, so keep the old ones, without holding the image storage.
     versions = []
-    for name, op in (("normal", normal), ("preconditioner", precond)):
+    for name, op in operators.items():
         origin = getattr(op, "_origin", None)
         if origin is not None:
             versions.extend((name, c, c._version) for c, _ in origin.counts.values())
-    if isinstance(lam, torch.Tensor) and not lam.is_inference():
-        versions.append(("shift", _origin.counter(lam), lam._version))
+    for name, value in inputs.items():
+        if isinstance(value, torch.Tensor) and not value.is_inference():
+            versions.append((name, _origin.counter(value), value._version))
 
     def check():
         for name, counter, version in versions:
             if counter._version != version:
-                raise RuntimeError(f"cg_steps {name} changed after forward")
+                raise RuntimeError(f"{solver} {name} changed after forward")
 
     return check
 

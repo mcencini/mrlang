@@ -47,7 +47,11 @@ def operators(A, device):
         "product": (0.02 * A.N @ A.N, True),
         "rolled": (roll.H @ A.N @ roll, False),
         "function": (lambda v: A.N(v) + 0.3 * v, False),
-        "indexed": (A[:, 2:9].N, False),
+        "indexed": (
+            A[:, 2:9].N,
+            device == "cpu"
+            and hasattr(solver_library("cpu"), "mrlang_cpu_solver_copy"),
+        ),
     }
 
 

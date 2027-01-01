@@ -46,7 +46,7 @@ def _problem():
     return args, directions
 
 
-def test_echo_solution_curvature():
+def test_echo_solution_curvature(derivative_device):
     args, directions = _problem()
 
     def products(fit, inputs):
@@ -65,7 +65,7 @@ def test_echo_solution_curvature():
             t,
             (2, 2),
             field=False,
-            basis=torch.eye(3, dtype=torch.complex64),
+            basis=torch.eye(3, dtype=torch.complex64, device=t.device),
             scale={"R2": 25.0},
         )
         with torch.no_grad():
@@ -80,13 +80,18 @@ def test_echo_solution_curvature():
     expected = products(
         _reference, tuple(a.cdouble() if a.is_complex() else a.double() for a in args)
     )
-    actual = products(fit, args)
+    actual = products(fit, tuple(a.to(derivative_device) for a in args))
     for got, want in zip(actual, expected, strict=True):
         torch.testing.assert_close(got, want.to(got), rtol=5e-4, atol=2e-5)
 
 
-def test_one_bad_voxel_refuses_fit():
-    model = mr.MultiEcho([0.01, 0.02], (3, 2), field=False, scale={"R2": 25})
+def test_one_bad_voxel_refuses_fit(derivative_device):
+    model = mr.MultiEcho(
+        torch.tensor([0.01, 0.02], device=derivative_device),
+        (3, 2),
+        field=False,
+        scale={"R2": 25},
+    )
     x0 = model.initial()
     y = model(x0)
 

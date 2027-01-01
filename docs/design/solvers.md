@@ -561,12 +561,54 @@ derivative jumps.
 
 A series whose images have different operators is one list of steps, each of which reads
 and writes from its place on (`Step::begin`), where the parts lie one behind the other in
-memory. Left as they are, because a call costs little beside what it starts:
+memory.
 
-- functions, networks and steps of one's own, and bounds that are tensors;
-- gridding without its Toeplitz form, samples at single positions, swapped axes;
-- the smooth coil maps of a joint fit: a third of a fit at 32 x 32, a tenth at 192 x 192,
-  most of which is their arithmetic;
+On CPUs and cards the solver binds these moves to numbered buffers once
+per program. On a card the moves run on the caller's stream. No extra
+image is made for Python.
+
+- `Permute`, `Extract` and its zero-extending adjoint, and shifts with
+  periodic or zero boundaries use the existing solver copies in single
+  and double precision. Adjacent axes collapse only where their strides
+  permit the same flattening in both arrays. Up to four resulting axes
+  fit the native move.
+- `Sampled` and its adjoint use the sampling module for complex64
+  data with 32-bit indices. Repeated positions add up, including with a
+  complex temporal basis. The program holds the table, weights and basis
+  while the native loop runs. An adjoint clears the reused output before
+  scattering, even on a later iteration.
+
+With the CPU modules `solvers`, `solvers64` and `sampled` built, check
+these moves against independent solutions with
+`python -m pytest -q src/tests/test_solver_copies.py src/tests/test_solver_sampled.py`.
+The tests forbid calls back into the corresponding Python products.
+`src/tests/test_solver_kernels_on_host.py::test_bound_moves` checks the
+card entry points by running them on a CPU, including the stream argument.
+
+For FISTA, ADMM and Adam, `Box` with two fixed tensor bounds reads their
+strides over the real components, including the last axis of a complex
+unknown. Each bound stays in its own storage. The step borrows the two
+views for the solve, so their storage and layout must stay valid for its
+duration. The solver handles up to nine real axes, in the same precision
+and on the same device as the unknown. In a list of Adam unknowns only
+those with a gradient are projected. See `src/tests/test_solver_tensor_bounds.py`.
+
+The inner solve of a frame-by-frame joint fit reuses the weights and
+separable Fourier matrices of `SmoothMaps`. Alongside the real parameter
+projection, the program applies one `Mix` per transformed axis. The
+adjoint writes zero into the unused end of the last coefficient page.
+`src/tests/test_solver_joint_maps.py` checks the full CG residual against
+the original tensor contractions, including independent slices and a
+case with no padding.
+
+Calls back to Python remain for
+
+- functions, networks and steps of one's own, trainable or unsupported tensor
+  bounds, and balls with tensor-valued radii;
+- gridding without its Toeplitz form, mirrored boundaries, unsupported
+  layouts, and the moves above with older modules;
+- custom smooth maps, a missing generated matrix orientation, other
+  parameter projections and the separate coil-by-coil path of a joint fit;
 - the outer steps of a joint fit with `mr.Voxelwise`: about a twentieth at 32 x 32.
 
 ### What a step does beside its products
