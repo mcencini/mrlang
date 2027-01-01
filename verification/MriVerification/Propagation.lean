@@ -52,4 +52,27 @@ theorem cover (n s i j fuel a : Nat) (room : 2 ≤ s) (enough : n - a ≤ fuel) 
       split <;> split <;> split <;> omega
     · split <;> omega
 
+/-- Full lane groups in the order submitted to the native moment update. -/
+def groups (w : Nat) : Nat → List Nat
+  | 0 => []
+  | k + 1 => groups w k ++ List.range' (w * k) w
+
+theorem groups_eq (w k : Nat) : groups w k = List.range' 0 (w * k) := by
+  induction k with
+  | zero => simp [groups]
+  | succ k ih =>
+    rw [groups, ih, Nat.mul_succ]
+    simpa using List.range'_append_1 (s := 0) (m := w * k) (n := w)
+
+/-- Assuming independent pullbacks give the same lane values, grouping
+preserves the *ordered* updates of any moment accumulator. The scalar
+remainder follows the last full group. Diagnostic draw n is excluded. -/
+theorem probes {α : Type} (step : α → Nat → α) (init : α) (w n : Nat) :
+    (List.range' (w * (n / w)) (n % w)).foldl step ((groups w (n / w)).foldl step init) =
+    (List.range' 0 n).foldl step init := by
+  rw [← List.foldl_append, groups_eq]
+  have h := List.range'_append_1 (s := 0) (m := w * (n / w)) (n := n % w)
+  rw [Nat.zero_add, Nat.div_add_mod] at h
+  rw [h]
+
 end MriVerification.Propagation

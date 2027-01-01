@@ -2,10 +2,9 @@
 
 import weakref
 
+import mrlang as mr
 import pytest
 import torch
-
-import mrlang as mr
 from mrlang import uncertainty as u
 from mrlang._call import extension
 
@@ -46,9 +45,9 @@ def test_native_panels_cover_the_upper_triangle_once():
 def test_native_guards_locks_and_scaling():
     plan = extension().uncertainty_plan
     for mode in (2, 3):
-        a, b = [
+        a, b = (
             plan(mode, 5, 21, True, m, 0, 96, 60, False, 8192) for m in (2, 1 << 44)
-        ]
+        )
         assert a == b
         kind, checks, pulls, live, sums, _, panels = a
         assert kind == mode and not checks and not panels and live == 0
@@ -162,3 +161,119 @@ def test_legacy_call_has_a_rebuild_diagnostic(monkeypatch):
     with pytest.warns(RuntimeWarning, match="build_modules.py --only call"):
         got = u.covariance(program, noise, joint=True, method="gradients", check=False)
     torch.testing.assert_close(got.maps, expected.maps)
+
+
+def test_previous_planner_can_still_take_serial_probes(monkeypatch):
+    from types import SimpleNamespace
+
+    native = extension()
+    old = SimpleNamespace(
+        uncertainty_plan=native.uncertainty_plan, draw_parts=native.draw_parts
+    )
+    source = u.Noisy(torch.arange(18, dtype=torch.float32))
+    kwargs = dict(method="probes", check=False, probes=11)
+    want = u.covariance(lambda x: -x, source, **kwargs)
+    monkeypatch.setattr(u, "extension", lambda: old)
+    with pytest.warns(
+        RuntimeWarning, match="serial probes.*build_modules.py --only call"
+    ):
+        got = u.covariance(lambda x: -x, source, **kwargs)
+    torch.testing.assert_close(got.maps, want.maps, rtol=0, atol=0)
+
+
+probe_planner = pytest.mark.skipif(
+    not hasattr(extension(), "probe_width"), reason="requires updated probe planner"
+)
+
+
+@probe_planner
+def test_probe_limits_and_overflow():
+    def width(*args, cache=0):
+        return extension().probe_width(*args, cache)
+
+    assert width(8, 1000, 20, 10, 10, 20, cache=39) == 1
+    assert width(8, 1000, 20, 10, 10, 20, cache=65) == 3
+    assert width(8, 1000, 20, 200, 10, 20) == 1
+    assert width(8, 99, 20, 10, 10, 20) == 1
+    assert width(8, 100, 20, 10, 10, 20) == 2
+    assert width(5, 1000, 20, 10, 10, 20) == 5
+    assert width(1 << 44, 1000, 20, 10, 10, 20) == 8
+    assert width(10, 2**63 - 1, 0, 2**63 - 1, 1, 1) == 1
+    for bad in [0, -1, (1 << 44) + 1]:
+        with pytest.raises((ValueError, RuntimeError)):
+            width(bad, 1024, 0, 1, 1, 1)
+
+
+@pytest.mark.parametrize(
+    "device",
+    [
+        "cpu",
+        pytest.param(
+            "cuda",
+            marks=pytest.mark.skipif(
+                not torch.cuda.is_available(), reason="requires physical CUDA"
+            ),
+        ),
+    ],
+)
+@pytest.mark.parametrize("check", [True, False])
+@pytest.mark.parametrize("probes", [16, 19])
+@probe_planner
+def test_probe_groups_preserve_the_counter_and_each_signed_moment(
+    monkeypatch, check, probes, device
+):
+    rng = torch.Generator().manual_seed(151)
+    x, y = torch.randn(2, 3, 7, 5, generator=rng, dtype=torch.cfloat).to(device)
+    sources = u.Noisy(x, 0.075), u.Noisy(y, 0.25)
+
+    def f(x, y):
+        return (
+            (x * 2 + (x - y).roll(1, 2).conj()).transpose(-1, -2),
+            x.real.transpose(-1, -2),
+            torch.ones(5, 7, device=x.device),
+        )
+
+    calls = []
+    real = u._Sensitivity.batch
+
+    def track(self, moved):
+        calls.append(tuple((t.shape[0], t.data_ptr()) for t in moved))
+        return real(self, moved)
+
+    monkeypatch.setattr(u._Sensitivity, "batch", track)
+    kwargs = dict(method="probes", joint=True, probes=probes, check=check, seed=521)
+    batched = u.covariance(f, *sources, **kwargs)
+    assert len(calls) == 2 and calls[0] == calls[1]
+    assert all(n == 8 for n, _ in calls[0])
+    with mr.memory(budget=1024):
+        serial = u.covariance(f, *sources, **kwargs)
+    assert len(calls) == 2 and batched.draws == serial.draws == probes
+    torch.testing.assert_close(batched.maps, serial.maps, rtol=0, atol=0)
+    assert batched.linearity == serial.linearity
+
+
+def test_probe_graph_rejects_opaque_code_and_custom_laws(monkeypatch):
+    x = torch.arange(35, dtype=torch.float32).reshape(5, 7)
+
+    class Identity(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, t):
+            return t
+
+        @staticmethod
+        def backward(ctx, grad):
+            return Identity.apply(grad)
+
+    monkeypatch.setattr(
+        u._Sensitivity, "batch", lambda *a: pytest.fail("unexpected batch")
+    )
+    c = u.covariance(
+        Identity.apply, u.Noisy(x), method="probes", probes=16, check=False
+    )
+    assert c.draws == 16
+
+    class Custom(u.Noisy):
+        pass
+
+    d = u.covariance(lambda t: t, Custom(x), method="probes", probes=16, check=False)
+    torch.testing.assert_close(c.maps, d.maps, rtol=0, atol=0)
