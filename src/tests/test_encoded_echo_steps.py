@@ -1,8 +1,9 @@
 """Finite encoded echo fits against explicit real Jacobians and DFTs."""
 
-import mrlang as mr
 import pytest
 import torch
+
+import mrlang as mr
 
 
 def _dense(y, x0, times, maps, weights, lam):
@@ -39,7 +40,7 @@ def _dense(y, x0, times, maps, weights, lam):
 
 
 @pytest.mark.parametrize("checkpoint", [None, 1])
-def test_weighted_encoded_fit(checkpoint):
+def test_weighted_encoded_fit(checkpoint, derivative_device):
     gen = torch.Generator().manual_seed(294)
 
     def image(*shape):
@@ -93,6 +94,8 @@ def test_weighted_encoded_fit(checkpoint):
         tuple(a.cdouble() if a.is_complex() else a.double() for a in inputs),
         tangent=True,
     )
+    inputs = tuple(t.to(derivative_device) for t in inputs)
+    directions = tuple(t.to(derivative_device) for t in directions)
     actual = products(fit, inputs)
     for got, want in zip(actual, expected, strict=True):
         torch.testing.assert_close(got, want.to(got), rtol=5e-4, atol=2e-5)

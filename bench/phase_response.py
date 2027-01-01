@@ -10,7 +10,7 @@ from unittest.mock import patch
 import torch
 
 import mrlang as mr
-from mrlang import _native, _runtime
+from mrlang import _cg_steps, _native, _runtime
 
 KINDS = ("cartesian", "noncartesian", "subspace", "off_resonance")
 SHIFT = 0.06
@@ -169,7 +169,7 @@ def validate(result, ref):
 
 
 def iterations(scan, acquire, op, result):
-    """Count normal applications in a separate CPU callback replay."""
+    """Count normal applications in a separate on-device callback replay."""
     steps = []
     program = _native._program
 
@@ -189,6 +189,28 @@ def iterations(scan, acquire, op, result):
     if not steps or min(steps) <= 0:
         raise AssertionError("missing normal calls")
     return steps
+
+
+def finite_calls(scan, acquire, op, result, interval):
+    """Count primal and rematerialized normal evaluations outside timed calls."""
+    applications = 0
+    original = _cg_steps._cg_solver
+
+    def counted(apply, *args):
+        def run(x):
+            nonlocal applications
+            applications += 1
+            return apply(x)
+
+        return original(run, *args)
+
+    with patch.object(_cg_steps, "_cg_solver", counted):
+        replay = scan.products(acquire, op, 14, interval)
+    for got, want in zip(replay, result, strict=True):
+        torch.testing.assert_close(got, want, atol=3e-5, rtol=3e-4)
+    if applications < 14 or (interval is not None and applications == 14):
+        raise AssertionError("missing finite normal calls or checkpoint replay")
+    return applications
 
 
 def measure(n, kind, snr, compact, rounds, budget, device="cpu"):
@@ -238,8 +260,8 @@ def measure(n, kind, snr, compact, rounds, budget, device="cpu"):
                 peak_allocated=torch.cuda.max_memory_allocated(device),
                 peak_reserved=torch.cuda.max_memory_reserved(device),
             )
-        # CPU callback replay counts do not measure native CUDA launches.
-        counts = None if cuda else iterations(scan, acquire, op, result)
+        # Replay counts represent requests, not native launches.
+        counts = iterations(scan, acquire, op, result)
         x, b, r, h, loss, g, H = result
         residual = rel(op.N(x) + SHIFT * x, b)
         if not residual < 3e-6 or not rel(H, H.T) < 1e-4:
@@ -273,6 +295,7 @@ def measure(n, kind, snr, compact, rounds, budget, device="cpu"):
                     warm_ms=samples[1:],
                     peak_bytes=max(peaks[1:]),
                     median_ms=statistics.median(samples[1:]),
+                    normal_calls=finite_calls(scan, acquire, op, late, interval),
                 )
             extra["total_jit"] = _runtime.jit_compile_count()
     return dict(

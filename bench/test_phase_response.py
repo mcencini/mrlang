@@ -3,7 +3,7 @@
 import pytest
 import torch
 
-from bench.phase_response import KINDS, SHIFT, Scan, rel, validate
+from bench.phase_response import KINDS, SHIFT, Scan, finite_calls, rel, validate
 from mrlang import _runtime
 
 
@@ -193,3 +193,30 @@ def test_sweep_evidence():
             assert 0 <= r["drift"][key] <= limit
             assert 0 <= r["late"][key] <= limit
     assert seen == set(cases())
+
+
+def test_replay_counts():
+    if _runtime.cpu_lines() is None or _runtime.solver_library("cpu") is None:
+        pytest.skip("needs CPU lines and solver libraries")
+    scan = Scan(5, "cartesian", 30, seed=173294)
+    op = scan.op(False)
+    scan.calibrate(op)
+    late = scan.products(op, op, 14)
+    assert finite_calls(scan, op, op, late, None) == 14
+    assert finite_calls(scan, op, op, late, 4) > 14
+    with pytest.raises(ValueError, match="finite"):
+        scan.products(op, op, "implicit", 4)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a CUDA stream")
+def test_phase_stream():
+    # Keep acquisition, replay and the final adjoint on one non-default stream.
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        scan = Scan(5, "noncartesian", 30, seed=173294, device="cuda")
+        op = scan.op(False)
+        scan.calibrate(op)
+        finite = scan.products(op, op, 14)
+        assert all(t.device == stream.device for t in finite)
+        assert finite_calls(scan, op, op, finite, 4) > 14
+    stream.synchronize()
