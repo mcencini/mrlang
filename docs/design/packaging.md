@@ -34,6 +34,7 @@ dependency outside this table.
 | --- | --- | --- | --- |
 | C library | glibc 2.28 or newer (the OS) | libSystem (the OS) | Universal C Runtime (part of Windows 10+) |
 | C++ library | inside each module | the OS's | inside each module |
+| Exception unwinder | system libgcc_s.so.1, shared across modules | the OS's | system runtime |
 | OpenMP | torch's libgomp | torch's libomp | torch's libiomp5md |
 | FFT, NUFFT | inside the wheel; torch's oneMKL on Intel | inside the wheel | inside the wheel; the `mkl` extra on Intel |
 

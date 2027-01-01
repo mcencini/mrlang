@@ -660,7 +660,7 @@ def build_runtime(kind: str, out: pathlib.Path, target: Target | None = None) ->
                         *_level_flags(level),
                         *flags,
                         "-static-libstdc++",
-                        "-static-libgcc",
+                        "-shared-libgcc",
                         *hidden,
                         "-o",
                         str(tmp),

@@ -20,6 +20,13 @@
 
 namespace {
 
+/// Native code may throw (e.g. allocating host workspace). Restore the GIL
+/// before unwinding Python references or calling the stream cleanup.
+struct Unlocked {
+  PyThreadState *state = PyEval_SaveThread();
+  ~Unlocked() { PyEval_RestoreThread(state); }
+};
+
 // --- references ---------------------------------------------------------------------
 
 /// An owned reference.
@@ -195,6 +202,8 @@ template <class... A, PyObject *(*F)(A...)> struct Method<F> {
     } catch (const std::exception &e) {
       PyErr_SetString(PyExc_RuntimeError, e.what());
       return nullptr;
+    } catch (...) {
+      return PyErr_Format(PyExc_RuntimeError, "native call failed");
     }
   }
 };
@@ -209,9 +218,16 @@ template <class... A> struct Foreign<void(A...)> {
     const std::tuple<A...> v{(PyErr_Occurred() ? A{} : From<A>::get(args[I]))...};
     if (PyErr_Occurred())
       return nullptr;
-    Py_BEGIN_ALLOW_THREADS;
-    reinterpret_cast<void (*)(typename Passed<A>::type...)>(f)(pass(std::get<I>(v))...);
-    Py_END_ALLOW_THREADS;
+    try {
+      Unlocked unlocked;
+      reinterpret_cast<void (*)(typename Passed<A>::type...)>(f)(pass(std::get<I>(v))...);
+    } catch (const std::bad_alloc &) {
+      return PyErr_NoMemory();
+    } catch (const std::exception &e) {
+      return PyErr_Format(PyExc_RuntimeError, "%s", e.what());
+    } catch (...) {
+      return PyErr_Format(PyExc_RuntimeError, "foreign call failed");
+    }
     return none();
   }
   static PyObject *fast(PyObject *self, PyObject *const *args, Py_ssize_t count) {

@@ -169,7 +169,8 @@ def test_native_solver_event_protocol(tmp_path):
     assert len(list(probe["direct"]())) == 64
 
 
-def test_foreign_exception_restores_gil_and_launch_guard(tmp_path):
+@pytest.mark.parametrize("private_cpp", [False, True])
+def test_foreign_exception_restores_gil_and_launch_guard(tmp_path, private_cpp):
     import shutil
     import subprocess
     import sys
@@ -195,8 +196,14 @@ extern "C" void fail(I,I,I,I,I, I,I,I,I,I) {
 }
 """
     )
+    flags = (
+        ["-static-libstdc++", "-shared-libgcc", "-Wl,--exclude-libs,ALL"]
+        if private_cpp
+        else []
+    )
     subprocess.run(
-        [cxx, "-std=c++17", "-fPIC", "-shared", source, "-o", library], check=True
+        [cxx, "-std=c++17", "-fPIC", "-shared", *flags, source, "-o", library],
+        check=True,
     )
     fn = ctypes.CDLL(str(library)).fail
     x = torch.ones(7, dtype=torch.complex64)

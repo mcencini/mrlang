@@ -24,6 +24,7 @@ ALLOWED = {
     # glibc itself.  OpenMP is torch's, bound at run time; libstdc++ is inside.
     "manylinux": [
         "libc.so.6",
+        "libgcc_s.so.1",  # manylinux system exception unwinder across native modules
         "libm.so.6",
         "libdl.so.2",
         "librt.so.1",

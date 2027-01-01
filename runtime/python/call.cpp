@@ -93,13 +93,6 @@ PyObject *bind_frames(arrange::Shape image, std::vector<int> seen, std::vector<i
   return accepted ? result.release() : none();
 }
 
-/// Native code may throw (e.g. allocating host workspace). Restore the GIL
-/// before unwinding Python references or calling the stream cleanup.
-struct Unlocked {
-  PyThreadState *state = PyEval_SaveThread();
-  ~Unlocked() { PyEval_RestoreThread(state); }
-};
-
 /// What is asked of tensors, by name; made once.
 struct Names {
   PyObject *is_contiguous, *is_conj, *is_neg, *get_device, *requires_grad, *dtype, *shape, *stride,
@@ -412,9 +405,12 @@ struct Plan {
     Ref result;
     try {
       result = Ref(submit(x, out, spend, add));
+    } catch (const std::bad_alloc &) {
+      PyErr_NoMemory();
+    } catch (const std::exception &e) {
+      PyErr_SetString(PyExc_RuntimeError, e.what());
     } catch (...) {
-      unwind();
-      throw;
+      PyErr_SetString(PyExc_RuntimeError, "generated kernel failed");
     }
     if (!result) {
       unwind();
