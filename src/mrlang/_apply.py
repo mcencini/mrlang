@@ -293,10 +293,15 @@ def _between(order: list, cuts) -> list[list]:
     return [order[i:j] for i, j in zip(places, places[1:], strict=False)]
 
 
-def _there(op: LinearOperator, device: torch.device, dtype: torch.dtype) -> bool:
+def _there(
+    op: LinearOperator, device: torch.device, dtype: torch.dtype, allow_jit=True
+) -> bool:
     text, _ = form(op, device=device, dtype=dtype, defer_phases=True)
     double = dtype == torch.complex128
-    return kernel(text, op._even(), device.type, double=double) is not None
+    return (
+        kernel(text, op._even(), device.type, double=double, allow_jit=allow_jit)
+        is not None
+    )
 
 
 def _runs(order: list, device, dtype) -> tuple[tuple[int, int], ...]:
@@ -351,7 +356,10 @@ def at_waists(op: LinearOperator, device: torch.device, dtype) -> list | None:
         cuts, staged = extension().stages(tuple(between), mixes), True
     if not cuts or any(_native(f) for f in order):
         return None
-    there = _there(_product(order), device, dtype)
+    # On a CPU ask what the package supplies. Compiling a missing whole
+    # product here would veto a cut before comparing its working memory.
+    # An unserved part (or whole if the cut fails) can still use the JIT.
+    there = _there(_product(order), device, dtype, allow_jit=device.type != "cpu")
     if there and not staged:  # slices excited together, told apart
         return None
 

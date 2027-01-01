@@ -831,10 +831,19 @@ def _libraries(kind: str, double: bool) -> list[ctypes.CDLL]:
 
 
 def kernel(
-    text: str, even: bool, kind: str, double: bool = False, better=None, inside=None
+    text: str,
+    even: bool,
+    kind: str,
+    double: bool = False,
+    better=None,
+    inside=None,
+    *,
+    allow_jit: bool = True,
 ):
     """The compiled kernel of a form for a device kind, or None if the
-    catalog does not have it (and JIT is off).  Double-precision forms are in
+    catalog does not have it (and JIT is off). With ``allow_jit=False``
+    inspect installed kernels without compiling the candidate.
+    Double-precision forms are in
     a catalog of their own (``kernels64``), which is not shipped.
 
     ``better(ways)`` names the one taken where there are several: the plain
@@ -845,7 +854,7 @@ def kernel(
     name = symbol(text, even)
     known = _libraries(kind, double)
     fn = next((f for c in known if (f := getattr(c, name, None))), None)
-    if fn is None and jit_enabled() and name not in _SEVERAL_STEPS:
+    if fn is None and allow_jit and jit_enabled() and name not in _SEVERAL_STEPS:
         try:
             fn = _jit(text, even, kind)
         except NotOneKernel:  # as without the compiler: runs of its factors, or passes
