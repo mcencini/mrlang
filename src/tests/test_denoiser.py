@@ -1458,3 +1458,106 @@ def test_weights_are_made_ready_once_for_all_passes(dtype, device, monkeypatch):
     off = 1e-5 if dtype == torch.float32 else 3e-2
     assert rel(y, want) < off
     assert all(rel(a, b) < off for a, b in zip(g, grads, strict=True))
+
+
+def test_network_raw_operands_follow_the_launch_stream(monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from mrlang import _wcrr
+
+    here = torch.device("cuda:1")
+    stream = SimpleNamespace(device=here, cuda_stream=17)
+    seen = []
+
+    def owner(name):
+        return SimpleNamespace(
+            device=here,
+            record_stream=lambda s: seen.append((name, s)),
+            data_ptr=lambda: 1,
+        )
+
+    monkeypatch.setattr(torch.cuda, "device", nullcontext)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda _: stream)
+
+    def launch(*args):
+        assert args[-1] == 17
+        assert seen == [(name, stream) for name in ("in", "out", "bank", "params")]
+        return b"partial launch"
+
+    module = SimpleNamespace(mrlang_cuda_filter3=launch)
+    monkeypatch.setattr(_wcrr, "network_library", lambda _: module)
+    filters = object.__new__(_wcrr._Filters)
+    filters.device, filters.widths, filters.plane = here, (2, 4), (5, 7)
+    weights = _wcrr._Placed(
+        owner("bank"), torch.zeros(4, 27, dtype=torch.int32), (0, 0, 1)
+    )
+    with pytest.raises(RuntimeError, match="partial launch"):
+        filters._kernel(
+            0, weights, owner("in"), owner("out"), 3, settings=owner("params")
+        )
+    with (
+        pytest.raises(ValueError, match="launch device"),
+        _networks._stream(here, torch.empty(1)),
+    ):
+        pytest.fail("cross-device operand submitted")
+
+
+@CUDA
+def test_fused_norm_borrow_survives_allocator_reuse():
+    lib = network_library("cuda")
+    assert lib is not None
+    producer, consumer = torch.cuda.Stream(), torch.cuda.Stream()
+    shape = (2, 8, 19, 23)
+    x = torch.linspace(-1, 1, math.prod(shape)).reshape(shape)
+    expected = torch.nn.functional.silu(torch.nn.functional.group_norm(x, 4))
+    with torch.cuda.stream(producer):
+        given = x.cuda()
+    with torch.cuda.stream(consumer):
+        consumer.wait_stream(producer)
+        torch.cuda._sleep(10000000)
+        result = _networks.group_norm_silu(given, 4)
+    del given
+    with torch.cuda.stream(producer):
+        scratch = [torch.full(shape, 7.0, device="cuda") for _ in range(8)]
+    consumer.synchronize()
+    torch.testing.assert_close(result.cpu(), expected, atol=2e-5, rtol=2e-5)
+    del scratch
+
+
+@pytest.mark.parametrize("default", [torch.float16, torch.float64])
+def test_network_native_storage_is_independent_of_default(default):
+    gen = torch.Generator().manual_seed(151173)
+    x = torch.randn(3, 8, 7, 5, generator=gen, requires_grad=True)
+    scale = torch.randn(8, generator=gen, requires_grad=True)
+    shift = torch.randn(8, generator=gen, requires_grad=True)
+    want = F.silu(
+        F.group_norm(x, 4) * (1 + scale[:, None, None]) + shift[:, None, None]
+    )
+    old = torch.get_default_dtype()
+    try:
+        torch.set_default_dtype(default)
+        got = _networks.group_norm_silu(x, 4, scale=scale, shift=shift)
+        delta = torch.autograd.grad(got.sum(), (x, scale, shift))
+    finally:
+        torch.set_default_dtype(old)
+    torch.testing.assert_close(got, want, atol=2e-5, rtol=2e-5)
+    torch.testing.assert_close(
+        delta, torch.autograd.grad(want.sum(), (x, scale, shift)), atol=3e-5, rtol=3e-5
+    )
+
+
+def test_native_norm_refuses_short_affine_buffers():
+    x = torch.zeros(2, 8, 5, 7)
+    for field in ("weight", "bias", "offset"):
+        with pytest.raises(ValueError, match="affine channels"):
+            _networks.group_norm_silu(x, 4, **{field: torch.ones(7)})
+
+
+def test_potential_does_not_read_half_filters_as_floats():
+    from mrlang import _wcrr
+
+    net = _wcrr.WCRR()
+    assert net._compiled(net.beta)
+    net.filters[-1].half()
+    assert not net._compiled(net.beta)
