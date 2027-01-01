@@ -1139,3 +1139,30 @@ def test_unprofiled_derivatives_under_nonstandard_defaults():
             torch.testing.assert_close(products(), expected)
     finally:
         torch.set_default_dtype(saved)
+
+
+@pytest.mark.parametrize("target", ["meta"] + ["cuda"] * torch.cuda.is_available())
+@pytest.mark.parametrize("inference", [False, True])
+def test_device_copies_follow_checked_host_rows(target, inference):
+    # Meta exercises cache identity, invalidation and descriptor checks
+    # without reading target bytes or requiring a driver.
+    device = torch.device(target)
+    with torch.inference_mode(inference):
+        t, _, _ = _case()
+        before = t.on(device, None)
+        profile = t.profile_on(device)
+        assert before is t.on(device, None)
+        t.pulse_ints[:, 5] = 0
+        changed = t.on(device, None)
+        assert changed is not before
+        if target == "cuda":
+            assert torch.equal(changed[0].cpu(), t.pulse_ints)
+        assert t.profile_on(device) is not profile
+        changed[0][:, 5] = 123
+        assert t.on(device, None) is not changed
+        profile = t.profile_on(device)
+        profile.zero_()
+        assert t.profile_on(device) is not profile
+        t.sample_ints[:, 2] = 99
+        with pytest.raises(ValueError, match="destination"):
+            t.on(device, None)

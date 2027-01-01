@@ -485,6 +485,7 @@ class Tables:
     def __post_init__(self) -> None:
         self._on: dict = {}
         self._kept: list = []
+        self._column_copies: list = []  # shared with _on across slice positions
 
     def across_slice(self) -> list[Tables]:
         """The same tables at each position across the slice."""
@@ -513,8 +514,7 @@ class Tables:
     def profile_on(self, device: torch.device, whole: bool = False) -> torch.Tensor:
         """The rotations at the first position, ``(shapes, knots, 8)``, or at
         the ``whole`` of them, ``(positions, shapes, knots, 8)``."""
-        if device.type == "cpu":
-            refresh(self)
+        refresh(self)
         if self.profile is None:
             raise ValueError("EPG launch needs an active profile")
         cache = self.__dict__.setdefault("_profiles", {})
@@ -523,7 +523,9 @@ class Tables:
             if self.profile.ndim != 4 or not self.profile.shape[0]:
                 raise ValueError("invalid EPG profile positions")
             some = self.profile if whole else self.profile[0]
-            if device.type == "cpu" and not some.is_contiguous():
+            if not some.is_contiguous() or (
+                some.device.type == "cpu" and device.type != "cpu"
+            ):
                 with torch.inference_mode(False), torch.no_grad():
                     materialized = some.contiguous().to(device)
                 cache[key] = materialized
@@ -541,8 +543,7 @@ class Tables:
     def on(self, device: torch.device, basis: torch.Tensor | None):
         """The kernel's table arguments on a device; ``basis`` (samples,
         coefficients) makes it project on it."""
-        if device.type == "cpu":
-            refresh(self)
+        refresh(self)
         # Inference tensors have no version counter. Identity does not establish
         # that their values are unchanged: rebuild their numerical projection.
         key = None
@@ -563,10 +564,16 @@ class Tables:
         else:
             f = f[:, None]
         f = torch.view_as_real(f.to(torch.complex64).contiguous())
-        given = tuple(
-            t.to(device)
-            for t in (self.pulse_ints, self.pulse_values, ints, self.sample_times, f)
-        )
+        source = self.pulse_ints, self.pulse_values, ints, self.sample_times, f
+        if key is not None and device.type != "cpu" and "_inputs" in self.__dict__:
+            # Profile checks read host rows. A cached target copy must still
+            # represent those very rows. Track version counters without a
+            # device readback, including when built in inference mode.
+            with torch.inference_mode(False), torch.no_grad():
+                given = tuple(t.to(device) for t in source)
+            self._column_copies.extend((t, t._version) for t in given)
+        else:
+            given = tuple(t.to(device) for t in source)
         if key is not None:
             self._kept.append(basis)  # its id stays its own
             self._on[key] = given

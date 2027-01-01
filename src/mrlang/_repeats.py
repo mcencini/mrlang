@@ -136,7 +136,7 @@ def _unchanged(t, stamp):
 
 
 def refresh(tables):
-    """Invalidate derived CPU pulse artifacts as a group when inputs change."""
+    """Invalidate pulse artifacts on all targets when host sources change."""
     prior = tables.__dict__.get("_inputs")
     present = tables.profile is not None and tables.profile.device.type == "cpu"
     if not present and prior is None:
@@ -157,6 +157,7 @@ def refresh(tables):
             and all(
                 _unchanged(t, stamp) for t, stamp in zip(inputs, prior[1], strict=True)
             )
+            and all(t._version == version for t, version in tables._column_copies)
             and all(
                 t._version == version
                 for t, version in tables.__dict__.get("_copies", ())
@@ -165,7 +166,7 @@ def refresh(tables):
             return
         # A slice may share dictionaries with its parent. Replace the
         # containers locally so another live view keeps its own entries.
-        tables._on, tables._kept = {}, []
+        tables._on, tables._kept, tables._column_copies = {}, [], []
         for key in ("_repeats", "_profiles", "_across", "_copies"):
             tables.__dict__.pop(key, None)
     if present:
@@ -234,7 +235,7 @@ def _made(tables, device, basis, b1, voxels, check=None):
         if device in kept:
             profile = kept[device][1]
         else:
-            profile = tables.profile.to(device, torch.float32).contiguous()
+            profile = tables.profile_on(device, whole=True)
         _check_profile(
             *(fixed, profile, b1, voxels, None, False),
             whole=True,
@@ -244,7 +245,12 @@ def _made(tables, device, basis, b1, voxels, check=None):
         )
         if device not in kept:
             r = _rotations(tables.pulse_ints, tables.pulse_values, tables.profile)
-            kept[device] = r.to(device), profile
+            with torch.inference_mode(False), torch.no_grad():
+                rotations = r.to(device)
+            tables.__dict__.setdefault("_copies", []).append(
+                (rotations, rotations._version)
+            )
+            kept[device] = rotations, profile
     return kept["period"], *kept[device], fixed
 
 
