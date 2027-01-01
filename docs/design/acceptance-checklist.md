@@ -353,6 +353,53 @@ Physical checks transfer to Claude once the relevant build is available.
   saved buffers and checkpoint controls on both targets and keeps the
   independent reference fits on the host. 139 host tests passed, 69
   hardware skips. All 21 affected host controls passed JIT-free too.
+- [x] #1114 and #1116. Native frame cuts, replay admission, queue
+  pricing and singleton removal. 247 frame, list and item checks
+  passed, 54 hardware skips. With [the independent layout reference](step-layout.md),
+  300 new CG/FISTA/POGM controls and 100 ADMM controls passed (input
+  seeds 56000–56299 and 57000–57099). Maximum relative errors were
+  8.02e-6 and 6.00e-7 respectively. The cyclic two-block guard matched
+  7,080 signed traces against eight additional Lean results. The proof
+  assumes successful ordered callbacks and cloned inputs.
+- [x] #1115 and #1118. Rebuild the call, CPU, CUDA and NUFFT libraries
+  together. Linux modules need the system libgcc_s unwinder. Both
+  ordinary and private C++ kernel exceptions reached Python with
+  cleanup intact. 119 tests passed, eight skipped. The CG submission
+  probe checks the ordered callback and generated 29 passing Lean
+  examples. [Full formal verification passed](https://github.com/mcencini/mrlang/actions/runs/53135865481).
+  Device FIFO and actual stream completion remain hardware obligations.
+- [x] #1117. Eight fixed-point split controls passed per CPU FFT
+  library. At the original primal tolerance the two wavelet scalar
+  derivatives differed by just over 3%. Refining the state to 3e-6
+  before differentiating reduced that discrepancy below 0.08% while
+  retaining the 3e-5 primal and adjoint checks. Production tolerances
+  are unchanged. Compare support changes before judging a device VJP.
+- [x] #1119 and the readout dependency pass in this revision.
+  One native padded-grid policy for the full supported range 1–1024.
+  46 checks passed with the corresponding generated forms. Native
+  selection follows adjacent row-local operations through views and
+  checks phase axes and density using exact integer arithmetic. 49
+  acquired-line, ramp and readout controls passed, including one rerun
+  after building the missing four-fold form. Use a matching full
+  catalog and verify fused execution as well as numerical agreement.
+- [x] #1121. The solver comparison below retains setup high-water
+  marks across trial resets and checks the timed method lock. 26
+  host controls passed. Keep the per-call work and total CG slab
+  counts alongside the longest solve. Run one process per GPU.
+- [x] #1120 and #1122. Full-graph PyTorch compilation of normalization
+  with local attention passed for FP32 and BF16 with nine gradients
+  against independent sliding windows, including CPU Inductor. The
+  separate generated sampled RF recurrence passed matrix-exponential
+  references (16 pulse tests passed, one device skip). It is FP32,
+  first derivative only, in groups of four with a host binding per
+  group. A small host case favored the existing kernel. Neither result
+  authorizes replacement. Compare the same warmed forward/backward
+  workloads with synchronized times and the allocation trace below.
+  Require no time or peak regression before retirement. The attention
+  graph may materialize neighborhoods in backward. Require relative
+  norm errors below 1e-4 for FP32 and 0.03 for BF16. For the RF
+  comparison use the script's 1e-4 reference norm plus 2e-6 gate.
+
 
 For **173.04 and 173.05**, run the numerical replay below as well as the
 device probe and pytest cases. The new runner passed both CPU controls
@@ -382,6 +429,10 @@ python -m verification.diagnostics.check_device_numerics --nvcc nvcc --device
 python -m pytest -q src/tests/test_{async_retirement,cpu_transform_envelope,cpu_moment_reference,keeping}.py
 python -m pytest -q src/tests/test_architecture_device.py src/tests/test_solver_{copies,joint_maps,sampled,tensor_bounds}.py
 python -m pytest -q src/tests/test_{partial_fourier,few_places,places,items,epg_profile,models}.py
+python -m pytest -q -rs src/tests/test_{pulse,lengths,lattice,launch_lifetime,step_layout,joint_series}.py
+MRLANG_TEST_GRAPH_BACKEND=inductor python -m pytest -q src/tests/test_denoiser.py -k network_reductions
+python src/tests/bench_compiled.py cuda reductions=1 patch=16
+python src/tests/bench_pulse.py cuda --generated
 python bench/places_by_rule.py --device cuda
 python src/tests/bench_stream.py 16 256
 python src/tests/bench_fits.py cuda 128
