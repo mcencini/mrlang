@@ -1872,6 +1872,161 @@ Data emitEchoes(OpBuilder &b, Location loc, ArrayRef<Value> factors, Data x,
               sizes);
 }
 
+/// A real transform consumes adjacent even/odd pairs. Transform only the
+/// packed row, then separate its real sequences by reflection. The dual
+/// sums both halves of an arbitrary complex input before the shorter FFT.
+/// Centering a row of length 2m translates the bin by m and multiplies
+/// by (-1)^k. Other axes remain ordinary, independent complex transforms.
+Data packedTransform(OpBuilder &b, Location loc, Value a, Value z, Data x,
+                     bool adjoint) {
+  auto factor = [&](Value v, bool &back) {
+    back = adjoint;
+    while (auto op = v.getDefiningOp<AdjointOp>()) {
+      back = !back;
+      v = op.getInput();
+    }
+    return v.getDefiningOp();
+  };
+  bool left, right;
+  Operation *first = factor(a, left), *last = factor(z, right);
+  const bool dual = isa_and_nonnull<PairsOp>(last);
+  auto pairs = dyn_cast_or_null<PairsOp>(dual ? last : first);
+  auto fft = dyn_cast_or_null<FFTOp>(dual ? first : last);
+  if (!pairs || pairs.getScale() || !fft || !fft->hasAttr("mri.packed_real") ||
+      (dual ? !right : left))
+    return {};
+  const int64_t d = pairs.getType().getDomain().getRank() - 1;
+  if (!llvm::is_contained(fft.getAxes(), d))
+    return {};
+  SmallVector<int64_t> outer;
+  for (int64_t axis : fft.getAxes())
+    if (axis != d)
+      outer.push_back(axis);
+  const bool inverse = fft.getInverse() != (dual ? left : right);
+  const bool centered = fft.getCentered();
+  x = settle(b, loc, x);
+  auto transform = [&](ArrayRef<int64_t> axes, bool shift) {
+    if (!axes.empty())
+      x.value = b.create<FFTKernelOp>(loc, x.value, axes, inverse, shift, true);
+  };
+  if (dual)
+    transform(outer, centered);
+  else
+    transform({d}, false);
+  auto elem = cast<RankedTensorType>(x.value.getType()).getElementType();
+  auto real = cast<FloatType>(realTypeOf(elem));
+  Value two = b.create<arith::ConstantIndexOp>(loc, 2);
+  Value n = getValueOrCreateConstantIndexOp(b, loc, x.sizes[d]);
+  Value m = n;
+  if (dual)
+    m = b.create<arith::DivUIOp>(loc, n, two);
+  else
+    n = b.create<arith::MulIOp>(loc, m, two);
+  x.sizes[d] = dual ? m : n;
+  Value init = b.create<tensor::EmptyOp>(loc, x.sizes, elem);
+  SmallVector<utils::IteratorType> parallel(d + 1,
+                                            utils::IteratorType::parallel);
+  auto op = b.create<linalg::GenericOp>(
+      loc, TypeRange{init.getType()}, ValueRange{}, ValueRange{init},
+      b.getMultiDimIdentityMap(d + 1), parallel,
+      [&](OpBuilder &nb, Location l, ValueRange) {
+        SmallVector<Value> at;
+        for (int64_t i = 0; i <= d; ++i)
+          at.push_back(nb.create<linalg::IndexOp>(l, i));
+        auto add = [&](Value u, Value v) -> Value {
+          return nb.create<arith::AddIOp>(l, u, v);
+        };
+        auto sub = [&](Value u, Value v) -> Value {
+          return nb.create<arith::SubIOp>(l, u, v);
+        };
+        auto mod = [&](Value u, Value v) -> Value {
+          return nb.create<arith::RemUIOp>(l, u, v);
+        };
+        auto shift = [&](Value i) { return centered ? mod(add(i, m), n) : i; };
+        auto flip = [&](Value v, bool conjugate) -> Value {
+          Value re = nb.create<complex::ReOp>(l, v),
+                im = nb.create<complex::ImOp>(l, v);
+          if (!conjugate)
+            re = nb.create<arith::NegFOp>(l, re);
+          return nb.create<complex::CreateOp>(l, elem, re,
+                                              nb.create<arith::NegFOp>(l, im));
+        };
+        auto sign = [&](Value v, Value k) -> Value {
+          if (!centered)
+            return v;
+          Value zero = nb.create<arith::ConstantIndexOp>(l, 0);
+          Value even = nb.create<arith::CmpIOp>(l, arith::CmpIPredicate::eq,
+                                                mod(k, two), zero);
+          return nb.create<arith::SelectOp>(l, even, v, flip(v, false));
+        };
+        auto read = [&](Value i) -> Value {
+          at[d] = dual ? shift(i) : mod(i, m);
+          Value v = nb.create<tensor::ExtractOp>(l, x.value, at);
+          return dual ? sign(v, i) : v;
+        };
+        auto conj = [&](Value v) -> Value { return flip(v, true); };
+        const Value k = dual ? at[d] : shift(at[d]);
+        Value u = read(k), v = conj(read(mod(sub(n, k), n)));
+        if (dual) {
+          // Project onto Hermitian spectra even for a non-Hermitian cotangent.
+          u = emitSum(nb, l, u, v, elem);
+          v = emitSum(nb, l, read(add(k, m)), conj(read(sub(m, k))), elem);
+        }
+        auto number = [&](Value i) -> Value {
+          Value j = nb.create<arith::IndexCastOp>(l, nb.getI64Type(), i);
+          return nb.create<arith::SIToFPOp>(l, real, j);
+        };
+        Value phase = nb.create<arith::DivFOp>(l, number(k), number(m));
+        Value pi = nb.create<arith::ConstantOp>(
+            l, nb.getFloatAttr(real, inverse ? M_PI : -M_PI));
+        Value angle = nb.create<arith::MulFOp>(l, phase, pi);
+        Math math{nb, l, real, 1};
+        auto wave = [&]() -> std::pair<Value, Value> {
+          if (real.isF32())
+            return math.sincos(angle);
+          // Device PTX is loaded without libdevice. Here |angle| <= 2pi.
+          // Evaluate through degree 17 on [-pi/4, pi/4] (first omitted
+          // term < 3e-18), then double three times.
+          Value a = math.mul(angle, math.cst(0.125));
+          Value t = math.mul(a, a);
+          Value s = math.cst(1), c = s;
+          for (int j = 16; j >= 2; j -= 2) {
+            s = math.add(math.cst(1), math.mul(math.mul(t, s),
+                                               math.cst(-1.0 / (j * (j + 1)))));
+            c = math.add(math.cst(1), math.mul(math.mul(t, c),
+                                               math.cst(-1.0 / (j * (j - 1)))));
+          }
+          s = math.mul(s, a);
+          for (int j = 0; j < 3; ++j) {
+            Value next = math.mul(math.add(s, s), c);
+            c = math.sub(math.mul(c, c), math.mul(s, s));
+            s = next;
+          }
+          return {s, c};
+        };
+        auto [s, c] = wave();
+        Value wr = s, wi = c;
+        if (dual)
+          wr = nb.create<arith::NegFOp>(l, s);
+        else
+          wi = nb.create<arith::NegFOp>(l, c);
+        Value w = nb.create<complex::CreateOp>(l, elem, wr, wi);
+        Value delta = emitSum(nb, l, u, flip(v, false), elem);
+        Value result = emitSum(nb, l, emitSum(nb, l, u, v, elem),
+                               emitProduct(nb, l, w, delta, elem, false), elem);
+        Value scale = nb.create<arith::ConstantOp>(
+            l, nb.getFloatAttr(real, 0.5 / std::sqrt(2.0)));
+        result = emitProduct(nb, l, scale, result, elem, false);
+        nb.create<linalg::YieldOp>(l, dual ? result : sign(result, k));
+      });
+  x.value = op.getResult(0);
+  if (dual)
+    transform({d}, false);
+  else
+    transform(outer, centered);
+  return x;
+}
+
 /// Emit the application of `linop` (or of its adjoint) to `x`.  Returns an
 /// empty Data, after reporting an error, for an operator it cannot lower.
 Data emitApply(OpBuilder &b, Location loc, Value linop, Data x, bool adjoint,
@@ -1887,8 +2042,14 @@ Data emitApply(OpBuilder &b, Location loc, Value linop, Data x, bool adjoint,
       return whole;
     if (!adjoint)
       std::reverse(order.begin(), order.end());
-    for (Value factor : order) {
-      x = emitApply(b, loc, factor, x, adjoint, assumeEven);
+    for (size_t i = 0; i < order.size(); ++i) {
+      if (i + 1 < order.size())
+        if (Data y = packedTransform(b, loc, order[i], order[i + 1], x, adjoint)) {
+          x = y;
+          ++i;
+          continue;
+        }
+      x = emitApply(b, loc, order[i], x, adjoint, assumeEven);
       if (!x)
         return {};
     }

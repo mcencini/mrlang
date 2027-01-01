@@ -113,3 +113,31 @@ and compare time and peak memory at each size.
 between them, on a processor and with the card's kernels on the host, and compares them
 with transforms of complex images in double precision, whether they are taken or not.
 `MRLANG_REAL_FILTERS=1000:3000` takes others than the fixed ones.
+
+## Generated transform control (#151)
+
+On an FFT in a product, the experimental unit attribute
+`mri.packed_real` lets the lowering consume an unscaled `mri.pairs`
+and a transform over the last axis together, or their real-linear
+adjoint. The even and odd samples share a complex transform of half
+the row length. Reflected bins recover the full complex spectrum.
+The reverse sums both halves even for non-Hermitian cotangents.
+Scaling and transforms that omit the last axis keep the ordinary path.
+
+This route materializes the full spectrum for intervening operators.
+It does not yet have the in-place half-spectrum storage advantage of
+the specialized chain above. No production form requests it.
+Run with LLVM 18, the current optimizer and ptxas in PATH.
+
+```bash
+PYTHONPATH=$PWD:$PWD/src python -m pytest -qs compiler/test/test_packed_transform.py
+```
+
+The host controls include a complex diagonal between a transform and
+its dual. The CUDA image check assembles both precisions offline.
+On a CUDA host with the matching runtime it also compares full and
+packed 17 × 127 × 190 transforms to NumPy (relative error below 2e-5
+or 1e-11 for double), checks input preservation and reports synchronized
+first and warm times and retained bytes. These counts exclude transient
+peaks. Compare complete chains and peak memory before considering
+replacement under the #151 retirement gate.
