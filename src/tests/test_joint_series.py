@@ -247,3 +247,43 @@ def test_series_layout_limits():
     for shape in ((1, 0, 2, 3), (2, 3), (2**60, 1, 1, 1)):
         with pytest.raises(RuntimeError, match="invalid series layout"):
             ext.series_layout(shape, 0, 2)
+
+
+def test_cyclic_wavefront_matches_slab_execution_lemma():
+    """Exhaust small two-block geometries in both directions of the Lean proof."""
+    ext = _across.extension()
+    for width in range(1, 33):
+        wide = 2 * width
+        for n in range(width + 1, wide + 1):
+            pad = wide - n
+            for s in range(width):
+                if not (s < pad and width - s < pad):
+                    continue
+                front = tuple((j - s) % wide for j in range(width))
+                other = tuple(width - s + j for j in range(width))
+                # The last block must be staged before either block writes.
+                for shift in (s - 3 * width, s, s + 2 * width):
+                    events = []
+                    peak = ext.walk_blocks(
+                        n,
+                        width,
+                        wide,
+                        (0, 0, shift),
+                        2,
+                        3,
+                        lambda *event, events=events: events.append(event),
+                    )
+                    assert events == [
+                        (0, 2, tuple(range(width))),
+                        (0, 2, tuple(range(width, n))),
+                        (3, 2, other),
+                        (1, 2, front),
+                        (2, 2, tuple(p for p in front if p < n)),
+                        (1, 2, other),
+                        (2, 2, tuple(p for p in other if p < n)),
+                    ]
+                    assert peak == (n, 3 * n + 4 * width + pad)
+                    for p in range(pad):
+                        for place in (p, n + p):
+                            block, lane = divmod((place + s) % wide, width)
+                            assert (front, other)[block][lane] == place
