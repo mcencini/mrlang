@@ -162,10 +162,13 @@ def _terms(op: LinearOperator) -> list[tuple]:
 
 
 def _few_of(op: LinearOperator, device, sure: bool) -> Callable | None:
-    """``few(axis, size)`` of a product as passes, or of a sum of such."""
-    if terms := _terms(op):
+    """``few(axis, size)`` of a product as passes, of a sum of such, or of one for each
+    image of a series."""
+    series = type(op) is _Block and (op.iaxis, op.oaxis) == (0, 0)
+    if terms := op.terms if series and op.inew and op.onew else _terms(op):
         each = [_few_of(term, device, sure) for _, term in terms]
-        return None if None in each else functools.partial(_sum_of, terms, each)
+        how = terms, each, bool(series)
+        return None if None in each else functools.partial(_few_terms, *how)
     new = _lattice.stand_in(op, device)
     if sure:
         passes = _composed.by_rules(new, device)
@@ -176,23 +179,26 @@ def _few_of(op: LinearOperator, device, sure: bool) -> Callable | None:
     return lambda axis, size: _composed.few(passes, axis, size, device)
 
 
-def _sum_of(
-    terms: list[tuple], each: list[Callable], axis: int, size: int
+def _few_terms(
+    terms: list[tuple], each: list[Callable], series: bool, axis: int, size: int
 ) -> _Few | None:
-    few = [one(axis, size) for one in each]
+    if series and axis == 0:
+        return None
+    few = [one(axis - series, size) for one in each]
     if None in few or len({one.axis for one in few}) > 1:
         return None
-    return _Few([(a, one) for (a, _), one in zip(terms, few, strict=True)])
+    made = [(a, one) for (a, _), one in zip(terms, few, strict=True)]
+    return _Few(made, series)
 
 
 class _Few(_Block):
-    """A sum for a few places: those from ``at(first)`` on."""
+    """A sum, or a series, for a few places: those from ``at(first)`` on."""
 
     _refilled = True
 
-    def __init__(self, terms: list) -> None:
-        super().__init__(terms)
-        self.axis = terms[0][1].axis
+    def __init__(self, terms: list, series: bool) -> None:
+        super().__init__(terms, *((0, 0, True, True) if series else ()))
+        self.axis = terms[0][1].axis + series
 
     def at(self, first: int) -> _Few:
         for _, term in self.terms:

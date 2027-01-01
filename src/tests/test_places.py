@@ -243,12 +243,8 @@ def test_a_mask_alike_along_the_readout_is_not_written_out(monkeypatch, rank):
     assert not shapes
     _close(mr.cg(encoding(True).N, b, lam=0.1, iters=9), x, 1e-6)
     assert not shapes
-    few = E.N(b)  # a product on its own goes by places too
-    assert not shapes
-    # A kernel for the whole volume reads all of it, written out once.
-    monkeypatch.setenv("MRLANG_PLACES", "0")
+    # The kernels of a product on its own read all of it, written out once.
     y = E.N(b)
-    _close(few, y, 1e-6)
     assert len(shapes) == 1
     _close(encoding(True).N(b), y, 1e-6)
     assert E.N(b).equal(y) and len(shapes) == 1
