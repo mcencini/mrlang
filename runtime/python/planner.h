@@ -329,9 +329,21 @@ template <> struct From<card::Machine> {
     const Tuple m = From<Tuple>::get(o);
     if (PyErr_Occurred())
       return {};
+    // A live card may add device limits after the twelve rate/profile fields.
+    counts::Resources resources;
+    if (m.size() == 17) {
+      auto positive = [&](int i) { return std::max(0, m.at<int>(i)); };
+      if (const int shared = positive(12))
+        resources.capacity.shared = shared;
+      resources.capacity.optin = positive(13);
+      resources.capacity.blocks = positive(14);
+      resources.reserved = positive(15);
+      resources.per_block = positive(16);
+    }
     return card::Machine{m.at<double>(0), m.at<double>(1), m.at<double>(2),  m.at<double>(3),
                          m.at<double>(4), m.at<double>(5), m.at<double>(6),  m.at<double>(7),
-                         m.at<double>(8), m.at<double>(9), m.at<double>(10), m.at<double>(11)}
+                         m.at<double>(8), m.at<double>(9), m.at<double>(10), m.at<double>(11),
+                         resources}
         .complete();
   }
 };
@@ -449,9 +461,10 @@ PyObject *counted_new(std::vector<counts::Factor> factors) {
 
 /// 0: plain kernels, 1: line kernels, 2: inside the library's transform, 3: the same
 /// where the transforms along the last axis cancel
-std::vector<counts::Pass> passes(const counts::Operator &op, int way, int64_t processors = 0) {
+std::vector<counts::Pass> passes(const counts::Operator &op, int way, int64_t processors = 0,
+                                 counts::Resources resources = {}) {
   return way == 0   ? counts::plain(op)
-         : way == 1 ? counts::lines(op, processors)
+         : way == 1 ? counts::lines(op, processors, resources)
                     : counts::callbacks(op, way == 3);
 }
 std::vector<host::Trip> trips(const counts::Operator &op, int way, int64_t threads) {
@@ -467,8 +480,13 @@ PyObject *counted_trips(const counts::Operator &op, int way, int64_t threads) {
 PyObject *counted_on_card(const counts::Operator &op, int way, card::Machine m) {
   if (PyErr_Occurred())
     return nullptr;
-  return object(card::seconds(passes(op, way, int64_t(m.processors)), m) +
+  return object(card::seconds(passes(op, way, int64_t(m.processors), m.resources), m) +
                 (way == 0 ? 0 : card::GENERATED));
+}
+PyObject *counted_cached(const counts::Operator &op, card::Machine m) {
+  if (PyErr_Occurred())
+    return nullptr;
+  return object(counts::lines(op, int64_t(m.processors), m.resources).size() == 1);
 }
 PyObject *counted_on_host(const counts::Operator &op, int way, host::Processor m,
                           host::Reached reached) {
@@ -546,6 +564,7 @@ PyMethodDef counted_methods[] = {
     python<counted_passes>("passes", "passes(way, processors): a card's"),
     python<counted_trips>("trips", "trips(way, threads): a processor's"),
     python<counted_on_card>("on_card", "on_card(way, machine): seconds"),
+    python<counted_cached>("cached", "cached(machine): a single pass in cache"),
     python<counted_on_host>("on_host", "on_host(way, processor, reached): seconds"),
     python<counted_host_volumes>("host_volumes", "host_volumes(coils, threads): bytes a "
                                  "processor's line kernel holds"),

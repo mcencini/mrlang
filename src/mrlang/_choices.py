@@ -105,9 +105,16 @@ def seconds(passes: list[_counts.Pass], m: Machine, generated: bool = False) -> 
     return extension().card_seconds(tuple(passes), _numbers(m), generated)
 
 
+@dataclass(frozen=True)
+class _Device(Machine):
+    # Queried capacities must not scale with rates or enter calibration profiles.
+    limits: tuple[int, ...] = ()
+
+
 def _numbers(m: Machine) -> tuple[float, ...]:
     """A card as the planner takes it."""
-    return tuple(getattr(m, f.name) for f in fields(Machine))
+    profile = tuple(getattr(m, f.name) for f in fields(Machine))
+    return profile + m.limits if isinstance(m, _Device) else profile
 
 
 # --- the machine ------------------------------------------------------------
@@ -373,7 +380,20 @@ def _reached(m: Machine, kind: str) -> Machine:
 
 def machine(device: torch.device) -> Machine:
     """What passes of real operators do in a second on ``device``."""
-    return _reached(raw(device), device.type)
+    rates = _reached(raw(device), device.type)
+    if device.type != "cuda" or not torch.cuda.is_initialized():
+        return rates
+    from . import _cuda_target
+
+    limits = _cuda_target.facts(_cuda_target.index(device))["limits"]
+    names = (
+        "shared_per_sm",
+        "shared_optin",
+        "blocks_per_sm",
+        "reserved_per_block",
+        "shared_per_block",
+    )
+    return _Device(*_numbers(rates), limits=tuple(limits[key] or 0 for key in names))
 
 
 # --- the choice -------------------------------------------------------------

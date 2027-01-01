@@ -457,8 +457,19 @@ inline std::vector<Pass> lines(const Operator &op) {
 /// What a processor of a card does in a kernel that keeps a plane in the cache, beside
 /// what it does in a pass of a line kernel (A40: 9.7e9 of 1.31e10 steps x points a second).
 constexpr double IN_PLANES = 0.74;
-/// Shared memory a processor gives its blocks (fitted.h; more on some cards).
-constexpr size_t SHARED = planes::ROOM;
+/// Device limits travel separately from calibrated rates. The default
+/// reproduces the offline model for estimates with no live device.
+struct Resources {
+  planes::Capacity capacity = {};
+  int reserved = 0;
+  int per_block = 0;
+
+  int held(double bytes) const { return capacity.held(bytes, reserved); }
+  size_t available() const {
+    const int limit = capacity.optin > 0 ? capacity.optin : int(planes::OPT_IN);
+    return size_t(std::max(0, std::min(limit, capacity.shared - reserved)));
+  }
+};
 
 /// The one pass of a flat normal operator whose slices stay in the cache of a card with so
 /// many processors (runtime/cuda/lines/plane.cuh), if that is how it runs: `lines` are its
@@ -471,7 +482,7 @@ constexpr size_t SHARED = planes::ROOM;
 /// coils between them 192 x 192^2 took 7 and 16 % more, as their half-done planes, 3.4 MiB,
 /// no longer stay in the cache beside the maps that are read meanwhile.
 inline std::optional<Pass> plane(const Operator &op, const std::vector<Pass> &lines,
-                                 int64_t processors) {
+                                 int64_t processors, Resources resources = {}) {
   if (processors <= 0 || op.spatial != 2 || lines.size() != 3)
     return {};
   const Link *first = nullptr;
@@ -498,7 +509,8 @@ inline std::optional<Pass> plane(const Operator &op, const std::vector<Pass> &li
   if (items * coils < 2)
     return {};
   const planes::Slices s{size_t(n0), size_t(n1), size_t(P0), size_t(P1), size_t(count), size_t(items)};
-  const auto a = planes::best(s, size_t(processors), [](size_t room) { return int(SHARED / room); });
+  const auto a = planes::best(s, size_t(processors),
+                              [&](size_t room) { return resources.held(double(room)); });
   if (!a)
     return {};
   Pass p;
@@ -514,7 +526,7 @@ inline std::optional<Pass> plane(const Operator &op, const std::vector<Pass> &li
 /// image and maps, are turned in front of their planes, taken through the cache, and the
 /// result is turned back.
 inline std::vector<Pass> ahead(const Operator &op, const std::vector<Pass> &lines,
-                               int64_t processors) {
+                               int64_t processors, Resources resources = {}) {
   const Factor &maps = op.factors.front();
   if (processors <= 0 || op.spatial != 3 || lines.size() != 3 || maps.kind != Kind::Maps ||
       op.factors.back().kind != Kind::Maps || op.image().size() != 3)
@@ -531,7 +543,8 @@ inline std::vector<Pass> ahead(const Operator &op, const std::vector<Pass> &line
   const Shape &image = op.image();
   const int64_t n0 = image[0], n1 = image[1], nx = image[2], coils = op.long_shape().front();
   const planes::Slices s{size_t(n0), size_t(n1), size_t(n0), size_t(n1), 1, size_t(nx)};
-  const auto a = planes::best(s, size_t(processors), [](size_t room) { return int(SHARED / room); });
+  const auto a = planes::best(s, size_t(processors),
+                              [&](size_t room) { return resources.held(double(room)); });
   if (!a || !planes::pays(s, a, size_t(coils), size_t(maps.item)))
     return {};
   const double points = double(n0 * n1 * nx), read = double(coils * maps.item) * points;
@@ -585,7 +598,8 @@ inline std::vector<Pass> strips(const Operator &op, const std::vector<Pass> &lin
 /// The three passes of a volume that is transformed at the image's own size, for the five of
 /// `lines`, if that is how it runs (runtime/cuda/lines/cube.cuh): the second axis goes with
 /// the two others.
-inline std::vector<Pass> cube(const Operator &op, const std::vector<Pass> &lines) {
+inline std::vector<Pass> cube(const Operator &op, const std::vector<Pass> &lines,
+                              Resources resources = {}) {
   if (op.spatial != 3 || lines.size() != 5)
     return {};
   const Shape &wide = op.long_shape();
@@ -596,7 +610,7 @@ inline std::vector<Pass> cube(const Operator &op, const std::vector<Pass> &lines
     if (f.kind == Kind::Matrix)
       return {};
   const auto n = wide.end() - 3;
-  if (!planes::cut_of(size_t(n[0]), size_t(n[1]), size_t(n[2]), planes::OPT_IN))
+  if (!planes::cut_of(size_t(n[0]), size_t(n[1]), size_t(n[2]), resources.available()))
     return {};
   // The ends as they are, and the middle one, whose slabs are whole volumes; each takes a
   // part of the work of the passes left out.
@@ -609,15 +623,15 @@ inline std::vector<Pass> cube(const Operator &op, const std::vector<Pass> &lines
 }
 
 /// The passes of the line kernel on a card with so many processors.
-inline std::vector<Pass> lines(const Operator &op, int64_t processors) {
+inline std::vector<Pass> lines(const Operator &op, int64_t processors, Resources resources = {}) {
   std::vector<Pass> passes = lines(op);
-  if (const auto one = plane(op, passes, processors))
+  if (const auto one = plane(op, passes, processors, resources))
     return {*one};
-  if (auto two = ahead(op, passes, processors); !two.empty())
+  if (auto two = ahead(op, passes, processors, resources); !two.empty())
     return two;
   if (auto three = strips(op, passes); processors > 0 && !three.empty())
     return three;
-  if (auto three = cube(op, passes); processors > 0 && !three.empty())
+  if (auto three = cube(op, passes, resources); processors > 0 && !three.empty())
     return three;
   return passes;
 }

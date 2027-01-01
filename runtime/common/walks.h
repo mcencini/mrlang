@@ -129,7 +129,7 @@ constexpr double FULL = 768;
 inline double busy(double blocks, double threads, double shared, const card::Machine &m) {
   if (!(m.processors > 0))
     return 1;
-  const double fits = std::floor(double(counts::SHARED) / std::max(shared, 1.0));
+  const double fits = m.resources.held(std::max(shared, 1.0));
   const double each = std::max(1.0, std::min(fits, std::floor(FULL / threads)));
   return std::min(1.0, std::min(blocks / m.processors, each) * threads / FULL);
 }
@@ -220,7 +220,9 @@ inline Walk best(const Extents &grid, const std::vector<Step> &steps, double byt
         for (walk.threads = 32; walk.threads < std::min<int64_t>(y * x, 256);)
           walk.threads *= 2;
         walk.seconds = seconds(grid, steps, bytes, around, m, walk);
-        if (walk.shared <= ROOM && (found.tile.empty() || walk.seconds < found.seconds))
+        const auto limit = m.resources.per_block > 0 ? m.resources.per_block : ROOM;
+        if (walk.shared <= limit && m.resources.held(std::max(1.0, double(walk.shared))) &&
+            (found.tile.empty() || walk.seconds < found.seconds))
           found = walk;
       }
   return found;

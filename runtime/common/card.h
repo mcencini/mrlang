@@ -29,6 +29,8 @@ struct Machine {
   double crossing = 6e9; // bytes from page-locked host memory, PCIe 3.0 x8
   double processors = 0; // that run blocks; 0: not known
 
+  counts::Resources resources = {};
+
   Machine complete() const {
     Machine m = *this;
     m.fast = fast ? fast : lines;
