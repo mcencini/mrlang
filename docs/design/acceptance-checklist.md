@@ -865,16 +865,135 @@ requirement. A low-precision path need not become a production default if
 matched-accuracy measurements do not justify it. Existing CPU evidence
 and scoped negative results remain intact.
 
-### Claude's return — residual physical GPU lane
+### Claude's return — Monday 4 January 2027: GPU acceptance and closure
 
-Claude owns the A40 and physical device validation, hardware-dependent
-failure repair, calibration, profiling and tuning, plus the outstanding
-experimental gates and kernel retirement when permitted. On return,
-consume the current ledger and exact runnable workloads rather than repeat
-CPU work or expand requirements. Coordinate files and shared interfaces
-with Codex if the CPU list is not yet exhausted. A new GPU failure may
-require implementation repair; that does not make a known offline gap
-an acceptable handoff.
+Matteo assigns Claude primary development responsibility when the weekly
+limit resets on Monday morning (Rome). Read #151, this ledger and its
+linked offline evidence, all active parent issues and outstanding PRs.
+The Codex completion check marks above cover scoped offline work, not
+physical execution or universal architecture completion. Reconcile current
+main against the handoff and coordinate any remaining offline tasks with
+Codex. Claude owns the A40 and physical GPU validation, observed failure
+repair, calibration, profiling, tuning and acceptance. Codex may help with
+independent CPU work and retains the independent #412 judge role.
+
+**Objective:** one continuous, dependency-aware completion assignment,
+not a new roadmap expansion or a succession of permission requests.
+Maintain the existing shared ledger and one coordinated GPU queue. Use
+focused PRs, parallel independent CPU tasks and existing CI/review rules.
+Continue around builds, CI, blocked measurements and judge review. Pause
+for Matteo only for a genuine scientific/scope decision, unavailable
+resource or required authorization.
+
+#### Execution sequence and deliverables
+
+- Establish a reliable GPU baseline on current main: rebuild matching
+  compiler, call, solver, line, CUDA and NUFFT libraries and full release
+  artifacts together; verify ABI, build identity and actual execution
+  paths. Run the previously skipped hardware regressions, compiler-free
+  installation checks, numerical references, odd shapes, layouts, memory
+  budgets, concurrent streams, allocator pressure and lifetime controls.
+  Fix general causes of wrong answers, invalid memory use, unreported
+  fallback, broken ABI or concurrency before interpreting performance.
+- **Prioritize #259 and #290 for closure.** Run the six documented
+  unrestricted and constrained comparisons, with explicit locks,
+  independently computed residuals, iteration and operator counts,
+  setup/tuning, synchronized first/warm calls, host/device peaks including
+  non-PyTorch allocations. Meet the original gates and close each parent
+  independently when justified. If not, repair or document a specific
+  blocker; negative evidence can resolve conditional investigations only.
+- **Complete all 15 residual numbered cross-target rows** (as of this
+  handoff; recompute from the unchanged baseline and current evidence).
+  Use the exact commands, reference tolerances, workload and memory
+  contracts in the preceding matrix and Offline evidence and physical
+  replay, plus the linked per-issue acceptance documents. Do not invent
+  new pass criteria after observing results.
+- #294 (294.02, 294.04): physical finite versus converged solver products,
+  mixed Hessians, branch/checkpoint/replay and independent complete
+  estimation pipelines. Distinguish algorithm and stationary derivatives.
+- #254 (254.05/.07/.08/.14): full compiler-free CUDA packages, FP32,
+  FP16, BF16, scaled INT8 experiments, actual Tensor Core instruction
+  evidence where claimed, wide accumulation, near-tie rescoring,
+  conservative exclusion/exhaustive fallback, numerical contracts and
+  matched end-to-end time/peak. Keep wide precision where preferable;
+  never select a low-precision default merely because a path exists.
+- #287 (287.02/.05): generated device stencils, all supported adjoints,
+  boundaries, decimation, time blocking and shared-memory halos; measure
+  equivalent direct/separable/transform paths and resolve staged #1052.
+- #173 (173.03/.04/.05): real runtime ownership, atomics, synchronization,
+  streams, retirement, numerical bounds, moments and uncertainty.
+  Static premises, negative controls and physical tests complement
+  each other; absence of observed races is not a universal proof.
+- #412 (412.01/.02/.06/.07): actual launch provenance, target queries,
+  resource estimates, calibration identity/invalidation, packaging,
+  execution and memory accounts. Repair general faults; keep independent
+  acceptance separate, under the explicit rules below.
+- **Finish #151 architectural acceptance.** Replay all documented
+  base-versus-candidate workloads for native layout/order/slabs, solver
+  lists, copies and reductions, composable encoding and sampling/map
+  passes, fused priors, real/high-rank transforms, motion and gradients,
+  training, simulation, RF and pools. Confirm that comparison arms
+  exercise distinct routes; identical fallbacks are not parity evidence.
+  Resolve genuine architectural failures revealed by the GPU. Keep
+  production defaults and staged PRs unchanged until their required
+  numerical, time and memory checks pass.
+- **Qualify a new #412 candidate** once the agreed development artifacts
+  are independently reviewed. Run the full three-start development
+  campaign on that exact candidate; publish all raw rows, clocks,
+  provenance and proposed freeze. Only the independent judge can approve
+  the freeze, draw and final release. Continue other validation meanwhile.
+- **Only after the required #412 final pass**, compare and retire
+  handwritten kernels family by family on actual hardware. Apply the
+  existing numerical, memory and parity/justified-gap rules; profile
+  remaining losses, improve general compiler mechanisms rather than
+  tuning by named product. Do not introduce new handwritten kernels or
+  catalogue entries. No retirement based on offline or shared fallback
+  evidence.
+- **Review and close eligible trackers continuously.** Inspect original
+  criteria for each in-scope issue, including subordinates, not just
+  the seven parents. Link merged evidence or approved scope decisions;
+  distinguish CPU coverage, GPU correctness, performance and parent gates.
+  Keep unresolved requirements explicit. Do not allow reliance on #151
+  as a reason to postpone otherwise justified closure.
+
+#### Measurement and integration discipline
+
+The A40 is the primary card. Schedule one timed GPU workload at a time,
+isolate other device activity and record overlaps; avoid profiling jobs
+concurrently with timing. Use idle CPU resources for independent analysis,
+references, proofs, compilation and CI without contaminating GPU timing.
+Report exact source and library hashes, build/toolchain/driver/device
+identity, seeds, route selection and raw rows, including refusals, skipped
+or failed cases and numerical uncertainty. Use matched baselines, fresh
+processes where required, synchronized timing, separate setup and
+steady-state counts and actual overlapping allocator/driver peaks. Do not
+add backing allocations and their tensor suballocations or treat logical
+workspaces as observed peaks. Keep profiling latency separate from
+unprofiled comparisons. Preserve all original contractual tolerances
+and user locks; do not cherry-pick or silently retry failing final cases.
+
+Use RTX 4060 or other available hardware when required for an agreed scope.
+The #412 verdict remains A40-only under the current agreement; AMD/Metal
+and physical multi-device/scanner evidence stay separate unless available
+and required. Record unavailable targets without claiming validation.
+
+#### Completion and handoff back to Matteo
+
+Continue until no actionable in-scope validation, optimization or repair
+remains; all eligible issues are closed; #151 architecture has its
+required physical correctness, memory and performance evidence; #412 has
+an independent verdict (pass only if supported); eligible kernels have
+been retired under their gates; and remaining blockers or scope limits
+are explicit. A failed gate triggers general repair and a valid new
+qualification where needed, while other independent tasks progress.
+If the weekly quota, equipment, mandatory review or scientific decision
+blocks progress, publish one prioritized residual list with exact commit,
+reproducer, acceptance requirement and reason. Do not claim completion
+just because one PR, experiment or phase has ended.
+
+Defer speculative #297 expansion, frontend/API redesign, new roadmap
+issues and broad documentation work. Existing required functionality and
+original acceptance criteria are not deferred by this instruction.
 
 ### #412 independence and closure
 
@@ -889,12 +1008,18 @@ provenance; the next candidate needs its own three-start development
 qualification and judge-approved freeze. Runner/scorer proposals require
 independent review; no change to frozen artifacts is authorized here.
 
-For **412.07**, the [proposed development runner and scorer](https://github.com/mcencini/mrlang/issues/412#issuecomment-8261715296)
-are pending independent review. The runner at 35aeb442 was checked
-against the posted SHA-256. Use only a reviewed runner, its dependencies
-and the published development manifest in a separate candidate checkout.
-If either artifact changes, obtain the judge's reviewed identity before
-using it. The commands below are for that development replay only.
+For **412.07**, the [earlier development runner and scorer](https://github.com/mcencini/mrlang/issues/412#issuecomment-8261715296)
+were subsequently [withdrawn by their author](https://github.com/mcencini/mrlang/issues/412#issuecomment-8262666547)
+after further off-grid reference and timing-isolation findings. The
+[stable bin ordering measurements](https://github.com/mcencini/mrlang/issues/412#issuecomment-8264768895)
+are development evidence, not a fresh approval, and retain the disclosed
+double-precision discrepancy. Prepare replacement artifacts for independent
+review; no new development qualification with the withdrawn runner is
+authorized. The runner at 35aeb442 was checked against its posted SHA-256;
+the following commands are retained **only as historical documentation,
+not instructions to execute**. Use only newly reviewed artifact identities,
+matching dependencies and the published development manifest in the
+separate candidate checkout.
 
 ```bash
 set -e
@@ -906,8 +1031,8 @@ python "$runner" "$out/pilot.jsonl" --manifest "$DEV_MANIFEST" --device cuda --o
   --starts 1 --only c00-53,c00-55,c10-54,c10-55 --public
 ```
 
-Only after reviewing pilot references, clocks, input digests, replay
-and cold peaks, run `python "$runner" "$out/dev.jsonl" --manifest "$DEV_MANIFEST" --device cuda --of A40 --starts 3 --public`.
+Historically, the proposed next step after reviewing pilot references,
+clocks, input digests, replay and cold peaks was `python "$runner" "$out/dev.jsonl" --manifest "$DEV_MANIFEST" --device cuda --of A40 --starts 3 --public`.
 Retain all rows, refusals, companion run files and unchanged library
 hashes. The proposed isolated 16-call reference and scoring changes
 require independent audit. The [historical replay](scheduling-acceptance.md)
