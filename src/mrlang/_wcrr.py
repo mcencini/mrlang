@@ -303,6 +303,8 @@ class WCRR(nn.Module):
             x.device.type in ("cpu", "cuda")
             and self._pad == 1
             and pairs == [(2, 4), (4, 8), (8, 16)]
+            and x.dtype == torch.float32
+            and all(p.dtype == torch.float32 for p in self.parameters())
             and network_library(x.device.type) is not None
         )
 
@@ -356,7 +358,7 @@ class _Placed(NamedTuple):
 
 
 def _placed(tables, turns) -> list[list[_Placed]]:
-    taps = torch.arange(27, dtype=torch.int32).view(3, 3, 3)
+    taps = torch.arange(27, dtype=torch.int32, device="cpu").view(3, 3, 3)
     taps = [taps if t is None else taps.rot90(-1, t) for t in turns]
     taps = torch.stack((taps * 4)[:4]).contiguous()
     everything = torch.cat([w.flatten() for w in tables])
@@ -388,7 +390,7 @@ class _Filters:
         (channel, z, y, x) for PyTorch."""
         shape, c = (count, *self.plane), self.widths[step]
         shape = (*shape, c) if self.compiled else (c, *shape)
-        return torch.empty(shape, device=self.device)
+        return torch.empty(shape, device=self.device, dtype=self.net.beta.dtype)
 
     def _planes(self, a, start: int, count: int):
         return a.narrow(0 if self.compiled else 1, start, count)
@@ -413,15 +415,18 @@ class _Filters:
             share,
             int(add),
         )
-        self._run("filter3", *call)
+        # The orientation table is passed by value on the host. The
+        # coefficient bank itself is read by an asynchronous device copy.
+        bank = weights.all if isinstance(weights, _Placed) else weights
+        self._run("filter3", *call, owners=(a, into, bank, settings, values))
 
-    def _run(self, name: str, *call) -> None:
+    def _run(self, name: str, *call, owners) -> None:
         kind = self.device.type
         run = getattr(network_library(kind), f"mrlang_{kind}_{name}")
         if kind == "cpu":
             run(*call, torch.get_num_threads())
         else:
-            with _stream(self.device) as stream:
+            with _stream(self.device, *owners) as stream:
                 _check(run(*call, stream))
 
 
@@ -631,7 +636,13 @@ class _Bent(_Rolling):
         if self.compiled:
             at = (None if t is None else t.data_ptr() for t in (u, v, curved))
             count = math.prod(v.shape[:3])
-            self._run("turn_on", *at, count, self.settings.data_ptr())
+            self._run(
+                "turn_on",
+                *at,
+                count,
+                self.settings.data_ptr(),
+                owners=(u, v, curved, self.settings),
+            )
         else:
             scale = self.scale.flatten()[:, None, None, None]
             steep, near = _bends(u * scale, self.beta)
@@ -707,7 +718,7 @@ class _Pull(_Filters):
             of_weights, of_levels = _ROWS[self.device.type]
             self.levels = beta.new_zeros(of_levels, 2 + self.scales.numel())
             self.sums = [w.new_zeros(of_weights, w.numel()) for w in weights] if self.of_weights else []  # fmt: skip # noqa: E501
-            taps = torch.arange(27, dtype=torch.int32).view(3, 3, 3)
+            taps = torch.arange(27, dtype=torch.int32, device="cpu").view(3, 3, 3)
             self.turned = [
                 (taps if t is None else taps.rot90(-1, t)).contiguous()
                 for t in self.net._turns
@@ -789,7 +800,16 @@ class _Pull(_Filters):
             rows = self.sums[i]
             shape = (ctypes.c_int64 * 5)(*self.widths[i : i + 2], *d.shape[:3])
             turned = self.turned[turn].data_ptr()
-            self._run("weights3", a.data_ptr(), d.data_ptr(), shape, turned, rows.data_ptr(), len(rows))  # fmt: skip # noqa: E501
+            self._run(
+                "weights3",
+                a.data_ptr(),
+                d.data_ptr(),
+                shape,
+                turned,
+                rows.data_ptr(),
+                len(rows),
+                owners=(a, d, rows),
+            )
             return
         g = torch.nn.grad.conv3d_weight(a[None], total.shape, d[None], padding=(0, pad, pad))  # fmt: skip # noqa: E501
         axes = self.net._turns[turn]
@@ -824,7 +844,18 @@ class _Pull(_Filters):
         if self.compiled:  # in place
             count, rows = math.prod(u.shape[:3]), self.levels
             at = None if v is None else v.data_ptr()
-            self._run("bend_and_sum", u.data_ptr(), at, count, self.settings.data_ptr(), energy, share, rows.data_ptr(), len(rows))  # fmt: skip # noqa: E501
+            self._run(
+                "bend_and_sum",
+                u.data_ptr(),
+                at,
+                count,
+                self.settings.data_ptr(),
+                energy,
+                share,
+                rows.data_ptr(),
+                len(rows),
+                owners=(u, v, self.settings, rows),
+            )
             return u, v
         s = self.scales.flatten()[:, None, None, None]
         axes = (1, 2, 3)

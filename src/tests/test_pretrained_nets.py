@@ -165,7 +165,7 @@ class Card:
     """WCRR's kernel for a card, run on the host in place of the host's own."""
 
     def __init__(self, folder):
-        lib = card_on_host.library("potential.cuh", folder)
+        self.lib = lib = card_on_host.library("potential.cuh", folder)
         ptr, f32, num = ctypes.c_void_p, ctypes.c_float, ctypes.c_int
         for name, given in (
             ("filter3", [ptr] * 7 + [f32, num]),
@@ -194,6 +194,35 @@ def test_the_kernel_of_a_card(tmp_path, monkeypatch):
     monkeypatch.setattr(net, "planes", lambda *_: 4)
     want = recorded_whole(net, x, 0.03)
     card = Card(tmp_path)
+    # Reject bad launch metadata before any access to a device allocation.
+    dims = (ctypes.c_int64 * 8)(2, 4, 3, 5, 7, 0, 0, 1)
+    taps = (ctypes.c_int32 * 108)(*list(range(27)) * 4)
+    a, b, w = ((ctypes.c_float * 10000)() for _ in range(3))
+
+    def refused():
+        error = card.lib.mrlang_cuda_filter3(
+            a, b, w, dims, taps, None, None, 1.0, 0, None
+        )
+        assert error == b"invalid argument"
+
+    for position, bad in [
+        (2, 2**32),
+        (3, 2**31 - 1),
+        (4, 0),
+        (5, 100000),
+        (6, -1),
+        (7, 0),
+    ]:
+        previous, dims[position] = dims[position], bad
+        refused()
+        dims[position] = previous
+    taps[26] = 0
+    assert (
+        card.lib.mrlang_cuda_weights3(a, b, dims, taps, w, 1, None)
+        == b"invalid argument"
+    )
+    taps[26] = 27
+    refused()
     monkeypatch.setattr(_wcrr, "network_library", lambda kind: card)
     monkeypatch.setattr(_wcrr, "_on_card", lambda device: True)
     for a, b in zip(net.both(x, 0.03), want, strict=True):

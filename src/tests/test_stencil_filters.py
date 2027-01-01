@@ -39,33 +39,42 @@ def test_wcrr(tmp_path, monkeypatch):
     x = torch.randn(1, 2, 3, 4, 5, requires_grad=True)
     sigma = torch.tensor(0.055, requires_grad=True)
     op = mr.as_stencil(net)
-    with mr.build_stencils(tmp_path / "learned"):
+    with mr.build_stencils(tmp_path / "learned", kinds=("cpu", "cuda")):
         op.energy(x, sigma)
     monkeypatch.setenv("MRLANG_JIT", "0")
     with mr.use_stencils(tmp_path / "learned"):
-        actual = op.both(x, sigma)
-        beta, scale = net._levels(x, sigma)
-        ref = net._all_at_once(x, beta, scale, net._weights(), True, True)
-        torch.testing.assert_close(actual, ref, rtol=1e-4, atol=2e-6)
-        args = (x, sigma, *net.parameters())
+        _check_learned(net, x, sigma)
+        if torch.cuda.is_available():
+            monkeypatch.setattr(torch.backends.cudnn, "allow_tf32", False)
+            _check_learned(
+                net.cuda(),
+                x.detach().cuda().requires_grad_(),
+                sigma.detach().cuda().requires_grad_(),
+            )
 
-        def pull(pair):
-            e, g = pair
-            return torch.autograd.grad(e.sum() + g.square().sum(), args)
 
-        torch.testing.assert_close(pull(actual), pull(ref), rtol=1e-4, atol=2e-5)
+def _check_learned(net, x, sigma):
+    op = mr.as_stencil(net)
+    actual = op.both(x, sigma)
+    beta, scale = net._levels(x, sigma)
+    ref = net._all_at_once(x, beta, scale, net._weights(), True, True)
+    torch.testing.assert_close(actual, ref, rtol=1e-4, atol=2e-6)
+    args = (x, sigma, *net.parameters())
 
-        prior = mr.priors.SmoothPrior(op, 0.125, sigma)
-        image = torch.complex(x[:, 0], x[:, 1])
-        torch.testing.assert_close(
-            prior(image), ref[0].sum() * 0.125, rtol=1e-4, atol=2e-6
-        )
-        torch.testing.assert_close(
-            prior.gradient(image),
-            torch.complex(ref[1][:, 0], ref[1][:, 1]) * 0.125,
-            rtol=1e-4,
-            atol=2e-6,
-        )
+    def pull(pair):
+        e, g = pair
+        return torch.autograd.grad(e.sum() + g.square().sum(), args)
+
+    torch.testing.assert_close(pull(actual), pull(ref), rtol=1e-4, atol=2e-5)
+    prior = mr.priors.SmoothPrior(op, 0.125, sigma)
+    image = torch.complex(x[:, 0], x[:, 1])
+    torch.testing.assert_close(prior(image), ref[0].sum() * 0.125, rtol=1e-4, atol=2e-6)
+    torch.testing.assert_close(
+        prior.gradient(image),
+        torch.complex(ref[1][:, 0], ref[1][:, 1]) * 0.125,
+        rtol=1e-4,
+        atol=2e-6,
+    )
 
 
 def test_refuse_noncentred():
