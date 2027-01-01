@@ -224,3 +224,11 @@ def test_a_process_shares_nothing_of_our_c_plus_plus_library():
         names = [line.split() for line in done.stdout.splitlines()]
         shared = [name for _, kind, name in names if kind == "u"]
         assert not [name for name in shared if "mrlang" not in name], path.name
+
+
+def test_release_check_covers_all_fast_signatures(monkeypatch):
+    tools = pathlib.Path(__file__).resolve().parents[2] / "tools"
+    monkeypatch.syspath_prepend(str(tools))
+    build_lines = pytest.importorskip("build_lines")
+    check = pytest.importorskip("check_precision_cuda")
+    assert sorted(check.fast_forms()) == sorted(build_lines.FAST)
