@@ -333,3 +333,43 @@ cold operators were zero. Peak RSS before cold checks was 293.1 / 291.9
 MiB. Cold startup including the first call was 1008 / 2271 ms in separate
 processes under contention. These timings show the skipped work, with
 no general speedup claim. Misses still pay to read and key the operands.
+
+### Admission between a parent edit and its next normal
+
+When the caller keeps the encoding and asks for its normal after an edit,
+the obsolete normal used to release the packed array immediately. The
+encoding can now keep just that array until its next normal. There is
+one such offer per execution context, local to the originating handle.
+The memory planner has only a weak reference. No numerical lookup by key
+across owners, disk persistence or extra budget is involved.
+
+`budget::retain` checks the CPU room after headroom and the requested
+budget. The estimate includes the candidate storage, another copy on a
+miss, checks of the input arrays, and complex-double space for the
+forward intermediates. Reuse must save more estimated traffic than the
+operand check costs, weighting saved work by the observed hit rate with
+one prior hit and one prior miss. This is a byte-traffic model, not a
+timing calibration. It estimates tensor payloads only. Resident
+interpreter, allocator, plan metadata and library scratch still count
+toward process RSS.
+
+A new accepted offer replaces the previous one. Entering or leaving a
+memory scope, a manual CPU workspace claim, a CPU solver reservation,
+`mr.release(encoding)`, a subsequent renewal or dropping the owner can
+discard the idle offer. Active readers retain their tensors. Reuse checks
+the generation again at consumption. `encoding._kept["idle"]` exposes
+the decision in `.status` and candidate bytes in `.size`. With an older
+native binding admission is disabled.
+
+```sh
+for room in 2MiB 64MiB; do
+  OMP_NUM_THREADS=1 python -m bench.point_updates --parent --repeat 7 --size 48 --budget "$room"
+done
+```
+
+At 48 by 64 with six coefficients and seventeen frames, the 516,096-byte
+candidate was declined at 2 MiB. At 64 MiB a map edit consumed it, and
+mask and basis edits missed. Each check against a fresh operator had
+relative L2 error zero. Median map edit plus application took 10.51 and
+9.28 ms respectively on a shared CPU. The budgets differ, so this tests
+placement and correctness, without establishing a performance win.
