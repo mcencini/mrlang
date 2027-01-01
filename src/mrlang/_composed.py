@@ -855,7 +855,7 @@ class Composed(LinearOperator):
             return None
         if "launch" not in self._kept and self.called is None:  # a card's
             given = self._lib, self._passes, self.ishape, self.oshape, device
-            self._kept["launch"] = _call.passes_launch(*given)
+            self._kept["launch"] = _call.passes_launch(*given, owners=self._held)
         if "launch" not in self._kept:
             fn, words, slot = self.called
             kernel = types.SimpleNamespace(line=fn, plain=None)

@@ -298,7 +298,7 @@ def _launch(specs, weights, chosen, device):
             words += _call.memref(w)
         out = some[-1].output_shape
         steps.append((fn, words + _call.blank(out), len(words), out))
-    return _call.launch(steps, specs[0].shape, specs[0].dtype, device)
+    return _call.launch(steps, specs[0].shape, specs[0].dtype, device, owners=weights)
 
 
 def _walks(x, specs, weights, chosen):

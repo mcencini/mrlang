@@ -291,6 +291,7 @@ struct Plan {
   void (*clear)() = nullptr; // a card's error state
   const char *(*error)() = nullptr;
   Ref current; // torch.cuda.current_device
+  Ref borrow;  // CUDA launch addresses, including calls via Ready::attempt
 
   /// One more product of a line kernel, or of the kernel that stands in for it
   /// (_runtime.LINE_CALLS); an error for any other answer.
@@ -321,6 +322,29 @@ struct Plan {
   /// added to `out` if the last kernel can; what comes back is another array if
   /// it cannot.
   PyObject *run(PyObject *x, PyObject *out, bool spend, bool add) const {
+    if (!borrow)
+      return submit(x, out, spend, add);
+    Ref finish(PyObject_CallFunctionObjArgs(borrow.get(), x, out ? out : Py_None, nullptr));
+    if (!finish)
+      return nullptr;
+    if (finish.get() == Py_None)
+      return submit(x, out, spend, add);
+    Ref result(submit(x, out, spend, add));
+    // A side stream may need to wait for work already queued even on failure.
+    if (!result) {
+      PyObject *type, *value, *trace;
+      PyErr_Fetch(&type, &value, &trace);
+      Ref done(PyObject_CallFunctionObjArgs(finish.get(), Py_None, nullptr));
+      if (!done)
+        PyErr_Clear();
+      PyErr_Restore(type, value, trace);
+      return nullptr;
+    }
+    Ref done(PyObject_CallFunctionObjArgs(finish.get(), result.get(), nullptr));
+    return done ? result.release() : nullptr;
+  }
+
+  PyObject *submit(PyObject *x, PyObject *out, bool spend, bool add) const {
     Ref at = Ref::borrowed(x);
     bool failed;
     int64_t from = address(x, failed);
@@ -587,6 +611,13 @@ PyObject *run(const Plan &plan, PyObject *x, PyObject *out, bool spend, bool add
   return plan.run(x, out == Py_None ? nullptr : out, spend, add);
 }
 
+PyObject *borrow(Plan &plan, PyObject *before) {
+  if (plan.borrow)
+    return PyErr_Format(PyExc_RuntimeError, "CUDA launch already bound");
+  plan.borrow = Ref::borrowed(before);
+  return none();
+}
+
 PyObject *attempt(const Plan &plan, PyObject *x) {
   const int yes = plan.plain(x);
   if (yes < 0)
@@ -760,6 +791,7 @@ template <auto F> PyObject *made(PyTypeObject *type, PyObject *args, PyObject *)
 PyTypeObject *launch_type; // set when the module is made
 
 PyMethodDef launch_methods[] = {
+    python<borrow>("borrow", "borrow(before): protect the addresses before every submission"),
     python<run>("run", "run(x, out, spend, add): the kernels on x, contiguous and of the planned "
                        "kind, which may be written over with spend; into out unless None, added "
                        "to it with add, or another array comes back"),

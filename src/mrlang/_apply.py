@@ -948,6 +948,9 @@ def _launch(
         (_starts(s), *(s.op.called[1:] if s.fn is None else s.words(device, held)), o)
         for s, o in zip(plan.steps, onto, strict=True)
     ]
+    if device.type == "cuda":
+        owners = [*held, *(w for step in plan.steps for w in step.made or ())]
+        return _call.launch(steps, into, dtype, device, owners=owners)
     return _call.launch(steps, into, dtype, device)
 
 
