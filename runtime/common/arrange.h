@@ -61,6 +61,57 @@ inline std::vector<int64_t> active_ramps(const Shape &shape, const Shape &axes,
   return active;
 }
 
+/// Split a separable transform into consecutive views of the same flat array.
+/// The line passes have three spatial axes. Keep as many transformed axes as
+/// fit, counting each intervening or trailing batch as one spatial axis.
+/// All preceding dimensions are a single batch outside the grid.
+inline std::vector<std::pair<Shape, Shape>> transform_stages(const Shape &shape,
+                                                             const Shape &axes) {
+  int64_t entries = 1;
+  for (auto length : shape) {
+    if (length <= 0 || entries > std::numeric_limits<int64_t>::max() / length)
+      throw std::invalid_argument("invalid transform shape");
+    entries *= length;
+  }
+  int64_t last = -1;
+  for (auto axis : axes) {
+    if (axis <= last || axis >= int64_t(shape.size()))
+      throw std::invalid_argument("invalid transform axes");
+    last = axis;
+  }
+
+  std::vector<std::pair<Shape, Shape>> stages;
+  for (size_t end = axes.size(); end;) {
+    size_t start = end;
+    int64_t right = int64_t(shape.size());
+    int dims = 0;
+    while (start && dims + 1 + (axes[start - 1] + 1 < right) <= 3) {
+      auto axis = axes[--start];
+      dims += 1 + (axis + 1 < right);
+      right = axis;
+    }
+    Shape view, transformed;
+    int64_t at = 0;
+    auto batch = [&](int64_t stop) {
+      if (at < stop) {
+        int64_t width = 1;
+        while (at < stop)
+          width *= shape[at++];
+        view.push_back(width);
+      }
+    };
+    for (size_t j = start; j < end; ++j) {
+      batch(axes[j]);
+      transformed.push_back(int64_t(view.size()));
+      view.push_back(shape[at++]);
+    }
+    batch(int64_t(shape.size()));
+    stages.emplace_back(std::move(view), std::move(transformed));
+    end = start;
+  }
+  return stages;
+}
+
 /// Unit axes common to every edge of a product, counted from the right
 /// because maps can introduce leading coil axes. Strip outer axes first so
 /// subsequent offsets remain valid. No transform may lose its last axis.

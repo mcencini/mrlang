@@ -1104,6 +1104,7 @@ PyMethodDef functions[] = {
     answers<mrlang::arrange::volume_orders>("volume_orders", "volume_orders(rank, axes, automatic): "
                                                             "candidate plane permutations"),
     python<bind_family>("bind_family", "Bind a summed layout and decide when to try frames"),
+    answers<arrange::transform_stages>("transform_stages", "Views for separable line passes"),
     answers<arrange::unit_axes>("unit_axes", "Unit axes removable across all product edges"),
     python<bind_frames>("bind_frames", "Select and bind an independent axis or original frames"),
     python<direct_parts>("direct_parts", "Whether a solver should run directly over the parts"),
