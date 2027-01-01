@@ -1,0 +1,298 @@
+PR 1049 (ea2f1c59) against 6ea90f8a (main12): three paired runs each; peaks are PyTorch's count only.
+192^3, 8 coils, image known to be real, ADMM, total variation: 3+3 runs, main 39.97 (39.94-39.97), pr 42.15 (42.11-42.2) ms, +5.45%; peak 284.5 / 298.0 MiB; first 444 / 461 ms; clock ['1740']
+192^3, 8 coils, image known to be real, FISTA, L1: 3+3 runs, main 5.159 (5.156-5.161), pr 4.946 (4.942-4.952) ms, -4.13%; peak 216.0 / 162.0 MiB; first 163 / 156 ms; clock ['1740']
+192^3, 8 coils, image known to be real, conjugate gradients: 3+3 runs, main 7.659 (7.653-7.662), pr 7.796 (7.795-7.798) ms, +1.79%; peak 244.0 / 216.0 MiB; first 238 / 237 ms; clock ['1740']
+192^3, 8 coils, image known to be real, ADMM, generalized total variation: 3+3 runs, main 57.47 (57.45-57.48), pr 53.43 (53.42-53.49) ms, -7.02%; peak 676.0 / 622.0 MiB; first 583 / 542 ms; clock ['1740']
+192^3, 8 coils, image known to be real, ADMM, wavelets: 3+3 runs, main 18.65 (18.65-18.66), pr 16.69 (16.69-16.69) ms, -10.50%; peak 378.0 / 324.0 MiB; first 198 / 177 ms; clock ['1740']
+192^3, 8 coils, real image of a known phase, ADMM, total variation: 3+3 runs, main 29.34 (29.32-29.34), pr 29.36 (29.35-29.41) ms, +0.06%; peak 283.5 / 283.5 MiB; first 296 / 296 ms; clock ['1740']
+192^3, 8 coils, complex image, ADMM, total variation: 3+3 runs, main 32.24 (32.24-32.25), pr 32.24 (32.24-32.27) ms, -0.01%; peak 298.0 / 298.0 MiB; first 324 / 324 ms; clock ['1740']
+16 x 256^2, 8 coils, images known to be real, ADMM, total variation: 3+3 runs, main 2.1 (2.099-2.103), pr 3.151 (3.145-3.153) ms, +50.02%; peak 40.0 / 40.0 MiB; first 29 / 40 ms; clock ['1740']
+16 x 256^2, 8 coils, images known to be real, FISTA, L1: 3+3 runs, main 0.4197 (0.4195-0.4201), pr 0.3709 (0.3706-0.3714) ms, -11.63%; peak 32.0 / 24.0 MiB; first 16 / 14 ms; clock ['1740']
+
+All lines of the run:
+main12 6ea90f8aac38a2494c80937582e77f00c1d5869a
+pr1049 ea2f1c596cc24dcbfb1b6e644b4eae571e5cd67c
+04:02:39
+inactive
+active
+ 04:02:39 up 2 days, 19:54,  2 users,  load average: 2.19, 9.81, 10.66
+== trials settled by run 0
+main12 run 0:     in pairs: True
+main12 run 0: {"case": "192^3, 8 coils, image known to be real, ADMM, total variation", "ms_an_iteration": 40.0024, "least": 39.9608, "most": 40.0469, "peak_mib": 286.5, "first_solve_ms": 804.6, "clock_mhz_memory_mhz_celsius": "1740, 7251, 45"}
+main12 run 0: {"case": "192^3, 8 coils, image known to be real, FISTA, L1", "ms_an_iteration": 5.1603, "least": 5.1594, "most": 5.1655, "peak_mib": 216.0, "first_solve_ms": 162.5, "clock_mhz_memory_mhz_celsius": "1740, 7251, 45"}
+main12 run 0: {"case": "192^3, 8 coils, image known to be real, conjugate gradients", "ms_an_iteration": 7.6983, "least": 7.692, "most": 7.7091, "peak_mib": 246.0, "first_solve_ms": 237.7, "clock_mhz_memory_mhz_celsius": "1740, 7251, 46"}
+main12 run 0:     in pairs: False
+main12 run 0: {"case": "192^3, 8 coils, image known to be real, ADMM, generalized total variation", "ms_an_iteration": 57.3762, "least": 57.3418, "most": 57.4161, "peak_mib": 676.0, "first_solve_ms": 583.1, "clock_mhz_memory_mhz_celsius": "1740, 7251, 50"}
+main12 run 0: {"case": "192^3, 8 coils, image known to be real, ADMM, wavelets", "ms_an_iteration": 18.643, "least": 18.6339, "most": 18.6509, "peak_mib": 378.0, "first_solve_ms": 197.0, "clock_mhz_memory_mhz_celsius": "1740, 7251, 50"}
+main12 run 0:     inside: RealPairs.H @ Coils.H @ FFT.H @ Lines @ FFT @ Coils @ RealPairs: (192, 192, 96) -> (192, 192, 96) on cuda: 3 kernels in sequence 1. RealPairs((192, 192, 96) -> (192, 192, 192)) 2. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) 3. RealPairs.H((192, 192, 192) -> (192, 192, 96)) note: what is about the image alone runs around the kernel memory: runs whole (one line kernel walks the entries itself): about 108.0 MiB of working memory, budget 34.76 GiB (43.57 GiB free, a headroom of 20% is left)
+main12 run 0:     RealPart @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ RealPart: (192, 192, 192) -> (192, 192, 192) on cuda: 3 kernels in sequence 1. RealPart((192, 192, 192) -> (192, 192, 192)) 2. Coils.
+main12 run 0: {"case": "192^3, 8 coils, real image of a known phase, ADMM, total variation", "ms_an_iteration": 29.3796, "least": 29.3754, "most": 29.407, "peak_mib": 283.5, "first_solve_ms": 296.8, "clock_mhz_memory_mhz_celsius": "1740, 7251, 49"}
+main12 run 0:     maps and phase after the solves: same bits same bits
+main12 run 0:     inside: RealPairs.H @ Coils.H @ FFT.H @ Lines @ FFT @ Coils @ RealPairs: (192, 192, 96) -> (192, 192, 96) on cuda: 3 kernels in sequence 1. RealPairs((192, 192, 96) -> (192, 192, 192)) 2. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) 3. RealPairs.H((192, 192, 192) -> (192, 192, 96)) note: what is about the image alone runs around the kernel memory: runs whole (one line kernel walks the entries itself): about 108.0 MiB of working memory, budget 34.70 GiB (43.52 GiB free, a headroom of 20% is left)
+main12 run 0:     Reshape @ RealPart.H @ Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape @ RealPart @ Reshape: (192, 192, 192) -> (192, 192, 192) on cuda: 3 kernels in sequence 1. Reshape @ Re
+main12 run 0: {"case": "192^3, 8 coils, complex image, ADMM, total variation", "ms_an_iteration": 32.2994, "least": 32.2842, "most": 32.3052, "peak_mib": 298.0, "first_solve_ms": 324.1, "clock_mhz_memory_mhz_celsius": "1740, 7251, 53"}
+main12 run 0:     inside: None
+main12 run 0:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) memory: r
+main12 run 0: {"case": "16 x 256^2, 8 coils, images known to be real, ADMM, total variation", "ms_an_iteration": 2.0925, "least": 2.077, "most": 2.1288, "peak_mib": 40.0, "first_solve_ms": 28.7, "clock_mhz_memory_mhz_celsius": "1740, 7251, 50"}
+main12 run 0: {"case": "16 x 256^2, 8 coils, images known to be real, FISTA, L1", "ms_an_iteration": 0.4193, "least": 0.4187, "most": 0.4233, "peak_mib": 32.0, "first_solve_ms": 14.6, "clock_mhz_memory_mhz_celsius": "1740, 7251, 50"}
+main12 run 0:     inside: RealPairs.H @ Coils.H @ FFT.H @ Lines @ FFT @ Coils @ RealPairs: (16, 256, 128) -> (16, 256, 128) on cuda: 3 kernels in sequence 1. RealPairs((16, 256, 128) -> (16, 256, 256)) 2. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (16, 256, 256) -> (16, 256, 256) 3. RealPairs.H((16, 256, 256) -> (16, 256, 128)) note: what is about the image alone runs around the kernel memory: runs whole (one line kernel walks the entries itself): about 16.0 MiB of working memory, budget 35.27 GiB (44.09 GiB free, a headroom of 20% is left)
+main12 run 0:     RealPart @ Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape @ RealPart: (16, 256, 256) -> (16, 256, 256) on cuda: 3 kernels in sequence 1. Reshape @ RealPart: (16, 256, 256) -
+pr1049 run 0:     in pairs: True
+pr1049 run 0: {"case": "192^3, 8 coils, image known to be real, ADMM, total variation", "ms_an_iteration": 42.1748, "least": 42.1591, "most": 42.2395, "peak_mib": 298.0, "first_solve_ms": 1160.2, "clock_mhz_memory_mhz_celsius": "1740, 7251, 53"}
+pr1049 run 0: {"case": "192^3, 8 coils, image known to be real, FISTA, L1", "ms_an_iteration": 4.9365, "least": 4.9292, "most": 4.9399, "peak_mib": 162.0, "first_solve_ms": 156.4, "clock_mhz_memory_mhz_celsius": "1740, 7251, 53"}
+pr1049 run 0: {"case": "192^3, 8 coils, image known to be real, conjugate gradients", "ms_an_iteration": 7.8005, "least": 7.7921, "most": 7.8028, "peak_mib": 216.0, "first_solve_ms": 236.7, "clock_mhz_memory_mhz_celsius": "1740, 7251, 54"}
+pr1049 run 0: {"case": "192^3, 8 coils, image known to be real, ADMM, generalized total variation", "ms_an_iteration": 53.4145, "least": 53.4016, "most": 53.4456, "peak_mib": 622.0, "first_solve_ms": 542.6, "clock_mhz_memory_mhz_celsius": "1740, 7251, 56"}
+pr1049 run 0: {"case": "192^3, 8 coils, image known to be real, ADMM, wavelets", "ms_an_iteration": 16.698, "least": 16.6864, "most": 16.7071, "peak_mib": 324.0, "first_solve_ms": 177.6, "clock_mhz_memory_mhz_celsius": "1740, 7251, 56"}
+pr1049 run 0:     inside: RealPairs.H @ Coils.H @ FFT.H @ Lines @ FFT @ Coils @ RealPairs: (192, 192, 96) -> (192, 192, 96) on cuda: 3 kernels in sequence 1. RealPairs((192, 192, 96) -> (192, 192, 192)) 2. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) 3. RealPairs.H((192, 192, 192) -> (192, 192, 96)) note: what is about the image alone runs around the kernel memory: runs whole (one line kernel walks the entries itself): about 108.0 MiB of working memory, budget 34.76 GiB (43.57 GiB free, a headroom of 20% is left)
+pr1049 run 0:     RealPart @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ RealPart: (192, 192, 192) -> (192, 192, 192) on cuda: 3 kernels in sequence 1. RealPart((192, 192, 192) -> (192, 192, 192)) 2. Coils.
+pr1049 run 0: {"case": "192^3, 8 coils, real image of a known phase, ADMM, total variation", "ms_an_iteration": 29.3545, "least": 29.3527, "most": 29.3737, "peak_mib": 283.5, "first_solve_ms": 1346.0, "clock_mhz_memory_mhz_celsius": "1740, 7251, 57"}
+pr1049 run 0:     maps and phase after the solves: same bits same bits
+pr1049 run 0:     inside: RealPairs.H @ Coils.H @ FFT.H @ Lines @ FFT @ Coils @ RealPairs: (192, 192, 96) -> (192, 192, 96) on cuda: 3 kernels in sequence 1. RealPairs((192, 192, 96) -> (192, 192, 192)) 2. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) 3. RealPairs.H((192, 192, 192) -> (192, 192, 96)) note: what is about the image alone runs around the kernel memory: runs whole (one line kernel walks the entries itself): about 108.0 MiB of working memory, budget 34.73 GiB (43.56 GiB free, a headroom of 20% is left)
+pr1049 run 0:     Reshape @ RealPart.H @ Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape @ RealPart @ Reshape: (192, 192, 192) -> (192, 192, 192) on cuda: 3 kernels in sequence 1. Reshape @ Re
+pr1049 run 0:     in pairs: False
+pr1049 run 0: {"case": "192^3, 8 coils, complex image, ADMM, total variation", "ms_an_iteration": 32.264, "least": 32.2427, "most": 32.2693, "peak_mib": 298.0, "first_solve_ms": 324.1, "clock_mhz_memory_mhz_celsius": "1740, 7251, 57"}
+pr1049 run 0:     inside: None
+pr1049 run 0:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) memory: r
+pr1049 run 0: {"case": "16 x 256^2, 8 coils, images known to be real, ADMM, total variation", "ms_an_iteration": 3.1299, "least": 3.1206, "most": 3.138, "peak_mib": 40.0, "first_solve_ms": 40.7, "clock_mhz_memory_mhz_celsius": "1740, 7251, 51"}
+pr1049 run 0: {"case": "16 x 256^2, 8 coils, images known to be real, FISTA, L1", "ms_an_iteration": 0.3705, "least": 0.3696, "most": 0.3723, "peak_mib": 24.0, "first_solve_ms": 13.9, "clock_mhz_memory_mhz_celsius": "1740, 7251, 52"}
+pr1049 run 0:     inside: RealPairs.H @ Coils.H @ FFT.H @ Lines @ FFT @ Coils @ RealPairs: (16, 256, 128) -> (16, 256, 128) on cuda: 3 kernels in sequence 1. RealPairs((16, 256, 128) -> (16, 256, 256)) 2. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (16, 256, 256) -> (16, 256, 256) 3. RealPairs.H((16, 256, 256) -> (16, 256, 128)) note: what is about the image alone runs around the kernel memory: runs whole (one line kernel walks the entries itself): about 16.0 MiB of working memory, budget 35.27 GiB (44.09 GiB free, a headroom of 20% is left)
+pr1049 run 0:     RealPart @ Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape @ RealPart: (16, 256, 256) -> (16, 256, 256) on cuda: 3 kernels in sequence 1. Reshape @ RealPart: (16, 256, 256) -
+== timed
+main12 run 1:     in pairs: True
+main12 run 1: {"case": "192^3, 8 coils, image known to be real, ADMM, total variation", "ms_an_iteration": 39.9371, "least": 39.926, "most": 40.0145, "peak_mib": 284.5, "first_solve_ms": 432.2, "clock_mhz_memory_mhz_celsius": "1740, 7251, 58"}
+main12 run 1: {"case": "192^3, 8 coils, image known to be real, FISTA, L1", "ms_an_iteration": 5.1558, "least": 5.1553, "most": 5.1586, "peak_mib": 216.0, "first_solve_ms": 163.9, "clock_mhz_memory_mhz_celsius": "1740, 7251, 58"}
+main12 run 1: {"case": "192^3, 8 coils, image known to be real, conjugate gradients", "ms_an_iteration": 7.6588, "least": 7.6525, "most": 7.6596, "peak_mib": 244.0, "first_solve_ms": 238.1, "clock_mhz_memory_mhz_celsius": "1740, 7251, 58"}
+main12 run 1:     in pairs: False
+main12 run 1: {"case": "192^3, 8 coils, image known to be real, ADMM, generalized total variation", "ms_an_iteration": 57.4713, "least": 57.4055, "most": 57.4807, "peak_mib": 676.0, "first_solve_ms": 582.9, "clock_mhz_memory_mhz_celsius": "1740, 7251, 60"}
+main12 run 1: {"case": "192^3, 8 coils, image known to be real, ADMM, wavelets", "ms_an_iteration": 18.6478, "least": 18.6411, "most": 18.6819, "peak_mib": 378.0, "first_solve_ms": 196.0, "clock_mhz_memory_mhz_celsius": "1740, 7251, 60"}
+main12 run 1:     inside: RealPairs.H @ Coils.H @ FFT.H @ Lines @ FFT @ Coils @ RealPairs: (192, 192, 96) -> (192, 192, 96) on cuda: 3 kernels in sequence 1. RealPairs((192, 192, 96) -> (192, 192, 192)) 2. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) 3. RealPairs.H((192, 192, 192) -> (192, 192, 96)) note: what is about the image alone runs around the kernel memory: runs whole (one line kernel walks the entries itself): about 108.0 MiB of working memory, budget 34.76 GiB (43.57 GiB free, a headroom of 20% is left)
+main12 run 1:     RealPart @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ RealPart: (192, 192, 192) -> (192, 192, 192) on cuda: 3 kernels in sequence 1. RealPart((192, 192, 192) -> (192, 192, 192)) 2. Coils.
+main12 run 1: {"case": "192^3, 8 coils, real image of a known phase, ADMM, total variation", "ms_an_iteration": 29.3211, "least": 29.3142, "most": 29.3383, "peak_mib": 283.5, "first_solve_ms": 295.4, "clock_mhz_memory_mhz_celsius": "1740, 7251, 61"}
+main12 run 1:     maps and phase after the solves: same bits same bits
+main12 run 1:     inside: RealPairs.H @ Coils.H @ FFT.H @ Lines @ FFT @ Coils @ RealPairs: (192, 192, 96) -> (192, 192, 96) on cuda: 3 kernels in sequence 1. RealPairs((192, 192, 96) -> (192, 192, 192)) 2. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) 3. RealPairs.H((192, 192, 192) -> (192, 192, 96)) note: what is about the image alone runs around the kernel memory: runs whole (one line kernel walks the entries itself): about 108.0 MiB of working memory, budget 34.71 GiB (43.52 GiB free, a headroom of 20% is left)
+main12 run 1:     Reshape @ RealPart.H @ Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape @ RealPart @ Reshape: (192, 192, 192) -> (192, 192, 192) on cuda: 3 kernels in sequence 1. Reshape @ Re
+main12 run 1: {"case": "192^3, 8 coils, complex image, ADMM, total variation", "ms_an_iteration": 32.2386, "least": 32.2299, "most": 32.2536, "peak_mib": 298.0, "first_solve_ms": 323.3, "clock_mhz_memory_mhz_celsius": "1740, 7251, 61"}
+main12 run 1:     inside: None
+main12 run 1:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) memory: r
+main12 run 1: {"case": "16 x 256^2, 8 coils, images known to be real, ADMM, total variation", "ms_an_iteration": 2.0987, "least": 2.0886, "most": 2.1239, "peak_mib": 40.0, "first_solve_ms": 28.5, "clock_mhz_memory_mhz_celsius": "1740, 7251, 59"}
+main12 run 1: {"case": "16 x 256^2, 8 coils, images known to be real, FISTA, L1", "ms_an_iteration": 0.4197, "least": 0.4194, "most": 0.423, "peak_mib": 32.0, "first_solve_ms": 16.3, "clock_mhz_memory_mhz_celsius": "1740, 7251, 59"}
+main12 run 1:     inside: RealPairs.H @ Coils.H @ FFT.H @ Lines @ FFT @ Coils @ RealPairs: (16, 256, 128) -> (16, 256, 128) on cuda: 3 kernels in sequence 1. RealPairs((16, 256, 128) -> (16, 256, 256)) 2. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (16, 256, 256) -> (16, 256, 256) 3. RealPairs.H((16, 256, 256) -> (16, 256, 128)) note: what is about the image alone runs around the kernel memory: runs whole (one line kernel walks the entries itself): about 16.0 MiB of working memory, budget 35.24 GiB (44.06 GiB free, a headroom of 20% is left)
+main12 run 1:     RealPart @ Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape @ RealPart: (16, 256, 256) -> (16, 256, 256) on cuda: 3 kernels in sequence 1. Reshape @ RealPart: (16, 256, 256) -
+pr1049 run 1:     in pairs: True
+pr1049 run 1: {"case": "192^3, 8 coils, image known to be real, ADMM, total variation", "ms_an_iteration": 42.2006, "least": 42.1912, "most": 42.2682, "peak_mib": 298.0, "first_solve_ms": 452.6, "clock_mhz_memory_mhz_celsius": "1740, 7251, 61"}
+pr1049 run 1: {"case": "192^3, 8 coils, image known to be real, FISTA, L1", "ms_an_iteration": 4.9455, "least": 4.9374, "most": 4.9472, "peak_mib": 162.0, "first_solve_ms": 156.2, "clock_mhz_memory_mhz_celsius": "1740, 7251, 61"}
+pr1049 run 1: {"case": "192^3, 8 coils, image known to be real, conjugate gradients", "ms_an_iteration": 7.7961, "least": 7.7932, "most": 7.8146, "peak_mib": 216.0, "first_solve_ms": 236.9, "clock_mhz_memory_mhz_celsius": "1740, 7251, 62"}
+pr1049 run 1: {"case": "192^3, 8 coils, image known to be real, ADMM, generalized total variation", "ms_an_iteration": 53.4939, "least": 53.4788, "most": 53.5593, "peak_mib": 622.0, "first_solve_ms": 544.6, "clock_mhz_memory_mhz_celsius": "1740, 7251, 63"}
+pr1049 run 1: {"case": "192^3, 8 coils, image known to be real, ADMM, wavelets", "ms_an_iteration": 16.6858, "least": 16.6754, "most": 16.7072, "peak_mib": 324.0, "first_solve_ms": 176.7, "clock_mhz_memory_mhz_celsius": "1740, 7251, 63"}
+pr1049 run 1:     inside: RealPairs.H @ Coils.H @ FFT.H @ Lines @ FFT @ Coils @ RealPairs: (192, 192, 96) -> (192, 192, 96) on cuda: 3 kernels in sequence 1. RealPairs((192, 192, 96) -> (192, 192, 192)) 2. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) 3. RealPairs.H((192, 192, 192) -> (192, 192, 96)) note: what is about the image alone runs around the kernel memory: runs whole (one line kernel walks the entries itself): about 108.0 MiB of working memory, budget 34.76 GiB (43.57 GiB free, a headroom of 20% is left)
+pr1049 run 1:     RealPart @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ RealPart: (192, 192, 192) -> (192, 192, 192) on cuda: 3 kernels in sequence 1. RealPart((192, 192, 192) -> (192, 192, 192)) 2. Coils.
+pr1049 run 1: {"case": "192^3, 8 coils, real image of a known phase, ADMM, total variation", "ms_an_iteration": 29.3584, "least": 29.3437, "most": 29.3645, "peak_mib": 283.5, "first_solve_ms": 295.5, "clock_mhz_memory_mhz_celsius": "1740, 7251, 63"}
+pr1049 run 1:     maps and phase after the solves: same bits same bits
+pr1049 run 1:     inside: RealPairs.H @ Coils.H @ FFT.H @ Lines @ FFT @ Coils @ RealPairs: (192, 192, 96) -> (192, 192, 96) on cuda: 3 kernels in sequence 1. RealPairs((192, 192, 96) -> (192, 192, 192)) 2. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) 3. RealPairs.H((192, 192, 192) -> (192, 192, 96)) note: what is about the image alone runs around the kernel memory: runs whole (one line kernel walks the entries itself): about 108.0 MiB of working memory, budget 34.71 GiB (43.52 GiB free, a headroom of 20% is left)
+pr1049 run 1:     Reshape @ RealPart.H @ Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape @ RealPart @ Reshape: (192, 192, 192) -> (192, 192, 192) on cuda: 3 kernels in sequence 1. Reshape @ Re
+pr1049 run 1:     in pairs: False
+pr1049 run 1: {"case": "192^3, 8 coils, complex image, ADMM, total variation", "ms_an_iteration": 32.2351, "least": 32.2293, "most": 32.2476, "peak_mib": 298.0, "first_solve_ms": 323.7, "clock_mhz_memory_mhz_celsius": "1740, 7251, 65"}
+pr1049 run 1:     inside: None
+pr1049 run 1:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) memory: r
+pr1049 run 1: {"case": "16 x 256^2, 8 coils, images known to be real, ADMM, total variation", "ms_an_iteration": 3.1526, "least": 3.1425, "most": 3.1665, "peak_mib": 40.0, "first_solve_ms": 43.8, "clock_mhz_memory_mhz_celsius": "1740, 7251, 56"}
+pr1049 run 1: {"case": "16 x 256^2, 8 coils, images known to be real, FISTA, L1", "ms_an_iteration": 0.3709, "least": 0.3694, "most": 0.3735, "peak_mib": 24.0, "first_solve_ms": 13.9, "clock_mhz_memory_mhz_celsius": "1740, 7251, 57"}
+pr1049 run 1:     inside: RealPairs.H @ Coils.H @ FFT.H @ Lines @ FFT @ Coils @ RealPairs: (16, 256, 128) -> (16, 256, 128) on cuda: 3 kernels in sequence 1. RealPairs((16, 256, 128) -> (16, 256, 256)) 2. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (16, 256, 256) -> (16, 256, 256) 3. RealPairs.H((16, 256, 256) -> (16, 256, 128)) note: what is about the image alone runs around the kernel memory: runs whole (one line kernel walks the entries itself): about 16.0 MiB of working memory, budget 35.24 GiB (44.06 GiB free, a headroom of 20% is left)
+pr1049 run 1:     RealPart @ Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape @ RealPart: (16, 256, 256) -> (16, 256, 256) on cuda: 3 kernels in sequence 1. Reshape @ RealPart: (16, 256, 256) -
+pr1049 run 2:     in pairs: True
+pr1049 run 2: {"case": "192^3, 8 coils, image known to be real, ADMM, total variation", "ms_an_iteration": 42.1475, "least": 42.131, "most": 42.2522, "peak_mib": 298.0, "first_solve_ms": 473.5, "clock_mhz_memory_mhz_celsius": "1740, 7251, 63"}
+pr1049 run 2: {"case": "192^3, 8 coils, image known to be real, FISTA, L1", "ms_an_iteration": 4.9518, "least": 4.9378, "most": 4.9766, "peak_mib": 162.0, "first_solve_ms": 156.5, "clock_mhz_memory_mhz_celsius": "1740, 7251, 63"}
+pr1049 run 2: {"case": "192^3, 8 coils, image known to be real, conjugate gradients", "ms_an_iteration": 7.7976, "least": 7.7961, "most": 7.8009, "peak_mib": 216.0, "first_solve_ms": 237.2, "clock_mhz_memory_mhz_celsius": "1740, 7251, 61"}
+pr1049 run 2: {"case": "192^3, 8 coils, image known to be real, ADMM, generalized total variation", "ms_an_iteration": 53.4225, "least": 53.4102, "most": 53.4879, "peak_mib": 622.0, "first_solve_ms": 542.4, "clock_mhz_memory_mhz_celsius": "1740, 7251, 64"}
+pr1049 run 2: {"case": "192^3, 8 coils, image known to be real, ADMM, wavelets", "ms_an_iteration": 16.6948, "least": 16.6814, "most": 16.7206, "peak_mib": 324.0, "first_solve_ms": 176.5, "clock_mhz_memory_mhz_celsius": "1740, 7251, 63"}
+pr1049 run 2:     inside: RealPairs.H @ Coils.H @ FFT.H @ Lines @ FFT @ Coils @ RealPairs: (192, 192, 96) -> (192, 192, 96) on cuda: 3 kernels in sequence 1. RealPairs((192, 192, 96) -> (192, 192, 192)) 2. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) 3. RealPairs.H((192, 192, 192) -> (192, 192, 96)) note: what is about the image alone runs around the kernel memory: runs whole (one line kernel walks the entries itself): about 108.0 MiB of working memory, budget 34.76 GiB (43.57 GiB free, a headroom of 20% is left)
+pr1049 run 2:     RealPart @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ RealPart: (192, 192, 192) -> (192, 192, 192) on cuda: 3 kernels in sequence 1. RealPart((192, 192, 192) -> (192, 192, 192)) 2. Coils.
+pr1049 run 2: {"case": "192^3, 8 coils, real image of a known phase, ADMM, total variation", "ms_an_iteration": 29.3456, "least": 29.3343, "most": 29.349, "peak_mib": 283.5, "first_solve_ms": 306.1, "clock_mhz_memory_mhz_celsius": "1740, 7251, 65"}
+pr1049 run 2:     maps and phase after the solves: same bits same bits
+pr1049 run 2:     inside: RealPairs.H @ Coils.H @ FFT.H @ Lines @ FFT @ Coils @ RealPairs: (192, 192, 96) -> (192, 192, 96) on cuda: 3 kernels in sequence 1. RealPairs((192, 192, 96) -> (192, 192, 192)) 2. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) 3. RealPairs.H((192, 192, 192) -> (192, 192, 96)) note: what is about the image alone runs around the kernel memory: runs whole (one line kernel walks the entries itself): about 108.0 MiB of working memory, budget 34.71 GiB (43.52 GiB free, a headroom of 20% is left)
+pr1049 run 2:     Reshape @ RealPart.H @ Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape @ RealPart @ Reshape: (192, 192, 192) -> (192, 192, 192) on cuda: 3 kernels in sequence 1. Reshape @ Re
+pr1049 run 2:     in pairs: False
+pr1049 run 2: {"case": "192^3, 8 coils, complex image, ADMM, total variation", "ms_an_iteration": 32.2667, "least": 32.2545, "most": 32.2761, "peak_mib": 298.0, "first_solve_ms": 323.2, "clock_mhz_memory_mhz_celsius": "1740, 7251, 65"}
+pr1049 run 2:     inside: None
+pr1049 run 2:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) memory: r
+pr1049 run 2: {"case": "16 x 256^2, 8 coils, images known to be real, ADMM, total variation", "ms_an_iteration": 3.1509, "least": 3.1439, "most": 3.1671, "peak_mib": 40.0, "first_solve_ms": 40.4, "clock_mhz_memory_mhz_celsius": "1740, 7251, 62"}
+pr1049 run 2: {"case": "16 x 256^2, 8 coils, images known to be real, FISTA, L1", "ms_an_iteration": 0.3706, "least": 0.3701, "most": 0.3719, "peak_mib": 24.0, "first_solve_ms": 13.9, "clock_mhz_memory_mhz_celsius": "1740, 7251, 62"}
+pr1049 run 2:     inside: RealPairs.H @ Coils.H @ FFT.H @ Lines @ FFT @ Coils @ RealPairs: (16, 256, 128) -> (16, 256, 128) on cuda: 3 kernels in sequence 1. RealPairs((16, 256, 128) -> (16, 256, 256)) 2. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (16, 256, 256) -> (16, 256, 256) 3. RealPairs.H((16, 256, 256) -> (16, 256, 128)) note: what is about the image alone runs around the kernel memory: runs whole (one line kernel walks the entries itself): about 16.0 MiB of working memory, budget 35.24 GiB (44.06 GiB free, a headroom of 20% is left)
+pr1049 run 2:     RealPart @ Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape @ RealPart: (16, 256, 256) -> (16, 256, 256) on cuda: 3 kernels in sequence 1. Reshape @ RealPart: (16, 256, 256) -
+main12 run 2:     in pairs: True
+main12 run 2: {"case": "192^3, 8 coils, image known to be real, ADMM, total variation", "ms_an_iteration": 39.9721, "least": 39.9677, "most": 40.091, "peak_mib": 284.5, "first_solve_ms": 444.2, "clock_mhz_memory_mhz_celsius": "1740, 7251, 63"}
+main12 run 2: {"case": "192^3, 8 coils, image known to be real, FISTA, L1", "ms_an_iteration": 5.1608, "least": 5.1564, "most": 5.1699, "peak_mib": 216.0, "first_solve_ms": 162.2, "clock_mhz_memory_mhz_celsius": "1740, 7251, 65"}
+main12 run 2: {"case": "192^3, 8 coils, image known to be real, conjugate gradients", "ms_an_iteration": 7.6618, "least": 7.656, "most": 7.6636, "peak_mib": 244.0, "first_solve_ms": 238.0, "clock_mhz_memory_mhz_celsius": "1740, 7251, 65"}
+main12 run 2:     in pairs: False
+main12 run 2: {"case": "192^3, 8 coils, image known to be real, ADMM, generalized total variation", "ms_an_iteration": 57.4802, "least": 57.4391, "most": 57.5583, "peak_mib": 676.0, "first_solve_ms": 583.2, "clock_mhz_memory_mhz_celsius": "1740, 7251, 66"}
+main12 run 2: {"case": "192^3, 8 coils, image known to be real, ADMM, wavelets", "ms_an_iteration": 18.6614, "least": 18.6562, "most": 18.6939, "peak_mib": 378.0, "first_solve_ms": 197.9, "clock_mhz_memory_mhz_celsius": "1740, 7251, 66"}
+main12 run 2:     inside: RealPairs.H @ Coils.H @ FFT.H @ Lines @ FFT @ Coils @ RealPairs: (192, 192, 96) -> (192, 192, 96) on cuda: 3 kernels in sequence 1. RealPairs((192, 192, 96) -> (192, 192, 192)) 2. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) 3. RealPairs.H((192, 192, 192) -> (192, 192, 96)) note: what is about the image alone runs around the kernel memory: runs whole (one line kernel walks the entries itself): about 108.0 MiB of working memory, budget 34.76 GiB (43.57 GiB free, a headroom of 20% is left)
+main12 run 2:     RealPart @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ RealPart: (192, 192, 192) -> (192, 192, 192) on cuda: 3 kernels in sequence 1. RealPart((192, 192, 192) -> (192, 192, 192)) 2. Coils.
+main12 run 2: {"case": "192^3, 8 coils, real image of a known phase, ADMM, total variation", "ms_an_iteration": 29.3396, "least": 29.3229, "most": 29.5356, "peak_mib": 283.5, "first_solve_ms": 295.8, "clock_mhz_memory_mhz_celsius": "1740, 7251, 66"}
+main12 run 2:     maps and phase after the solves: same bits same bits
+main12 run 2:     inside: RealPairs.H @ Coils.H @ FFT.H @ Lines @ FFT @ Coils @ RealPairs: (192, 192, 96) -> (192, 192, 96) on cuda: 3 kernels in sequence 1. RealPairs((192, 192, 96) -> (192, 192, 192)) 2. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) 3. RealPairs.H((192, 192, 192) -> (192, 192, 96)) note: what is about the image alone runs around the kernel memory: runs whole (one line kernel walks the entries itself): about 108.0 MiB of working memory, budget 34.71 GiB (43.52 GiB free, a headroom of 20% is left)
+main12 run 2:     Reshape @ RealPart.H @ Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape @ RealPart @ Reshape: (192, 192, 192) -> (192, 192, 192) on cuda: 3 kernels in sequence 1. Reshape @ Re
+main12 run 2: {"case": "192^3, 8 coils, complex image, ADMM, total variation", "ms_an_iteration": 32.25, "least": 32.1905, "most": 32.2671, "peak_mib": 298.0, "first_solve_ms": 323.8, "clock_mhz_memory_mhz_celsius": "1740, 7251, 67"}
+main12 run 2:     inside: None
+main12 run 2:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) memory: r
+main12 run 2: {"case": "16 x 256^2, 8 coils, images known to be real, ADMM, total variation", "ms_an_iteration": 2.1029, "least": 2.0975, "most": 2.1362, "peak_mib": 40.0, "first_solve_ms": 28.9, "clock_mhz_memory_mhz_celsius": "1740, 7251, 63"}
+main12 run 2: {"case": "16 x 256^2, 8 coils, images known to be real, FISTA, L1", "ms_an_iteration": 0.4201, "least": 0.419, "most": 0.4228, "peak_mib": 32.0, "first_solve_ms": 16.4, "clock_mhz_memory_mhz_celsius": "1740, 7251, 64"}
+main12 run 2:     inside: RealPairs.H @ Coils.H @ FFT.H @ Lines @ FFT @ Coils @ RealPairs: (16, 256, 128) -> (16, 256, 128) on cuda: 3 kernels in sequence 1. RealPairs((16, 256, 128) -> (16, 256, 256)) 2. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (16, 256, 256) -> (16, 256, 256) 3. RealPairs.H((16, 256, 256) -> (16, 256, 128)) note: what is about the image alone runs around the kernel memory: runs whole (one line kernel walks the entries itself): about 16.0 MiB of working memory, budget 35.24 GiB (44.06 GiB free, a headroom of 20% is left)
+main12 run 2:     RealPart @ Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape @ RealPart: (16, 256, 256) -> (16, 256, 256) on cuda: 3 kernels in sequence 1. Reshape @ RealPart: (16, 256, 256) -
+main12 run 3:     in pairs: True
+main12 run 3: {"case": "192^3, 8 coils, image known to be real, ADMM, total variation", "ms_an_iteration": 39.9705, "least": 39.9698, "most": 40.0662, "peak_mib": 284.5, "first_solve_ms": 444.6, "clock_mhz_memory_mhz_celsius": "1740, 7251, 65"}
+main12 run 3: {"case": "192^3, 8 coils, image known to be real, FISTA, L1", "ms_an_iteration": 5.1588, "least": 5.1561, "most": 5.1636, "peak_mib": 216.0, "first_solve_ms": 162.6, "clock_mhz_memory_mhz_celsius": "1740, 7251, 66"}
+main12 run 3: {"case": "192^3, 8 coils, image known to be real, conjugate gradients", "ms_an_iteration": 7.6531, "least": 7.6528, "most": 7.6562, "peak_mib": 244.0, "first_solve_ms": 238.0, "clock_mhz_memory_mhz_celsius": "1740, 7251, 66"}
+main12 run 3:     in pairs: False
+main12 run 3: {"case": "192^3, 8 coils, image known to be real, ADMM, generalized total variation", "ms_an_iteration": 57.4499, "least": 57.3874, "most": 57.4922, "peak_mib": 676.0, "first_solve_ms": 583.0, "clock_mhz_memory_mhz_celsius": "1740, 7251, 67"}
+main12 run 3: {"case": "192^3, 8 coils, image known to be real, ADMM, wavelets", "ms_an_iteration": 18.6495, "least": 18.6443, "most": 18.6523, "peak_mib": 378.0, "first_solve_ms": 197.6, "clock_mhz_memory_mhz_celsius": "1740, 7251, 67"}
+main12 run 3:     inside: RealPairs.H @ Coils.H @ FFT.H @ Lines @ FFT @ Coils @ RealPairs: (192, 192, 96) -> (192, 192, 96) on cuda: 3 kernels in sequence 1. RealPairs((192, 192, 96) -> (192, 192, 192)) 2. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) 3. RealPairs.H((192, 192, 192) -> (192, 192, 96)) note: what is about the image alone runs around the kernel memory: runs whole (one line kernel walks the entries itself): about 108.0 MiB of working memory, budget 34.76 GiB (43.57 GiB free, a headroom of 20% is left)
+main12 run 3:     RealPart @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ RealPart: (192, 192, 192) -> (192, 192, 192) on cuda: 3 kernels in sequence 1. RealPart((192, 192, 192) -> (192, 192, 192)) 2. Coils.
+main12 run 3: {"case": "192^3, 8 coils, real image of a known phase, ADMM, total variation", "ms_an_iteration": 29.3397, "least": 29.3393, "most": 29.391, "peak_mib": 283.5, "first_solve_ms": 302.0, "clock_mhz_memory_mhz_celsius": "1740, 7251, 68"}
+main12 run 3:     maps and phase after the solves: same bits same bits
+main12 run 3:     inside: RealPairs.H @ Coils.H @ FFT.H @ Lines @ FFT @ Coils @ RealPairs: (192, 192, 96) -> (192, 192, 96) on cuda: 3 kernels in sequence 1. RealPairs((192, 192, 96) -> (192, 192, 192)) 2. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) 3. RealPairs.H((192, 192, 192) -> (192, 192, 96)) note: what is about the image alone runs around the kernel memory: runs whole (one line kernel walks the entries itself): about 108.0 MiB of working memory, budget 34.71 GiB (43.52 GiB free, a headroom of 20% is left)
+main12 run 3:     Reshape @ RealPart.H @ Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape @ RealPart @ Reshape: (192, 192, 192) -> (192, 192, 192) on cuda: 3 kernels in sequence 1. Reshape @ Re
+main12 run 3: {"case": "192^3, 8 coils, complex image, ADMM, total variation", "ms_an_iteration": 32.2441, "least": 32.2254, "most": 32.2472, "peak_mib": 298.0, "first_solve_ms": 323.7, "clock_mhz_memory_mhz_celsius": "1740, 7251, 66"}
+main12 run 3:     inside: None
+main12 run 3:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) memory: r
+main12 run 3: {"case": "16 x 256^2, 8 coils, images known to be real, ADMM, total variation", "ms_an_iteration": 2.1003, "least": 2.0885, "most": 2.1288, "peak_mib": 40.0, "first_solve_ms": 28.7, "clock_mhz_memory_mhz_celsius": "1740, 7251, 65"}
+main12 run 3: {"case": "16 x 256^2, 8 coils, images known to be real, FISTA, L1", "ms_an_iteration": 0.4195, "least": 0.4191, "most": 0.423, "peak_mib": 32.0, "first_solve_ms": 15.0, "clock_mhz_memory_mhz_celsius": "1740, 7251, 66"}
+main12 run 3:     inside: RealPairs.H @ Coils.H @ FFT.H @ Lines @ FFT @ Coils @ RealPairs: (16, 256, 128) -> (16, 256, 128) on cuda: 3 kernels in sequence 1. RealPairs((16, 256, 128) -> (16, 256, 256)) 2. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (16, 256, 256) -> (16, 256, 256) 3. RealPairs.H((16, 256, 256) -> (16, 256, 128)) note: what is about the image alone runs around the kernel memory: runs whole (one line kernel walks the entries itself): about 16.0 MiB of working memory, budget 35.24 GiB (44.06 GiB free, a headroom of 20% is left)
+main12 run 3:     RealPart @ Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape @ RealPart: (16, 256, 256) -> (16, 256, 256) on cuda: 3 kernels in sequence 1. Reshape @ RealPart: (16, 256, 256) -
+pr1049 run 3:     in pairs: True
+pr1049 run 3: {"case": "192^3, 8 coils, image known to be real, ADMM, total variation", "ms_an_iteration": 42.1087, "least": 42.1062, "most": 42.1225, "peak_mib": 298.0, "first_solve_ms": 461.4, "clock_mhz_memory_mhz_celsius": "1740, 7251, 66"}
+pr1049 run 3: {"case": "192^3, 8 coils, image known to be real, FISTA, L1", "ms_an_iteration": 4.9419, "least": 4.9388, "most": 4.9539, "peak_mib": 162.0, "first_solve_ms": 156.1, "clock_mhz_memory_mhz_celsius": "1740, 7251, 67"}
+pr1049 run 3: {"case": "192^3, 8 coils, image known to be real, conjugate gradients", "ms_an_iteration": 7.7946, "least": 7.7943, "most": 7.7958, "peak_mib": 216.0, "first_solve_ms": 236.9, "clock_mhz_memory_mhz_celsius": "1740, 7251, 66"}
+pr1049 run 3: {"case": "192^3, 8 coils, image known to be real, ADMM, generalized total variation", "ms_an_iteration": 53.4343, "least": 53.4008, "most": 53.4675, "peak_mib": 622.0, "first_solve_ms": 542.0, "clock_mhz_memory_mhz_celsius": "1740, 7251, 68"}
+pr1049 run 3: {"case": "192^3, 8 coils, image known to be real, ADMM, wavelets", "ms_an_iteration": 16.6916, "least": 16.6831, "most": 16.7339, "peak_mib": 324.0, "first_solve_ms": 177.9, "clock_mhz_memory_mhz_celsius": "1740, 7251, 68"}
+pr1049 run 3:     inside: RealPairs.H @ Coils.H @ FFT.H @ Lines @ FFT @ Coils @ RealPairs: (192, 192, 96) -> (192, 192, 96) on cuda: 3 kernels in sequence 1. RealPairs((192, 192, 96) -> (192, 192, 192)) 2. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) 3. RealPairs.H((192, 192, 192) -> (192, 192, 96)) note: what is about the image alone runs around the kernel memory: runs whole (one line kernel walks the entries itself): about 108.0 MiB of working memory, budget 34.76 GiB (43.57 GiB free, a headroom of 20% is left)
+pr1049 run 3:     RealPart @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ RealPart: (192, 192, 192) -> (192, 192, 192) on cuda: 3 kernels in sequence 1. RealPart((192, 192, 192) -> (192, 192, 192)) 2. Coils.
+pr1049 run 3: {"case": "192^3, 8 coils, real image of a known phase, ADMM, total variation", "ms_an_iteration": 29.4148, "least": 29.3659, "most": 29.4562, "peak_mib": 283.5, "first_solve_ms": 295.8, "clock_mhz_memory_mhz_celsius": "1740, 7251, 68"}
+pr1049 run 3:     maps and phase after the solves: same bits same bits
+pr1049 run 3:     inside: RealPairs.H @ Coils.H @ FFT.H @ Lines @ FFT @ Coils @ RealPairs: (192, 192, 96) -> (192, 192, 96) on cuda: 3 kernels in sequence 1. RealPairs((192, 192, 96) -> (192, 192, 192)) 2. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) 3. RealPairs.H((192, 192, 192) -> (192, 192, 96)) note: what is about the image alone runs around the kernel memory: runs whole (one line kernel walks the entries itself): about 108.0 MiB of working memory, budget 34.71 GiB (43.52 GiB free, a headroom of 20% is left)
+pr1049 run 3:     Reshape @ RealPart.H @ Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape @ RealPart @ Reshape: (192, 192, 192) -> (192, 192, 192) on cuda: 3 kernels in sequence 1. Reshape @ Re
+pr1049 run 3:     in pairs: False
+pr1049 run 3: {"case": "192^3, 8 coils, complex image, ADMM, total variation", "ms_an_iteration": 32.2422, "least": 32.2082, "most": 32.2605, "peak_mib": 298.0, "first_solve_ms": 324.0, "clock_mhz_memory_mhz_celsius": "1740, 7251, 69"}
+pr1049 run 3:     inside: None
+pr1049 run 3:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) memory: r
+pr1049 run 3: {"case": "16 x 256^2, 8 coils, images known to be real, ADMM, total variation", "ms_an_iteration": 3.1448, "least": 3.1393, "most": 3.1579, "peak_mib": 40.0, "first_solve_ms": 40.5, "clock_mhz_memory_mhz_celsius": "1740, 7251, 65"}
+pr1049 run 3: {"case": "16 x 256^2, 8 coils, images known to be real, FISTA, L1", "ms_an_iteration": 0.3714, "least": 0.3701, "most": 0.374, "peak_mib": 24.0, "first_solve_ms": 12.3, "clock_mhz_memory_mhz_celsius": "1740, 7251, 65"}
+pr1049 run 3:     inside: RealPairs.H @ Coils.H @ FFT.H @ Lines @ FFT @ Coils @ RealPairs: (16, 256, 128) -> (16, 256, 128) on cuda: 3 kernels in sequence 1. RealPairs((16, 256, 128) -> (16, 256, 256)) 2. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (16, 256, 256) -> (16, 256, 256) 3. RealPairs.H((16, 256, 256) -> (16, 256, 128)) note: what is about the image alone runs around the kernel memory: runs whole (one line kernel walks the entries itself): about 16.0 MiB of working memory, budget 35.24 GiB (44.06 GiB free, a headroom of 20% is left)
+pr1049 run 3:     RealPart @ Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape @ RealPart: (16, 256, 256) -> (16, 256, 256) on cuda: 3 kernels in sequence 1. Reshape @ RealPart: (16, 256, 256) -
+== old against new
+192^3, 8 coils, image known to be real, ADMM, total variation: distance 3.91e-05, norm 1248, zeros 0.000 0.000
+192^3, 8 coils, image known to be real, FISTA, L1: distance 1.24e-06, norm 1046, zeros 0.411 0.411
+192^3, 8 coils, image known to be real, conjugate gradients: distance 0.00e+00, equal bytes, norm 1042, zeros 0.000 0.000
+192^3, 8 coils, image known to be real, ADMM, generalized total variation: distance 1.20e-05, norm 1252, zeros 0.000 0.000
+192^3, 8 coils, image known to be real, ADMM, wavelets: distance 0.00e+00, equal bytes, norm 1086, zeros 0.000 0.000
+192^3, 8 coils, real image of a known phase, ADMM, total variation: distance 0.00e+00, equal bytes, norm 1658, zeros 0.000 0.000
+192^3, 8 coils, complex image, ADMM, total variation: distance 0.00e+00, equal bytes, norm 1027, zeros 0.000 0.000
+16 x 256^2, 8 coils, images known to be real, ADMM, total variation: distance 4.71e-05, norm 1013, zeros 0.000 0.000
+16 x 256^2, 8 coils, images known to be real, FISTA, L1: distance 1.29e-06, norm 1080, zeros 0.382 0.382
+== old against itself
+192^3, 8 coils, image known to be real, ADMM, total variation: distance 0.00e+00, equal bytes, norm 1248, zeros 0.000 0.000
+192^3, 8 coils, image known to be real, FISTA, L1: distance 0.00e+00, equal bytes, norm 1046, zeros 0.411 0.411
+192^3, 8 coils, image known to be real, conjugate gradients: distance 0.00e+00, equal bytes, norm 1042, zeros 0.000 0.000
+192^3, 8 coils, image known to be real, ADMM, generalized total variation: distance 0.00e+00, equal bytes, norm 1252, zeros 0.000 0.000
+192^3, 8 coils, image known to be real, ADMM, wavelets: distance 0.00e+00, equal bytes, norm 1086, zeros 0.000 0.000
+192^3, 8 coils, real image of a known phase, ADMM, total variation: distance 0.00e+00, equal bytes, norm 1658, zeros 0.000 0.000
+192^3, 8 coils, complex image, ADMM, total variation: distance 0.00e+00, equal bytes, norm 1027, zeros 0.000 0.000
+16 x 256^2, 8 coils, images known to be real, ADMM, total variation: distance 0.00e+00, equal bytes, norm 1013, zeros 0.000 0.000
+16 x 256^2, 8 coils, images known to be real, FISTA, L1: distance 0.00e+00, equal bytes, norm 1080, zeros 0.382 0.382
+04:07:06
+== layout_off: src/tests/test_layout.py | wisdom 0 | exit 0, 12 s
+SKIPPED [12] src/tests/test_layout.py:306: a real image has no coefficients of a complex basis
+======================= 178 passed, 12 skipped in 11.64s =======================
+== layout_on: src/tests/test_layout.py | wisdom wl.json | exit 0, 33 s
+SKIPPED [12] src/tests/test_layout.py:306: a real image has no coefficients of a complex basis
+======================= 178 passed, 12 skipped in 32.02s =======================
+== partial_fourier: src/tests/test_partial_fourier.py | wisdom wp.json | exit 0, 68 s
+SKIPPED [4] src/tests/test_partial_fourier.py:38: this bartorch has no linop.RampResampling
+SKIPPED [2] src/tests/test_partial_fourier.py:38: this bartorch has no apps.PartialFourier
+SKIPPED [36] src/tests/test_partial_fourier.py:362: a card keeps the caller's order
+SKIPPED [2] src/tests/test_partial_fourier.py:577: the same as a block
+SKIPPED [2] src/tests/test_partial_fourier.py:615: the kernels of pairs are not installed
+================== 288 passed, 46 skipped in 66.38s (0:01:06) ==================
+04:08:59
+##### where the time goes, pr1049 ea2f1c596cc24dcbfb1b6e644b4eae571e5cd67c
+== 192^3 real, ADMM: 461.8 ms a solve
+    layout: order (2, 0, 1) | RealPart @ Placed.H @ FFT.H @ Diagonal @ FFT @ Placed @ RealPart: (192, 192, 192) -> (192, 192, 192) on cuda: 3 kernels in sequence 1. RealPart((192, 192, 192) -> (192, 192, 192)) 2. Placed.H @ FFT.H @ Diagonal @ FFT @ Placed: (192, 192, 192) -> (192, 192, 192) 3. RealPart((192, 192, 192) -> (192, 192, 192)) note: what is about the image alone runs around the kernel memory: runs whole (one line kernel walks the entries itself): about 54.0 MiB of working memory, budget 34.76 GiB (43.57 GiB free, a headroom of 20% is left)
+    layout: stays as it is
+    layout: stays as it is
+linebuild/main17in/why41.py:34: FutureWarning: `cuda_time` is deprecated, please use `device_time` instead.
+  n[e.name[:150]] += 1; t[e.name[:150]] += getattr(e, "device_time", 0) or getattr(e, "cuda_time", 0)
+    card    299.47 ms     77 x void mrlang_lines::plane_kernel<mrlang_passes::Many_b50244f8faa29a83, mrlang_lines::Light, 0u>(mrlang_lines::Planes, mrlang_lines::Light, mrlang_lines
+    card     36.19 ms     67 x void (anonymous namespace)::k_pass<mrlang_solvers::Turn<false> >(mrlang_solvers::Turn<false>, long, double*, (anonymous namespace)::Slots<mrlang_solve
+    card     30.84 ms    154 x mrlang_k_dfcbc8efe897c95fc190_kernel
+    card     28.30 ms     77 x void (anonymous namespace)::k_near<mrlang_solvers::NearCurvature<3, false>, false>(mrlang_solvers::NearCurvature<3, false>, mrlang_solvers::Grid, long
+    card     25.60 ms     77 x void (anonymous namespace)::k_pass<mrlang_solvers::Reduce>(mrlang_solvers::Reduce, long, double*, (anonymous namespace)::Slots<mrlang_solvers::Reduce:
+    card      5.58 ms      8 x void (anonymous namespace)::mrlang_swept::k_swept<mrlang_solvers::Swept<3, mrlang_solvers::Shrinking<3, mrlang_solvers::Halved>, false, false> >(mrlan
+    card      4.39 ms     11 x void (anonymous namespace)::k_near<mrlang_solvers::Diverge<3, mrlang_solvers::Shared<mrlang_solvers::Halved, float>, false, mrlang_solvers::Into>, fal
+    card      4.29 ms     19 x void mrlang_turned::(anonymous namespace)::turned_kernel<mrlang::Complex<float>, mrlang::Complex<float>, mrlang_turned::(anonymous namespace)::Same, m
+    card      3.34 ms     11 x void (anonymous namespace)::k_pass<mrlang_solvers::Assign<mrlang_solvers::Sum<2> > >(mrlang_solvers::Assign<mrlang_solvers::Sum<2> >, long, double*, (
+    card      3.24 ms     10 x void (anonymous namespace)::k_pass<mrlang_solvers::Turn<true> >(mrlang_solvers::Turn<true>, long, double*, (anonymous namespace)::Slots<mrlang_solvers
+    card      2.55 ms     11 x void (anonymous namespace)::k_grouped<mrlang_joint::Shrink<mrlang_joint::Entry<mrlang_solvers::Halved>, mrlang_joint::Told<mrlang_solvers::Keep<float>
+    card      2.32 ms     10 x void (anonymous namespace)::k_pass<mrlang_solvers::Start>(mrlang_solvers::Start, long, double*, (anonymous namespace)::Slots<mrlang_solvers::Start::In
+    card      1.91 ms      9 x void (anonymous namespace)::k_pass<mrlang_solvers::NormOf<mrlang_solvers::Sum<2> > >(mrlang_solvers::NormOf<mrlang_solvers::Sum<2> >, long, double*, (
+    card      1.88 ms      8 x void (anonymous namespace)::mrlang_swept::k_edges<mrlang_solvers::Swept<3, mrlang_solvers::Shrinking<3, mrlang_solvers::Halved>, false, false> >(mrlan
+            1    0.000    0.000    0.467    0.467 linebuild/main17in/why41.py:15(<lambda>)
+          2/1    0.000    0.000    0.467    0.467 pr1049/src/mrlang/_autograd.py:263(run)
+          2/1    0.000    0.000    0.467    0.467 venv/lib/python3.10/site-packages/torch/_dynamo/eval_frame.py:1523(_fn)
+          2/1    0.000    0.000    0.467    0.467 pr1049/src/mrlang/_autograd.py:257(alone)
+          2/1    0.000    0.000    0.467    0.467 pr1049/src/mrlang/_real.py:146(run)
+          2/1    0.000    0.000    0.467    0.467 pr1049/src/mrlang/_solvers.py:92(run)
+          2/1    0.000    0.000    0.467    0.467 pr1049/src/mrlang/_solvers.py:1463(admm)
+          2/1    0.000    0.000    0.465    0.465 pr1049/src/mrlang/_solvers.py:614(_turned_real)
+            1    0.000    0.000    0.453    0.453 pr1049/src/mrlang/_solvers.py:1789(_run_admm)
+            1    0.000    0.000    0.450    0.450 venv/lib/python3.10/site-packages/torch/utils/_contextlib.py:120(decorate_context)
+            1    0.000    0.000    0.450    0.450 pr1049/src/mrlang/_splits.py:202(admm)
+            1    0.000    0.000    0.448    0.448 pr1049/src/mrlang/_tape.py:1905(solver)
+            1    0.000    0.000    0.448    0.448 pr1049/src/mrlang/_loops.py:99(launched)
+            1    0.448    0.448    0.448    0.448 pr1049/src/mrlang/_native.py:1397(_launch)
+            3    0.000    0.000    0.004    0.001 pr1049/src/mrlang/_layout.py:386(plan)
+            3    0.000    0.000    0.004    0.001 pr1049/src/mrlang/_layout.py:463(_on_card)
+           14    0.000    0.000    0.004    0.000 pr1049/src/mrlang/_origin.py:269(make)
+           14    0.000    0.000    0.003    0.000 pr1049/src/mrlang/_linop.py:1893(_product)
+            3    0.000    0.000    0.003    0.001 pr1049/src/mrlang/_layout.py:205(__exit__)
+            3    0.000    0.000    0.003    0.001 pr1049/src/mrlang/_layout.py:208(close)
+           14    0.000    0.000    0.003    0.000 pr1049/src/mrlang/_linop.py:1898(_simplest)
+            4    0.000    0.000    0.003    0.001 venv/lib/python3.10/site-packages/torch/cuda/__init__.py:1271(synchronize)
+== 16 x 256^2 real, ADMM: 28.2 ms a solve
+    layout: stays as it is
+    layout: stays as it is
+    card     10.26 ms     44 x void mrlang_lines::series_kernel<1u, 1u, 16u, false, void, mrlang_lines::Light, mrlang_lines::Maps>(mrlang_lines::Series, mrlang_lines::Maps, mrlang_l
+    card      3.20 ms     88 x void mrlang_lines::any_each_kernel<mrlang_lines::EachOf<1u> >(unsigned long, mrlang_lines::Many<mrlang_lines::EachOf<1u> >)
+    card      3.19 ms     34 x void (anonymous namespace)::k_pass<mrlang_solvers::Turn<false> >(mrlang_solvers::Turn<false>, long, double*, (anonymous namespace)::Slots<mrlang_solve
+    card      2.80 ms     44 x void (anonymous namespace)::k_pass<mrlang_solvers::Reduce>(mrlang_solvers::Reduce, long, double*, (anonymous namespace)::Slots<mrlang_solvers::Reduce:
+    card      2.18 ms     44 x void (anonymous namespace)::k_near<mrlang_solvers::NearCurvature<2, false>, false>(mrlang_solvers::NearCurvature<2, false>, mrlang_solvers::Grid, long
+    card      0.78 ms      8 x void (anonymous namespace)::mrlang_swept::k_swept<mrlang_solvers::Swept<2, mrlang_solvers::Shrinking<2, mrlang_solvers::Halved>, false, false> >(mrlan
+    card      0.61 ms     10 x void (anonymous namespace)::k_pass<mrlang_solvers::Turn<true> >(mrlang_solvers::Turn<true>, long, double*, (anonymous namespace)::Slots<mrlang_solvers
+    card      0.46 ms     11 x void (anonymous namespace)::k_pass<mrlang_solvers::Assign<mrlang_solvers::Sum<2> > >(mrlang_solvers::Assign<mrlang_solvers::Sum<2> >, long, double*, (
+    card      0.44 ms     11 x void (anonymous namespace)::k_near<mrlang_solvers::Diverge<2, mrlang_solvers::Shared<mrlang_solvers::Halved, float>, false, mrlang_solvers::Into>, fal
+    card      0.37 ms     10 x void (anonymous namespace)::k_pass<mrlang_solvers::Start>(mrlang_solvers::Start, long, double*, (anonymous namespace)::Slots<mrlang_solvers::Start::In
+    card      0.37 ms      9 x void (anonymous namespace)::k_pass<mrlang_solvers::NormOf<mrlang_solvers::Sum<2> > >(mrlang_solvers::NormOf<mrlang_solvers::Sum<2> >, long, double*, (
+    card      0.35 ms     11 x void (anonymous namespace)::k_grouped<mrlang_joint::Shrink<mrlang_joint::Entry<mrlang_solvers::Halved>, mrlang_joint::Told<mrlang_solvers::Keep<float>
+    card      0.10 ms      8 x void (anonymous namespace)::mrlang_swept::k_edges<mrlang_solvers::Swept<2, mrlang_solvers::Shrinking<2, mrlang_solvers::Halved>, false, false> >(mrlan
+    card      0.08 ms     45 x Memcpy DtoH (Device -> Pageable)
+            1    0.000    0.000    0.030    0.030 linebuild/main17in/why41.py:16(<lambda>)
+            1    0.000    0.000    0.030    0.030 pr1049/src/mrlang/_autograd.py:263(run)
+            1    0.000    0.000    0.030    0.030 venv/lib/python3.10/site-packages/torch/_dynamo/eval_frame.py:1523(_fn)
+            1    0.000    0.000    0.030    0.030 pr1049/src/mrlang/_autograd.py:257(alone)
+            1    0.000    0.000    0.030    0.030 pr1049/src/mrlang/_real.py:146(run)
+            1    0.000    0.000    0.030    0.030 pr1049/src/mrlang/_solvers.py:92(run)
+            1    0.000    0.000    0.030    0.030 pr1049/src/mrlang/_solvers.py:1463(admm)
+            1    0.000    0.000    0.028    0.028 pr1049/src/mrlang/_solvers.py:1789(_run_admm)
+            1    0.000    0.000    0.028    0.028 venv/lib/python3.10/site-packages/torch/utils/_contextlib.py:120(decorate_context)
+            1    0.000    0.000    0.028    0.028 pr1049/src/mrlang/_splits.py:202(admm)
+            1    0.000    0.000    0.026    0.026 pr1049/src/mrlang/_tape.py:1905(solver)
+            1    0.000    0.000    0.026    0.026 pr1049/src/mrlang/_loops.py:99(launched)
+            1    0.026    0.026    0.026    0.026 pr1049/src/mrlang/_native.py:1397(_launch)
+            1    0.000    0.000    0.001    0.001 pr1049/src/mrlang/_splits.py:292(<listcomp>)
+            1    0.000    0.000    0.001    0.001 pr1049/src/mrlang/_splits.py:74(described)
+            1    0.000    0.000    0.001    0.001 pr1049/src/mrlang/_tape.py:1559(roughly)
+            2    0.000    0.000    0.001    0.000 pr1049/src/mrlang/_tape.py:1549(_again)
+            1    0.000    0.000    0.000    0.000 pr1049/src/mrlang/_tape.py:1680(__init__)
+            1    0.000    0.000    0.000    0.000 pr1049/src/mrlang/_tape.py:298(__init__)
+           51    0.000    0.000    0.000    0.000 {built-in method builtins.any}
+            2    0.000    0.000    0.000    0.000 pr1049/src/mrlang/_layout.py:386(plan)
+            1    0.000    0.000    0.000    0.000 pr1049/src/mrlang/_tape.py:319(<listcomp>)
+04:09:08
