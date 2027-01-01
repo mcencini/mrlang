@@ -70,3 +70,55 @@ def test_catalog_symbols_without_a_card():
     coils, normal, model = forms()
     assert len(set([*coils, normal, model])) == 10
     assert all(name.startswith("mrlang_k_") for name in (*coils, normal, model))
+
+
+def test_repackage_prepacked_cpu_and_cuda_artifacts(tmp_path, monkeypatch):
+    """The distribution must carry the archive, never a stale unpacked copy."""
+    import sys
+
+    from tools import build_wheel
+
+    inputs = tmp_path / "libraries"
+    inputs.mkdir()
+    for module in (
+        *build_wheel.modules(),
+        "runtime",
+        "kernels",
+        "models",
+        "nufft",
+        "lines",
+    ):
+        (inputs / f"{module}_cpu_x86-64.so").write_bytes(b"cpu")
+    (inputs / "rewrite_cpu.so").write_bytes(b"rules")
+    split = {
+        "mrlang": ("formula_cpu_x86-64.so", "kernels_cpu_x86-64.so"),
+        "cuda": ("formula_cuda.so", "sampled_cuda.so"),
+        "cuda_lines": ("kernels_cuda.so", "callbacks_cuda.so"),
+    }
+    for names in split.values():
+        for name in names:
+            (inputs / name).write_bytes(b"stale")
+            (inputs / f"{name}.xz").write_bytes(lzma.compress(name.encode()))
+    seen = set()
+
+    def check(stage, target, out):
+        seen.add(stage.name)
+        package = stage / (
+            "src/mrlang" if stage.name == "mrlang" else f"mrlang_{stage.name}"
+        )
+        folder = package / "_kernels"
+        for owner, names in split.items():
+            for name in names:
+                assert not (folder / name).exists()
+                packed = folder / f"{name}.xz"
+                if owner == stage.name:
+                    assert lzma.decompress(packed.read_bytes()) == name.encode()
+                else:
+                    assert not packed.exists()
+
+    monkeypatch.setattr(build_wheel, "build", check)
+    monkeypatch.setattr(
+        sys, "argv", ["build_wheel.py", "--target", "linux-x86_64", str(inputs)]
+    )
+    build_wheel.main()
+    assert seen == set(split)
