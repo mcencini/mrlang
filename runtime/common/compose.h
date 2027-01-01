@@ -340,7 +340,8 @@ struct Limits {
                        ///< that is samples of the kernel in place of the length.  Not by the rules
   bool groups = false; ///< a group with its matrix there and back along an outer axis too: not by the rules
   bool listed = false; ///< whether a pick can go sample by sample (`by_samples`): not by the rules
-  bool orders = false; ///< the transforms along the two outer axes in either order: not by the rules
+  bool orders = false; ///< transforms in a row in other orders: along the two outer axes, and the one along
+                       ///< the last axis beside the image: not by the rules
   bool firsts = true;  ///< a group with its matrix also has weights of its first images alone; else
                        ///< those are put on in a pass before or behind it, one image at a time
   bool calls = false;  ///< whether samples are read and spread by a function
@@ -550,6 +551,7 @@ struct Maker {
   bool cancel = true; ///< a transform and its adjoint that nothing keeps apart
   bool join = true; ///< the innermost transform and its adjoint in one pass
   bool crossed = false; ///< transforms along the two outer axes the other way round (`other_first`)
+  bool inward = false; ///< that along the last axis next to the image (`rows_by_image`)
 
   explicit Maker(const Limits &l) : limits(l) {}
   bool no(const char *why) {
@@ -614,6 +616,8 @@ struct Maker {
       }
     if (crossed && !other_first())
       return no("no two transforms in a row along the outer axes");
+    if (inward && !rows_by_image())
+      return no("no transform along the last axis in a row with another");
     cancel = cancel && cancelled();
     sampled();
     if (limits.tables)
@@ -694,6 +698,26 @@ struct Maker {
       some = true;
       ++k;
     }
+    return some;
+  }
+
+  /// Of transforms in a row, the one along the last axis goes to the end where the image is, so
+  /// its pass has the weights there.  Lines of which each number needs much arithmetic (19 and 23
+  /// in their length) hide the reading of the maps.  A40, 9 coils, A^H: 152^3 took 5.4 ms so and
+  /// 6.1 with the maps in the pass along the first axis; 192^3 8.1 and 7.6.
+  bool rows_by_image() {
+    const auto passes = [&](size_t k) { // the one there and the next change places
+      const Token &a = tokens[k], &b = tokens[k + 1];
+      return a.kind == Token::LINE && b.kind == Token::LINE && a.forward == b.forward && a.axis != b.axis &&
+             a.even(b.axis, b.length) && b.even(a.axis, a.length);
+    };
+    bool some = false;
+    for (size_t k = 0; k + 1 < tokens.size(); ++k) // away from the samples, which lie behind a forward one
+      if (passes(k) && !tokens[k].forward && tokens[k].axis == 2)
+        std::swap(tokens[k], tokens[k + 1]), some = true;
+    for (size_t k = tokens.size(); k-- > 1;)
+      if (passes(k - 1) && tokens[k].forward && tokens[k].axis == 2)
+        std::swap(tokens[k - 1], tokens[k]), some = true;
     return some;
   }
 
@@ -2225,8 +2249,9 @@ struct Maker {
 namespace detail {
 
 /// The factors read, `axes` at least of the last axes places, the others images.
-inline bool read(Maker &m, const Factor *factors, int64_t count, int axes, bool cancel, bool crossed = false) {
-  m.crossed = crossed;
+inline bool read(Maker &m, const Factor *factors, int64_t count, int axes, bool cancel, bool crossed = false,
+                 bool inward = false) {
+  m.crossed = crossed, m.inward = inward;
   m.cancel = cancel;
   m.dims = axes;
   return m.read(factors, count) && m.windows();
@@ -3115,8 +3140,8 @@ inline bool by_samples(Plan *plan) {
 /// Every way through a product that the planner knows, each once, the one that `plan` takes
 /// first.  They differ in what `plan` settles by rules: three trips through a volume or five,
 /// transforms that cancel, passes joined, samples added up beside a transform, zeros between
-/// samples written with them (`fill`), samples read as they are listed (`by_samples`), the order of transforms along the
-/// outer axes (`Limits::orders`), and axes in front as places or as images.  All of them give the same image.  Those behind them, not
+/// samples written with them (`fill`), samples read as they are listed (`by_samples`), the order of transforms in a
+/// row (`Limits::orders`), and axes in front as places or as images.  All of them give the same image.  Those behind them, not
 /// eligible, are as good but for one of the `limits`: they lack a kernel, and `plan.why` says
 /// which.  Where there is no way at all, one candidate with the reason.
 /// For looking at and for comparing, not for every plan that is made; `lacking` false leaves
@@ -3154,10 +3179,11 @@ inline std::vector<Candidate> plans(const Factor *factors, int64_t count, const 
   int least = 0;
   const auto ways = [&](const Limits &l, const char *lacks) {
     for (int axes = least; axes <= 3; ++axes)
-      for (const int how : {0, 1, 2, 3}) {
-        const bool cancel = how % 2 == 0, crossed = how / 2 != 0;
+      for (const int how : {0, 1, 2, 3, 4, 5, 6, 7}) {
+        const bool cancel = how % 2 == 0, crossed = how / 2 % 2 != 0, inward = how / 4 != 0;
         detail::Maker m(l);
-        if ((crossed && (!l.orders || axes == 2)) || !detail::read(m, factors, count, axes, cancel, crossed))
+        if (((crossed || inward) && !l.orders) || (crossed && axes == 2) ||
+            !detail::read(m, factors, count, axes, cancel, crossed, inward))
           continue;
         const bool some = l.tables && l.holes && std::any_of(m.tokens.begin(), m.tokens.end(), [](const detail::Token &t) {
           return t.table.whole || std::any_of(t.terms.begin(), t.terms.end(), [](const detail::Token &u) { return u.table.whole; });
