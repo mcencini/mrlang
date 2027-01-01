@@ -5,7 +5,7 @@ import itertools
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _runtime
+from mrlang import _runtime, _stencil, _stencil_plan
 from test_stencil import compiler  # noqa: F401
 from test_stencil_steps import reference
 
@@ -217,3 +217,39 @@ def test_zero_energy_has_correct_hessian():
     (grad,) = torch.autograd.grad(p(x), x, create_graph=True)
     (action,) = torch.autograd.grad(grad.real.sum(), x)
     torch.testing.assert_close(action, torch.ones_like(x))
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.complex64, torch.complex128])
+@pytest.mark.parametrize("separate", [False, True])
+def test_a_plan_runs_all_its_steps_in_one_call(dtype, separate, monkeypatch):
+    """A kernel's name took 0.36 ms of each step to work out, and a card's launch 0.01.
+    A second call looks nothing up, and gives what one step after the other does."""
+    shape, g = (7, 6, 5), torch.Generator().manual_seed(4)
+    x = torch.randn(shape, dtype=dtype, generator=g)
+    line = torch.tensor([0.25, 0.5, 0.25], dtype=x.real.dtype)
+    shifts = [(a, b, c) for a in (-1, 0, 1) for b in (-1, 0, 1) for c in (-1, 0, 1)]
+    taps = torch.stack([line[a + 1] * line[b + 1] * line[c + 1] for a, b, c in shifts])
+    if not separate:
+        taps = taps + 0.01 * torch.rand(27, generator=g).to(taps)
+    bounds = ("periodic", "clamp", "zero")
+    plan = mr.plan_stencil_steps(x, taps, shifts, boundary=bounds, steps=3, parts=1)
+    want = reference(x, taps, shifts, bounds, 3)
+    for _ in range(2):
+        torch.testing.assert_close(plan(x), want)
+    monkeypatch.setattr(_stencil_plan, "_kernel", None)
+    monkeypatch.setattr(_stencil, "_kernel", None)
+    given = x.clone()
+    torch.testing.assert_close(plan(given), want)
+    assert torch.equal(given, x)  # nobody writes over what was given
+
+
+def test_a_plan_for_derivatives_still_records_its_steps():
+    x = torch.randn(6, 5, requires_grad=True)
+    shifts, taps = [(0, 0), (1, 0), (0, -1)], torch.tensor([0.5, 0.3, 0.2])
+    plan = mr.plan_stencil_steps(x, taps, shifts, boundary=EDGES, steps=2)
+    with torch.no_grad():
+        plain = plan(x)  # the kept call comes first
+    y = plan(x)
+    assert torch.equal(y, plain) and y.requires_grad and not plain.requires_grad
+    back = torch.autograd.grad(y.sum(), x)[0]
+    torch.testing.assert_close((back * x).sum(), y.sum())  # the plan is linear

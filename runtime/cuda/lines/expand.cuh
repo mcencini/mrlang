@@ -29,9 +29,31 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <vector>
 
 namespace mrlang_lines MRLANG_LOCAL {
+
+/* Arrays that begin at a line of the cache, of which a register is as long: else every other one
+ * is read from two of them. */
+template <class T>
+struct Lined {
+
+	typedef T value_type;
+
+	Lined() = default;
+	template <class U>
+	Lined(const Lined<U>&) {}
+
+	T* allocate(size_t n) { return static_cast<T*>(::operator new(n * sizeof(T), std::align_val_t(64))); }
+	void deallocate(T* p, size_t) { ::operator delete(p, std::align_val_t(64)); }
+
+	bool operator==(const Lined&) const { return true; }
+	bool operator!=(const Lined&) const { return false; }
+};
+
+template <class T>
+using Array = std::vector<T, Lined<T>>;
 
 /* The rows of a matrix for the places from `from` on, a term for each pair of columns or
  * column alone: re(row, t) s_t + i im(row, t) d_t, with s and d the sum and the difference of
@@ -39,7 +61,7 @@ namespace mrlang_lines MRLANG_LOCAL {
 struct Terms {
 
 	size_t n = 0, m = 0, pairs = 0, count = 0;
-	std::vector<float> re, im;	/* (n, count) */
+	Array<float> re, im;	/* (n, count) */
 	std::vector<ptrdiff_t> mirror;	/* the row that is the conjugate of this, or -1 */
 
 	/* `only`: which rows, from `from` on, or null for the first `n_`. */
@@ -182,7 +204,6 @@ struct Terms {
 #else
 	enum { LANES = 4 };
 #endif
-	enum { HELD = 4 };	/* registers for each of the two sums */
 	typedef float Lane __attribute__((vector_size(4 * LANES)));
 
 	static Lane of(const float* p)
@@ -193,37 +214,51 @@ struct Terms {
 		return v;
 	}
 
+	static void put(const Lane& p, const Lane& q, float* to, float* other)
+	{
+		const Lane sum = p + q, less = p - q;
+
+		memcpy(to, &sum, sizeof(sum));
+
+		if (nullptr != other)
+			memcpy(other, &less, sizeof(less));
+	}
+
+	/* Two registers of the numbers of a row, or one, from `w` on.  Each sum has a name: those of
+	 * an array are kept in memory. */
+	template <bool TWO>
+	void some(const float* a, const float* b, const float* s, const float* d, size_t all, float* to, float* other) const
+	{
+		Lane p0 = {}, q0 = {}, p1 = {}, q1 = {};
+
+		for (size_t t = 0; t < count; t++, s += all, d += all) {
+
+			p0 += a[t] * of(s);
+			q0 += b[t] * of(d);
+
+			if (TWO) {
+
+				p1 += a[t] * of(s + LANES);
+				q1 += b[t] * of(d + LANES);
+			}
+		}
+
+		put(p0, q0, to, other);
+
+		if (TWO)
+			put(p1, q1, to + LANES, (nullptr != other) ? other + LANES : nullptr);
+	}
+
 	void row(const float* a, const float* b, const float* s, const float* d, size_t W, float* to, float* other) const
 	{
 		const size_t all = 2 * W;
 		size_t w = 0;
 
-		for (; w + HELD * LANES <= all; w += HELD * LANES) {
+		for (; w + 2 * LANES <= all; w += 2 * LANES)
+			some<true>(a, b, s + w, d + w, all, to + w, (nullptr != other) ? other + w : nullptr);
 
-			Lane p[HELD] = {}, q[HELD] = {};
-
-			for (size_t t = 0; t < count; t++) {
-
-				const float* const x = s + t * all + w;
-				const float* const y = d + t * all + w;
-
-				for (size_t h = 0; h < HELD; h++) {
-
-					p[h] += a[t] * of(x + h * LANES);
-					q[h] += b[t] * of(y + h * LANES);
-				}
-			}
-
-			for (size_t h = 0; h < HELD; h++) {
-
-				const Lane sum = p[h] + q[h], less = p[h] - q[h];
-
-				memcpy(to + w + h * LANES, &sum, sizeof(sum));
-
-				if (nullptr != other)
-					memcpy(other + w + h * LANES, &less, sizeof(less));
-			}
-		}
+		for (; w + LANES <= all; w += LANES)
+			some<false>(a, b, s + w, d + w, all, to + w, (nullptr != other) ? other + w : nullptr);
 
 		for (; w < all; w++) {
 
@@ -268,20 +303,22 @@ struct Lines {
 	size_t pairs;
 	uint64_t run;	/* of which run: a thread that has no work holds those of an earlier one */
 	std::once_flag once;
-	std::vector<float> sums, differences;
+	Array<float> sums, differences;
 
 	Lines(const Boxed& b, int first_, size_t pairs_, uint64_t run_) : what(b), first(first_), pairs(pairs_), run(run_) {}
 
 	bool is(const Boxed& b, int axis, size_t with, uint64_t now) const { return (what == b) && (first == axis) && (pairs == with) && (run == now); }
 
-	void make(const Terms& t)
+	void is_of(const Boxed& b, int axis, size_t with, uint64_t now) { what = b, first = axis, pairs = with, run = now; }
+
+	/* `by`: of the last axis. */
+	void make(const Terms& t, const Terms& by)
 	{
 		const size_t m1 = (size_t)what.kernel.m[1], others = (size_t)what.kernel.m[1 - first], X = (size_t)what.n[2];
 		const size_t W = (size_t)what.kernel.m[0] * m1, m = (size_t)what.kernel.m[2];
-		const Terms by((const cplx*)what.kernel.by[2], (size_t)what.kernel.from[2], X, m, (size_t)what.kernel.of[2]);
 		const cplx* const core = (const cplx*)what.data;
-		std::vector<cplx> turned(std::max(m, X) * W), rows(X * W);
-		std::vector<float> s(2 * by.count * W), d(2 * by.count * W);
+		Array<cplx> turned(std::max(m, X) * W), rows(X * W);
+		Array<float> s(2 * by.count * W), d(2 * by.count * W);
 
 		for (size_t w = 0; w < W; w++)
 			for (size_t k = 0; k < m; k++)
@@ -313,22 +350,22 @@ struct Lines {
 class Expanding {
 
 	/* Those of `images` images, whose numbers lie `step` bytes apart. */
-	struct Box { Boxed what; size_t images; ptrdiff_t step; std::vector<cplx> to; bool used; };
+	struct Box { Boxed what; size_t images; ptrdiff_t step; Array<cplx> to; bool used; };
 
 	std::vector<std::unique_ptr<Box>> boxes;
 	std::vector<std::shared_ptr<Lines>> lines;	/* of the images it was at last */
 	size_t items = 1;	/* so many */
 	uint64_t run = 0;
 	bool asked = false;	/* only what there would be: nothing is made */
-	std::vector<cplx> planes;
-	std::vector<float> s, d;
+	Array<cplx> planes;
+	Array<float> s, d;
 
 	/* Some places alone: which ones, going up, and which of them each place is. */
 	std::vector<unsigned> some[2], place[2];
 	uint64_t which = 0;	/* a number of their own; 0: all places */
 
 	/* Those of a box, which other threads may have made. */
-	const Lines& along_rows(const Boxed& b, const Terms& t, int first)
+	const Lines& along_rows(const Boxed& b, const Terms& t, const Terms& last, int first)
 	{
 		Boxed mine = b;
 
@@ -341,6 +378,20 @@ class Expanding {
 
 		if (lines.end() != own)
 			return **own;
+
+		if (0 != alone()) {	/* those of an earlier run have room for it */
+
+			if (lines.size() < items)
+				lines.push_back(std::make_shared<Lines>(mine, first, t.pairs, run));
+			else
+				std::rotate(lines.begin(), lines.begin() + 1, lines.end());
+
+			Lines& own = *lines.back();
+
+			own.is_of(mine, first, t.pairs, run);
+			own.make(t, last);
+			return own;
+		}
 
 		static std::mutex lock;
 		static std::vector<std::weak_ptr<Lines>> all;
@@ -373,9 +424,34 @@ class Expanding {
 				all.push_back(found = std::make_shared<Lines>(mine, first, t.pairs, run));
 		}
 
-		std::call_once(found->once, [&] { found->make(t); });
+		std::call_once(found->once, [&] { found->make(t, last); });
 		lines.push_back(found);
 		return *found;
+	}
+
+	/* Matrices as their terms, which boxes one after the other share. */
+	struct Rows { const char* by; int64_t from, n, m, of; Terms terms; };
+
+	std::vector<std::unique_ptr<Rows>> matrices;
+	uint64_t during = 0;	/* of which run, or of which one that has those of `alone` in it */
+
+	const Terms& terms(const Boxed& b, size_t d)
+	{
+		const compose::Kernel& k = b.kernel;
+
+		for (const auto& r : matrices)
+			if ((r->by == k.by[d]) && (r->from == k.from[d]) && (r->n == b.n[d]) && (r->m == k.m[d]) && (r->of == k.of[d]))
+				return r->terms;
+
+		matrices.emplace_back(new Rows{ k.by[d], k.from[d], b.n[d], k.m[d], k.of[d], Terms((const cplx*)k.by[d], (size_t)k.from[d], (size_t)b.n[d], (size_t)k.m[d], (size_t)k.of[d]) });
+		return matrices.back()->terms;
+	}
+	std::unique_ptr<Terms> few_rows(const Boxed& b, size_t d) const
+	{
+		if ((0 == b.only) || some[d].empty())
+			return nullptr;
+
+		return std::unique_ptr<Terms>(new Terms((const cplx*)b.kernel.by[d], (size_t)b.kernel.from[d], (size_t)b.n[d], (size_t)b.kernel.m[d], (size_t)b.kernel.of[d], &some[d]));
 	}
 
 	void room(size_t many)
@@ -390,23 +466,34 @@ class Expanding {
 	void make(const Boxed& b, cplx* out)
 	{
 		const size_t n[2] = { (size_t)b.n[0], (size_t)b.n[1] }, m[2] = { (size_t)b.kernel.m[0], (size_t)b.kernel.m[1] }, X = (size_t)b.n[2];
-		const Terms by[2] = { { (const cplx*)b.kernel.by[0], (size_t)b.kernel.from[0], n[0], m[0], (size_t)b.kernel.of[0], (0 != b.only) && !some[0].empty() ? &some[0] : nullptr },
-			{ (const cplx*)b.kernel.by[1], (size_t)b.kernel.from[1], n[1], m[1], (size_t)b.kernel.of[1], (0 != b.only) && !some[1].empty() ? &some[1] : nullptr } };
+		const std::unique_ptr<Terms> few[2] = { few_rows(b, 0), few_rows(b, 1) };
+		const Terms* const all[2] = { few[0] ? few[0].get() : &terms(b, 0), few[1] ? few[1].get() : &terms(b, 1) };
 		constexpr size_t PIECE = Lines::PIECE;
 		/* The outer axis whose places take fewer products when it goes first. */
-		const int first = (m[0] * n[1] * m[1] + n[0] * n[1] * m[0] < m[1] * n[0] * m[0] + n[0] * n[1] * m[1]) ? 1 : 0, last = 1 - first;
+		const bool plane = (nullptr == b.kernel.by[0]) && (1 == n[0]);
+		const int first = (plane || (m[0] * n[1] * m[1] + n[0] * n[1] * m[0] < m[1] * n[0] * m[0] + n[0] * n[1] * m[1])) ? 1 : 0, last = 1 - first;
 
-		const Lines& rows = along_rows(b, by[first], first);
+		const Lines& rows = along_rows(b, *all[first], terms(b, 2), first);
+		const Terms &inner = *all[first], &outer = *all[last];
+
+		if (plane) {
+
+			for (size_t x = 0; x < X; x += PIECE)
+				inner.put(rows.sums.data() + 2 * inner.count * x, rows.differences.data() + 2 * inner.count * x,
+						std::min((size_t)PIECE, X - x), [&](size_t i) { return out + i * X + x; });
+
+			return;
+		}
 
 		planes.resize(m[last] * n[first] * X);
-		room(by[last].count * PIECE);
+		room(outer.count * PIECE);
 
 		for (size_t k = 0; k < m[last]; k++)
 			for (size_t x = 0; x < X; x += PIECE) {
 
-				const size_t at = 2 * by[first].count * (k * X + x);
+				const size_t at = 2 * inner.count * (k * X + x);
 
-				by[first].put(rows.sums.data() + at, rows.differences.data() + at, std::min(PIECE, X - x),
+				inner.put(rows.sums.data() + at, rows.differences.data() + at, std::min(PIECE, X - x),
 						[&](size_t i) { return planes.data() + (i * m[last] + k) * X + x; });
 			}
 
@@ -415,8 +502,8 @@ class Expanding {
 
 				const size_t W = std::min(PIECE, X - x);
 
-				by[last].take([&](size_t k) { return planes.data() + (i * m[last] + k) * X + x; }, W, s.data(), d.data());
-				by[last].put(s.data(), d.data(), W, [&](size_t j) { return out + ((0 == first) ? i * n[1] + j : j * n[1] + i) * X + x; });
+				outer.take([&](size_t k) { return planes.data() + (i * m[last] + k) * X + x; }, W, s.data(), d.data());
+				outer.put(s.data(), d.data(), W, [&](size_t j) { return out + ((0 == first) ? i * n[1] + j : j * n[1] + i) * X + x; });
 			}
 	}
 
@@ -429,12 +516,33 @@ public:
 		return now;
 	}
 
+	/* The run that this thread alone is at, whose weights no other one reads, or 0: products of a
+	 * place each go on beside each other, and none of them ends what another one has made. */
+	static uint64_t& alone(void)
+	{
+		static thread_local uint64_t now = 0;
+		return now;
+	}
+
+	/* The run that all those of `alone` are a part of. */
+	static uint64_t& within(void)
+	{
+		static thread_local uint64_t now = 0;
+		return now;
+	}
+
 	/* A thread goes on with other passes: none of what it has made is being read. */
 	void begin(bool only = false)
 	{
 		asked = only;
 
-		if (const uint64_t now = runs(); now != run) {
+		if (const uint64_t now = (0 != alone()) ? within() : runs().load(); (now != during) || (matrices.size() > 16)) {
+
+			matrices.clear();
+			during = now;
+		}
+
+		if (const uint64_t now = (0 != alone()) ? alone() : runs().load(); now != run) {
 
 			for (auto& box : boxes)
 				box->what = Boxed{};
@@ -555,6 +663,15 @@ public:
 
 		to.what = b;
 		return to.to.data();
+	}
+
+	/* All of one image, from numbers that are somebody else's next time. */
+	void whole(const Boxed& b, cplx* out)
+	{
+		begin();
+		turns(1);
+		all();
+		make(b, out);
 	}
 
 	static Expanding& mine(void)

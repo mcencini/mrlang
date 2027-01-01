@@ -640,6 +640,12 @@ def test_passes_run_a_place_at_a_time_in_a_solve(storage, kind, monkeypatch):
             priors = P.Wavelet((-2, -1), 0.05)
             return made, mr.fista(made, turned, priors, iters=5, step=0.1)
 
+    def undone():
+        """No trial: on many cores it finds the kernels of the parts faster."""
+        monkeypatch.undo()
+        monkeypatch.setattr(_composed, "_taken", lambda op, passes, device: passes)
+
+    undone()
     monkeypatch.setattr(_runtime, "compiled", lambda op, device: False)
     made, one = solved()
     passes = _composed.chosen(made, CPU, torch.complex64)
@@ -649,11 +655,17 @@ def test_passes_run_a_place_at_a_time_in_a_solve(storage, kind, monkeypatch):
     monkeypatch.setattr(_composed, "_by_places", lambda passes: None)
     limit = 1e-5 if storage is None else 2e-2
     _close(one, solved()[1], limit)
-    monkeypatch.undo()
+    undone()
     _close(one, solved()[1], limit)
 
 
-def test_frames_with_lines_of_their_own_at_a_size_where_places_are_listed():
+@pytest.mark.parametrize("listed", [False, True])
+def test_frames_with_lines_of_their_own_at_a_size_where_places_are_listed(
+    listed, monkeypatch
+):
+    """By the general passes, and by the kernel of the list where it is asked for."""
+    if listed:
+        monkeypatch.setenv("MRLANG_COLUMNS", "1")
     g = torch.Generator().manual_seed(1)
     n, frames = (256, 256), 20
     maps = torch.randn(8, *n, dtype=torch.complex64, generator=g)
@@ -663,5 +675,95 @@ def test_frames_with_lines_of_their_own_at_a_size_where_places_are_listed():
     x = torch.randn(E.ishape, dtype=torch.complex64, generator=g)
     N = E.N
     y = N(x)
-    assert any(getattr(f, "_in_lines", False) for f in N._kept.values())
+    assert listed == any(getattr(f, "_in_lines", False) for f in N._kept.values())
     _close(E.H(E(x)), y, 1e-5)
+
+
+@pytest.mark.parametrize("known", [False, True])
+@pytest.mark.parametrize("solver", ["admm", "admm in halves", "fista"])
+def test_real_images_are_turned_on_a_card_as_complex_ones_are(
+    solver, known, monkeypatch
+):
+    """ADMM took twice as long for an image known to be real (A40, 192^3, 60 ms for 32):
+    the constraint hid the encoding from the plan, whose kernel then turned the maps in
+    every product.  Here the plan of a card with the kernels of a processor."""
+    from mrlang import _composed, _places, _solvers
+
+    monkeypatch.setenv("MRLANG_HALVES", str(int("halves" in solver)))
+    g = torch.Generator().manual_seed(3)
+    shape = 24, 28, 32
+    maps = torch.randn(6, *shape, dtype=torch.complex64, generator=g)
+    mask = (torch.rand(24, 28, 1, generator=g) < 0.5).float()
+    turns = torch.polar(torch.ones(shape), 6 * torch.rand(shape, generator=g))
+    A = mr.Sense(maps, mask=mask) @ mr.RealImage(turns if known else None, shape)
+    b = A.H(A(torch.randn(shape, generator=g) + 0j))
+
+    def solve():
+        if solver == "fista":
+            return mr.fista(A.N, b, mr.priors.L1(0.05), step=0.01, iters=5)
+        prior = mr.priors.TotalVariation((0, 1, 2), 0.05)
+        return mr.admm(A.N, b, prior, rho=0.3, iters=6, cg_iters=5)
+
+    want = solve()
+
+    class Lent(_layout.Lending):
+        def maps(self, maps, order):
+            return maps.permute(0, *(1 + a for a in order)).contiguous()
+
+        def volume(self, x, order):
+            volumes.append(tuple(x.shape))
+            return x.permute(order).contiguous()
+
+    class Extension:
+        def __getattr__(self, name):
+            return getattr(extension, name)
+
+        def turned_on_card(self, *_):
+            return _layout.LENT
+
+    extension = _layout.extension()
+    orders, pairs, volumes, in_pairs = [], [], [], _solvers._in_pairs
+
+    def plan(normal, priors, b, device, times, lend=None):
+        laid = _layout._on_card(normal, priors, b, times, lend)
+        orders.append(laid and laid[0].order)
+        return laid
+
+    def seen(*given):
+        made = in_pairs(*given)
+        pairs.append(made and tuple(made[1].shape))
+        return made
+
+    monkeypatch.setattr(_layout, "extension", Extension)
+    monkeypatch.setattr(_layout, "Lending", Lent)
+    monkeypatch.setattr(_layout, "plan", plan)
+    monkeypatch.setattr(_layout, "places", lambda *_: None)
+    monkeypatch.setattr(_layout._runtime, "transforms", lambda n: True)
+    monkeypatch.setattr(_layout._runtime, "line_kernel", lambda *_: True)
+    monkeypatch.setattr(_layout._stream, "spare", lambda device: 1 << 33)
+    monkeypatch.setattr(_places, "plan", lambda *_, **__: None)
+    monkeypatch.setattr(_solvers, "PAIRED", ("cpu",))
+    monkeypatch.setattr(_solvers, "_in_pairs", seen)
+    solve()
+    for found in orders, pairs, volumes:
+        found.clear()
+    tried, taken = [], _composed._taken
+
+    def trial(op, *given):
+        tried.append(op)
+        return taken(op, *given)
+
+    monkeypatch.setattr(_composed, "_taken", trial)
+    got = solve()
+    # The turned operator is new in each solve: a trial of its ways made FISTA take ten
+    # times as long (A40, 192^3).
+    assert not any(isinstance(f, mr.RealPart) for op in tried for f in op._factors())
+    assert orders == [(2, 0, 1), None]  # turned once
+    assert volumes == [shape] * known
+    if solver != "fista":
+        # With the duals in halves the whole image takes no more memory than pairs and
+        # the two volumes around each of their products.
+        whole = "halves" in solver and not known
+        assert pairs == [(32, 24, 28 if whole else 14)]
+    assert (got - want).norm() < 2e-4 * want.norm()
+    assert not got.imag.any()

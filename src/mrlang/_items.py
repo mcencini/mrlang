@@ -23,7 +23,7 @@ from collections.abc import Callable, Sequence
 
 import torch
 
-from . import _apply, _coils, _layout, _native, _rewrite, _stream
+from . import _apply, _coils, _composed, _lattice, _layout, _native, _rewrite, _stream
 from ._algebra import _Block, scaled
 from ._autograd import live
 from ._call import extension
@@ -62,6 +62,12 @@ class Separate:
         self.axes: tuple[int, ...] = ()
         #: Whether an operator of ``one`` has weights of its own, in a copy.
         self.copies = False
+        #: Makes one operator for so many items that serves them all in turn, by its
+        #: ``at(first)``, where ``one`` does not (``by_passes``).  ``few(size, most)``:
+        #: for its maps alone it may take so many bytes.
+        self.few: Callable | None = None
+        #: Whether an operator is a sum, whose terms read the image once more each.
+        self.summed = False
 
     def apart(self, rest: tuple[int, ...]) -> None:
         """Images with the axes ``rest`` behind the items, which the operator may have
@@ -106,6 +112,102 @@ def separate(normal: LinearOperator) -> Separate | None:
     if "_separate" not in kept:
         kept["_separate"] = _separate(normal)
     return kept["_separate"]
+
+
+def by_passes(
+    normal: LinearOperator, device, seen: set[int], sure: bool = False
+) -> Separate | None:
+    """The places along an axis of the image that no factor of ``normal`` and nothing
+    else looks along (``seen``), by a rule of the factors alone (runtime/common/cut.h):
+    whatever kind of product it is, where the general passes take it.  ``sure``: nothing
+    else is as fast for a few of them, so there is no need to try."""
+    if live(normal) or normal.ishape != normal.oshape:
+        return None
+    few = _few_of(normal, device, sure)
+    if few is None:
+        return None
+    view = torch.empty(normal.ishape, device="meta")
+    # The more there are along an axis, the less memory a few of them take.
+    for axis in sorted(range(view.dim()), key=lambda a: -view.shape[a]):
+        if view.shape[axis] < 2 or axis in seen:
+            continue
+        if (one := few(axis, 1)) is None:
+            continue
+        found = Separate(view.movedim(axis, 0), None, one.axis, view.dim())
+        found.whole, found.axes, found.summed = True, (axis,), bool(_terms(normal))
+        found.few = functools.partial(few, axis)
+        return found
+    return None
+
+
+def _terms(op: LinearOperator) -> list[tuple]:
+    """The terms of a sum, each with what stands around the sum, as the step to a real
+    image does; none where ``op`` is not one sum."""
+    if "terms" not in op._kept:
+        factors = op._factors()
+        sums = [
+            k
+            for k, f in enumerate(factors)
+            if type(f) is _Block and (f.iaxis, f.oaxis) == (None, None)
+        ]
+        found = []
+        if len(sums) == 1:
+            (k,) = sums
+            before, after = factors[:k], factors[k + 1 :]
+            found = [
+                (a, _product([*before, *t._factors(), *after]))
+                for a, t in factors[k].terms
+            ]
+        op._kept["terms"] = found
+    return op._kept["terms"]
+
+
+def _few_of(op: LinearOperator, device, sure: bool) -> Callable | None:
+    """``few(axis, size, most)`` of a product as passes, of a sum of such, or of one
+    for each image of a series."""
+    series = type(op) is _Block and (op.iaxis, op.oaxis) == (0, 0)
+    if terms := op.terms if series and op.inew and op.onew else _terms(op):
+        each = [_few_of(term, device, sure) for _, term in terms]
+        how = terms, each, bool(series)
+        return None if None in each else functools.partial(_few_terms, *how)
+    new = _lattice.stand_in(op, device)
+    if sure:
+        passes = _composed.by_rules(new, device)
+    else:
+        passes = _composed.chosen(new, device, torch.complex64)
+    if passes is None or new.ishape != op.ishape:
+        return None
+    return lambda axis, size, most=0: _composed.few(passes, axis, size, device, most)
+
+
+def _few_terms(
+    terms: list[tuple], each: list[Callable], series: bool, axis, size: int, most=0
+) -> _Few | None:
+    if series and axis == 0:
+        return None
+    # A budget is kept also where no two of them have the same maps.
+    few = [one(axis - series, size, most // len(each)) for one in each]
+    if None in few or len({one.axis for one in few}) > 1:
+        return None
+    made = [(a, one) for (a, _), one in zip(terms, few, strict=True)]
+    return _Few(made, series)
+
+
+class _Few(_Block):
+    """A sum, or a series, for a few places: those from ``at(first)`` on."""
+
+    _refilled = True
+
+    def __init__(self, terms: list, series: bool) -> None:
+        super().__init__(terms, *((0, 0, True, True) if series else ()))
+        self.axis = terms[0][1].axis + series
+
+    def at(self, first: int) -> _Few:
+        before: list = []
+        for _, term in self.terms:
+            term.at(first, before)
+            before.append(term)
+        return self
 
 
 class Apart:
@@ -508,6 +610,13 @@ class Items:
         if flat is None:
             flat = _lying(found, size, cpu=device.type == "cpu")
         self.flat = types.SimpleNamespace(**flat, fill=lambda *_: None)
+        # What a budget leaves beside the solver's vectors is for maps that are made.
+        budget = _stream.given_budget()
+        most = 2**62
+        if budget is not None:
+            most = max(0, budget - int(8 * held * size * math.prod(inner)))
+        #: One operator for all parts, told which they are.
+        self.few = found.few and found.few(size, most if applications > 1 else 0)
 
     def vectors(self) -> list[torch.Tensor]:
         """The vectors of a linear solve, the same for all: x and r, and p and q
@@ -526,7 +635,7 @@ class Items:
         pattern, or the matrices) is copied in when an item's turn comes."""
         from . import _places
 
-        if self.size > 1:
+        if self.size > 1 or self.few is not None:
             return None
         # Along an axis that every item is alike along: a frame without samples is
         # alike along all, and the first frame's need not be the next one's.
@@ -558,7 +667,9 @@ class Items:
         self.places.between.copy_(between)
 
     def at(self, first: int) -> LinearOperator:
-        """The operator of the items from ``first`` on."""
+        """The operator of the items from ``first`` on, until the next are asked for."""
+        if self.few is not None:
+            return self.few.at(first)
         return self.found.one(first, 0 if self.size == 1 else self.size)
 
     def starts(self) -> list[int]:
@@ -640,6 +751,15 @@ def _lying(found: Separate, size: int, *, cpu=True) -> dict | None:
     return {"image": (found.count, *image), "far": far, "near": near}
 
 
+def _seen(priors: Sequence, terms: Sequence[Gradient], rank: int) -> set[int] | None:
+    """The axes of the image that priors and finite differences look along; None: not
+    known."""
+    from ._places import _axes
+
+    each = [*map(_axes, priors), *(g.axes for g in terms)]
+    return None if None in each else {a % rank for axes in each for a in axes}
+
+
 def plan(
     normal,
     priors: Sequence,
@@ -648,13 +768,45 @@ def plan(
     applications: int,
     vectors: float,
     terms: Sequence[Gradient] = (),
+    sure: bool = False,
 ) -> Items | None:
-    """How to solve for one item after another, or None; see ``_places.plan``."""
+    """How to solve for one item after another, or None; see ``_places.plan``, and
+    ``by_passes`` for ``sure``."""
     from . import _places
 
-    found = separate(normal)
-    if found is None:
-        return None
+    device = _stream._device(device)
+    found, seen = separate(normal), None
+    # Not timed on a card yet: there only where places are asked for.
+    if device.type == "cpu" or (found is None and _places._asked() > 0):
+        seen = _seen(priors, terms, b.dim())
+    how = priors, b, device, applications, vectors, terms
+    if seen is not None and (found is None or _plain_items(found)):
+        # Of frames with a pattern each, all go through a few places along the readout:
+        # those are smaller than a frame, and lie in a cache.  Ten steps of conjugate
+        # gradients, ms: 4 threads, 20 of 24 x 128^2, 6 coils 424 for 941, 4 of 128^3, 4
+        # coils 384 for 393; 2 threads, 8 of 160^2 x 64, 4 coils 1450 for 2765.
+        sure = sure or found is not None or bool(_terms(normal))
+        few = by_passes(normal, device, seen, sure)
+        if found is None:
+            found = few
+        elif few is not None and few.axes != found.axes and few.count > found.count:
+            if (made := _planned(few, *how)) is not None:
+                return made
+    return None if found is None else _planned(found, *how)
+
+
+def _plain_items(found: Separate) -> bool:
+    """Whether an item is a plain Cartesian product, for which the general passes are as
+    fast as any other way on a processor."""
+    flat = _layout._flat(found.one(0, 0))
+    return type(flat) is _layout.Flat
+
+
+def _planned(
+    found: Separate, priors, b, device, applications: int, vectors: float, terms
+) -> Items | None:
+    from . import _places
+
     if priors or terms:  # they know the image's axes, and those it has left
         rest = tuple(n for a, n in enumerate(b.shape) if a not in found.axes)
         # In their order too: two of one length may have changed places.
@@ -666,11 +818,15 @@ def plan(
         return None
     if any(a in found.axes for g in terms for a in g.axes):
         return None
-    device = _stream._device(device)
-    solve = device.type == "cuda", torch.get_num_threads(), applications
+    card = device.type == "cuda"
+    solve = card, torch.get_num_threads(), applications
+    budget = _stream.budget(device) if card else 0
+    # A sum however small: 96^3, 6 coils, 3 shots with a phase each, 4 threads, ten
+    # steps: 184 ms for 330 of the whole.
+    most = math.inf if found.summed else float(vectors)
     size = extension().items(
-        *(found.count, math.prod(found.inner), found.whole),
-        *((*solve, float(vectors), 0), _places._asked()),
+        *(found.count, math.prod(found.inner), found.whole, found.few is not None),
+        *((*solve, most, budget), _places._asked()),
     )
     flat = _lying(found, size, cpu=device.type == "cpu") if size else None
     if flat is None:
@@ -709,6 +865,7 @@ class Turns:
             self.first = self.program.struct()
 
     def _at(self, first: int):
+        first = 0 if self.items.few is not None else first
         if first not in self._made:
             if self.items.found.copies:  # of one part at a time
                 self._made.clear()
@@ -730,6 +887,9 @@ class Turns:
             self.items.turn(first)
             return
         program = self._at(first)
+        if self.items.few is not None:
+            self.items.few.at(first)
+            first = 0
         if first not in self._structs:  # the solver's arrays are all there now
             self._structs[first] = program.struct()
         system.normal = ctypes.pointer(self._structs[first])

@@ -48,6 +48,7 @@ add_library(mrlang_mri STATIC
   lib/Dialect/MRI/LowerEchoes.cpp
   lib/Dialect/MRI/LowerTrains.cpp
   lib/Dialect/MRI/LowerWavelet.cpp
+  lib/Dialect/MRI/WalkStencils.cpp
   lib/Dialect/MRI/ReuseBuffers.cpp
   lib/Dialect/MRI/SharePlaces.cpp
   lib/Dialect/MRI/EmitSpokes.cpp

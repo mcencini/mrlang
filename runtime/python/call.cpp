@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstring>
 #include <memory>
 
 #include "list.h"
@@ -304,6 +305,11 @@ struct Plan {
     const long n = was ? PyLong_AsLong(was.get()) : -1;
     Ref now(n < 0 ? nullptr : PyLong_FromLong(n + 1));
     return now && PyObject_SetItem(torch.counts, name, now.get()) == 0;
+  }
+
+  /// Whether it is one line kernel of a card, which has said that it can add.
+  bool one_that_adds() const {
+    return stages.size() == 1 && !passes && stages[0].card && *stages[0].card->adds;
   }
 
   /// Every kernel in turn.  `out` is where the last one writes, or null.
@@ -892,6 +898,8 @@ PyType_Spec ready_spec = {"mrlang_call.Ready", sizeof(Holder<Ready>), 0, Py_TPFL
 
 namespace {
 
+int64_t core_cache() { return mrlang::core_cache(); }
+
 PyObject *setup(PyObject *tensor, PyObject *empty, PyObject *grad_enabled, PyObject *transforms,
                 PyObject *forward, PyObject *counts, Address ends) {
   if (PyErr_Occurred())
@@ -923,6 +931,11 @@ PyMethodDef functions[] = {
     python<choice_pick>("solver_pick", "solver_pick(times, baseline): index, reason"),
     python<choice_tune>("solver_tune", "solver_tune(problem, check, adaptive, rounds, samples, "
                                        "solve, memory, clock): see runtime/common/choice.h"),
+    // several stencils in one launch (runtime/common/walks.h)
+    python<stencil_alone>("stencil_alone", "stencil_alone(grid, step, bytes, machine): seconds"),
+    python<stencil_walk>("stencil_walk", "stencil_walk(grid, steps, bytes, machine, tile): seconds, "
+                                         "threads, shared bytes, places worked out and tile of "
+                                         "the best launch, or None"),
     // the planner's arithmetic (runtime/common/cost.h)
     answers<mrlang::cost::between>("between", "between(spatial, lengths, host): bytes"),
     answers<mrlang::cost::shared>("shared", "shared(spatial, rank, real, storage, host, lengths): "
@@ -933,6 +946,8 @@ PyMethodDef functions[] = {
                                           "pieces that have a kernel"),
     answers<mrlang::pieces::waists>("waists", "waists(between, ends): where a product is cut "
                                     "so that no more than its ends lies in between"),
+    answers<mrlang::pieces::stages>("stages", "stages(between, mixes): where a matrix over images "
+                                    "at an end of a product ends as a stage of its own"),
     answers<mrlang::cost::accepted>("accepted", "accepted(held, reference, budget)"),
     answers<mrlang::cost::columned>("columned", "columned(coils, image, card): whether a few places of the "
                                                 "readout go through all coils"),
@@ -948,8 +963,6 @@ PyMethodDef functions[] = {
                                               "budget, lean): axes"),
     answers<mrlang::cost::model_apart>("model_apart", "model_apart(points, budget)"),
     answers<mrlang::cost::series_apart>("series_apart", "series_apart(card, points)"),
-    answers<mrlang::cost::alone_at_once>("alone_at_once", "alone_at_once(places, plane, coils, "
-                                                          "count, threads, budget, asked)"),
     answers<mrlang::cost::sets_apart>("sets_apart", "sets_apart(points, budget)"),
     answers<mrlang::cost::segments_stacked>("segments_stacked", "segments_stacked(segments, "
                                                                 "samples, voxels, axes, budget, card, "
@@ -967,8 +980,10 @@ PyMethodDef functions[] = {
                                                "may go a few places at a time at all"),
     python<frame_layout>("frame_layout", "frame_layout(shape, stride, at, size): axes of the "
                                          "frames and their strides before and after the carry"),
-    python<arrange_items>("items", "items(count, each, whole, solve, asked): so many frames, "
-                                   "phases or contrasts at a time; 0 for all"),
+    python<arrange_items>("items", "items(count, each, whole, brought, solve, asked): so many "
+                                   "frames, phases or contrasts at a time; 0 for all"),
+    python<arrange_crowded>("crowded", "crowded(points, solve): whether the vectors of a solve "
+                                       "of so many points are more than its budget holds"),
     python<arrange_fits>("fits", "fits(product, solve, asked, order): so many places of a fit "
                                  "of a signal model at a time; 0 for all"),
     python<arrange_turned>("turned_on_card", "turned_on_card(applications, copy, points, spare, "
@@ -1000,6 +1015,7 @@ PyMethodDef functions[] = {
     answers<mrlang::slabs::fold_volumes>("fold_volumes", "fold_volumes(planes, innermost, "
                                                          "threads): bytes"),
     answers<mrlang::slabs::fold_sums>("fold_sums", "fold_sums(lines, readout, coils, threads): bytes"),
+    python<scheduled_cut>("scheduled_cut", "scheduled_cut(factors, loop): bind a slab loop"),
     python<cut>("cut", "cut(factors): the part of a product that goes slab by slab, or None"),
     python<counted_new>("counted", "counted(factors): a product, to count what it does to memory"),
     python<schedules_found>("schedules", "schedules(machine, coils, rank, spatial, long, whole, "
@@ -1024,6 +1040,7 @@ PyMethodDef functions[] = {
     python<card_seconds>("card_seconds", "card_seconds(passes, machine, generated)"),
     python<host_seconds>("host_seconds", "host_seconds(trips, processor, reached)"),
     python<host_rate>("host_rate", "host_rate(processor, far, busy): bytes a second"),
+    answers<core_cache>("core_cache", "core_cache(): the bytes a core keeps to itself"),
     answers<host::coils_at_once>("coils_at_once", "coils_at_once(each, coils, threads, whole, "
                                                   "target)"),
     answers<host::groups>("groups", "groups(coils, some): how many calls take how many"),

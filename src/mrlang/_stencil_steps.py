@@ -1,4 +1,4 @@
-"""Finite Jacobi updates on CPU slabs using the generated stencil operator."""
+"""Finite Jacobi updates on slabs using the generated stencil operator."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import torch
 import torch.distributed as dist
 
 from ._distributed import Part, _Enter
-from ._stencil import _ELEMENT, _REAL, _offset, stencil
+from ._stencil import _ELEMENT, _REAL, _offset, on_one, stencil
 
 
 class StencilSteps(NamedTuple):
@@ -43,7 +43,7 @@ class _Swap(torch.autograd.Function):
         return _Swap.apply(grad, *ctx.transfer), None, None, None
 
 
-def _window(owner, n, left, right, wrap, depth):
+def _window(owner, n, left, right, wrap, depth, device="cpu"):
     """Conservative interval in global order, possibly crossing the seam."""
     lo, hi = owner.start - depth * left, owner.stop + depth * right
     if not wrap:
@@ -51,8 +51,8 @@ def _window(owner, n, left, right, wrap, depth):
     # A huge reach needs the entire axis only once. Never allocate in
     # proportion to an offset or cast an unbounded product to int64.
     if hi - lo >= n:
-        return torch.arange(n, device="cpu")
-    return torch.arange(lo, hi, device="cpu").remainder_(n)
+        return torch.arange(n, device=device)
+    return torch.arange(lo, hi, device=device).remainder_(n)
 
 
 def _positions(rows, owner):
@@ -100,15 +100,13 @@ def _description(x, w, offsets, boundary, steps, block, order, distributed):
         )
     if (
         not all(
-            isinstance(t, torch.Tensor)
-            and t.device.type == "cpu"
-            and t.layout == torch.strided
-            and t.numel()
-            for t in (x, w)
+            isinstance(t, torch.Tensor) and t.numel() and on_one(x, t) for t in (x, w)
         )
         or not x.ndim
     ):
-        raise ValueError("need nonempty strided CPU fields and weights")
+        raise ValueError(
+            "need nonempty strided fields and weights on one processor or card"
+        )
     if x.dtype not in _ELEMENT or w.dtype not in (x.dtype, _REAL.get(x.dtype, x.dtype)):
         raise ValueError("need f32/f64 real or complex fields and compatible weights")
     shifts = tuple(tuple(_offset(d) for d in row) for row in offsets)
@@ -121,6 +119,8 @@ def _description(x, w, offsets, boundary, steps, block, order, distributed):
         raise ValueError("choose periodic, clamp or zero per axis")
     if w.shape not in ((len(shifts),), (len(shifts), *x.shape)):
         raise ValueError("weights need a value per term or per term and owned site")
+    if distributed and x.device.type != "cpu":
+        raise ValueError("distributed stencil_steps runs on processors")
     if distributed and torch.autograd.forward_ad._current_level >= 0:
         raise ValueError("distributed stencil_steps supports reverse mode only")
     # Constant weights are replicated. Check values before summing gradients.
@@ -160,13 +160,13 @@ def stencil_steps(
     ``block`` controls how many updates share one expanded input halo.
     The update rule and timestep, if any, must already be in the weights.
 
-    By default the CPU field is whole. Set parts to simulate balanced
+    By default the field is whole. Set parts to simulate balanced
     first-axis slabs and return the whole result. Alternatively, supply
     an explicit Gloo group and only this rank's rows, from floor(n*r/P)
     to floor(n*(r+1)/P). Return only the owned rows in .x. Weights are
     local (terms, *field.shape) or identical (terms,) on all ranks.
     Every rank must participate in the same forward and reverse calls,
-    with matching gradient requests and an available CPU stencil bundle
+    with matching gradient requests and an available stencil bundle
     or compiler. Distributed forward AD is unsupported.
 
     .sent_bytes and .received_bytes count forward tensor payloads only,
@@ -222,7 +222,9 @@ def stencil_steps(
     sent = received = work = 0
 
     def windows(depth):
-        return [_window(o, n, left, right, periodic[0], depth) for o in owners]
+        return [
+            _window(o, n, left, right, periodic[0], depth, field.device) for o in owners
+        ]
 
     def slabs(x, rows):
         nonlocal sent, received
@@ -261,7 +263,9 @@ def stencil_steps(
             z, rows = previous[j], current[i]
             w = weights
             for k in reversed(range(depth)):
-                target = _window(owners[i], n, left, right, periodic[0], k)
+                target = _window(
+                    owners[i], n, left, right, periodic[0], k, field.device
+                )
                 take = (target - rows[0]).remainder(n)
                 if not shared:
                     at = (target - regions[i][0]).remainder(n)

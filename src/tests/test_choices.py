@@ -1507,3 +1507,113 @@ def test_nothing_reads_what_a_trial_dropped(monkeypatch, which, basis, lines):
                 for _ in range(3):
                     assert (op(x) - want).norm() < 1e-5 * want.norm(), name
     assert dropped
+
+
+def way_taken(op) -> str:
+    return op._kept["choice", HOST]["selected"]
+
+
+def test_a_budget_asks_for_another_way(monkeypatch):
+    """A way chosen without a budget may work in more than one set later.  Then a leaner
+    way runs, not slabs, and without the budget the first one again."""
+    g = torch.Generator().manual_seed(5)
+    shape = 20, 24, 32
+    maps = torch.randn(8, *shape, dtype=torch.complex64, generator=g)
+    mask = (torch.rand(shape, generator=g) < 0.4).float()
+    x = torch.randn(shape, dtype=torch.complex64, generator=g)
+    N = mr.Sense(maps, mask=mask).N
+    entry = 8 * x.numel()
+    ways = _composed._every_way(N, HOST, lacking=False)
+    works = {n: 8 * w.work for n, w in ways.items() if not isinstance(w, str)}
+    wide = max(works, key=works.get)
+    assert works[wide] > entry
+    monkeypatch.setattr(
+        _choices, "remembered", lambda kind, case, among, device: (wide, "a test")
+    )
+    want = N(x)
+    assert way_taken(N) == wide
+
+    seen = []
+    choose = _stream.choose
+
+    def noted(*args, **kwargs):
+        seen.append(choose(*args, **kwargs))
+        return seen[-1]
+
+    monkeypatch.setattr(_stream, "choose", noted)
+    # The second is less than any way needs.
+    for budget in (works[wide] - 1, entry // 4):
+        with mr.memory(budget=budget):
+            got = N(x)
+            lean = way_taken(N)
+            assert works.get(lean, 0) <= max(budget, entry)
+            kept = N._kept["composed", HOST]
+            N(x)
+            assert N._kept["composed", HOST] is kept  # chosen once
+        torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-4)
+    assert all(c.whole for c in seen)
+    N(x)
+    assert way_taken(N) == wide
+
+
+def test_the_same_way_stays_under_a_budget_that_holds_it():
+    shape = 16, 24, 32
+    maps = torch.randn(4, *shape, dtype=torch.complex64)
+    N = mr.Sense(maps, mask=(torch.rand(shape) < 0.4).float()).N
+    x = torch.randn(shape, dtype=torch.complex64)
+    N(x)
+    way = N._kept["composed", HOST]
+    with mr.memory(budget=1 << 30):
+        N(x)
+    assert N._kept["composed", HOST] is way
+
+
+@pytest.mark.parametrize("threads", [1, 2, 4])
+def test_flat_images_walk_under_any_budget(threads):
+    """The line kernel of a processor holds an image a thread.  Slabs of one coil hold
+    more, and were taken for a count of what a card's kernel holds."""
+    shape = 48, 32, 40  # planes along the first axis, whole readouts of it apart
+    before = torch.get_num_threads()
+    torch.set_num_threads(threads)
+    try:
+        maps = torch.randn(8, 32, 40, dtype=torch.complex64)
+        mask = (torch.rand(48, 32, 1) < 0.4).float().expand(shape).clone()
+        N = mr.Sense(maps, shape, mask=mask).N
+        split = _stream.find_split(N)
+        assert _stream._flat(split)
+        assert _stream._line_volumes(split, HOST) == 8 * 32 * 40 * threads
+        for budget in (1 << 30, 1 << 10):
+            with mr.memory(budget=budget):
+                assert _stream.choose(split, HOST).whole
+    finally:
+        torch.set_num_threads(before)
+
+
+def test_the_core_of_a_model_s_normal_goes_whole_under_a_budget(monkeypatch):
+    """No way takes the Jacobian, the encoding and both adjoints, but the encoding has
+    ways of its own, which work in less than a slab of one coil."""
+    shape = 12, 16, 20
+    echoes = mr.MultiEcho(torch.linspace(0.002, 0.02, 6), shape)
+    mask = (torch.rand(6, *shape) < 0.5).float()
+    maps = torch.randn(8, *shape, dtype=torch.complex64)
+    A = mr.Sense(maps, mask=mask, image_shape=echoes.oshape)
+    J = echoes.linearize(echoes.initial(R2=20.0, water=0.9))
+    N = J.H @ A.N @ J
+    split = _stream.find_split(N)
+    assert split is not None and split.pre and split.post
+    x = torch.randn(N.ishape, dtype=torch.complex64)
+    want = N(x)
+    core = _stream._product(split.core)
+    ways = _composed._every_way(core, HOST, lacking=False)
+    works = {n: 8 * w.work for n, w in ways.items() if not isinstance(w, str)}
+    lean = min(works, key=works.get)
+    monkeypatch.setattr(
+        _choices, "remembered", lambda kind, case, among, device: (lean, "a test")
+    )
+    monkeypatch.setattr(_stream, "_walks", lambda *_: False)  # the plain kernel's slabs
+    split.cache.clear()
+    with mr.memory(budget=max(works[lean], 1)):
+        assert not _stream.choose(split, HOST).whole
+        got = N(x)
+    torch.testing.assert_close(got, want, rtol=1e-4, atol=1e-3)
+    assert not any("stage" in k for k in split.cache if isinstance(k, tuple))

@@ -94,29 +94,21 @@ the last bit:
 | `fista`, wavelets joint over the series, 5 iterations | 2.7 s, 942 MiB | 1.9 s, 348 MiB |
 | `admm`, total variation along the series, 3 x 4 iterations | 9.3 s, 1079 MiB | 6.6 s, 533 MiB |
 
-### A product on its own, a few places at a time
+### A product on its own
 
-Where the pattern is alike along the readout, a solve has all its arrays with that axis in
-front, and its products are planes that stay in a core's cache (`_layout.py`). A product that
-a step of a network or a loop in PyTorch asks for has no such solve around it. On a processor
-it goes a few places after others all the same (`_places.alone`; the loop is `each` in
-`runtime/solvers.h`): the maps and the image of these places are brought into arrays that all
-operators share, 16 MiB of maps at most but a place for each thread (`cost::alone_at_once`),
-and the answer is written, or added, where it belongs. A solver whose arrays stay as they
-lie, as with a prior of one's own, takes its products so where there are coefficients.
+Where the pattern is alike along the readout, a solve runs all its steps on a few places of it
+before the next. A product that a step of a network or a loop in PyTorch asks for has no such solve
+around it. On a processor the general passes still go through it a place at a time where that is
+faster (`places` in [passes.md](passes.md)): 128 x 256^2 with maps from kernels of 16^3 took 119 ms
+and works in 2 MiB. A sum of encodings, such as shots with a phase each, is that of its terms. A
+loop over places that wrote out the maps of every shot was slower, ms a product:
 
-Four cores, 8 coils, first the volume as it lies:
-
-| | as it lies | a few places at a time |
-| --- | --- | --- |
-| 160^3 | 89 ms | 47 ms |
-| rank 4, 48 x 96^2 | 46 ms, 14 MiB | 16 ms, under 1 MiB |
-| rank 4, 64 x 192^2, bfloat16 maps | 301 ms, 322 MiB | 112 ms, under 1 MiB |
-| the same, maps as k-space kernels | 315 ms, 564 MiB | 125 ms, under 1 MiB |
-| two shots with a phase each, 96 x 128^2 | 66 ms, 95 MiB | 38 ms, 16 MiB |
-| rank 4, 48 x 96^2, `fista`, a prior of one's own, 8 iterations | 463 ms | 173 ms |
-
-`MRLANG_PLACES=0` leaves every product as it lies.
+| shots | coils | threads | that loop | term by term |
+| --- | --- | --- | --- | --- |
+| 3, 96^3 | 6 | 4 | 1308 | 92 |
+| 3, 128 x 144 x 160 | 4 | 4 | 2527 | 441 |
+| 2, 96 x 128^2 | 6 | 1 | 215 | 171 |
+| 3, 32 x 64^2 | 6 | 1 | 13.0 | 13.0 |
 
 ### Which of a solver's arrays wait on the host
 
@@ -225,11 +217,19 @@ The solvers (`runtime/solvers.h`, see [solvers.md](solvers.md)), compared with B
   4 cores 64 slabs of one 64 x 64 coil take 2.1 ms for 3.3; on an A40 2.55 for 9.1, and 32 slabs of
   256 x 256 2.2 for 6.5, with the same memory. `src/tests/test_walk.py` gives it a driver
   that puts off all work and does it in random order within what the events allow.
+  A Toeplitz function on the host goes through the same loop, a frequency set at a time, and there a line
+  kernel waits for its set and lets go of it between two of its passes (`Walk::within`).
+- The smaller, unsliced weights moved to a different device for the slabs
+  obey the same mutation contract. After a PyTorch write their copies, every
+  slab operator on that device, and its saved native launches are rebound;
+  the staging buffers for sliced weights remain. Without a version counter
+  (inference tensors), the moved copy is rebound at each application.
 - Bounce buffers for pageable host memory and prefaulting of host results
   (both in bartorch, see the table above).
 - A staged slab of weights is reused only while PyTorch's version counter
-  of the host array is unchanged; after a write PyTorch cannot see (through
-  NumPy), call `mr.release(op)`.
+  of the host array is unchanged. An inference tensor has no such counter,
+  so its slabs cross again at every application. After a write PyTorch
+  cannot see (through NumPy), call `mr.release(op)`.
 - Several splittable axes (frames and coils), and choosing between them.
 - A second device stream for arithmetic, and more than one card.
 
@@ -314,3 +314,16 @@ coils as kernels of 24, 34 steps), on the A40:
 
 The images of the first and the third differ by 1.2e-4. Of the preparation's
 memory the gridding takes 482 MiB; the adjoint is the highest step.
+
+### Lifetime of whole weights in a streamed product (#257)
+
+A split may reuse an unsliced cross-device copy while its source version
+is unchanged. An inference tensor has no version, so each application
+stages it again. A change discards the device's dependent slab products,
+their recorded launch addresses and the arrays that own those addresses.
+A solve also drops its choice and the host tensors in that choice when the
+split dies. Mutate inputs only between completed applications.
+
+Run `python -m pytest -q src/tests/test_moved_weights.py` on CUDA to
+check the actual copy and refresh against an orthonormal PyTorch FFT.
+The CPU tests exercise cache invalidation and object lifetimes only.

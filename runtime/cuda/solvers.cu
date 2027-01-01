@@ -16,6 +16,7 @@
 #include <numeric>
 
 #include "../adam.h"
+#include "../common/joint.h"
 #include "../common/symbol.h"
 #include "../layers.h"
 #include "../lbfgs.h"
@@ -95,6 +96,16 @@ __global__ void k_pass(P pass, int64_t n, double *scalars, Slots<P::In> in, Slot
   }
 }
 
+/// A pass without sums.
+template <class P> void every(const P &pass, int64_t n, cudaStream_t stream) {
+  static_assert(P::In == 0 && P::Out == 0);
+  k_pass<P><<<dim3(unsigned(grid(n))), WIDTH, 0, stream>>>(pass, n, nullptr, {}, {}, false);
+}
+/// What such a pass is of.
+struct Plain {
+  static constexpr int In = 0, Out = 0;
+};
+
 /// A step on scalars alone, by one block: see Cpu::scalar.
 template <class F>
 __global__ void k_scalar(F f, const double *scalars, Slots<F::In> in, double *held) {
@@ -144,115 +155,56 @@ __global__ void k_sums(const cx *z, double *sums, Layout l) {
 }
 
 /// The same for groups of a few entries, a thread for each.
-__global__ void k_few_sums(const cx *z, double *sums, Layout l) {
-  EACH(i, l.kept[0] * l.kept[1]) {
+struct FewSums : Plain {
+  const cx *z;
+  double *sums;
+  Layout l;
+  __device__ void operator()(int64_t i, double *) const {
     const int64_t at = place(l, i);
     double sum = 0;
     JOINT(o, l) sum += square<double>(z[at + o]);
     sums[i] = sum;
   }
-}
+};
 
-__global__ void k_roots(double *sums, int64_t n) {
-  EACH(i, n) sums[i] = sums[i] > 0 ? sqrt(sums[i]) : 1.0;
-}
+struct Roots : Plain {
+  double *sums;
+  __device__ void operator()(int64_t i, double *) const {
+    sums[i] = sums[i] > 0 ? sqrt(sums[i]) : 1.0;
+  }
+};
 
-__global__ void k_scale(cx *z, const double *norms, Layout l, bool over) {
-  const int64_t size = l.joint[0] * l.joint[1];
-  EACH(i, l.kept[0] * l.kept[1] * size) {
-    const int64_t group = i / size, j = i % size;
+/// Every group times its number, or over it.
+struct ByNorms : Plain {
+  cx *z;
+  const double *norms;
+  Layout l;
+  bool over;
+  __device__ void operator()(int64_t i, double *) const {
+    const int64_t size = l.joint[0] * l.joint[1], group = i / size, j = i % size;
     const int64_t at =
         place(l, group) + j / l.joint[1] * l.joint_stride[0] + j % l.joint[1] * l.joint_stride[1];
     z[at] = real(over ? 1.0 / norms[group] : norms[group]) * z[at];
   }
-}
+};
 
-/// c = t / max(|w|, t): shrinking w by t leaves (1 - c) w.
-/// The entries are those at `at`, where the threshold may be a part of t.
-MRLANG_HD real factor(real m, real t, const Layout &l, int64_t at, int part = 0) {
-  if (l.where) {
-    t *= l.factor(at, part);
-    return t > 0 ? t / fmax(sqrt(m), t) : real(0);
-  }
-  return t / fmax(sqrt(m), t);
-}
-MRLANG_HD cx factor(cx m, real t, const Layout &l, int64_t at) {
-  return {factor(m.x, t, l, at, 0), factor(m.y, t, l, at, 1)};
-}
-
-/// `ball`: c w, what that takes away.
-__global__ void k_shrink(cx *z, real t, Layout l, bool ball) {
-  const int64_t n = l.kept[0] * l.kept[1];
-  EACH(i, n) {
+/// Any step of common/joint.h, a thread for each group.  `parts`: of its gain, if that is asked
+/// for.
+template <class G, bool Gains> __global__ void k_grouped(G g, Layout l, double *parts) {
+  __shared__ double shared[Gains ? WIDTH : 1];
+  double sum = 0;
+  EACH(i, l.kept[0] * l.kept[1]) {
     const int64_t at = place(l, i);
-    real m = 0;
-    JOINT(o, l) m += square<real>(z[at + o]);
-    const real c = factor(m, t, l, at);
-    JOINT(o, l) z[at + o] = (ball ? c : 1 - c) * z[at + o];
+    cx s = {0, 0};
+    JOINT(o, l) s = g.add(s, at + o, g.point[at + o]);
+    const cx by = {l.factor(at), G::Two && l.pairs ? l.factor(at, 1) : real(1)};
+    if constexpr (Gains)
+      sum += g.gain(s, by);
+    const cx c = g.settle(s, by);
+    JOINT(o, l) g.put(at + o, c, g.point[at + o]);
   }
-}
-
-/// The square of an entry, and what a shrinkage by t makes of a sum of them: with pairs
-/// of real numbers, each number's.
-template <bool Pairs> MRLANG_HD auto squared(cx a) {
-  if constexpr (Pairs)
-    return each_by(a, a);
-  else
-    return square<real>(a);
-}
-
-/// See Cpu::shrink.
-template <bool Pairs, class W>
-__global__ void k_shrink_split(W w, cx *z, cx *u, real t, Layout l) {
-  const int64_t n = l.kept[0] * l.kept[1];
-  cx *const to = u ? u : z;
-  EACH(i, n) {
-    const int64_t at = place(l, i);
-    auto m = squared<Pairs>(cx{0, 0});
-    JOINT(o, l) {
-      const cx a = w(at + o);
-      to[at + o] = a;
-      m = m + squared<Pairs>(a);
-    }
-    const auto c = factor(m, t, l, at);
-    JOINT(o, l) {
-      const cx a = to[at + o];
-      z[at + o] = each_by(less(1, 1, c), a);
-      if (u)
-        u[at + o] = each_by(c, a);
-    }
-  }
-}
-
-/// See Cpu::shrunk.
-template <bool Pairs, class F, class W> __global__ void k_shrunk(F f, W w, real t, Layout l) {
-  const int64_t n = l.kept[0] * l.kept[1];
-  EACH(i, n) {
-    const int64_t at = place(l, i);
-    auto m = squared<Pairs>(cx{0, 0});
-    JOINT(o, l) m = m + squared<Pairs>(w[at + o]);
-    const auto c = factor(m, t, l, at);
-    JOINT(o, l) f(at + o, c);
-  }
-}
-
-/// See Cpu::leaning.
-template <class F, class W, class P>
-__global__ void k_leaning(F f, W w, P p, real t, bool after, Layout l) {
-  const int64_t n = l.kept[0] * l.kept[1];
-  EACH(i, n) {
-    const int64_t at = place(l, i);
-    real m = 0, d = 0;
-    JOINT(o, l) {
-      const cx a = p[at + o];
-      m += square<real>(a);
-      d += dot<real>(a, w[at + o]);
-    }
-    const real length = sqrt(m), own = t * l.factor(at), size = after ? length + own : length;
-    const bool on = length > 0 && size > own;
-    const cx c = {on ? 1 - own / size : real(0), on ? own / size * d / m : real(0)};
-    JOINT(o, l) f(at + o, c);
-  }
+  if constexpr (Gains)
+    keep(parts, shared, sum);
 }
 
 /// A pass of common/differences.h, over fewer than 2^32 entries.
@@ -269,98 +221,112 @@ template <class P, bool Pairs> __global__ void k_near(P pass, Grid grid, int64_t
     keep(parts, shared, s[0]);
 }
 
-/// See Cpu::tangent.  `parts`: the scalar's, or null.
-template <class P>
-__global__ void k_tangent(cx *z, P p, real t, real lift, Layout l, bool rest,
-                          double *parts) {
-  __shared__ double shared[WIDTH];
-  const int64_t n = l.kept[0] * l.kept[1];
-  double sum = 0;
-  EACH(i, n) {
-    const int64_t at = place(l, i);
-    real m = 0, d = 0;
-    JOINT(o, l) {
-      cx a = p[at + o], b = z[at + o];
-      m += a.x * a.x + a.y * a.y;
-      d += a.x * b.x + a.y * b.y;
-    }
-    const real by = l.factor(at), length = sqrt(m);
-    const Bend bend(m, d, length, length + by * lift, by * t, rest);
-    sum -= bend.on ? by * d / length : real(0);
-    JOINT(o, l) z[at + o] = bend(z[at + o], p[at + o]);
-  }
-  if (parts)
-    keep(parts, shared, sum);
-}
-
-struct Turn {
+/// out[i] = in[(i - shift) mod shape]
+struct Turn : Plain {
+  const cx *in;
+  cx *out;
   int rank;
   int64_t shape[MAX_RANK], shift[MAX_RANK]; // shifts within 0 .. shape - 1
   int64_t from[MAX_RANK], into[MAX_RANK];   // strides
-};
-
-/// out[i] = in[(i - shift) mod shape]
-__global__ void k_roll(const cx *in, cx *out, Turn r, int64_t n) {
-  EACH(i, n) {
+  __device__ void operator()(int64_t i, double *) const {
     int64_t rest = i, a = 0, b = 0;
-    for (int k = r.rank - 1; k >= 0; --k) {
-      const int64_t j = rest % r.shape[k], o = j - r.shift[k];
-      rest /= r.shape[k];
-      a += (o < 0 ? o + r.shape[k] : o) * r.from[k];
-      b += j * r.into[k];
+    for (int k = rank - 1; k >= 0; --k) {
+      const int64_t j = rest % shape[k], o = j - shift[k];
+      rest /= shape[k];
+      a += (o < 0 ? o + shape[k] : o) * from[k];
+      b += j * into[k];
     }
     out[b] = in[a];
   }
-}
+};
 
-/// See Cpu::halved: a block of threads takes one run after the other.
-template <bool Fit>
-__global__ void k_adam_halved(Complex<float> *x, Stored m, Stored v, Gradients<float, Fit> slope,
-                              Moments<float> by, Rounding round, int64_t n) {
+/// Arrays into half precision (Stored), each what a step makes of entry i in run k: a block of
+/// threads takes one run after the other.  The step reads before any unit is written, so it may
+/// read what it writes.
+template <class P> __global__ void k_runs(P step, int64_t n) {
   static_assert(Stored::RUN == WIDTH);
-  __shared__ int32_t shared[2][WIDTH];
+  constexpr int N = P::Into;
+  __shared__ int32_t shared[N][WIDTH];
   const int me = threadIdx.x;
   for (int64_t k = blockIdx.x; k < Stored::runs(n); k += gridDim.x) {
     const int64_t i = k * WIDTH + me;
-    const float um = m.units[k], uv = v.units[k];
-    float a[2] = {}, r[2] = {};
-    __syncthreads(); // before one of them writes the units
-    if (i < n) {
-      const Half hm = m.p[i], hv = v.p[i];
-      const float olds[2] = {um * widen(hm.x), um * widen(hm.y)};
-      const float roots[2] = {uv * widen(hv.x), uv * widen(hv.y)};
-      const Complex<float> at = x[i];
-      float to[2] = {at.x, at.y};
-      for (int c = 0; c < 2; ++c) {
-        const float g = slope(2 * i + c, to[c]);
-        a[c] = by.first(olds[c], g);
-        r[c] = sqrtf(by.second(roots[c] * roots[c], g * g));
-        to[c] = by.moved(to[c], a[c], r[c]);
-        r[c] = round.root(r[c], 2 * i + c);
-      }
-      x[i] = {to[0], to[1]};
-    }
-    shared[0][me] = size_of(Complex<float>{a[0], a[1]});
-    shared[1][me] = size_of(Complex<float>{r[0], r[1]});
+    Complex<float> a[N] = {};
+    if (i < n)
+      step(i, k, a);
+    MRLANG_UNROLL
+    for (int c = 0; c < N; ++c)
+      shared[c][me] = size_of(a[c]);
     for (int half = WIDTH / 2; half > 0; half /= 2) {
       __syncthreads();
-      if (me < half)
-        for (int c = 0; c < 2; ++c)
+      if (me < half) {
+        MRLANG_UNROLL
+        for (int c = 0; c < N; ++c)
           if (shared[c][me + half] > shared[c][me])
             shared[c][me] = shared[c][me + half];
+      }
     }
     __syncthreads();
-    const float tm = unit_of(shared[0][0]), tv = unit_of(shared[1][0]);
-    const float pm = 1 / tm, pv = 1 / tv;
+    float unit[N];
+    MRLANG_UNROLL
+    for (int c = 0; c < N; ++c)
+      unit[c] = unit_of(shared[c][0]);
     __syncthreads();
-    if (me == 0)
-      m.units[k] = tm, v.units[k] = tv;
-    if (i < n) {
-      m.p[i] = {narrow(pm * a[0]), narrow(pm * a[1])};
-      v.p[i] = {Rounding::kept(pv * r[0]), Rounding::kept(pv * r[1])};
+    MRLANG_UNROLL
+    for (int c = 0; c < N; ++c) {
+      if (me == 0)
+        step.to[c].units[k] = unit[c];
+      const float per = 1 / unit[c];
+      if (i < n)
+        step.to[c].p[i] = {step.half(c, per * a[c].x), step.half(c, per * a[c].y)};
     }
   }
 }
+
+/// See Cpu::halved: x and its moments m and v.
+template <bool Fit> struct AdamHalved {
+  static constexpr int Into = 2;
+  Stored to[2];
+  Complex<float> *x;
+  Gradients<float, Fit> slope;
+  Moments<float> by;
+  Rounding round;
+  __device__ void operator()(int64_t i, int64_t k, Complex<float> *made) const {
+    const float um = to[0].units[k], uv = to[1].units[k];
+    const Half hm = to[0].p[i], hv = to[1].p[i];
+    const float olds[2] = {um * widen(hm.x), um * widen(hm.y)};
+    const float roots[2] = {uv * widen(hv.x), uv * widen(hv.y)};
+    const Complex<float> at = x[i];
+    float a[2], r[2], y[2] = {at.x, at.y};
+    MRLANG_UNROLL
+    for (int c = 0; c < 2; ++c) {
+      const float g = slope(2 * i + c, y[c]);
+      a[c] = by.first(olds[c], g);
+      r[c] = sqrtf(by.second(roots[c] * roots[c], g * g));
+      y[c] = by.moved(y[c], a[c], r[c]);
+      r[c] = round.root(r[c], 2 * i + c);
+    }
+    x[i] = {y[0], y[1]};
+    made[0] = {a[0], a[1]}, made[1] = {r[0], r[1]};
+  }
+  static __device__ uint16_t half(int c, float v) { return c ? Rounding::kept(v) : narrow(v); }
+};
+
+struct Halve {
+  static constexpr int Into = 1;
+  Stored to[1];
+  const Complex<float> *x;
+  __device__ void operator()(int64_t i, int64_t, Complex<float> *made) const { made[0] = x[i]; }
+  static __device__ uint16_t half(int, float v) { return narrow(v); }
+};
+
+struct Unhalve : Plain {
+  Stored from;
+  Complex<float> *x;
+  __device__ void operator()(int64_t i, double *) const {
+    const float unit = from.units[i / Stored::RUN];
+    x[i] = {unit * widen(from.p[i].x), unit * widen(from.p[i].y)};
+  }
+};
 
 /// See Cpu::tied.
 template <class T, int C, bool Fit> __global__ void k_tied(Tied<T, C, Fit> p) {
@@ -425,6 +391,8 @@ struct Cuda : Passes<Cuda> {
   Nothing alone() const { return {}; }
   Nothing trips(const Program &) const { return {}; }
   static constexpr bool Fetches = true;
+  /// f(a proximal step of one entry), which a kernel is told of as it runs.
+  template <class F> static auto with(const mrlang_point::Any<real> &then, F f) { return f(then); }
   // A window of double precision is larger than the memory that a block's threads share.
   static constexpr bool Sweeps = sizeof(real) == 4;
   static bool sweeps(const Grid &grid, int64_t n) {
@@ -441,15 +409,16 @@ struct Cuda : Passes<Cuda> {
   }
   /// A gradient step x + s A x + t b written over x: in the last store of the operator's
   /// kernel where it can, else as the pass behind it.  Of the 40 bytes an entry that the
-  /// store and the pass move, 24 are left at most.
-  bool through(const Program &A, int32_t x, Fused<2> pass, const cx *Fused<2>::*, int64_t n) {
+  /// store and the pass move, 24 are left at most.  With it the proximal step of the sum.
+  using Descends = Fused<2, mrlang_point::Any<real>>;
+  bool through(const Program &A, int32_t x, Descends pass, const cx *Descends::*, int64_t n) {
     const void *const here = A.buffers[x];
     const int k = pass.rest.in[0] == here ? 0 : 1;
     if (pass.out != here || pass.rest.in[k] != here)
       return false;
     const auto &by = pass.rest;
     void *const made = const_cast<cx *>(pass.made);
-    const int did = stepped(A, x, made, by.in[1 - k], by.c[k], pass.c, by.c[1 - k], n);
+    const int did = stepped(A, x, made, by.in[1 - k], by.c[k], pass.c, by.c[1 - k], n, pass.then);
     if (did == PRODUCT)
       run(pass, n, {}, {}, false);
     return did != NOT;
@@ -458,11 +427,12 @@ struct Cuda : Passes<Cuda> {
   /// `made` instead, and x as it was.  NOT: nothing was done, as A is more than a kernel.
   enum { NOT, PRODUCT, STEPPED };
   int stepped(const Program &A, int32_t x, void *made, const void *b, double of_x, double of_made,
-              double of_b, int64_t n) {
+              double of_b, int64_t n, const mrlang_point::Any<real> &then) {
     if (!A.ends || A.count != 1 || A.steps[0].kind != LINES)
       return NOT;
     Step &s = A.steps[0];
-    Ends ends = {A.buffers[x], nullptr, 0, 0, 0, 0, b, of_x, of_made, of_b, n, 0, nullptr, 0};
+    Ends ends = {A.buffers[x], nullptr, 0, 0, 0, 0, b, of_x, of_made, of_b, n, 0, nullptr, 0,
+                 then.kind,    then.by, then.high};
     s.args[0] = s.args[1] = reinterpret_cast<int64_t>(A.buffers[x]);
     s.args[s.output_slot] = s.args[s.output_slot + 1] = reinterpret_cast<int64_t>(made);
     const auto &lines = *static_cast<const mrlang_lines_call::Lines *>(s.fn);
@@ -505,8 +475,9 @@ struct Cuda : Passes<Cuda> {
   template <bool Fit>
   void halved(float *x, void *m, void *v, Gradients<float, Fit> slope, const Moments<float> &by,
               Rounding round, int64_t n) {
-    k_adam_halved<Fit><<<blocks(n), WIDTH, 0, stream>>>(
-        reinterpret_cast<Complex<float> *>(x), Stored(m, n), Stored(v, n), slope, by, round, n);
+    const AdamHalved<Fit> step{
+        {Stored(m, n), Stored(v, n)}, reinterpret_cast<Complex<float> *>(x), slope, by, round};
+    k_runs<<<blocks(n), WIDTH, 0, stream>>>(step, n);
   }
   template <class T, int C, bool Fit> void tied(const Tied<T, C, Fit> &pass) {
     const Layout &l = pass.at;
@@ -553,41 +524,60 @@ struct Cuda : Passes<Cuda> {
   void normalize(cx *z, double *norms, const Layout &l) {
     const int64_t n = l.kept[0] * l.kept[1], size = l.joint[0] * l.joint[1];
     if (size <= WIDTH) {
-      k_few_sums<<<blocks(n), WIDTH, 0, stream>>>(z, norms, l);
+      every(FewSums{{}, z, norms, l}, n, stream);
     } else {
       cudaMemsetAsync(norms, 0, n * sizeof(double), stream);
       const int64_t all = n * ((size + CHUNK - 1) / CHUNK);
       k_sums<<<dim3(unsigned(std::min<int64_t>(all, PARTS))), WIDTH, 0, stream>>>(z, norms, l);
     }
-    k_roots<<<blocks(n), WIDTH, 0, stream>>>(norms, n);
+    every(Roots{{}, norms}, n, stream);
     scale(z, norms, l, true);
   }
   void scale(cx *z, const double *norms, const Layout &l, bool over) {
-    k_scale<<<blocks(l.kept[0] * l.kept[1] * l.joint[0] * l.joint[1]), WIDTH, 0, stream>>>(
-        z, norms, l, over);
+    every(ByNorms{{}, z, norms, l, over}, l.kept[0] * l.kept[1] * l.joint[0] * l.joint[1], stream);
   }
 
-  void shrink(void *z, double t, const Layout &l, bool ball = false) {
-    k_shrink<<<blocks(l.kept[0] * l.kept[1]), WIDTH, 0, stream>>>(static_cast<cx *>(z), real(t), l,
-                                                                ball);
+  /// See Cpu::grouped.
+  template <bool Gains = false, class G>
+  void grouped(const G &g, const Layout &l, double *parts = nullptr) {
+    k_grouped<G, Gains><<<blocks(l.kept[0] * l.kept[1]), WIDTH, 0, stream>>>(g, l, parts);
   }
-  template <class W> void shrink(W w, void *z, void *u, double t, const Layout &l) {
-    const int64_t n = l.kept[0] * l.kept[1];
-    if (l.pairs)
-      k_shrink_split<true, W><<<blocks(n), WIDTH, 0, stream>>>(w, c(z), c(u), real(t), l);
+  void shrink(void *z_, double t, const Layout &l, bool ball = false) {
+    using namespace mrlang_joint;
+    auto *const z = static_cast<cx *>(z_);
+    const Entry<cx *> w{z};
+    if (ball)
+      grouped(shrinking(w, Taken{z}, t), l);
     else
-      k_shrink_split<false, W><<<blocks(n), WIDTH, 0, stream>>>(w, c(z), c(u), real(t), l);
+      grouped(shrinking(w, Left{z}, t), l);
+  }
+  template <class W> void shrink(W w, void *z_, void *u_, double t, const Layout &l) {
+    using namespace mrlang_joint;
+    cx *const z = static_cast<cx *>(z_), *const u = static_cast<cx *>(u_);
+    auto put = [&](auto f) {
+      const Noted<W> noted{w, u ? u : z};
+      if (l.pairs)
+        grouped(shrinking_pairs(noted, f, t), l);
+      else
+        grouped(shrinking(noted, f, t), l);
+    };
+    if (u)
+      put(Apart{z, u});
+    else
+      put(Left{z});
   }
   template <class W, class F> void shrunk(W w, double t, const Layout &l, F f) {
-    k_shrunk<false, F, W><<<blocks(l.kept[0] * l.kept[1]), WIDTH, 0, stream>>>(f, w, real(t), l);
+    using namespace mrlang_joint;
+    grouped(shrinking(Entry<W>{w}, Told<F>{f}, t), l);
   }
   template <class W, class F> void shrunk_pairs(W w, double t, const Layout &l, F f) {
-    k_shrunk<true, F, W>
-        <<<blocks(l.kept[0] * l.kept[1]), WIDTH, 0, stream>>>(f, w, real(t), l);
+    using namespace mrlang_joint;
+    grouped(shrinking_pairs(Entry<W>{w}, Told<F>{f}, t), l);
   }
   template <class W, class P, class F>
   void leaning(W w, P p, double t, bool after, const Layout &l, F f) {
-    k_leaning<<<blocks(l.kept[0] * l.kept[1]), WIDTH, 0, stream>>>(f, w, p, real(t), after, l);
+    using namespace mrlang_joint;
+    grouped(mrlang_joint::leaning(p, Entry<W>{w}, Told<F>{f}, t, after ? t : 0, false), l);
   }
   template <class P> void near(P pass, const Grid &grid, int64_t n, int slot) {
     double *parts = P::Out ? at(slot) : nullptr;
@@ -599,12 +589,15 @@ struct Cuda : Passes<Cuda> {
     k_near<P, false><<<blocks(n), WIDTH, 0, stream>>>(pass, grid, n, parts);
   }
   template <class P>
-  void tangent(void *z, P point, double t, double lift, const Layout &l, int slot,
+  void tangent(void *z_, P point, double t, double lift, const Layout &l, int slot,
                bool rest = false) {
-    if (slot >= 0) // a sum over another size may have filled more parts
-      clear(slot, 1);
-    k_tangent<<<blocks(l.kept[0] * l.kept[1]), WIDTH, 0, stream>>>(
-        c(z), point, real(t), real(lift), l, rest, slot < 0 ? nullptr : at(slot));
+    using namespace mrlang_joint;
+    auto *const z = static_cast<cx *>(z_);
+    const auto step = mrlang_joint::leaning(point, Entry<cx *>{z}, Leant{z}, t, lift, rest);
+    if (slot < 0)
+      return grouped(step, l);
+    clear(slot, 1); // a sum over another size may have filled more parts
+    grouped<true>(step, l, at(slot));
   }
   int low_rank(void *f, void *z, int rank, const int64_t *table, double t, void *room) {
     using Fn = const char *(*)(void *, int, const int64_t *, float, void *, void *);
@@ -649,7 +642,7 @@ struct Cuda : Passes<Cuda> {
   void roll(const void *in, const int64_t *from, void *out, const int64_t *into, int rank,
             const int64_t *shape, const int64_t *shift, int sign) {
     Turn r;
-    r.rank = rank;
+    r.in = static_cast<const cx *>(in), r.out = static_cast<cx *>(out), r.rank = rank;
     int64_t n = 1;
     for (int k = 0; k < rank; ++k) {
       r.shape[k] = shape[k];
@@ -658,8 +651,7 @@ struct Cuda : Passes<Cuda> {
       r.into[k] = into[k];
       n *= shape[k];
     }
-    k_roll<<<blocks(n), WIDTH, 0, stream>>>(static_cast<const cx *>(in), static_cast<cx *>(out), r,
-                                            n);
+    every(r, n, stream);
   }
 };
 
@@ -757,44 +749,14 @@ EXPORT int64_t mrlang_cuda_lbfgs(Lbfgs *f, void *scalars, void *stream) {
   return checked(lbfgs(v, *f));
 }
 
-/// See Stored: a block of threads takes one run after the other.
-__global__ void k_halve(const Complex<float> *x, Stored to, int64_t n) {
-  __shared__ int32_t shared[WIDTH];
-  for (int64_t k = blockIdx.x; k < Stored::runs(n); k += gridDim.x) {
-    const int64_t i = k * WIDTH + threadIdx.x;
-    const Complex<float> a = i < n ? x[i] : Complex<float>{0, 0};
-    shared[threadIdx.x] = size_of(a);
-    for (int half = WIDTH / 2; half > 0; half /= 2) {
-      __syncthreads();
-      if (threadIdx.x < half && shared[threadIdx.x + half] > shared[threadIdx.x])
-        shared[threadIdx.x] = shared[threadIdx.x + half];
-    }
-    __syncthreads();
-    const float unit = unit_of(shared[0]), per = 1 / unit;
-    __syncthreads();
-    if (threadIdx.x == 0)
-      to.units[k] = unit;
-    if (i < n)
-      to.p[i] = {narrow(per * a.x), narrow(per * a.y)};
-  }
-}
-
-__global__ void k_unhalve(Stored from, Complex<float> *x, int64_t n) {
-  EACH(i, n) {
-    const float unit = from.units[i / Stored::RUN];
-    x[i] = {unit * widen(from.p[i].x), unit * widen(from.p[i].y)};
-  }
-}
-
 EXPORT void mrlang_cuda_halve(const void *in, void *out, int64_t n, void *, void *stream) {
-  static_assert(Stored::RUN == WIDTH);
-  k_halve<<<dim3(unsigned(grid(n))), WIDTH, 0, static_cast<cudaStream_t>(stream)>>>(
-      static_cast<const Complex<float> *>(in), Stored(out, n), n);
+  const Halve step{{Stored(out, n)}, static_cast<const Complex<float> *>(in)};
+  k_runs<<<dim3(unsigned(grid(n))), WIDTH, 0, static_cast<cudaStream_t>(stream)>>>(step, n);
 }
 
 EXPORT void mrlang_cuda_unhalve(void *in, void *out, int64_t n, void *, void *stream) {
-  k_unhalve<<<dim3(unsigned(grid(n))), WIDTH, 0, static_cast<cudaStream_t>(stream)>>>(
-      Stored(in, n), static_cast<Complex<float> *>(out), n);
+  every(Unhalve{{}, Stored(in, n), static_cast<Complex<float> *>(out)}, n,
+        static_cast<cudaStream_t>(stream));
 }
 
 /// See mrlang_cpu_solves.
@@ -810,17 +772,18 @@ EXPORT int64_t mrlang_cuda_layer(Layer *f, void *scalars, void *stream) {
 
 #ifdef MRLANG_SINGLE
 
-/// See varpro.h.
-template <class P> __global__ void k_voxels(P pass, int64_t n) {
-  EACH(i, n) pass(mrlang_varpro::One{i});
-}
-
 namespace {
+
+/// A pass of varpro.h, a thread for each voxel.
+template <class P> struct EachVoxel : Plain {
+  P pass;
+  __device__ void operator()(int64_t i, double *) const { pass(mrlang_varpro::One{i}); }
+};
 
 struct Voxels {
   cudaStream_t stream;
   template <class P> void voxels(const P &pass, int64_t n) const {
-    k_voxels<P><<<dim3(unsigned(grid(n))), WIDTH, 0, stream>>>(pass, n);
+    every(EachVoxel<P>{{}, pass}, n, stream);
   }
 };
 
@@ -846,29 +809,30 @@ EXPORT int64_t mrlang_cuda_mix(Mixing *m, void **now, void **before, double tol,
   return checked(int64_t(mix(v, *m, now, before, tol)));
 }
 
-template <int KIND>
-__global__ void k_symbol(Symbol<real> s, int64_t count, const cx *in, cx *out) {
-  const int64_t n = s.shape[s.rank - 1];
-  EACH(i, count) {
+/// out = d in, for a `Symbol` d of a kind.
+template <int KIND> struct BySymbol : Plain {
+  Symbol<real> s;
+  const cx *in;
+  cx *out;
+  __device__ void operator()(int64_t i, double *) const {
+    const int64_t n = s.shape[s.rank - 1], row = i / n, j = i - row * n;
     real a, b;
-    const int64_t row = i / n, j = i - row * n;
     const real *t = s.row(row, a, b);
     const real d = Symbol<real>::template of<KIND>(a + t[j], b + t[n + j]);
     const cx x = in[i];
     out[i] = {d * x.x, d * x.y};
   }
-}
+};
 
-/// out = d in, for a `Symbol` d.  Called as a kernel is.
+/// Called as a kernel is.
 EXPORT int64_t mrlang_cuda_symbol(const cx *in, const cx *, cx *out, cx *, const Symbol<real> *s,
                                   void *queue) {
   int64_t count = 1;
   for (int k = 0; k < s->rank; ++k)
     count *= s->shape[k];
   of_kind(*s, [&](auto kind) {
-    k_symbol<decltype(kind)::value>
-        <<<dim3(unsigned(grid(count))), WIDTH, 0, static_cast<cudaStream_t>(queue)>>>(*s, count, in,
-                                                                                      out);
+    every(BySymbol<decltype(kind)::value>{{}, *s, in, out}, count,
+          static_cast<cudaStream_t>(queue));
   });
   return cudaSuccess == cudaGetLastError() ? 0 : 2;
 }
@@ -879,6 +843,14 @@ EXPORT int64_t mrlang_cuda_least_squares(const Program *a, const Program *ah, in
                                          int mr, double *stats, void *scalars, void *stream) {
   Cuda v(scalars, stream);
   return checked(least_squares(v, *a, *ah, n, m, limit, check, damp, tol, mr != 0, stats));
+}
+
+/// See mrlang_cpu_least_squares_measure.
+EXPORT int64_t mrlang_cuda_least_squares_measure(const Program *a, const Program *ah, int64_t n,
+                                                 int64_t m, double damp, int end, double *stats,
+                                                 void *scalars, void *stream) {
+  Cuda v(scalars, stream);
+  return checked(measure(v, *a, *ah, n, m, damp, end != 0, stats));
 }
 
 /// See mrlang_cpu_least_squares_cg.

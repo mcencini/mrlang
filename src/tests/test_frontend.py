@@ -3077,9 +3077,11 @@ def test_segments_along_the_readout(device, spatial):
     E = mr.Sense(maps, traj=traj, weights=w, toeplitz=True)
     A = mr.Segmented(E, b, c, form="basis")
     assert A.ishape == spatial and A.oshape == (coils, shots, read)
-    # One shot has few samples for the voxels: by itself it stays the chains.
+    # One shot has few samples for the voxels: a processor grids them.  A card goes by
+    # its scores, where the convolution of so few voxels can win.
     few = mr.Sense(maps, traj=traj[:1], weights=w[:1], toeplitz=True)
-    assert "Mix" not in mr.Segmented(few, b[:, :1], c).N.plan(device)
+    few = mr.Segmented(few, b[:, :1], c)
+    assert device != "cpu" or "Mix" not in few.N.plan(device)
     assert "Mix" in A.N.plan(device) or "pair" in A.N.plan(device)
     x = torch.randn(spatial, dtype=torch.complex64, generator=g).to(device)
     want = sum(b[i] * E(c[i] * x) for i in range(count))
@@ -3091,8 +3093,9 @@ def test_segments_along_the_readout(device, spatial):
         torch.vdot(A.H(y).flatten(), x.flatten()),
     )
     assert abs(left - right) <= 1e-4 * abs(left)
-    back = A.H(got)
-    assert (A.N(x) - back).norm() <= 2e-2 * back.norm()
+    for op in (A, few):
+        back = op.H(op(x))
+        assert (op.N(x) - back).norm() <= 2e-2 * back.norm()
     # What does not fit the form stays the sum of the chains.
     C = mr.Sense(maps, mask=torch.ones(spatial, device=device))
     bc = torch.randn(count, *spatial, dtype=torch.complex64, generator=g).to(device)
@@ -4590,6 +4593,7 @@ def test_slabs_of_coils_of_a_nufft_add_into_the_answer(
     from mrlang import _apply
     from mrlang._nufft import _Points
 
+    monkeypatch.setenv("MRLANG_COMPOSED", "0")  # passes take the samples themselves
     torch.manual_seed(0)
     traj = torch.rand(5, 60, 3) * 8 - 4
     maps = torch.randn(coils, 8, 8, 8, dtype=torch.complex64)
@@ -4671,22 +4675,19 @@ def test_coil_transform_with_a_basis_on_a_card(coils):
     A = mr.Sense(maps, traj=traj, **given, **settings)
     given = {k: v.cuda() for k, v in given.items()}
     B = mr.Sense(maps.cuda(), traj=traj.cuda(), **given, **settings)
-    assert "coil maps and weights fused" in B.H.plan("cuda")
+    plan = B.H.plan("cuda")
+    one = "coil maps and weights fused", "one kernel around the spreading"
+    assert any(kernel in plan for kernel in one)
     x = torch.randn(A.ishape, dtype=torch.complex64)
     y = torch.randn(A.oshape, dtype=torch.complex64)
     assert (B(x.cuda()).cpu() - A(x)).norm() < 1e-4 * A(x).norm()
     assert (B.H(y.cuda()).cpu() - A.H(y)).norm() < 1e-4 * A.H(y).norm()
 
 
-@pytest.mark.parametrize("kernel", ["adds", "slabs", "another", "elsewhere"])
-def test_units_are_summed_whatever_kernel_runs(kernel, monkeypatch):
-    """Of units that added into one answer, a later one goes in slabs, or by a kernel
-    that writes over the answer, or to an array of its own (random case 724055 on a
-    card).
-    With a processor's kernels in place of a card's."""
-    import dataclasses
-
-    from mrlang import _apply, _runtime, _stream
+def test_units_that_ran_whole_run_without_python(monkeypatch):
+    """Of a function on the host: from the second product on, unless they would go in
+    slabs."""
+    from mrlang import _apply
 
     monkeypatch.setenv("MRLANG_COMPOSED", "0")  # passes go in no slabs
     g = torch.Generator().manual_seed(5)
@@ -4695,44 +4696,26 @@ def test_units_are_summed_whatever_kernel_runs(kernel, monkeypatch):
     basis = torch.randn(rank, 4, generator=g)
     x = torch.randn(rank, n, n, n, dtype=torch.complex64, generator=g)
     maps = torch.randn(3, n, n, n, dtype=torch.complex64, generator=g)
+    resident = mr.NUFFT(traj, (3, rank, n, n, n), basis=basis, toeplitz="sets")
+    C = mr.Coils(maps, (rank, n, n, n))
+    want = (resident @ C).N(x)
     A = mr.NUFFT(traj, (3, rank, n, n, n), basis=basis, toeplitz="sets")
     A._stream_sets = True
-    N = (A @ mr.Coils(maps, (rank, n, n, n))).N
+    N = (A @ C).N
     assert type(N).__name__ == "_SetWalk" and len(N.makers) == 8
-    want = N._apply_native(x)
-    N.state[N._adds] = True  # as a card found it before
-    keeps, ran = [0], []
-    launched, choose = _apply._launched, _stream.choose
-
-    def fake(launch, device, x, out, spend, add):
-        if not keeps[0]:
-            return launched(launch, device, x, out, spend, add)
-        ran.append(kernel)
-        y = launched(launch, device, x, None, False, False)
-        fused = kernel == "adds" or len(ran) < 3
-        _runtime.LINE_CALLS["fused" if fused else "plain"] += 1
-        if fused:
-            return out.add_(y)
-        return out.copy_(y) if kernel == "another" else y
-
-    monkeypatch.setattr(_apply, "_launched", fake)
-    monkeypatch.setattr(_runtime, "LINE_CALLS", {"fused": 0, "plain": 0})
-    monkeypatch.setattr(_runtime, "tune_lines", lambda keep: keeps.__setitem__(0, keep))
-    monkeypatch.setattr(_runtime, "lines_mark", lambda: None)
-    monkeypatch.setattr(_runtime, "lines_marked", lambda stream=None: True)
-    if kernel == "slabs":
-
-        def in_slabs(*args, **kwargs):
-            return dataclasses.replace(choose(*args, **kwargs), slabs=2)
-
-        monkeypatch.setattr(_stream, "choose", in_slabs)
-        monkeypatch.setattr(_stream, "run", lambda *a: None)  # its slabs: elsewhere
-    into = torch.full_like(x, 7)
-    got = N._apply_native(x, into)
+    ran, run = [], _apply._run
+    monkeypatch.setattr(
+        _apply, "_run", lambda *a, **k: (ran.append(1), run(*a, **k))[1]
+    )
+    for units in (8, 0, 0):
+        ran.clear()
+        into = torch.full_like(x, 7)
+        assert (N._apply_native(x, into) - want).norm() < 1e-6 * want.norm()
+        assert len(ran) == units
+    with mr.memory(slab=1):
+        got = N._apply_native(x)
     assert (got - want).norm() < 1e-6 * want.norm()
-    assert len(ran) == {"adds": 7, "slabs": 0}.get(kernel, 3)
-    assert N.state[N._adds] == (kernel in ("adds", "slabs"))
-    assert (N._apply_native(x) - want).norm() < 1e-6 * want.norm()
+    assert len(ran) >= 8
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs an NVIDIA card")
@@ -4758,8 +4741,10 @@ def test_units_add_into_one_answer_on_a_card(splits):
         assert (got - want).norm() <= 5e-3 * want.norm()
     assert _runtime.LINE_CALLS["plain"] == was["plain"]
     if splits:
-        # Every coil in one call, so that a unit is one kernel and adds.
-        assert any(k.startswith("adds") and v for k, v in E.N.state.items())
+        # Every coil in one call, so that a unit is one kernel and adds.  What ran is a
+        # copy of the walk with the maps around it, which shares its state.
+        walks = E.N.state["terms"][1].values()
+        assert any(all(launches) for _, launches, *_ in walks)
 
 
 @pytest.mark.parametrize("spatial", [(12, 16), (8, 10, 12)])

@@ -419,6 +419,14 @@ they consist of, each written once. `runtime/cpu/solvers.cpp` and
 `runtime/cuda/solvers.cu` are backends: one template each that runs any pass.
 What follows one another is merged into one pass over memory.
 
+Steps on groups of entries that share a magnitude have a rule of their own
+(`runtime/common/joint.h`). A step says what it adds up over a group, what factors it makes of
+the sums and what they do to each entry; the backends say once how groups are walked, a run of
+them at a time on a processor and a thread for each on a card. Thresholds in place, into two
+arrays or as factors alone, with a weight for every place, for pairs of real numbers, projections
+onto a ball, and the derivatives of all of these at a point are such steps, so another one of
+this kind is a few lines and no kernel.
+
 ### One list for solvers and steps
 
 `mr.cg`, `mr.fista` (with POGM), `mr.admm`, their gradients and the steps of an unrolled
@@ -582,6 +590,13 @@ waits for the host 1 to 2 % of the time. The vector passes move their arrays at 
 
 Together 5 to 6 % of a FISTA step, for a change in every line kernel and in the wavelets.
 Not built.
+
+Built since: the gradient step, in the kernels that write their answer once, and with it a
+proximal step that takes each entry by itself (`runtime/common/pointwise.h`: soft
+thresholding of single entries, L2, non-negativity, bounds), an array less to read and one
+less to write, 0.48 ms at 256^3 by count. Where the kernel has no such store, that is one
+pass with the sum before it. On a processor, whose passes share their trips through the
+cache, nothing is gained but for a volume of one coil (2.0 to 1.8 ms). Not timed on a card.
 
 With products by planes the same ADMM is about 46 ms an iteration: products 37, conjugate
 gradients 6.2, the prior 2.3. A step of conjugate gradients moves 11 to 12 images at 0.10
@@ -1069,7 +1084,8 @@ exactly a proximal step; `edges="periodic"` is.
 - `Program`: an operator as a list of steps between arrays. Compiled kernels are
   called directly, on a card also the generated line kernels: which library is tried
   first, what its answers mean, and which kernel stands in, is written once, in
-  `runtime/common/lines.h`, for the loops and for Python. The NUFFT, PyTorch functions
+  `runtime/common/lines.h`, for the loops and for Python. The general passes on a card
+  are started the same way (`Composed.in_loop`). The NUFFT, PyTorch functions
   and operators that run in slabs are callbacks.
 - `ProxStep`: a proximal step. The library's own priors run in C++ (soft
   thresholding with joint axes, L2, non-negativity, low rank, wavelets with
@@ -1712,6 +1728,16 @@ cores, C++ / Python: `cg` 83 / 84 ms and 48 / 40 MiB, `fista` with an L1 norm 13
 ms and 32 / 32 MiB, `admm` 244 / 277 ms and 64 / 72 MiB, `nmapg` 371 / 656 ms and 96 / 96
 MiB. The loops in PyTorch are left for devices without the module, and as the reference
 of the tests.
+
+On a card, `cg` and `admm` with an encoding of a complex image around which only the
+constraint to real images stands (`mr.RealImage`, or a phase inside the maps) solve on
+the whole image. The product is the encoding's own, and the step that takes `a q` off the
+residual drops the imaginary part (`Program::is_real` in `runtime/solvers.h`), so there is
+no pass before the product and none behind it, and its last store takes `<p, q>` with the
+differences of the prior. The search direction is real, so `<p, q>` needs no change.
+Pairs of real numbers, half the size, stay where they save more than the two volumes
+around each of their products: with several priors, with duals in full precision, or under
+a budget set by hand.
 
 ## ADMM's rho
 

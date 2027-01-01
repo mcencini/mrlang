@@ -5,7 +5,7 @@ import math
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _apply, _coils, _items, _layout, priors
+from mrlang import _apply, _coils, _items, _layout, _places, priors
 from mrlang._call import extension
 
 FRAMES = 5
@@ -187,6 +187,55 @@ def test_unrolled_steps_and_their_gradient(kind, device, monkeypatch):
         close(got.detach(), want.detach(), 2e-3)
 
 
+@pytest.mark.parametrize("image", [True, False])
+def test_what_the_function_of_a_prior_reads_gets_its_gradient(image, monkeypatch):
+    """A prior of one's own, whose step has a tensor that only it knows of."""
+    A = problem("volumes")
+    b = A.N(cplx(*A.ishape))
+    b = (b / b.abs().max()).requires_grad_(image)
+    level = torch.tensor(0.1, requires_grad=True)
+
+    class Own(priors.L1):
+        def prox(self, v, step):
+            return v / (1 + level * step)
+
+    def run():
+        x = mr.Unrolled(mr.ISTBlock(Own(0.1)), 4)(A.N, b)
+        given = (b, level) if image else (level,)
+        return x, *torch.autograd.grad(x.abs().square().sum(), given)
+
+    for got, want in zip(run(), whole(run, monkeypatch), strict=True):
+        close(got.detach(), want.detach(), 1e-3)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("image", [True, False])
+@pytest.mark.parametrize("step", [mr.ADMMBlock, mr.FISTABlock])
+def test_a_weight_that_is_a_plain_tensor_gets_its_gradient(
+    step, image, device, monkeypatch
+):
+    """Of a weight that some network made; with that by the data, and alone."""
+    A = problem("volumes", device)
+    b = A.N(cplx(*A.ishape).to(device))
+    b = (b / b.abs().max()).requires_grad_(image)
+    from_ = torch.tensor(0.2, requires_grad=True, device=device)
+    plan, parts = _places.plan, []
+    monkeypatch.setattr(
+        _places, "plan", lambda *a, **k: parts.append(plan(*a, **k)) or parts[-1]
+    )
+
+    def run():
+        prior = priors.L1(from_.square())
+        x = mr.Unrolled(step(prior), 6)(A.N, b)
+        given = (b, from_) if image else (from_,)
+        return x, *torch.autograd.grad(x.abs().square().sum(), given)
+
+    got = run()
+    assert any(type(p) is _items.Items for p in parts)
+    for a, want in zip(got, whole(run, monkeypatch), strict=True):
+        close(a.detach(), want.detach(), 2e-2)
+
+
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("kind", KINDS)
 def test_the_largest_eigenvalue_over_the_items(kind, device):
@@ -207,11 +256,90 @@ def test_a_card_takes_small_frames_together():
 
     def at_once(items, *image):
         points = math.prod(image)
-        return extension().items(items, points, True, (True, 4, 10, 4.0, 0), -1)
+        return extension().items(items, points, True, False, (True, 4, 10, 4.0, 0), -1)
 
     assert at_once(200, 192, 192) == 0  # all
     assert at_once(2000, 192, 192) == 223
     assert at_once(16, 192, 192, 192) == 1
+
+
+def test_a_card_takes_as_many_frames_as_the_budget_holds():
+    def at_once(budget):
+        solve = True, 4, 10, 4.0, budget
+        return extension().items(16, 1 << 16, True, False, solve, -1)
+
+    one = 8 << 16  # of an image
+    assert at_once(0) == at_once(1 << 40) == at_once(4 * 16 * one) == 0  # all
+    assert at_once(2 * 16 * one) == 2  # beside the image that they go into
+    assert at_once(16 * one) == at_once(1) == 1
+
+
+@pytest.mark.parametrize("prior", [None, "pixels", "plane", "time"])
+def test_frames_that_share_their_maps_go_as_the_budget_says(prior, monkeypatch):
+    """16 frames of 256^2 with lines of their own, in half the memory: conjugate
+    gradients took 3.2 times as long with arrays in host memory, and FISTA did not keep
+    to the budget (A40)."""
+    from mrlang import _stream
+
+    mask = (torch.rand(16, 24, 1) < 0.5).float().expand(16, 24, 32)
+    N = mr.Sense(cplx(4, 24, 32), mask=mask, basis=(None,)).N
+    b = cplx(16, 24, 32)
+    sizes = []
+    monkeypatch.delenv("MRLANG_PLACES", raising=False)  # by the rule
+    # Without a card: what is asked for, and not the arrays of it.
+    monkeypatch.setattr(_stream, "_device", lambda d: torch.device("cuda"))
+    monkeypatch.setattr(_items, "Items", lambda *a: sizes.append(a[4]))
+    priors = {
+        None: [],
+        "pixels": [mr.priors.L1(0.1)],
+        "plane": [mr.priors.TotalVariation((-2, -1), 0.1)],
+        "time": [mr.priors.TotalVariation((0,), 0.1)],
+    }[prior]
+    for images in (100, 3, 2, 1):
+        monkeypatch.setattr(_stream, "budget", lambda d, n=images: n * 8 * b.numel())
+        _places.plan(N, priors, b, "cuda", 50, 4)
+    assert sizes == ([] if prior == "time" else [4, 2, 1])
+
+
+@pytest.mark.parametrize("seen", [(-2, -1), (-3,), (-3, -2, -1)])
+def test_slices_go_a_few_at_a_time_where_a_card_lacks_the_memory(seen, monkeypatch):
+    """With a prior in their plane they went with half of the solver's arrays in host
+    memory: 16 x 256^2, ADMM in half the memory took 3.3 times as long (A40)."""
+    from mrlang import _stream
+
+    s = 16, 24, 32
+    N = mr.Sense(cplx(4, *s), mask=(torch.rand(24, 1) < 0.5).float()).N
+    b = cplx(*s)
+    one, made = 8 * b.numel(), []
+    monkeypatch.delenv("MRLANG_PLACES", raising=False)  # by the rule
+
+    class Places:  # without a card: what is asked for, and not the arrays of it
+        def __init__(self, flat, priors, b, device, size, *_):
+            made.append((flat.order[0], size))
+
+    monkeypatch.setattr(_stream, "_device", lambda d: torch.device("cuda"))
+    monkeypatch.setattr(_places, "Places", Places)
+    prior = mr.priors.TotalVariation(seen, 0.1)
+    for budget in (100 * one, 3 * one):
+        monkeypatch.setattr(_stream, "budget", lambda d, n=budget: n)
+        _places.plan(N, [prior], b, "cuda", 50, 6)
+    if seen == (-2, -1):
+        ((axis, size),) = made  # with memory for all of them, all of them
+        assert axis == 0 and 1 <= size < 16
+    elif seen == (-3,):
+        assert {axis for axis, _ in made} == {2}
+    else:
+        assert not made
+
+
+def test_passes_say_what_they_work_in():
+    """ADMM took two volumes for granted, and arrays left the card for nothing."""
+    from mrlang import _composed
+
+    N = mr.Sense(cplx(4, 24, 28, 32), mask=(torch.rand(24, 28, 1) < 0.5).float()).N
+    need = _composed.needed(N, torch.device("cpu"))
+    assert 0 <= need <= 2 * 8 * 24 * 28 * 32
+    assert need == _composed.needed(N, torch.device("cpu"))
 
 
 @pytest.mark.parametrize("how", ["lines", "phases", "radial", "basis"])
@@ -385,8 +513,10 @@ def test_parts_of_a_series_keep_their_plans():
 def test_parts_of_a_series_overlap_little():
     each = 48 * 96 * 96
     items = extension().items
-    assert items(8, each, True, (False, 4, 20, 4.0, 0), -1) == 2
-    assert items(9, each, True, (False, 4, 20, 4.0, 0), -1) == 3
+    assert items(8, each, True, False, (False, 4, 20, 4.0, 0), -1) == 2
+    assert items(9, each, True, False, (False, 4, 20, 4.0, 0), -1) == 3
+    # Maps that are brought together for them stay in the caches: four places a thread.
+    assert items(128, 1 << 14, True, True, (False, 2, 20, 4.0, 0), -1) == 8
 
 
 @pytest.mark.parametrize("back", [1, 2, 3])

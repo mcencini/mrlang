@@ -241,3 +241,12 @@ complex128 normal residuals were below 0.00284. The tiled BF16 solve
 beat pinned storage in 8, 6 and 8 of 12 rounds respectively. The noisy
 solve timings support a setup improvement only. At 256² the BF16 normal
 retained 1,179,648 coefficient bytes versus 2,228,224 with pinned maps.
+
+### Subspace Gram and NUFFT boundaries (#151, #254)
+
+Compute mask energies before forming the Gram in at least FP32, retaining
+the wider operand's real precision and the phase of a complex basis.
+For a real single weighting, keep the sign. The NUFFT grid and unweighted
+Toeplitz inputs to the fixed single-precision ABI use explicit single
+precision even when the PyTorch default is double. Exercise both boundaries
+with `python -m pytest -q src/tests/test_{gram_precision,nufft_precision_contract}.py`.

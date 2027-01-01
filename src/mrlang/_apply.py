@@ -336,7 +336,8 @@ def _in_order(op: LinearOperator) -> tuple[list, list, list[int], int]:
 
 def at_waists(op: LinearOperator, device: torch.device, dtype) -> list | None:
     """The parts of ``op`` where it is cut at its waists: where passes through all of it
-    would hold more than lies between the parts, whatever kernels there are."""
+    would hold more than lies between the parts, whatever kernels there are; and beside
+    a matrix over images at an end, which would tie all that lies behind it together."""
     key = "waists", device, dtype
     if key in op._kept:
         return op._kept[key]
@@ -344,10 +345,14 @@ def at_waists(op: LinearOperator, device: torch.device, dtype) -> list | None:
     if op.__dict__.get("_whole") or op.__dict__.get("_in_lines"):
         return None
     order, after, between, ends = _in_order(op)
-    cuts = extension().waists(tuple(between), ends)
+    cuts, staged = extension().waists(tuple(between), ends), False
+    if not cuts and between:
+        mixes = tuple(int(isinstance(getattr(f, "op", f), Mix)) for f in order)
+        cuts, staged = extension().stages(tuple(between), mixes), True
     if not cuts or any(_native(f) for f in order):
         return None
-    if _there(_product(order), device, dtype):  # slices excited together, told apart
+    there = _there(_product(order), device, dtype)
+    if there and not staged:  # slices excited together, told apart
         return None
 
     def passes(part: LinearOperator):
@@ -360,6 +365,20 @@ def at_waists(op: LinearOperator, device: torch.device, dtype) -> list | None:
     if whole is not None and whole.work <= max(between[c - 1] for c in cuts):
         return None
     parts = [_product(run) for run in _between(order, cuts)]
+    if staged:
+        if whole is None:
+            return None
+        held, before = 0, 0
+        for part, behind in zip(
+            parts, [*(between[c - 1] for c in cuts), 0], strict=True
+        ):
+            work = getattr(passes(part), "work", 0)
+            held, before = max(held, before + behind + work), behind
+        if held >= whole.work:
+            return None
+        op._kept["staged", device] = there  # its kernel is left to do it
+        if there:
+            return None
     if all(passes(part) or _there(part, device, dtype) for part in parts):
         op._kept[key] = parts + after
     return op._kept[key]
@@ -377,6 +396,9 @@ def _parts(
     if (device, dtype) in kept:
         return kept[device, dtype]
     kept[device, dtype] = None
+    if (parts := at_waists(op, device, dtype)) is not None:
+        kept[device, dtype] = parts
+        return parts
     order, after, between, ends = _in_order(op)
     if (
         op.__dict__.get("_whole")
@@ -386,9 +408,6 @@ def _parts(
     ):
         return None
 
-    if (parts := at_waists(op, device, dtype)) is not None:
-        kept[device, dtype] = parts
-        return parts
     if _there(_product(order), device, dtype):
         return None
     runs = _runs(order, device, dtype)
@@ -753,11 +772,6 @@ def _run(
     op = _lattice.stand_in(op, x.device, dtype)
     if dtype == torch.complex64 and (few := _items.apart(op, x.device)) is not None:
         return _one_by_one(few, x, out, add, op.oshape)
-    if dtype == torch.complex64 and kind == "cpu":
-        from . import _places  # made on top of this
-
-        if (y := _places.alone(op, x, out, add)) is not None:
-            return y
     token = _choices._LENT.set(x)
     try:
         passes = _composed.chosen(op, x.device, dtype)
@@ -843,13 +857,10 @@ def _one_by_one(found, x: torch.Tensor, out: torch.Tensor | None, add: bool, sha
 
 
 def again(op: LinearOperator, x: torch.Tensor):
-    """``op(x)`` by the kernels that ran whole for it before, as a function of where the
-    result goes; None where it was never run so, or now goes in slabs."""
+    """The kernels that ran ``op(x)`` whole before, and what they have the addresses of;
+    None where it was never run so, or now goes in slabs."""
     kept = op._kept.get("again")
-    if kept is None or not _repeats(*kept[:3], x):
-        return None
-    launch, _, device, _ = kept
-    return lambda out: _launched(launch, device, x, out, False, False)
+    return None if kept is None or not _repeats(*kept[:3], x) else (kept[0], kept[-1])
 
 
 def _repeated(launch, split, device, x, out, spend, add) -> torch.Tensor | None:
@@ -879,18 +890,6 @@ def _launched(launch, device, x, out, spend, add) -> torch.Tensor:
         return launch.run(x, out, spend, add and out is not None)
     with torch.cuda.device(device):
         return launch.run(x, out, spend, add and out is not None)
-
-
-def one_kernel(op: LinearOperator, x: torch.Tensor) -> bool:
-    """Whether ``op(x)`` is a single kernel, so that what a kernel does with the
-    output it does with the answer.  In a sequence of them the same kernel
-    writes an array between two steps, which nobody has cleared."""
-    double = x.dtype in (torch.complex128, torch.float64)
-    try:
-        plan = _plan(op, x.device, torch.complex128 if double else torch.complex64)
-    except Exception:
-        return False
-    return len(plan.steps) == 1
 
 
 def _adding_plan(op: LinearOperator, x: torch.Tensor) -> Plan | None:
@@ -1054,12 +1053,6 @@ def _asked(
 def _keep_ready(op: LinearOperator, device: torch.device) -> None:
     """After a run by the long way: what the short one needs, where there is one."""
     ran = _lattice.stand_in(op, device)
-    if device.type == "cpu":
-        from . import _places  # made on top of this
-
-        with _places._alone(ran, device) as made:
-            if made is not None:  # a few places at a time: not one launch
-                return
     if (passes := ran._kept.get(("composed", device))) is not None:
         if (launch := passes.launch_of(device)) is not None:
             split = _composed.allowed(ran, passes, device)

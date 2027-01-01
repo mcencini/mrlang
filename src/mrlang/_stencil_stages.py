@@ -1,4 +1,4 @@
-"""Plan contiguous groups of different CPU stencil stages over one grid."""
+"""Plan contiguous groups of different stencil stages over one grid."""
 
 from __future__ import annotations
 
@@ -9,9 +9,19 @@ import torch
 
 from . import _runtime, _stream
 from ._distributed import Part
-from ._stencil import _ELEMENT, _REAL, _bundle, _offset, stencil
+from ._stencil import _ELEMENT, _REAL, _bundle, _offset, _Spec, on_one, stencil
 from ._stencil_operators import _Routes
-from ._stencil_plan import Schedule, _derivative, _energy, _slab
+from ._stencil_plan import (
+    Schedule,
+    _cached,
+    _card,
+    _derivative,
+    _energy,
+    _slab,
+    _walk_schedule,
+    _walks,
+    launched,
+)
 from ._stencil_response import Pointwise, read
 from ._stencil_steps import _integer, _window
 
@@ -62,8 +72,10 @@ class StencilStage:
             raise ValueError("expected real or complex stencil weights")
         # No field or grid-dependent weights. Only the rank matters.
         grid = (1,) * rank
-        a = _resolve(self, grid, 1 if scalar else self.channels[0], dtype).rule
-        b = _resolve(other, grid, a.channels[1], dtype).rule
+        a = _resolve(
+            self, grid, 1 if scalar else self.channels[0], dtype, self.weights.device
+        ).rule
+        b = _resolve(other, grid, a.channels[1], dtype, self.weights.device).rule
         # Both maps index by output coordinate plus offset. Sum paths
         # arriving at the same route before allocating any field arrays.
         terms = {}
@@ -102,18 +114,18 @@ class _Stage:
     weight_dtype: torch.dtype
 
 
-def _resolve(s, grid, incoming, dtype):
+def _resolve(s, grid, incoming, dtype, device):
     rank = len(grid)
     w = s.weights
     if (
-        w.device.type != "cpu"
+        w.device != device
         or w.layout != torch.strided
         or w.dtype not in (dtype, _REAL.get(dtype, dtype))
         or not w.numel()
         or not w.ndim
         or w.shape[1:] not in ((), grid)
     ):
-        raise ValueError("use CPU weights per slot or per slot and site")
+        raise ValueError("use weights per slot or per slot and site beside the field")
     shifts = tuple(tuple(_offset(i) for i in v) for v in s.offsets)
     edges = tuple(s.boundary)
     if not shifts or any(len(d) != rank for d in shifts):
@@ -147,6 +159,26 @@ def _resolve(s, grid, incoming, dtype):
     )
 
 
+def _spec(s, grid, dtype, kind):
+    """The stage as a form of its own, channels in front."""
+    a, b = s.rule.channels
+    return _Spec(
+        (a, *grid),
+        dtype,
+        s.weight_shape,
+        s.weight_dtype,
+        s.rule.offsets,
+        tuple(mode == "periodic" for mode in s.rule.boundary),
+        tuple(mode == "clamp" for mode in s.rule.boundary),
+        (b, *grid),
+        s.rule.routes,
+        (),
+        (),
+        s.response,
+        kind=kind,
+    )
+
+
 def _groups(stages, block):
     """Propagate the remaining reach backwards from each output tile."""
     for start in range(0, len(stages), block):
@@ -168,10 +200,10 @@ def _width(owner, n, reach, wrap):
     return min(n, owner.stop + right) - max(0, owner.start - left)
 
 
-def _cost(stages, grid, size, parts, block, cache, ad, energy):
+def _cost(stages, grid, size, parts, block, cache, ad, energy, card, specs):
     n = grid[0]
     row = math.prod(grid[1:])
-    peak = tile = traffic = work = halo = tape = score = 0
+    peak = tile = traffic = work = halo = tape = score = seconds = 0
     for start, part, reach in _groups(stages, block):
         wrap = part[0].rule.boundary[0] == "periodic"
         if parts > 1 and any((s.rule.boundary[0] == "periodic") != wrap for s in part):
@@ -204,6 +236,8 @@ def _cost(stages, grid, size, parts, block, cache, ad, energy):
                 # A cropped derivative must not evaluate the response at
                 # undefined outer sites. Price a second, valid-only call.
                 split = ad and s.response is not None and keep != rows
+                if card is not None:
+                    seconds += card.alone(specs[start + k], sites, 1 + split)
                 if parts > 1:
                     readwrite += 2 * keep * row * size * b + 2 * coeff
                 if split:
@@ -233,7 +267,11 @@ def _cost(stages, grid, size, parts, block, cache, ad, energy):
         traffic,
         tile,
         peak + (tape if ad else 0),
-        score,
+        (
+            score
+            if card is None
+            else seconds + (parts > 1) * traffic / card.machine.memory
+        ),
     )
 
 
@@ -256,16 +294,17 @@ class StagePlan:
     scalar_out: bool
 
     def __call__(self, x, *, weights=None):
-        weights = self.weights if weights is None else tuple(weights)
+        own = weights is None
+        weights = self.weights if own else tuple(weights)
         if (
-            x.device.type != "cpu"
+            x.device != self.weights[0].device
             or x.layout != torch.strided
             or x.shape != self.shape
             or x.dtype != self.dtype
         ):
             raise ValueError("field must match the stage plan")
         if len(weights) != len(self.stages) or any(
-            w.device.type != "cpu"
+            w.device != x.device
             or w.layout != torch.strided
             or w.shape != s.weight_shape
             or w.dtype != s.weight_dtype
@@ -277,12 +316,27 @@ class StagePlan:
         c = self.chosen
         x = x.unsqueeze(0) if self.scalar_in else x
         n = x.shape[1]
-        limit = _slab()
+        limit = _slab(x.device)
         if limit is not None and (n + c.parts - 1) // c.parts > limit:
             raise ValueError("stage plan exceeds memory slab")
         if c.peak_bytes > _stream.budget(x.device):
             raise MemoryError("stage plan exceeds remaining budget")
-        if c.parts == 1:
+        grid, kind = tuple(x.shape[1:]), x.device.type
+
+        def steps():
+            return [_spec(s, grid, x.dtype, kind) for s in self.stages], weights
+
+        # Weights given with the call are not the plan's to keep.
+        y = launched(self, x, weights, steps) if own and c.parts == 1 else None
+        if y is not None:
+            x = y
+            if self.reduction == "energy":
+                return _energy(x)
+        elif c.representation == "walk":
+            x = _walks(x, *steps(), c)
+            if self.reduction == "energy":
+                return _energy(x)
+        elif c.parts == 1:
             for s, w in zip(self.stages, weights, strict=True):
                 x = s.rule.apply(x, w, tuple(x.shape[1:]), response=s.response)
             if self.reduction == "energy":
@@ -305,13 +359,13 @@ class StagePlan:
             )
             for i in range(c.parts):
                 owner = Part(i, c.parts).range(n)
-                rows = _window(owner, n, *reach[0], wrap, 1)
+                rows = _window(owner, n, *reach[0], wrap, 1, x.device)
                 z = x.index_select(1, rows)
                 for k, s in enumerate(part):
                     w = weights[start + k]
                     if w.ndim > 1:
                         w = w.index_select(1, rows)
-                    target = _window(owner, n, *reach[k + 1], wrap, 1)
+                    target = _window(owner, n, *reach[k + 1], wrap, 1, x.device)
                     take = (target - rows[0]).remainder(n)
                     split = (
                         self.derivative
@@ -344,9 +398,10 @@ def plan_stencil_stages(
     *,
     parts=None,
     block=None,
-    cache_bytes=1 << 20,
+    cache_bytes=None,
     reduction="none",
     derivatives=False,
+    tile=None,
 ):
     """Plan a chain of different scalar and channel stencils on the same grid.
 
@@ -355,7 +410,10 @@ def plan_stencil_stages(
     plan respects mr.memory and mr.reserve. Set derivatives=True to plan
     for future JVPs even with fixed example inputs. Set reduction="energy"
     for half the squared norm. Pointwise responses use smooth scalar
-    arithmetic and support first and second derivatives.
+    arithmetic and support first and second derivatives. On a card the
+    stages of a block can share one launch that keeps the halos between them
+    in shared memory. tile asks for that, and says what a block of threads
+    owns along each axis. A processor runs the same stages in turn.
     """
     if not isinstance(derivatives, bool):
         raise ValueError("derivatives must be a boolean")
@@ -363,43 +421,74 @@ def plan_stencil_stages(
     if not stages or not all(isinstance(s, StencilStage) for s in stages):
         raise ValueError("expected one or more StencilStage objects")
     if (
-        field.device.type != "cpu"
-        or field.layout != torch.strided
+        not on_one(field)
         or field.dtype not in _ELEMENT
         or not field.numel()
         or field.ndim <= int(stages[0].channels is not None)
     ):
-        raise ValueError("need a nonempty real or complex CPU field")
+        raise ValueError("need a nonempty real or complex field")
     scalar = stages[0].channels is None
     grid = tuple(field.shape) if scalar else tuple(field.shape[1:])
     n = grid[0]
     for v in (parts, block, cache_bytes):
         if v is not None and (not _integer(v) or v < 1):
             raise ValueError("expected positive integer schedule settings")
-    if (parts and parts > n) or not cache_bytes or reduction not in ("none", "energy"):
+    if (parts and parts > n) or reduction not in ("none", "energy"):
         raise ValueError("invalid partition, cache size or reduction")
     if not _runtime.jit_enabled() and not callable(_bundle.get()):
         raise ValueError("stage execution requires a stencil bundle or JIT")
-    limit = _slab()
+    cache_bytes = _cached(cache_bytes, field.device)
+    limit = _slab(field.device)
     minimum = 1 if limit is None else (n + limit - 1) // limit
     if parts and parts < minimum:
         raise ValueError("parts exceeds memory slab")
     incoming = 1 if scalar else field.shape[0]
     resolved = []
     for s in stages:
-        r = _resolve(s, grid, incoming, field.dtype)
+        r = _resolve(s, grid, incoming, field.dtype, field.device)
         resolved.append(r)
         incoming = r.rule.channels[1]
     weights = tuple(s.weights for s in stages)
     ad = derivatives or any(_derivative(field, w) for w in weights)
     budget = _stream.budget(field.device)
+    specs = [_spec(s, grid, field.dtype, field.device.type) for s in resolved]
+    card = _card(field.device)
     choices = []
     refusals = []
     over = False
     count = len(stages)
     blocks = [min(block, count)] if block else sorted({1, min(4, count), count})
     p = parts or minimum
-    while True:
+    if tile is not None:
+        tile = tuple(tile)
+        if len(tile) != len(grid) or not all(_integer(t) and t > 0 for t in tile):
+            raise ValueError("tile has a positive extent for each axis")
+        if p > 1:
+            raise ValueError("stages of one launch need the whole grid")
+    if p == 1 and (tile is not None or card is not None):
+        curved = ad and any(s.response is not None for s in resolved)
+        if curved or any(_derivative(w, w) for w in weights):
+            refusals.append("one launch keeps nothing for these derivatives")
+        else:
+            across = max(
+                math.prod(shape) for s in specs for shape in (s.shape, s.output_shape)
+            )
+            for depth in [min(block, count)] if block else range(2, count + 1):
+                c = _walk_schedule(
+                    specs,
+                    depth,
+                    tile or (),
+                    field.device,
+                    across * field.element_size(),
+                )
+                if isinstance(c, str):
+                    refusals.append(f"tile block={depth}: {c}")
+                elif c.peak_bytes > budget:
+                    over = True
+                    refusals.append(f"tile block={depth} needs {c.peak_bytes} bytes")
+                else:
+                    choices.append(c)
+    while tile is None:
         for depth in blocks if p > 1 else blocks[:1]:
             c = _cost(
                 resolved,
@@ -410,6 +499,8 @@ def plan_stencil_stages(
                 cache_bytes,
                 ad,
                 reduction == "energy",
+                card,
+                specs,
             )
             if c is None:
                 refusals.append(

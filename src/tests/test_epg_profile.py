@@ -540,7 +540,7 @@ def test_bad_projection_before_dispatch(no_launch, monkeypatch, shape, parts, ro
     t.parts = parts
     monkeypatch.setattr(_epg, "REPEATED", False)
     monkeypatch.setattr(_epg, "simulated", lambda *args: pytest.fail("shortcut called"))
-    with pytest.raises(ValueError, match="CPU EPG projection"):
+    with pytest.raises(ValueError, match="EPG projection"):
         _epg.simulate(t, tissue, out[:rows], basis=torch.empty(shape))
 
 
@@ -938,3 +938,118 @@ def test_concurrent_profile_calls(monkeypatch):
         with pytest.raises(ValueError, match="simulated launch failure"):
             future.result()
         assert _epg.simulate(table, maps, out)
+
+
+META = torch.device("meta")
+
+
+def _on_meta():
+    """The case with everything a card gets on a device without numbers: only shapes,
+    types and places can be looked at there."""
+    t, tissue, out = _case()
+    return t, {k: v.to(META) for k, v in tissue.items()}, out.to(META)
+
+
+@pytest.fixture()
+def reached(monkeypatch):
+    """Counts the launches of kernels that take what they are given."""
+    calls = []
+
+    class Reached(Exception):
+        pass
+
+    def launch(*args, **kwargs):
+        calls.append(kwargs)
+        raise Reached
+
+    monkeypatch.setattr(_epg, "simulated", lambda *args: False)
+    for mod in (_epg, _adjoint):
+        monkeypatch.setattr(mod, "kernel", lambda *args: object())
+        monkeypatch.setattr(mod, "call", launch)
+
+    def run(back, t, tissue, out, **more):
+        try:
+            if back:
+                _adjoint._generated(t, tissue, out[:, None], "profile")
+            else:
+                _epg.simulate(t, tissue, out, **more)
+        except Reached:
+            pass
+        return len(calls)
+
+    return run
+
+
+@pytest.mark.parametrize("back", [False, True])
+def test_another_device_gets_what_fits(reached, back):
+    assert reached(back, *_on_meta()) == 1
+
+
+def test_another_device_gets_derivatives_and_a_basis(reached):
+    t, tissue, out = _on_meta()
+    more = dict(
+        wrt=("T1", "T2"),
+        amplitude=out[0],
+        chain=torch.ones(2, 5, device=META),
+        jacobian=torch.empty(1, 2, 5, dtype=out.dtype, device=META),
+    )
+    assert reached(False, t, tissue, out, **more) == 1
+    basis = torch.ones(1, 1, dtype=torch.complex64)
+    assert reached(False, t, tissue, out, basis=basis, **more) == 2
+    for name, wrong in (
+        ("chain", torch.ones(2, 4, device=META)),
+        ("amplitude", out[0, :4]),
+        ("jacobian", torch.empty(1, 1, 5, dtype=out.dtype, device=META)),
+        ("chain", torch.ones(2, 5)),  # on a processor
+    ):
+        with pytest.raises(ValueError, match=f"EPG {name}|EPG Jacobian"):
+            reached(False, t, tissue, out, **{**more, name: wrong})
+    for wrong in (torch.ones(2, 1) + 0j, torch.ones(1, 2) + 0j, torch.ones(1) + 0j):
+        with pytest.raises(ValueError, match="projection basis"):
+            reached(False, t, tissue, out, basis=wrong)
+
+
+@pytest.mark.parametrize("back", [False, True])
+@pytest.mark.parametrize(
+    "bad", ["knots", "width", "positions", "index", "rows", "map", "device"]
+)
+def test_another_device_refuses_what_does_not_fit(no_launch, monkeypatch, bad, back):
+    monkeypatch.setattr(_epg, "simulated", lambda *args: False)
+    t, tissue, out = _on_meta()
+    if bad == "knots":
+        t.profile = t.profile[:, :, :1]
+    if bad == "width":
+        t.profile = t.profile[..., :7]
+    if bad == "positions":
+        t.profile = t.profile[0]
+    if bad == "index":  # read in host memory: a card is not waited for
+        t.pulse_ints[0, 5] = 2
+    if bad == "rows":
+        t.pulse_values = t.pulse_values[:, :8]
+    if bad == "map":
+        tissue["B1"] = tissue["B1"][:4]
+    if bad == "device":
+        tissue["B1"] = torch.ones(5)
+    with pytest.raises(ValueError, match="EPG"):
+        if back:
+            _adjoint._generated(t, tissue, out[:, None], "profile")
+        else:
+            _epg.simulate(t, tissue, out)
+
+
+@pytest.mark.parametrize("bad", ["knots", "index", "map", "cotangent", "tangent"])
+def test_handwritten_adjoint_of_another_device_refuses_too(native, bad):
+    t, tissue, out = _on_meta()
+    direction = None
+    if bad == "knots":
+        t.profile = t.profile[:, :, :1]
+    if bad == "index":
+        t.pulse_ints[0, 5] = 2
+    if bad == "map":
+        tissue["T1"] = tissue["T1"][:4]
+    if bad == "cotangent":
+        out = torch.cat([out, out])
+    if bad == "tangent":
+        direction = {"B1": torch.ones(4, device=META)}
+    with pytest.raises(ValueError, match="EPG"):
+        _adjoint._sweep(t, tissue, out, direction, None)

@@ -101,12 +101,21 @@ order of the images) and nothing about encodings.
   their own.
 - **A transform, a matrix and the adjoint transform** along the innermost axis are one pass.
 - **Scales** are put on where the output is written.
+- **Weights that only the first images have** (`Factor::FIRST`, `Weight::first`): the unknowns of a
+  signal model that are real and have the amplitude, beside others that are not. A processor puts
+  them on in the pass of the model's matrix. On a card they go into a pass of their own over those
+  few images (`Limits::firsts`): asked for at every value, they cost all kernels of `any.cu`
+  registers, 54 for 48 and 141 for 128, so fewer blocks at once.
 - **Terms and blocks** of a sum, a stack or a row are products beside each other. Where all
   have the same factors but for their weights, they are more images of one product, so the
   segments of a field map or a stack of encodings need no pass of their own.
 - **Reshape moves nothing.** The grid is that of the first transform, and weights or a matrix
   given for two of its axes in one are read with the strides of the axes apart.
 - **A roll** is a copy of up to eight boxes, one for each side of the seam along each axis.
+- **Images behind the transformed axes**, such as echoes as the last axis, are one axis to the
+  passes where no factor tells them apart (`as_one` in `compose.h`): with transforms along y
+  and x of (coils, y, x, echoes, slices), echoes and slices are the last axis of a volume.
+  Where that leaves more than three axes the product runs in its parts.
 - **Samples picked one by one** are a pass of their own, along one to three axes, with the
   weights before and behind it at its ends. On the way back every place of the grid adds up its
   own samples, so no two threads write to one. A transform along an axis that is not
@@ -273,8 +282,19 @@ both ways and the faster one is remembered; the others go by the memory. `MRLANG
 turns it off. To those who call them, a processor's passes are a line kernel like any other
 (`mrlang_lines_any_call`): repeated calls and the solvers' loops start them without Python.
 
-It does not know samples off the grid (step d). It refuses
-terms with different factors, and a roll of an image, or samples of a grid, of which only a part is there.
+Samples off the grid (step d): a non-uniform transform is weights along each axis
+(the transform of what spreads the samples), a zero-fill, a centred transform and a pass of a kind
+of its own, `CALL`, in which FINUFFT reads the samples off the grid or spreads them, on a card the
+kernels of `runtime/cuda/nufft_points.cuh` (`runtime/cuda/lines/called.cuh`). Everything but that
+pass is planned like any other factor. No points are moved: FINUFFT has k = 0 in the middle of its
+grid, as a centred transform does. On a card the weights of the samples and those of a basis go
+into the same launch and it adds to what is there; what it cannot do itself, such as rows with
+gaps, goes through one image of samples, which counts as memory of the plan. How long such a pass
+takes on a card the score does not say, so these ways are timed against the kernels, and where
+there is no patience for that the kernels run. For tolerances finer than 1e-5 a card has
+cuFINUFFT's own kernels in place of these, and no passes.
+
+It refuses terms with different factors, and a roll of an image, or samples of a grid, of which only a part is there.
 
 `src/tests/test_composed.py` draws products of up to 24 factors and compares them with every
 factor written out in double precision, for the processor's code and for the card's.
@@ -340,7 +360,13 @@ any.cu makes what one of them needs or says why the plan has none:
 - on a processor `strips` (a thread takes some places through all passes), `coils` (a volume of
   its own for each thread, which adds to the images when its turn comes; passes that leave them
   alone, such as a basis, may go before), `slabs` and `folds` (for samples in a regular pattern), `parts` (a
-  coil for each thread, a sum of its own) and `passes` (all threads in one pass after the other);
+  coil for each thread, a sum of its own), `passes` (all threads in one pass after the other) and
+  `places` (along the last axis that no factor looks along, such as a readout whose pattern is alike
+  all along it, a thread brings eight places of image and weights together and takes them through all
+  coils one after the other; the rule is runtime/common/cut.h). Coil maps from k-space kernels are
+  made there for these places alone: the kernels are first transformed along that axis for the eight
+  places, and each coil's map is made from what is left when its turn comes. Where the arrays of a
+  place fit in the cache of a core, what its passes hand on is not counted as moved;
 - on a card `planes 16` (three passes in one launch, 16 columns of a plane to a block; also 8, 6
   and 4) and `launches 4` (a pass after the other, up to 4 parts at once; also 1, 2 and so on up
   to all of them). Without a number it is the one by the rules of planes.h. By name only what
@@ -397,6 +423,14 @@ takes it (`_apply.at_waists`). It is legal for every product, as the parts are t
 factors. Each part then is a product of its own with ways of its own, and a solver holds one array
 between any number of them.
 
+A matrix over images at an end, such as the equations of a signal before the coils, ties all images
+together: as one set of passes no coil could go by itself. It is a **stage** of its own
+(`pieces::stages`), up to the narrowest place between it and the widest one, if the stages hold less
+than passes through all. Where a kernel is still listed for the whole it does the product, as it
+holds no array between. On a processor (4 threads, 12 echoes, 8 coils, 192 x 180, the normal
+operator) passes through all took 48 ms in 28.5 MiB, the stages 5.6 ms in 7.5 MiB, the listed kernel
+7.1 ms.
+
 ## Which way runs
 
 The first call of a product chooses, and wisdom keeps the name (`_composed._taken`). The
@@ -432,13 +466,23 @@ parts (`kernels`):
 - Without a trial (wisdom off, a product that takes too long) the way by the rules runs, on a
   card the kernels where all are there.
   The other ways are then not listed: 0.1 s for a 3-D product with turned axes.
-- On a processor a normal operator can also go a few places at a time (`_places.alone`). That
-  is compared with the winner in the same manner.
 - **A solver on a processor** runs the passes a few places at a time too, with its own sums on the
   same places while they are in the cache. `Composed.by_places` writes the product down for one
   place, and says which arrays move with the place and which stay (`mrlang_lines_any_places`).
   It is legal where no pass changes the places. A product whose axes were turned for a solve and that
   has no compiled kernel runs this way, not coil slab by coil slab through whole images.
+- **All steps of a solve on a few places** before the next ones are looked at, on a processor:
+  `_composed.few` asks the rule of the factors (runtime/common/cut.h) for the passes of some places
+  along an axis that nothing looks along, for whatever product it is. `Few.at` packs the weights of
+  those places, which are read from there in every step. The passes wait for the next solve, the
+  packed weights do not. Plain Cartesian products go this way too, without a trial (`by_rules`),
+  frames with a pattern each, all of them at a few places along the readout, and sums of such
+  products, as of shots with a phase each: every term for the same places (`_items._few_of`).
+  Maps that are made from k-space kernels are made in full for those places, once for all steps,
+  where a memory budget leaves room for them beside the solver's vectors, and in every step
+  otherwise. 16 coils, 24 x 24 x 24 samples each, 128 x 128 x 128, 10 steps of conjugate gradients
+  on 1, 2 and 4 threads of a cloud processor: 2.06, 1.04 and 0.54 s with 27, 37 and 57 MiB beside the
+  images (`Flat.kernels`, the way before: 2.04, 1.04 and 0.54 s, 28, 40 and 63 MiB).
 
 `_composed.told(op, device)` tells the candidates, what is known of each, the times, what was
 taken and why. `_composed.force(op, device, name)` takes one by hand; wisdom is neither asked

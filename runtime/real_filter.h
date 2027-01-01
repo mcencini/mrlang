@@ -23,7 +23,9 @@
 
 #pragma once
 
+#include "common/real_filter.h"
 #include <cstddef>
+#include <limits>
 #include <cstdint>
 
 namespace mrlang_real_filter {
@@ -67,6 +69,12 @@ inline const char *refusal(const Problem &p) {
     return "one to three axes and one to four filters";
   if (p.n[2] % 2 || p.n[0] < 1 || p.n[1] < 1 || p.n[2] < 2 || p.images < 1)
     return "the last axis has an even length";
+  int64_t entries = p.images;
+  for (auto length : p.n) {
+    if (entries > (std::numeric_limits<int64_t>::max() / 4) / length)
+      return "packed image byte count overflows";
+    entries *= length;
+  }
   for (int i = 0; i < p.filters; ++i)
     if (p.filters > 1 && !p.functions[i].even)
       return "filters after one another that do not keep an image real";

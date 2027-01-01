@@ -4,11 +4,11 @@ from dataclasses import replace
 from statistics import median
 from time import perf_counter
 
-import torch
-
 import mrlang as mr
-from bench.volume_mrf import collect, elapsed, peak
+import torch
 from mrlang._precision_program import _schedules
+
+from bench.volume_mrf import collect, elapsed, peak
 
 
 def fixture(n):

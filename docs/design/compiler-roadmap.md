@@ -1053,7 +1053,8 @@ memory of the whole card for both. The target is 1.
 
 What makes 1 reachable is that a unit's crossing hides behind the work on
 the unit before it: two slots, the next unit on a second stream, all coils
-applied to a unit once it is there (`_Crossing`, bartorch's `fetch_coset`).
+applied to a unit once it is there (`Walk`, runtime/python/walk.h, bartorch's
+`fetch_coset`).
 The cost model has the term (`_schedules.crossed`): a
 unit's bytes over the host-to-card bandwidth against the compute time of a
 unit; the smallest unit whose crossing is hidden is taken. Both divide by

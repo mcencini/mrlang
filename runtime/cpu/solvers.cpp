@@ -10,6 +10,7 @@
 #endif
 
 #include "../adam.h"
+#include "../common/joint.h"
 #include "../common/symbol.h"
 #include "../layers.h"
 #include "../lbfgs.h"
@@ -449,6 +450,10 @@ struct Cpu : Passes<Cpu> {
     return true;
   }
 
+  /// f(a proximal step of one entry), with loops of its own for each kind.
+  template <class F> static auto with(const mrlang_point::Any<real> &then, F f) {
+    return mrlang_point::known(then, f);
+  }
   /// `pass` with `y` = A x of buffer x as its input `take`, where A is a kernel
   /// that has the places along the image's first axis apart.  Every thread
   /// takes one after the other from the product through the pass, and y is
@@ -853,45 +858,119 @@ struct Cpu : Passes<Cpu> {
     strided(l, [&](int64_t at, int64_t count, auto stride) { f(at, count, stride, l); });
   }
 
-  /// z = the shrunk z, in place, or what that takes away: z within a ball.
-  void shrink(void *z_, double t, const Layout &l, bool ball = false) {
-    auto *z = static_cast<cx *>(z_);
-    const real tf = static_cast<real>(t);
-    walk(l, true, [=](int64_t at, int64_t count, auto stride, const Layout &l) {
-      real m[RUN] = {};
-      joint(l, [&](int64_t o) {
-#pragma omp simd
-        for (int64_t i = 0; i < count; ++i)
-          m[i] += square<real>(z[at + o + i * stride]);
-      });
-      kept(m, tf, count, l, at, stride);
-      const real whole = ball ? 0 : 1, sign = ball ? 1 : -1;
-      joint(l, [&](int64_t o) {
-#pragma omp simd
-        for (int64_t i = 0; i < count; ++i)
-          z[at + o + i * stride] = (whole + sign * m[i]) * z[at + o + i * stride];
-      });
-    });
-  }
-
-  /// c = t / max(|w|, t) from |w|^2: shrinking w by t leaves (1 - c) w.  The run begins at
-  /// entry `at`; `part`: which number of its pairs.
-  template <class S>
-  static void kept(real *m, real t, int64_t count, const Layout &l, int64_t at, S stride,
-                   int part = 0) {
-    if (l.where) {
-      real own[RUN];
-      thresholds(own, t, count, l, at, stride, part);
+  /// f({s.x, s.y}, the factors by) -> what is kept, for the two sums of each group of a run.
+  template <class G, class S, class F>
+  static void factors(const Layout &l, int64_t at, int64_t count, S stride, F f) {
+    if (!l.where) {
 #pragma omp simd
       for (int64_t i = 0; i < count; ++i)
-        m[i] = own[i] / std::max(std::sqrt(m[i]), std::max(own[i], SMALLEST));
+        f(i, cx{1, 1});
       return;
     }
+    real x[RUN], y[RUN];
+    thresholds(x, 1, count, l, at, stride);
+    if (G::Two && l.pairs)
+      thresholds(y, 1, count, l, at, stride, 1);
+    else
+      std::copy_n(x, count, y);
 #pragma omp simd
     for (int64_t i = 0; i < count; ++i)
-      m[i] = t / std::max(std::sqrt(m[i]), t);
+      f(i, cx{x[i], y[i]});
   }
-  static constexpr real SMALLEST = std::numeric_limits<real>::min();
+
+  /// A step of common/joint.h for `count` groups from `at` on, every `s`-th; returns, if
+  /// `summing`, their gain.
+  template <class G, class S>
+  static real grouped_run(const G &g, const Layout &l, bool summing, int64_t at, int64_t count,
+                          S s) {
+    using P = decltype(g.point);
+    constexpr bool POINT = !std::is_same_v<P, mrlang_joint::NoPoint>;
+    // What is unpacked of the point for the sums stays for the result, of so many entries of
+    // a group.
+    constexpr int KEPT = 6;
+    constexpr bool UNPACKS = POINT && !std::is_pointer_v<P>;
+    cx room[UNPACKS ? KEPT + 1 : 1][UNPACKS ? RUN : 1];
+    real a[RUN] = {}, b[G::Two ? RUN : 1] = {}, sum = 0;
+    // act(the step, where entry i of the run is, its point), i below count
+    auto each = [&](bool again, auto act) {
+      int n = 0;
+      joint(l, [&](int64_t o) {
+        const G mine = g;
+        if constexpr (!POINT) {
+#pragma omp simd
+          for (int64_t i = 0; i < count; ++i)
+            act(mine, i, at + o + i * s, cx{0, 0});
+        } else {
+          cx *const own = room[UNPACKS ? std::min(n, KEPT) : 0];
+          const cx *const q =
+              again && UNPACKS && n < KEPT ? own : row(g.point, at + o, count, s, own).first;
+          ++n;
+          along<P>(s, [&](auto by) {
+#pragma omp simd
+            for (int64_t i = 0; i < count; ++i)
+              act(mine, i, at + o + i * s, q[i * by]);
+          });
+        }
+      });
+    };
+    auto sums = [&](int64_t i) { return cx{a[i], b[G::Two ? i : 0]}; };
+    auto hold = [&](int64_t i, cx c) {
+      a[i] = c.x;
+      if constexpr (G::Two)
+        b[i] = c.y;
+    };
+    each(false, [&](const G &g, int64_t i, int64_t j, cx p) { hold(i, g.add(sums(i), j, p)); });
+    if (summing) {
+      real gains[RUN];
+      factors<G>(l, at, count, s,
+                 [&, mine = g](int64_t i, cx by) { gains[i] = mine.gain(sums(i), by); });
+#pragma omp simd reduction(+ : sum)
+      for (int64_t i = 0; i < count; ++i)
+        sum += gains[i];
+    }
+    // A copy: numbers behind a reference may change with every store, for all that GCC knows,
+    // and it makes no vector code then.
+    factors<G>(l, at, count, s,
+               [&, mine = g](int64_t i, cx by) { hold(i, mine.settle(sums(i), by)); });
+    each(true, [&](const G &g, int64_t i, int64_t j, cx p) { g.put(j, sums(i), p); });
+    return sum;
+  }
+
+  /// ... for all groups, put off where that is possible, see `walk`.
+  template <class G> void grouped(const G &g, const Layout &l, bool ahead, double more = 1) {
+    walk(
+        l, ahead,
+        [=](int64_t at, int64_t count, auto stride, const Layout &l) {
+          grouped_run(g, l, false, at, count, stride);
+        },
+        more);
+  }
+  /// ... now, with their gain in `slot`.
+  template <class G> void gained(const G &g, const Layout &l, int slot) {
+    flush();
+    double total = 0;
+    const int64_t pieces = (l.kept[1] + RUN - 1) / RUN, all = l.kept[0] * pieces;
+#pragma omp parallel for num_threads(threads) schedule(static) reduction(+ : total) if (all > 1)
+    for (int64_t k = 0; k < all; ++k) {
+      const int64_t from = k % pieces * RUN, s = l.kept_stride[1];
+      const int64_t at = k / pieces * l.kept_stride[0] + from * s;
+      const int64_t count = std::min(RUN, l.kept[1] - from);
+      total += s == 1 ? grouped_run(g, l, true, at, count, ONE)
+                      : grouped_run(g, l, true, at, count, s);
+    }
+    slots[slot] = total;
+  }
+
+  /// z = the shrunk z, in place, or what that takes away: z within a ball.
+  void shrink(void *z_, double t, const Layout &l, bool ball = false) {
+    using namespace mrlang_joint;
+    auto *const z = static_cast<cx *>(z_);
+    const Entry<cx *> w{z};
+    if (ball)
+      grouped(shrinking(w, Taken{z}, t), l, true);
+    else
+      grouped(shrinking(w, Left{z}, t), l, true);
+  }
 
   /// The threshold t at each entry of a run, which lies within one copy of the factors.
   template <class S>
@@ -917,62 +996,20 @@ struct Cpu : Passes<Cpu> {
   }
 
   /// z = the shrunk w and, unless it is null, u = w - z.
-  template <class W> void shrink(W w, void *z, void *u, double t, const Layout &l) {
+  template <class W> void shrink(W w, void *z_, void *u_, double t, const Layout &l) {
+    using namespace mrlang_joint;
+    cx *const z = static_cast<cx *>(z_), *const u = static_cast<cx *>(u_);
+    auto put = [&](auto f) {
+      const Noted<W> noted{w, u ? u : z};
+      if (l.pairs)
+        grouped(shrinking_pairs(noted, f, t), l, false);
+      else
+        grouped(shrinking(noted, f, t), l, false);
+    };
     if (u)
-      return split(w, static_cast<cx *>(z), static_cast<cx *>(u), t, l);
-    gather(w, static_cast<cx *>(z), t, l,
-           [](cx *z, int64_t j, auto c) { z[j] = each_by(less(1, 1, c), z[j]); });
-  }
-
-  template <class W> void split(W w, cx *z, cx *u, double t, const Layout &l) {
-    gather(w, u, t, l, [=](cx *u, int64_t j, auto c) {
-      const cx a = u[j];
-      z[j] = each_by(less(1, 1, c), a);
-      u[j] = each_by(c, a);
-    });
-  }
-
-  /// to = w, and then f(to, entry, c) for c = t / max(|w|, t), or with pairs those two.
-  template <class W, class F> void gather(W w, cx *to, double t, const Layout &l, F f) {
-    if (l.pairs)
-      gathered<true>(w, to, t, l, f);
+      put(Apart{z, u});
     else
-      gathered<false>(w, to, t, l, f);
-  }
-  template <bool Pairs, class W, class F>
-  void gathered(W w, cx *to, double t, const Layout &l, F f) {
-    const real tf = static_cast<real>(t);
-    walk(l, false, [=](int64_t at, int64_t count, auto stride, const Layout &l) {
-      real m[RUN] = {}, q[Pairs ? RUN : 1] = {};
-      joint(l, [&](int64_t o) {
-        const W mine = w;
-#pragma omp simd
-        for (int64_t i = 0; i < count; ++i) {
-          const int64_t j = at + o + i * stride;
-          const cx a = mine(j);
-          to[j] = a;
-          if constexpr (Pairs) {
-            m[i] += a.x * a.x;
-            q[i] += a.y * a.y;
-          } else {
-            m[i] += square<real>(a);
-          }
-        }
-      });
-      kept(m, tf, count, l, at, stride);
-      if constexpr (Pairs)
-        kept(q, tf, count, l, at, stride, 1);
-      joint(l, [&](int64_t o) {
-        const F mine = f;
-        cx *const out = to;
-#pragma omp simd
-        for (int64_t i = 0; i < count; ++i)
-          if constexpr (Pairs)
-            mine(out, at + o + i * stride, cx{m[i], q[i]});
-          else
-            mine(out, at + o + i * stride, m[i]);
-      });
-    });
+      put(Left{z});
   }
 
   /// `count` entries, every `s`-th from `at` on: where they are, and how far apart.
@@ -1016,89 +1053,16 @@ struct Cpu : Passes<Cpu> {
   template <class P>
   void tangent(void *z_, P point, double t, double lift, const Layout &l, int slot,
                bool rest = false) {
+    using namespace mrlang_joint;
     auto *const z = static_cast<cx *>(z_);
-    const real tf = static_cast<real>(t), more = static_cast<real>(lift);
+    const auto step = mrlang_joint::leaning(point, Entry<cx *>{z}, Leant{z}, t, lift, rest);
     if (slot < 0)
-      return walk(
-          l, true,
-          [=](int64_t at, int64_t count, auto stride, const Layout &l) {
-            lean(z, point, tf, more, l, false, rest, at, count, stride);
-          },
-          sizeof(P) == sizeof(cx *) ? 1.5 : 1.25);
-    flush();
-    double total = 0;
-    const int64_t pieces = (l.kept[1] + RUN - 1) / RUN, all = l.kept[0] * pieces;
-#pragma omp parallel for num_threads(threads) schedule(static) reduction(- : total) if (all > 1)
-    for (int64_t k = 0; k < all; ++k) {
-      const int64_t from = k % pieces * RUN, s = l.kept_stride[1];
-      const int64_t at = k / pieces * l.kept_stride[0] + from * s;
-      const int64_t count = std::min(RUN, l.kept[1] - from);
-      if (s == 1)
-        total -= lean(z, point, tf, more, l, true, rest, at, count, ONE);
-      else
-        total -= lean(z, point, tf, more, l, true, rest, at, count, s);
-    }
-    slots[slot] = total;
+      grouped(step, l, true, sizeof(P) == sizeof(cx *) ? 1.5 : 1.25);
+    else
+      gained(step, l, slot);
   }
   static constexpr std::integral_constant<int64_t, 1> ONE{};
 
-  /// ... for `count` places from `at` on, every `s`-th; returns, if `summing`, the sum.
-  template <class P, class S>
-  static real lean(cx *z, P point, real t, real lift, const Layout &l, bool summing, bool rest,
-                   int64_t at, int64_t count, S s) {
-    const real whole = rest ? 0 : 1, sign = rest ? 1 : -1;
-    real m[RUN] = {}, d[RUN] = {}, own[RUN], sum = 0;
-    // What is unpacked for the sums stays for the result, of so many directions.
-    constexpr int KEPT = 6;
-    cx room[KEPT + 1][RUN];
-    int n = 0;
-    joint(l, [&](int64_t o) {
-      const cx *const q = row(point, at + o, count, s, room[std::min(n++, KEPT)]).first;
-      along<P>(s, [&](auto by) {
-        const cx *const w = z + at + o;
-#pragma omp simd
-        for (int64_t i = 0; i < count; ++i) {
-          const cx a = q[i * by], b = w[i * s];
-          m[i] += a.x * a.x + a.y * a.y;
-          d[i] += a.x * b.x + a.y * b.y;
-        }
-      });
-    });
-    if (l.where)
-      thresholds(own, 1, count, l, at, s);
-    else
-      std::fill_n(own, count, real(1));
-    if (summing)
-#pragma omp simd reduction(+ : sum)
-      for (int64_t i = 0; i < count; ++i) {
-        const real length = std::sqrt(m[i]);
-        const bool on = length > 0 && length + own[i] * lift > own[i] * t;
-        sum += on ? own[i] * d[i] / length : real(0);
-      }
-#pragma omp simd
-    for (int64_t i = 0; i < count; ++i) {
-      const real length = std::sqrt(m[i]), size = length + own[i] * lift, off = own[i] * t;
-      const bool on = length > 0 && size > off;
-      const real c = on ? off / size : real(1);
-      d[i] = on ? -sign * c * d[i] / m[i] : real(0);
-      m[i] = whole + sign * c;
-    }
-    n = 0;
-    joint(l, [&](int64_t o) {
-      const bool there = !std::is_pointer_v<P> && n < KEPT;
-      cx *const mine = room[std::min(n++, KEPT)];
-      const cx *const q = there ? mine : row(point, at + o, count, s, mine).first;
-      along<P>(s, [&](auto by) {
-        cx *const w = z + at + o;
-#pragma omp simd
-        for (int64_t i = 0; i < count; ++i) {
-          const cx a = q[i * by], b = w[i * s];
-          w[i * s] = {m[i] * b.x + d[i] * a.x, m[i] * b.y + d[i] * a.y};
-        }
-      });
-    });
-    return sum;
-  }
   /// f(how far apart the entries of a `row` of `point` are)
   template <class P, class S, class F> static void along(S s, F f) {
     if constexpr (std::is_pointer_v<P>)
@@ -1109,46 +1073,13 @@ struct Cpu : Passes<Cpu> {
 
   /// f(entry, c) for the shrinkage (1 - c) w of w by t.
   template <class W, class F> void shrunk(W w, double t, const Layout &l, F f) {
-    const real tf = static_cast<real>(t);
-    walk(l, false, [=](int64_t at, int64_t count, auto stride, const Layout &l) {
-      real m[RUN] = {};
-      joint(l, [&](int64_t o) {
-#pragma omp simd
-        for (int64_t i = 0; i < count; ++i)
-          m[i] += square<real>(w[at + o + i * stride]);
-      });
-      kept(m, tf, count, l, at, stride);
-      joint(l, [&](int64_t o) {
-        const F mine = f;
-#pragma omp simd
-        for (int64_t i = 0; i < count; ++i)
-          mine(at + o + i * stride, m[i]);
-      });
-    });
+    using namespace mrlang_joint;
+    grouped(shrinking(Entry<W>{w}, Told<F>{f}, t), l, false);
   }
-
   /// ... for pairs of real numbers, each with a magnitude of its own: c is two.
   template <class W, class F> void shrunk_pairs(W w, double t, const Layout &l, F f) {
-    const real tf = static_cast<real>(t);
-    walk(l, false, [=](int64_t at, int64_t count, auto stride, const Layout &l) {
-      real m[RUN] = {}, q[RUN] = {};
-      joint(l, [&](int64_t o) {
-#pragma omp simd
-        for (int64_t i = 0; i < count; ++i) {
-          const cx a = w[at + o + i * stride];
-          m[i] += a.x * a.x;
-          q[i] += a.y * a.y;
-        }
-      });
-      kept(m, tf, count, l, at, stride);
-      kept(q, tf, count, l, at, stride, 1);
-      joint(l, [&](int64_t o) {
-        const F mine = f;
-#pragma omp simd
-        for (int64_t i = 0; i < count; ++i)
-          mine(at + o + i * stride, cx{m[i], q[i]});
-      });
-    });
+    using namespace mrlang_joint;
+    grouped(shrinking_pairs(Entry<W>{w}, Told<F>{f}, t), l, false);
   }
 
   /// f(entry, {m, e}) for the derivative m w + e p of the shrinkage by t at p,
@@ -1156,36 +1087,11 @@ struct Cpu : Passes<Cpu> {
   /// shrinkage returned.
   template <class W, class P, class F>
   void leaning(W w, P p, double t, bool after, const Layout &l, F f) {
+    using namespace mrlang_joint;
     flush();
-    const real tf = static_cast<real>(t);
-    strided(l, [=, &l](int64_t at, int64_t count, auto stride) {
-      real m[RUN] = {}, d[RUN] = {};
-      joint(l, [&](int64_t o) {
-#pragma omp simd
-        for (int64_t i = 0; i < count; ++i) {
-          const cx a = p[at + o + i * stride];
-          m[i] += square<real>(a);
-          d[i] += dot<real>(a, w[at + o + i * stride]);
-        }
-      });
-      real own[RUN];
-      if (l.where)
-        thresholds(own, tf, count, l, at, stride);
-      else
-        std::fill_n(own, count, tf);
-#pragma omp simd
-      for (int64_t i = 0; i < count; ++i) {
-        const real length = std::sqrt(m[i]), size = after ? length + own[i] : length;
-        const bool on = length > 0 && size > own[i];
-        d[i] = on ? own[i] / size * d[i] / m[i] : real(0);
-        m[i] = on ? 1 - own[i] / size : real(0);
-      }
-      joint(l, [&](int64_t o) {
-        const F mine = f;
-#pragma omp simd
-        for (int64_t i = 0; i < count; ++i)
-          mine(at + o + i * stride, cx{m[i], d[i]});
-      });
+    const auto step = mrlang_joint::leaning(p, Entry<W>{w}, Told<F>{f}, t, after ? t : 0, false);
+    strided(l, [&](int64_t at, int64_t count, auto stride) {
+      grouped_run(step, l, false, at, count, stride);
     });
   }
 
@@ -1423,17 +1329,23 @@ struct Cpu : Passes<Cpu> {
     for (int k = 0; k < 4; ++k)
       n[k] = shape[order[k]], a[k] = from[order[k]], b[k] = into[order[k]];
     cx *const to = static_cast<cx *>(out);
-    const int64_t blocks = (n[3] + LINE - 1) / LINE;
-#pragma omp parallel for num_threads(threads) schedule(static) if (n[0] * n[1] * n[2] * n[3] > PART)
-    for (int64_t i = 0; i < n[0] * n[1]; ++i) {
+    // Where the last two axes are all there is, every thread takes some of the last.
+    const int64_t rows = n[0] * n[1], blocks = (n[3] + LINE - 1) / LINE;
+    const int64_t most = std::max<int64_t>(blocks, 1);
+    const int64_t pieces = rows < threads ? std::min<int64_t>(threads, most) : 1;
+#pragma omp parallel for num_threads(threads) schedule(static) if (rows * n[2] * n[3] > PART)
+    for (int64_t part = 0; part < rows * pieces; ++part) {
+      const int64_t i = part / pieces, piece = part % pieces;
+      const int64_t begin = blocks * piece / pieces, end = blocks * (piece + 1) / pieces;
       const cx *x = in + i / n[1] * a[0] + i % n[1] * a[1];
       cx *y = to + i / n[1] * b[0] + i % n[1] * b[1];
       if (a[3] == 1 && b[3] == 1) {
+        const int64_t lo = begin * LINE, hi = std::min(end * LINE, n[3]);
         for (int64_t j = 0; j < n[2]; ++j)
-          std::memcpy(y + j * b[2], x + j * a[2], n[3] * sizeof(cx));
+          std::memcpy(y + j * b[2] + lo, x + j * a[2] + lo, (hi - lo) * sizeof(cx));
         continue;
       }
-      for (int64_t k = 0; k < blocks; ++k) {
+      for (int64_t k = begin; k < end; ++k) {
         const int64_t lo = k * LINE, hi = std::min(lo + LINE, n[3]);
         for (int64_t j = 0; j < n[2]; ++j)
           for (int64_t l = lo; l < hi; ++l)
@@ -1719,6 +1631,14 @@ EXPORT int64_t mrlang_cpu_least_squares(const Program *a, const Program *ah, int
                                          int mr, double *stats, int threads) {
   Cpu v{threads};
   return v.done(least_squares(v, *a, *ah, n, m, limit, check, damp, tol, mr, stats));
+}
+
+/// Around a solve by CG or a direct one, see `measure`.
+EXPORT int64_t mrlang_cpu_least_squares_measure(const Program *a, const Program *ah, int64_t n,
+                                                int64_t m, double damp, int end, double *stats,
+                                                int threads) {
+  Cpu v{threads};
+  return v.done(measure(v, *a, *ah, n, m, damp, end != 0, stats));
 }
 
 /// Zero-start CG on a bound adjoint pair. Return this solve's iteration

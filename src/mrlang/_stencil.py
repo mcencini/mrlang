@@ -1,4 +1,5 @@
-"""Internal CPU frontend for the compiler's fixed-grid finite offsets."""
+"""Internal frontend for the compiler's fixed-grid finite offsets, on a processor
+and on a card."""
 
 from __future__ import annotations
 
@@ -6,6 +7,7 @@ import contextlib
 import ctypes
 import functools
 import itertools
+import math
 import operator
 from collections.abc import Callable, Sequence
 from contextvars import ContextVar
@@ -46,6 +48,7 @@ class _Spec(NamedTuple):
     factor_shapes: tuple[tuple[int, ...], ...] = ()
     factor_channels: tuple[tuple[int, ...], ...] = ()
     active_terms: tuple[bool, ...] = ()
+    kind: str = "cpu"
 
 
 def _offset(d):
@@ -55,6 +58,35 @@ def _offset(d):
     if not -(2**63) <= d < 2**63:
         raise ValueError("offset outside signed 64-bit range")
     return d
+
+
+#: Devices with a lowering.  A card counts the places of an array in 32 bits.
+_KINDS = ("cpu", "cuda")
+_ON_CARD = 2**32
+
+
+def on_one(*tensors) -> bool:
+    """Whether these are strided and lie on one processor or card with a lowering."""
+    device = tensors[0].device
+    return device.type in _KINDS and all(
+        t.device == device and t.layout == torch.strided for t in tensors
+    )
+
+
+def _for_card(spec):
+    """Refuse what a card's kernel of this form could not do."""
+    shapes = spec.shape, spec.weight_shape, *spec.factor_shapes
+    if max(map(math.prod, shapes)) >= _ON_CARD:
+        raise ValueError("a card's stencil takes fewer than 2**32 numbers")
+    _written_out(spec.response)
+
+
+def _written_out(response):
+    if isinstance(response, Pointwise) and response.needs_library():
+        raise NotImplementedError(
+            "exponentials, logarithms and sines of a stencil response run on a card "
+            "in single precision only"
+        )
 
 
 def stencil(
@@ -99,11 +131,12 @@ def stencil(
     response="pseudo_huber" applies sqrt(1 + abs(u)**2) - 1 to each
     output sum u. "influence" gives its gradient in the real pairing.
     Use automatic differentiation for the resulting nonlinear map.
-    Uses a prebuilt CPU bundle or the CPU compiler with MRLANG_JIT=1.
+    All arrays lie on the processor or on one card. Uses a prebuilt
+    bundle for it or the compiler with MRLANG_JIT=1.
     """
-    for x in (field, weights):
-        if x.device.type != "cpu" or x.layout != torch.strided:
-            raise ValueError("stencil needs strided CPU tensors")
+    if not on_one(field, weights):
+        raise ValueError("stencil needs strided tensors on one processor or card")
+    kind = field.device.type
     if not field.ndim or not field.numel():
         raise ValueError("stencil needs a nonempty grid")
     if field.dtype not in _ELEMENT or weights.dtype not in (
@@ -180,8 +213,7 @@ def stencil(
     for j, (z, displacements) in enumerate(factors):
         if (
             not isinstance(z, torch.Tensor)
-            or z.device.type != "cpu"
-            or z.layout != torch.strided
+            or not on_one(field, z)
             or z.dtype != field.dtype
             or z.ndim != len(shape)
             or not z.numel()
@@ -224,7 +256,10 @@ def stencil(
         response,
         tuple(tuple(z.shape) for z in fields),
         tuple(channels_by_factor),
+        kind=kind,
     )
+    if kind == "cuda":
+        _for_card(spec)
     slots = (None, weights, field) if adjoint else (field, weights, None)
     slots = (*slots, *fields)
     if fw._current_level >= 0:
@@ -520,11 +555,11 @@ _bundle: ContextVar[Callable | set[_Spec] | None] = ContextVar(
 )
 
 
-def _path(directory):
+def _path(directory, kind="cpu"):
     target = _compile.host_target()
     if target.suffix == ".dll":
         raise NotImplementedError("stencil bundles need dynamic runtime binding")
-    return Path(directory).resolve() / f"stencils_cpu{target.suffix}"
+    return Path(directory).resolve() / f"stencils_{kind}{target.suffix}"
 
 
 def _bits(flags):
@@ -588,14 +623,26 @@ def _bundle_masks(spec):
     return exact
 
 
+def _text(spec, missing):
+    """The form of a stencil, or of several in one launch (``_stencil_walk.Walk``)."""
+    return _form(spec, missing) if isinstance(spec, _Spec) else spec.form()
+
+
 def _bundle_forms(specs, limit):
     forms = set()
+    walks = {s for s in specs if not isinstance(s, _Spec)}
+    # Where its transpose cannot share a launch, a walk goes back a step at a time.
+    specs = specs - walks | {spec for walk in walks for spec, _ in walk.steps}
 
     def add(spec, slot):
-        forms.add((_form(spec, slot), False))
+        forms.add((_text(spec, slot), False))
         if limit is not None and len(forms) > limit:
             raise ValueError(f"stencil bundle exceeds max_forms={limit}")
 
+    for walk in walks:
+        for one in (walk, walk.transposed()):
+            if one is not None:
+                add(one, None)
     # Traced derivative calls are already covered by the original sum.
     for base in {s._replace(response=None, active_terms=()) for s in specs}:
         for mask in _bundle_masks(base):
@@ -619,10 +666,13 @@ def _bundle_forms(specs, limit):
 
 
 @contextlib.contextmanager
-def build_stencils(directory, *, max_forms=None):
-    """Run representative CPU calls and compile a bundle into a new directory.
+def build_stencils(directory, *, max_forms=None, kinds=None):
+    """Run representative calls and compile a bundle into a new directory.
 
-    Use on the build host with JIT enabled. Each observed form includes
+    Use on the build host with JIT enabled. ``kinds`` names the devices to
+    compile for, "cpu" and "cuda", and is by default where the calls ran.
+    A bundle for a card needs no card: calls on a processor show its forms.
+    Each observed form includes
     all adjoints even if the example only evaluates the forward map.
     Mixed partials may replay as sums of contiguous term groups.
     Set max_forms to reject an oversized library before creating its
@@ -635,6 +685,10 @@ def build_stencils(directory, *, max_forms=None):
         if isinstance(max_forms, bool) or limit < 1:
             raise ValueError("max_forms must be a positive integer")
         max_forms = limit
+    if kinds is not None:
+        kinds = (kinds,) if isinstance(kinds, str) else tuple(dict.fromkeys(kinds))
+        if not kinds or any(kind not in _KINDS for kind in kinds):
+            raise ValueError('kinds are "cpu" and "cuda"')
     path = _path(directory)
     specs = set()
     token = _bundle.set(specs)
@@ -643,24 +697,53 @@ def build_stencils(directory, *, max_forms=None):
     finally:
         _bundle.reset(token)
     if not specs:
-        raise ValueError("no CPU stencils observed")
-    forms = _bundle_forms(specs, max_forms)
+        raise ValueError("no stencils observed")
+    if kinds is not None and "cuda" in kinds:
+        for spec in specs:
+            for one in (
+                [spec] if isinstance(spec, _Spec) else [s for s, _ in spec.steps]
+            ):
+                _written_out(one.response)
+    # A form is the same text on every device.
+    forms = {
+        kind: _bundle_forms(
+            {s for s in specs if kinds is not None or s.kind == kind}, max_forms
+        )
+        for kind in kinds or sorted({s.kind for s in specs})
+    }
     path.parent.mkdir(parents=True, exist_ok=False)
-    _compile.build_library(forms, "cpu", path, levels=(_runtime.cpu_level(),))
+    for kind, made in forms.items():
+        levels = (_runtime.cpu_level(),) if kind == "cpu" else None
+        _compile.build_library(made, kind, _path(directory, kind), levels=levels)
 
 
 @contextlib.contextmanager
 def use_stencils(directory):
-    """Load a trusted matching CPU bundle. Enclose backward calls as well.
+    """Load a trusted matching bundle. Enclose backward calls as well.
 
     No stencil may fall back to JIT or the normal kernel catalog here.
     """
     if _bundle.get() is not None:
         raise RuntimeError("cannot nest stencil bundles")
-    path = _compile.leveled(_path(directory), _runtime.cpu_level())
-    _runtime.runtime("cpu")
-    # Keep resolved split plans local to this library and its lifetime.
-    lookup = functools.partial(_resolve, ctypes.CDLL(str(path)))
+    paths = {
+        "cpu": _compile.leveled(_path(directory), _runtime.cpu_level()),
+        "cuda": _path(directory, "cuda"),
+    }
+    paths = {kind: path for kind, path in paths.items() if path.is_file()}
+    if not paths:
+        raise FileNotFoundError(f"no stencil bundle for this machine in {directory}")
+
+    @functools.cache
+    def library(kind):
+        if kind not in paths:
+            raise RuntimeError(f"the stencil bundle was not built for {kind}")
+        _runtime.runtime(kind)
+        return ctypes.CDLL(str(paths[kind]))
+
+    # Keep resolved split plans local to these libraries and their lifetime.
+    def lookup(spec, missing):
+        return _resolve(library(spec.kind), spec, missing)
+
     token = _bundle.set(functools.lru_cache(maxsize=256)(lookup))
     try:
         yield
@@ -669,9 +752,9 @@ def use_stencils(directory):
 
 
 def _resolve(library, spec, missing):
-    name = _compile.symbol(_form(spec, missing), False)
+    name = _compile.symbol(_text(spec, missing), False)
     fn = getattr(library, name, None)
-    if fn is None and spec.active_terms:
+    if fn is None and isinstance(spec, _Spec) and spec.active_terms:
         # Partial masks are intersections of whole runs. Resolve all
         # symbols before executing. No part may fall through to JIT.
         mask = _bits(spec.active_terms)
@@ -688,9 +771,9 @@ def _kernel(spec, missing):
     bundle = _bundle.get()
     if callable(bundle):
         return bundle(spec, missing)
-    text = _form(spec, missing)
+    text = _text(spec, missing)
     fn = _runtime.kernel(
-        text, False, "cpu", spec.dtype in (torch.float64, torch.complex128)
+        text, False, spec.kind, spec.dtype in (torch.float64, torch.complex128)
     )
     if fn is None:
         raise RuntimeError(
@@ -707,6 +790,7 @@ class _Apply(torch.autograd.Function):
     @staticmethod
     def forward(spec, x, w, y, *factor):
         missing = (x, w, y, *factor).index(None)
+        device = (x if x is not None else y).device
         shape, dtype = (
             (spec.weight_shape, spec.weight_dtype)
             if w is None
@@ -717,7 +801,7 @@ class _Apply(torch.autograd.Function):
         if spec.response is not None:
             dtype = _response_dtype(spec)
         if spec.active_terms and not any(spec.active_terms):
-            return torch.zeros(shape, dtype=dtype, device="cpu")
+            return torch.zeros(shape, dtype=dtype, device=device)
         fn = _kernel(spec, missing)
         source = x if y is None else y
         fixed = x if w is None else w
@@ -734,15 +818,15 @@ class _Apply(torch.autograd.Function):
             if any(torch._C._overlaps(z, v) for v in args):
                 z = z.clone()
             args.append(z)
-        out = torch.empty(shape, dtype=dtype, device="cpu")
-        if isinstance(fn, tuple):
-            call(fn[0], *args, out, kind="cpu")
-            scratch = torch.empty_like(out)
-            for part in fn[1:]:
-                call(part, *args, scratch, kind="cpu")
+        out = torch.empty(shape, dtype=dtype, device=device)
+        card = device.type == "cuda"
+        with torch.cuda.device(device) if card else contextlib.nullcontext():
+            parts = fn if isinstance(fn, tuple) else (fn,)
+            call(parts[0], *args, out, kind=spec.kind)
+            scratch = torch.empty_like(out) if len(parts) > 1 else None
+            for part in parts[1:]:
+                call(part, *args, scratch, kind=spec.kind)
                 out.add_(scratch)
-        else:
-            call(fn, *args, out, kind="cpu")
         return out
 
     @staticmethod

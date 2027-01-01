@@ -122,7 +122,7 @@ def test_a_card_that_grids_leaves_less_to_the_host(monkeypatch):
     one, need = 8 * b.numel(), _stream.needed(N, card)
     assert 8 * (1.25 * n) ** 3 <= need < one
     assert _stream.needed(N, torch.device("cpu")) == -1
-    flat = mr.Sense(torch.ones(2, n, n) + 0j, traj=traj[..., :2])
+    flat = mr.Sense(torch.ones(2, n, n) + 0j, traj=traj[..., :2], toeplitz=False)
     assert _stream.needed(flat.N, card) == -1  # planes: many at a time
     monkeypatch.setattr(_stream, "_own", lambda _: 0)
     monkeypatch.setattr(_stream, "free_memory", lambda _: 100 * one)
@@ -1524,7 +1524,7 @@ def test_fista_from_zero_starts_without_a_product(pqr, tol, monkeypatch):
 def test_solves_with_a_gradient_leave_nothing_behind(kind, device, monkeypatch):
     """The operator keeps the plans of small solves, but not those that hold the arrays
     of a solve: a card lost 14 images with every one of them."""
-    from mrlang import _places
+    from mrlang import _items, _places
 
     monkeypatch.setenv("MRLANG_PLACES", "4")
     made = {}
@@ -1540,7 +1540,7 @@ def test_solves_with_a_gradient_leave_nothing_behind(kind, device, monkeypatch):
 
     # The derivative of a prior holds the image that it is taken at.
     slope = mr.priors.Tangent if kind == "l1" else mr.priors.Slope
-    count(_places.Places)
+    count(_items.Items if device == "cpu" else _places.Places)
     count(slope)
     g = torch.Generator().manual_seed(5)
     shape, axes = (32, 32, 32), (-3, -2, -1)

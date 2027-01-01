@@ -97,13 +97,14 @@ template <bool Rest> struct Residual {
   }
 };
 
-/// p = r;  |r|^2
+/// p = r;  |r|^2.  `imag`: 1, or 0 where only the real part of r counts.
 struct Start {
   static constexpr int In = 0, Out = 1;
   const cx *r;
   cx *p;
+  real imag;
   template <class S> MRLANG_HD void operator()(int64_t i, S *s) const {
-    const cx a = r[i];
+    const cx a = {r[i].x, imag * r[i].y};
     p[i] = a;
     s[0] += square<S>(a);
   }
@@ -129,16 +130,16 @@ template <bool Rest, bool Shift> struct Curvature {
   }
 };
 
-/// In: rs, pq, |r|^2 before, |b|^2.  r -= (rs / pq) q;  |r|^2
+/// In: rs, pq, |r|^2 before, |b|^2.  r -= (rs / pq) q;  |r|^2.  `imag`: see Start.
 struct Reduce {
   static constexpr int In = 4, Out = 1;
   cx *r;
   const cx *q;
   double noise; // see `stride`; below zero for none
-  real a = 0;
+  real imag, a = 0;
   MRLANG_HD void prepare(const double *in) { a = -stride(in[0], in[1], in[2], in[3], noise); }
   template <class S> MRLANG_HD void operator()(int64_t i, S *s) const {
-    const cx v = r[i] + a * q[i];
+    const cx sum = r[i] + a * q[i], v = {sum.x, imag * sum.y};
     r[i] = v;
     s[0] += square<S>(v);
   }
@@ -499,8 +500,8 @@ public:
     const double least = more > ROUNDING ? more : ROUNDING;
     noise = least * least;
   }
-  void start(void *r, void *p, bool started, int64_t n) {
-    run(Start{c(r), c(p)}, n, {}, {rs});
+  void start(void *r, void *p, bool started, int64_t n, bool is_real = false) {
+    run(Start{c(r), c(p), real(!is_real)}, n, {}, {rs});
     if (!started)
       static_cast<Backend *>(this)->same(rs, SIZE);
   }
@@ -525,8 +526,8 @@ public:
     run(Lead{c(r), c(z), c(p)}, n, {}, {rs});
   }
   void inner(void *r, void *z, int64_t n) { run(Inner{c(r), c(z)}, n, {}, {next}); }
-  void reduce(void *r, void *q, int64_t n) {
-    run(Reduce{c(r), c(q), noise}, n, {rs, PQ, left, SIZE}, {fresh});
+  void reduce(void *r, void *q, int64_t n, bool is_real = false) {
+    run(Reduce{c(r), c(q), noise, real(!is_real)}, n, {rs, PQ, left, SIZE}, {fresh});
   }
   void turn(void *x, void *r, void *p, bool last, int64_t n) {
     if (!x)

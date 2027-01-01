@@ -741,6 +741,8 @@ class Multiply(_Weighted):
         self.ishape = tuple(ishape) if ishape is not None else wshape
         try:
             self.oshape = tuple(torch.broadcast_shapes(wshape, self.ishape))
+        except RecursionError:
+            raise
         except RuntimeError:
             raise ValueError(
                 f"weights of shape {wshape} do not broadcast with an input of shape {self.ishape}"  # noqa: E501
@@ -2065,15 +2067,17 @@ def _gram(mask: Multiply, basis: Mix, once: bool = False) -> Mix:
     the last axes of the samples.  With ``once`` ``B^H m B``, ``m`` real.
     """
     m, B = as_given(mask), basis.weights
-    if m.dtype == torch.bfloat16 or B.dtype == torch.bfloat16:
-        m, B = m.to(torch.float32), B.to(torch.float32)
+    # Form the energy in at least FP32 before squaring. A real mask must
+    # never discard the phase of a complex basis (or vice versa).
+    width = torch.promote_types(torch.float32, m.real.dtype)
+    width = torch.promote_types(width, B.real.dtype)
+    m = m.to(torch.promote_types(m.dtype, width))
+    B = B.to(torch.promote_types(B.dtype, width))
     axis = basis.axis
     whole = basis.oshape[axis + 1 :]
     # (frames, *samples), once along an axis the mask is alike.
     m = _once(m.expand(basis.oshape[axis:]), 1)
-    energy = (m if once else m.abs() ** 2).to(
-        B.dtype if B.dtype.is_complex else torch.float32
-    )
+    energy = (m if once else m.abs() ** 2).to(B.dtype)
     # Hermitian at every sample, so the upper triangle is the whole of it,
     # an entry at a time: bartorch's ``upper_triag`` (src/csrc/substitute/
     # nufft_finufft.c) and ``grid_compress`` (src/csrc/ops/grid.c).

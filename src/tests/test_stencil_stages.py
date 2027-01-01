@@ -3,7 +3,7 @@
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _compile, _runtime
+from mrlang import _compile, _runtime, _stencil, _stencil_plan
 from mrlang._stencil import _form
 from test_stencil import compiler  # noqa:F401
 
@@ -236,3 +236,47 @@ def test_periodic_only():
     assert torch.equal(s.then(s).weights, torch.tensor([1.0, -2.0, 1.0]))
     with pytest.raises(ValueError, match="periodic"):
         s.then(mr.StencilStage(w, [(1,), (0,)], boundary=("clamp",)))
+
+
+@pytest.mark.parametrize("reduction", ["none", "energy"])
+@pytest.mark.parametrize("turned", [False, True])
+def test_a_chain_runs_all_its_stages_in_one_call(
+    reduction, turned, monkeypatch, tmp_path
+):
+    g = torch.Generator().manual_seed(6)
+    x = torch.randn(7, 5, dtype=torch.complex64, generator=g)
+    edges = ("periodic", "clamp")
+    w = torch.randn(3, 7, 5, generator=g)
+    if turned:  # not in order: a kernel reads a copy, which no later write would reach
+        w = w.mT.contiguous().mT
+    first = mr.StencilStage(
+        w,
+        [(1, 0), (0, -1), (0, 0)],
+        boundary=edges,
+        channels=(1, 2),
+        routes=((0, 0, 0), (1, 0, 1), (1, 0, 2)),
+        response=lambda t: t / torch.sqrt(1 + t.real**2 + t.imag**2),
+    )
+    last = mr.StencilStage(
+        torch.tensor([0.5, -0.25]),
+        [(0, 1), (-1, 0)],
+        boundary=("zero", "periodic"),
+        channels=(2, 1),
+        routes=((0, 0, 0), (0, 1, 1)),
+    )
+    field = x[None]
+    plan = mr.plan_stencil_stages(field, [first, last], parts=1, reduction=reduction)
+    given = (first.weights, last.weights)
+    # Weights given with the call go stage by stage, by the same kernels.
+    with mr.build_stencils(tmp_path / "bundle"):
+        want = plan(field, weights=given)
+    with mr.use_stencils(tmp_path / "bundle"):
+        torch.testing.assert_close(plan(field), want)
+        with monkeypatch.context() as m:
+            if not turned:
+                m.setattr(_stencil_plan, "_kernel", None)
+                m.setattr(_stencil, "_kernel", None)
+            torch.testing.assert_close(plan(field), want)
+    w.mul_(2)
+    torch.testing.assert_close(plan(field), plan(field, weights=given))
+    assert not torch.allclose(plan(field), want)

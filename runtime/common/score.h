@@ -181,7 +181,7 @@ inline Side side(const compose::Place &at, const compose::Place *next, const Rea
       return o && o->weights[k].data == w.data && (w.half < 0 || part);
     };
     const double places = w.half < 0 ? n.of(w.s) : entries(compose::half_of(w.kernel, n.box, axis)),
-                 bytes = double(compose::bytes_of(w.number)) * double(w.step ? images : 1) * places;
+                 bytes = double(compose::bytes_of(w.number)) * double(!w.step ? 1 : w.first ? double(w.first) : images) * places;
     take(fresh(seen, w.data, bytes), all, shares(next, inside) ? 1 : all, shares(far, within)); // there and back by the same numbers: once
   }
   return found;
@@ -209,6 +209,13 @@ inline double transforms(const compose::Pass &p) {
   }
 }
 
+/// The images that a launch begins rather than adds to, which get the zeros where no sample goes.
+/// It may end one image and begin the next (`begun` of any.cu).
+inline double begun(const compose::Pass &p, const compose::Pass *next, int64_t many, bool inside) {
+  const bool others = next && !next->store.adds && !alike(p.store, next->store, inside);
+  return (p.store.adds ? 0 : 1) + (others ? double(many - 1) : 0.0);
+}
+
 /// One launch: `many` passes that do the same, the first and the `next` of them, if there is one,
 /// and all that `times` (`compose::Group`).  `inside`: they are of one part.
 inline counts::Pass launch(const compose::Pass &p, const compose::Pass *next, int64_t many,
@@ -230,9 +237,8 @@ inline counts::Pass launch(const compose::Pass &p, const compose::Pass *next, in
     s.take(p.listed ? places(p) : listed(p.table), items * more, 1);
     if (p.listed) { // a place is read again for each sample more, soon after; padding is zero
       const double some = at.store.of({1, 1, 1}), images = double(p.count) * items * more;
-      const bool one = next && alike(p.store, next->store, inside);
       s.again += 8 * std::max(0.0, some - at.load.of({1, 1, 1})) * images;
-      s.memory += 8 * (entries(at.store.box) - some) * (p.store.adds ? 0 : one ? more : images);
+      s.memory += 8 * (entries(at.store.box) - some) * begun(p, next, many, inside) * more;
     }
     add(s);
   }
@@ -246,7 +252,7 @@ inline counts::Pass launch(const compose::Pass &p, const compose::Pass *next, in
   for (size_t j = 0; j < p.middle.size(); ++j) {
     Side s;
     const compose::Weight &w = p.middle[j];
-    const double bytes = double(compose::bytes_of(w.number)) * at.middle.of(w.s) * double(w.step ? between : 1);
+    const double bytes = double(compose::bytes_of(w.number)) * at.middle.of(w.s) * double(!w.step ? 1 : w.first ? double(w.first) : between);
     s.take(fresh(seen, w.data, bytes), items * more,
            (next && next->middle[j].data == w.data ? 1 : items) * (far && far->middle[j].data == w.data ? 1 : more));
     add(s);
@@ -315,7 +321,8 @@ inline counts::Pass zeros(const compose::Pass &p, const compose::Pass *next, int
   const bool picks = p.kind == Pass::PICK || p.kind == Pass::FOLD;
   const compose::Table &t = picks ? p.table : p.store.table;
   counts::Pass c;
-  if (!t.many || p.store.adds || p.store.fills || p.listed)
+  const double zeroed = begun(p, next, many, inside);
+  if (!t.many || zeroed == 0 || p.store.fills || p.listed)
     return c;
   Triple box = p.out;
   double whole = 1;
@@ -327,8 +334,7 @@ inline counts::Pass zeros(const compose::Pass &p, const compose::Pass *next, int
   }
   if (double(places ? t.many : t.all) >= whole)
     return c;
-  const bool one = next && alike(p.store, next->store, inside);
-  c.moved = c.flight = 8 * entries(box) * (one ? 1.0 : double(many));
+  c.moved = c.flight = 8 * entries(box) * zeroed;
   return c;
 }
 

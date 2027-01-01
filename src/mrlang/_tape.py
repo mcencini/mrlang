@@ -1690,14 +1690,13 @@ class _Cells(_native.Pool):
             for k in borrowers:
                 b = self.buffers[k]
                 made[k] = block[: b.numel()].view(b.shape)
-        return [
-            (
-                made[i]
-                if i in made
-                else torch.empty(b.shape, dtype=b.dtype, device=self.device)
-            )
-            for i, b in enumerate(self.buffers)
-        ]
+        for i, b in enumerate(self.buffers):
+            if i not in made and i not in self.within:
+                made[i] = torch.empty(b.shape, dtype=b.dtype, device=self.device)
+        for k, (i, first) in self.within.items():
+            b = self.buffers[k]
+            made[k] = made[i].reshape(-1)[first : first + b.numel()].view(b.shape)
+        return [made[i] for i in range(len(self.buffers))]
 
     def new(self, shape) -> int:
         if any(b.device.type != "meta" for b in self.buffers):

@@ -119,6 +119,9 @@ class Ends(ctypes.Structure):
         ("rho", ctypes.c_double),
         ("grid", ctypes.c_void_p),
         ("knows", ctypes.c_int32),
+        ("then", ctypes.c_int32),
+        ("by", ctypes.c_double),
+        ("high", ctypes.c_double),
     ]
 
 
@@ -130,6 +133,7 @@ class _Program(ctypes.Structure):
         ("context", ctypes.c_void_p),
         ("count", ctypes.c_int64),
         ("ends", ctypes.POINTER(Ends)),
+        ("is_real", ctypes.c_int32),
     ]
 
 
@@ -150,6 +154,8 @@ class Pool:
         self.device = self.buffers[0].device if device is None else device
         self.free: list[int] = []
         self.between: set[int] = set()  # what holds nothing once a program has run
+        #: What lies within another array: which one, and at which of its entries.
+        self.within: dict[int, tuple[int, int]] = {}
         self.error: BaseException | None = None
         self._pointers = None
         #: Memory nobody needs while a prior runs, lent to it (``lend``).
@@ -199,6 +205,14 @@ class Pool:
     def add(self, t: torch.Tensor) -> int:
         self.buffers.append(t)
         return len(self.buffers) - 1
+
+    def parts(self, i: int) -> list[int]:
+        """The array that is number ``i`` along its first axis, each a number."""
+        found = []
+        for j, one in enumerate(self.at(i)):
+            found.append(self.add(one))
+            self.within[found[-1]] = i, j * one.numel()
+        return found
 
     def new(self, shape) -> int:
         shape = tuple(shape)
@@ -384,7 +398,9 @@ class Program:
         single = pool.dtype == torch.complex64 and self.device.type == "cpu"
         self._tune = host_settings() if single else None  # of the line kernels
         self._pieces: set[int] = set()  # steps on parts of arrays
-        self._series = False  # whether they are those of one image of many
+        #: Of an image that is known to be real the conjugate gradients take the real
+        #: part of the product, which ``op`` has not (``_solvers._dropping``).
+        self.is_real = op.__dict__.get("_is_real", False)
         self._closed = False  # whether steps read arrays that only they know of
         first = len(pool.buffers)
         if isinstance(op, LinearOperator):
@@ -410,17 +426,11 @@ class Program:
         if self.pool.dtype == torch.complex64:
             found = _items.apart(op, self.device)
             if found is not None and found.block is not None:
-                self._series = True  # an image after the other
-                self._add(found.block, x, y)
-                self._series = False
-                return
-            from . import _places  # made on top of this
-
-            if _places.alone_in_solves(op, self.device, self._series):
-                self._through(op, x, y, "runs a few places at a time")
+                self._add(found.block, x, y)  # an image after the other
                 return
         apart = _apply._parts(op, self.device, self.pool.dtype) is not None
-        split = None if apart else _stream.find_split(op)
+        whole = apart or op.__dict__.get("_whole")
+        split = None if whole else _stream.find_split(op)
         if split is not None:  # passes hold little by themselves, as outside a solver
             passes = _composed.chosen(op, self.device, self.pool.dtype)
             if passes is not None:
@@ -475,15 +485,15 @@ class Program:
                 tune = self._tune and ctypes.cast(self._tune, ctypes.c_void_p)
                 self.steps[-1].tune = tune
                 return
+            if loop := getattr(op, "in_loop", None):  # passes on a card
+                lines, words, slot = loop
+                self.call(ctypes.addressof(lines), words, slot, x, y, keep=(op, lines))
+                self.steps[-1].kind = LINES
+                if (x, y) == (INPUT, OUTPUT):
+                    self.ends = Ends()  # the last one may have a solver's sums
+                return
             if getattr(op, "_into", False):  # writes where the loop wants it
                 self.direct.add(len(self.steps))
-            alone = (x, y) == (INPUT, OUTPUT) and self.pool.dtype == torch.complex64
-            if (
-                alone
-                and self.device.type == "cuda"
-                and isinstance(op, _composed.Composed)
-            ):
-                self.ends = Ends()  # the last pass may have a solver's sums
             self._host(op._apply_native, x, y, repr(op), op)
         else:
             self._kernel(step, x, y)
@@ -725,6 +735,7 @@ class Program:
             None,
             len(self.steps),
             None if ends is None else ctypes.pointer(ends),
+            self.is_real,
         )
 
 
@@ -1348,7 +1359,7 @@ def parts_of(places, pool: Pool, turn: Callable | None = None) -> Parts:
     return c
 
 
-EACH_LIST, EACH_PARTS, EACH_LARGEST, EACH_PRODUCT = range(1, 5)
+EACH_LIST, EACH_PARTS, EACH_LARGEST = range(1, 4)
 
 
 class Each(ctypes.Structure):

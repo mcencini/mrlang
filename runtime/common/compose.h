@@ -37,7 +37,7 @@ using Triple = std::array<int64_t, 3>;
 /// each closed by an END.  They have to be alike but for their weights.
 struct Factor {
   enum Kind : int64_t { WEIGHTS, MATRIX, TRANSFORM, RESIZE, REAL, VIEW, ORDER, SCALE, TERMS, END, ROLL, GATHER, RAMP };
-  enum Flag : int64_t { CENTRED = 1, CORNER = 2, PACKED = 4, BLENDED = 8, CHANGES = 16, GATHERS = 32, EXPANDED = 64 };
+  enum Flag : int64_t { CENTRED = 1, CORNER = 2, PACKED = 4, BLENDED = 8, CHANGES = 16, GATHERS = 32, EXPANDED = 64, FIRST = 128, CALLED = 256 };
 
   int64_t kind, adjoint, flags;
   int64_t type; ///< `Number` of the weights; how far a roll goes
@@ -45,7 +45,8 @@ struct Factor {
   int64_t in_rank, in[8], out_rank, out[8]; ///< of the factor itself, not of its adjoint
   int64_t strides[10]; ///< of the weights, in entries: along the output's axes; of a
                        ///< matrix along its rows, its columns, then the axes behind it
-  int64_t axis;        ///< of a matrix; how many entries of the first axis become real; of
+  int64_t axis;        ///< of a matrix; how many entries of the first axis become real, or are
+                       ///< the only ones with these weights (FIRST); of
                        ///< terms: that of the input they share out, -1: all read all of it
   int64_t axes[8];     ///< of a transform: 1 for those it has; of an order: the order; of
                        ///< terms: the first one as `axis` for the output, -1: they add up;
@@ -73,6 +74,9 @@ struct Factor {
   // the entries of each place of the grid begin, with none at those that are not read.
   // Then, or 0: the address of a list of the entries that no place is read for, so many (the
   // number behind it) for each place, -1 for none.
+  // With CALLED no table says so but a function, which reads samples between the places and
+  // spreads them: `data` is what it is asked with (`MrlangSamples`).  The axes are all from
+  // `axis` on, and the samples a list along the last one.
   // RAMP: on the spectrum of every line along `axis`, exp(-2 pi i f (moved + lo c_lo + hi c_hi) / n)
   // with the three numbers of row `type` of a table that each run is given (`Phase`), and
   // `strides[0]` rows on for the next image of the axis in front of the grid.
@@ -87,10 +91,15 @@ static_assert(sizeof(Factor) == 44 * 8, "the caller counts 44 words to a factor"
 /// as they are stored.
 enum Number : unsigned {
   COMPLEX = 0, REALS = 2, BF16 = 3, PAIRS = 4, REAL_PART = 6, AS_IT_IS = 7, SQUARES = 8, BF16_SQUARES = 9, PHASES = 10,
-  MADE = 12 ///< complex, from a `Kernel`
+  MADE = 12, ///< complex, from a `Kernel`
+  REAL_FIRST = 14, COMPLEX_FIRST = 16 ///< of a group's first images alone (`Weight::first`)
 };
+/// Such weights count in the bits of an address from this one on.
+constexpr int COUNTED = 56;
+inline bool counts(unsigned number) { return number == REAL_PART || number / 2 * 2 == COMPLEX; }
+inline unsigned first_kind(unsigned number) { return number == REAL_PART ? unsigned(REAL_FIRST) : COMPLEX_FIRST + number % 2; }
 inline int64_t bytes_of(unsigned number) {
-  return number == PHASES ? 0 : number / 2 * 2 == COMPLEX || number / 2 * 2 == MADE ? 8 : number == BF16 || number == BF16_SQUARES ? 2 : 4;
+  return number == PHASES ? 0 : number / 2 * 2 == COMPLEX || number / 2 * 2 == COMPLEX_FIRST || number / 2 * 2 == MADE ? 8 : number == BF16 || number == BF16_SQUARES ? 2 : 4;
 }
 inline unsigned conjugate(unsigned n) {
   const unsigned kind = n / 2 * 2;
@@ -138,6 +147,7 @@ struct Weight {
   Triple s{};
   int64_t step = 0;
   unsigned number = COMPLEX;
+  int64_t first = 0; ///< of a group only so many images, the first ones, have them; 0: all
   Phase phase;   ///< of PHASES, whose steps only say that every place has its own
   Kernel kernel; ///< of MADE, whose steps say the same
   int half = -1; ///< of MADE: the array of the part where it lies made along two axes (`Limits::halves`)
@@ -193,8 +203,9 @@ struct Table {
   const int32_t *whole = nullptr; ///< like `start`, of every place of the grid; null: not made
   const int32_t *others = nullptr; ///< entries that no place is read for, shared out among the
   int64_t each = 0;                ///< places, so many for each; -1: none
+  const char *called = nullptr;    ///< in place of all others: what reads and spreads
   bool operator==(const Table &o) const {
-    return place == o.place && reached == o.reached && start == o.start && entries == o.entries &&
+    return called == o.called && place == o.place && reached == o.reached && start == o.start && entries == o.entries &&
            many == o.many && begin == o.begin && end == o.end;
   }
 };
@@ -234,7 +245,8 @@ struct Pass {
   /// FOLD is a pick that adds up and the one back by the same table: the sum of a place
   /// need not be stored.
   /// ROUND is a transform, a few weights and its adjoint, from any array to any.
-  enum Kind { LINE, INNER, MATRIX, COPY, PICK, SIDE, TURN, FOLD, ROUND };
+  /// CALL has a function read samples off the grid of `table.called`, or spread them.
+  enum Kind { LINE, INNER, MATRIX, COPY, PICK, SIDE, TURN, FOLD, ROUND, CALL };
   Kind kind = COPY;
   int axis = 0;
   bool forward = true, centred = false;
@@ -329,6 +341,9 @@ struct Limits {
   bool groups = false; ///< a group with its matrix there and back along an outer axis too: not by the rules
   bool listed = false; ///< whether a pick can go sample by sample (`by_samples`): not by the rules
   bool orders = false; ///< the transforms along the two outer axes in either order: not by the rules
+  bool firsts = true;  ///< a group with its matrix also has weights of its first images alone; else
+                       ///< those are put on in a pass before or behind it, one image at a time
+  bool calls = false;  ///< whether samples are read and spread by a function
 };
 
 namespace detail {
@@ -352,7 +367,7 @@ struct Token {
   std::vector<int64_t> moved; ///< which image of the input an image of the output is
   int axis = 0;
   int64_t length = 0;
-  int64_t reals = 0; ///< the images that become real, the first ones
+  int64_t reals = -1; ///< so many images, the first ones, become real or have the weights; -1: all
   Table table;
   Phase phase;
   Kernel kernel;
@@ -374,6 +389,10 @@ struct Token {
   bool turns(int d) const {
     return rolled[d] != 0 || (kind == PICK && table.begin <= d && d < table.end) || std::any_of(terms.begin(), terms.end(), [&](const Token &t) { return t.turns(d); });
   }
+  /// Whether a function takes its samples.
+  bool called() const {
+    return table.called || std::any_of(terms.begin(), terms.end(), [](const Token &t) { return t.called(); });
+  }
   /// Whether a transform along an axis of `n` places can go before it as well as behind it:
   /// it does the same at every place, mixes none and leaves the numbers complex.
   bool even(int d, int64_t n) const {
@@ -382,6 +401,11 @@ struct Token {
     if (n > 1 && (kind == POINT || kind == MIX) && (s[d] != 0 || (line != 0 && d == 2)))
       return false;
     return std::all_of(terms.begin(), terms.end(), [&](const Token &t) { return t.even(d, n); });
+  }
+  /// Whether only the first images, not none and not all, become real or have the weights.
+  bool partial() const {
+    return terms.empty() ? reals > 0 && reals < before
+                         : std::any_of(terms.begin(), terms.end(), [](const Token &t) { return t.partial(); });
   }
   /// The term that has the `k`-th of `count` things, and which of its own that is.
   const Token &term(int64_t &k, int64_t count) const {
@@ -458,6 +482,53 @@ inline int64_t on(const Token &t, int64_t i) {
   return i % t.after;
 }
 
+/// The two axes that end `behind` and `behind` + 1 places before the last one, as one, where
+/// `f` does not tell them apart: it does nothing along either, or to every entry of both the
+/// same.  Says whether it was.
+inline bool as_one(Factor *f, int64_t behind) {
+  const int64_t i = f->in_rank - behind - 2, o = f->out_rank - behind - 2;
+  const bool matrix = Factor::MATRIX == f->kind;
+  if (Factor::SCALE == f->kind || Factor::END == f->kind)
+    return true;
+  if (i < 0 || o < 0 || f->in[i] != f->out[o] || f->in[i + 1] != f->out[o + 1])
+    return false;
+  const auto drop = [](int64_t *v, int64_t rank, int64_t at) {
+    std::copy(v + at + 1, v + rank, v + at);
+    v[rank - 1] = 0;
+  };
+  switch (f->kind) {
+  case Factor::WEIGHTS:
+  case Factor::MATRIX: {
+    if ((f->flags & (Factor::EXPANDED | Factor::BLENDED | Factor::CHANGES | Factor::GATHERS)) ||
+        (matrix && f->axes[0]) || ((f->flags & Factor::FIRST) && o < 1) || (matrix && (i <= f->axis || i != o)))
+      return false;
+    const int64_t at = matrix ? 1 + i - f->axis : o; // the strides of a matrix: rows, columns, behind
+    const bool inner = f->out[o + 1] > 1;
+    if (inner && f->out[o] > 1 && f->strides[at] != f->strides[at + 1] * f->out[o + 1])
+      return false;
+    drop(f->strides, 10, at + !inner);
+    break;
+  }
+  case Factor::TRANSFORM:
+    if (f->axes[i] || f->axes[i + 1])
+      return false;
+    drop(f->axes, 8, i);
+    break;
+  case Factor::REAL:
+    if (i < 1)
+      return false;
+    break;
+  case Factor::RESIZE:
+    break;
+  default:
+    return false;
+  }
+  f->in[i + 1] *= f->in[i], f->out[o + 1] *= f->out[o];
+  drop(f->in, f->in_rank--, i);
+  drop(f->out, f->out_rank--, o);
+  return true;
+}
+
 /// A pass before its images are told apart: `core` between what is loaded with and what
 /// is stored with, as places in the list of tokens.  A transform may have a pick just before
 /// its core and one just behind it.
@@ -489,6 +560,7 @@ struct Maker {
   /// The factors as tokens on grids of three axes.
   bool read(const Factor *f, int64_t count) {
     int64_t least = 8;
+    const int asked = dims;
     auto up = [&](int64_t d) { dims = int(std::max<int64_t>(dims, d)); };
     for (int64_t k = 0; k < count; ++k) {
       if (f[k].kind == Factor::END)
@@ -515,8 +587,16 @@ struct Maker {
     }
     if (dims == 0)
       dims = int(std::min<int64_t>(3, least));
-    if (dims > 3)
+    if (dims > 3) { // images behind what is transformed, such as the last axes, are one axis
+      for (int64_t behind = 0; behind + 1 < dims; ++behind) {
+        std::vector<Factor> fewer(f, f + count);
+        if (std::all_of(fewer.begin(), fewer.end(), [&](Factor &one) { return as_one(&one, behind); })) {
+          dims = asked;
+          return read(fewer.data(), count);
+        }
+      }
       return no("transforms along more than three axes");
+    }
     Chain all;
     if (count < 1)
       return no("nothing to do");
@@ -699,9 +779,11 @@ struct Maker {
   }
   bool apart(Factor *g, const Triple &grid) const {
     switch (g->kind) {
-    case Factor::WEIGHTS:
+    case Factor::WEIGHTS: {
+      const int64_t first = g->in[0];
       return apart(g->out, &g->out_rank, g->strides, grid, -1) &&
-             apart(g->in, &g->in_rank, nullptr, grid, -1);
+             apart(g->in, &g->in_rank, nullptr, grid, -1) && !((g->flags & Factor::FIRST) && g->in[0] != first);
+    }
     case Factor::MATRIX:
       return apart(g->out, &g->out_rank, nullptr, grid, g->axis) &&
              apart(g->in, &g->in_rank, g->strides + 1 - g->axis, grid, g->axis);
@@ -863,6 +945,11 @@ struct Maker {
         for (int d = 0; d < 3; ++d)
           if (go[d] == 1)
             t.s[d] = 0;
+        if (g.flags & Factor::FIRST) {
+          if (li < 1 || t.wider || t.narrower)
+            return no("weights of a part of an image");
+          t.reals = g.axis * product(g.in + 1, li - 1);
+        }
         if (g.flags & Factor::EXPANDED) {
           if (!limits.made)
             return no("weights that are made where they are used");
@@ -992,6 +1079,14 @@ struct Maker {
           return reinterpret_cast<const int32_t *>(uintptr_t(address));
         };
         const int first = int(g.axis - li) + 3 - dims;
+        if (g.flags & Factor::CALLED) {
+          if (!limits.calls)
+            return no("samples off the grid");
+          t.table.begin = first;
+          t.table.end = 3;
+          t.table.called = g.data;
+          break;
+        }
         t.table = {reinterpret_cast<const int32_t *>(g.data), at(g.strides[0]), at(g.strides[1]),
                    at(g.strides[2]), g.strides[3], g.strides[4], g.strides[5], first, first + int(g.type),
                    at(g.strides[6]), at(g.strides[7]), g.strides[8]};
@@ -1203,6 +1298,7 @@ struct Maker {
   bool folds(size_t from, size_t to) const {
     const Token &a = tokens[from], &b = tokens[to];
     if (!join || a.kind != Token::PICK || b.kind != Token::PICK || a.forward || !b.forward ||
+        a.called() || b.called() ||
         !alone(from + 1, to) || weights(from + 1, to) > limits.weights)
       return false;
     const auto same = [](const Window &v, const Window &w) { return v.lo == w.lo && v.n == w.n; };
@@ -1228,9 +1324,11 @@ struct Maker {
       whole = whole && window[k].lo == window[from + 1].lo && window[k].n == window[from + 1].n;
     return whole && window[from + 1].n[a.axis] == a.length;
   }
-  /// Whether a pass takes weights where it loads and stores.
-  static bool holds(Pass::Kind k) {
-    return k == Pass::LINE || k == Pass::MATRIX || picks(k) || k == Pass::SIDE || k == Pass::ROUND;
+  /// Whether a pass that begins with token `core` takes weights where it loads, or where it
+  /// `stores`.  Those of a function lie at its samples.
+  bool holds(Pass::Kind k, size_t core, bool stores) const {
+    return k == Pass::LINE || k == Pass::MATRIX || picks(k) || k == Pass::SIDE || k == Pass::ROUND ||
+           (k == Pass::CALL && tokens[core].forward == stores);
   }
   bool plain(size_t k) const {
     return tokens[k].kind != Token::MIX && tokens[k].kind != Token::LINE &&
@@ -1240,6 +1338,14 @@ struct Maker {
     while (k < tokens.size() && plain(k))
       ++k;
     return k;
+  }
+
+  /// Whether a pass with a matrix may have what lies between tokens `begin` and `end`.
+  bool grouped_by(size_t begin, size_t end) const {
+    for (size_t k = begin; k < end; ++k)
+      if (!limits.firsts && tokens[k].partial())
+        return false;
+    return true;
   }
 
   /// Which token goes into which pass.
@@ -1262,13 +1368,13 @@ struct Maker {
         const size_t other = next_core(end);
         const bool back = other < n && folds(k, other);
         end = back ? other + 1 : end;
-        cores.push_back({back ? Pass::FOLD : Pass::PICK, k, end});
+        cores.push_back({back ? Pass::FOLD : t.called() ? Pass::CALL : Pass::PICK, k, end});
       } else {
         // A matrix, then what lies along its rows, then one back.
         const size_t other = next_core(end);
         if (!t.packed && t.from <= limits.most && other < n && tokens[other].kind == Token::MIX && !tokens[other].packed &&
             (nullptr == t.blend.data) == (nullptr == tokens[other].blend.data) &&
-            alone(end, other) && weights(end, other) <= limits.weights &&
+            alone(end, other) && grouped_by(end, other) && weights(end, other) <= limits.weights &&
             tokens[other].from == t.to && tokens[other].to == t.from &&
             tokens[other].outer == t.outer && tokens[other].inner == t.inner)
           end = other + 1;
@@ -1307,7 +1413,7 @@ struct Maker {
                           a.centred == b.centred && a.length == b.length && w.n == v.n &&
                           w.lo[along] == 0 && v.lo[along] == 0;
         const bool kept = !matrix || tokens[cores[i + 1].end - 1].to == images;
-        const bool apart = matrix ? alone(cores[i].end, cores[i + 1].begin) &&
+        const bool apart = matrix ? grouped_by(cores[i].end, cores[j].begin) && alone(cores[i].end, cores[i + 1].begin) &&
                                         alone(cores[i + 1].end, cores[j].begin)
                                   : alone(cores[i].end, cores[j].begin);
         bool phased = false; // which only a ROUND has, if not all may
@@ -1414,10 +1520,13 @@ struct Maker {
       const bool before = i > 0, after = i < joined.size();
       const size_t from = before ? joined[i - 1].end : 0, to = after ? joined[i].begin : n;
       size_t p = from, q = to; // up to p the one before may, from q on the one after
-      if (before && holds(joined[i - 1].kind))
+      if (before && holds(joined[i - 1].kind, joined[i - 1].begin, true))
         p = reach(from, to, &Token::wider);
-      while (after && holds(joined[i].kind) && q > from && !tokens[q - 1].narrower &&
-             weights(q - 1, to) <= limits.weights)
+      while (before && joined[i - 1].kind == Pass::MATRIX && !grouped_by(from, p))
+        --p;
+      while (after && holds(joined[i].kind, joined[i].begin, false) && q > from && !tokens[q - 1].narrower &&
+             weights(q - 1, to) <= limits.weights &&
+             (joined[i].kind != Pass::MATRIX || grouped_by(q - 1, q)))
         --q;
       p = std::min(p, q);
       if (before) {
@@ -1541,8 +1650,8 @@ struct Maker {
   Weight weight(size_t k, int64_t image) const {
     const Token &t = tokens[k].term(image, std::max(tokens[k].before, tokens[k].after));
     Weight w;
-    w.number = t.kind != Token::REAL ? t.number : image < t.reals ? REAL_PART : AS_IT_IS;
-    if (t.kind == Token::REAL)
+    w.number = t.reals >= 0 && image >= t.reals ? AS_IT_IS : t.kind == Token::REAL ? REAL_PART : t.number;
+    if (w.number == REAL_PART || w.number == AS_IT_IS)
       return w;
     const int64_t at = offset_of(t, image);
     w.data = t.data + at * bytes_of(t.number);
@@ -1586,11 +1695,18 @@ struct Maker {
   }
 
   /// The weights of a group from those of each of its images; false where they do not lie
-  /// one as far from the next as the other.
+  /// one as far from the next as the other.  Some may be of the first images alone.
   static bool grouped(const std::vector<std::vector<Weight>> &each, std::vector<Weight> *out) {
     *out = each[0];
     for (size_t k = 0; k < out->size(); ++k)
       for (size_t c = 1; c < each.size(); ++c) {
+        if (each[c][k].number == AS_IT_IS && each[0][k].number != AS_IT_IS) {
+          if ((*out)[k].first == 0)
+            (*out)[k].first = int64_t(c);
+          continue;
+        }
+        if ((*out)[k].first != 0)
+          return false;
         const int64_t step = each[c][k].data - each[c - 1][k].data;
         if (each[c][k].number != each[0][k].number || !(each[c][k].phase == each[0][k].phase) ||
             told_as(each[c][k].data) != told_as(each[0][k].data))
@@ -1600,7 +1716,9 @@ struct Maker {
         else if (step != (*out)[k].step)
           return false;
       }
-    return true;
+    return std::all_of(out->begin(), out->end(), [&](const Weight &w) {
+      return w.first == 0 || (counts(w.number) && w.step == 0 && each.size() < 128);
+    });
   }
   static bool grouped(const std::vector<int64_t> &each, Place *p) {
     p->image = each[0];
@@ -1753,7 +1871,7 @@ struct Maker {
           gathers(d.end, j, &q.store);
         if (inside(d.kind) || d.kind == Pass::FOLD || d.kind == Pass::ROUND)
           stores(d.core + 1, d.end - 1, j, &q.middle);
-        if (picks(d.kind)) {
+        if (picks(d.kind) || d.kind == Pass::CALL) {
           int64_t image = j;
           const Token &t = tokens[d.core].term(image, tokens[d.core].before);
           q.table = t.table;
@@ -1822,7 +1940,7 @@ struct Maker {
         Weight &a = (*all)[k];
         const Weight &b = (*all)[j];
         if ((a.number != REALS && a.number != BF16) || a.number != b.number || a.data != b.data ||
-            a.s != b.s || a.step != b.step)
+            a.s != b.s || a.step != b.step || a.first != b.first)
           continue;
         a.number = a.number == REALS ? SQUARES : BF16_SQUARES;
         all->erase(all->begin() + std::ptrdiff_t(j));
@@ -1919,7 +2037,7 @@ struct Maker {
       for (Pass &p : all[s]) {
         const int64_t part = owner[which++];
         bool same = s > 0 && s + 1 < steps && p.load.step == p.store.step && p.count == many_out(p) &&
-                    p.first == p.then && !picks(p.kind) && p.kind != Pass::SIDE &&
+                    p.first == p.then && !picks(p.kind) && p.kind != Pass::SIDE && p.kind != Pass::CALL &&
                     p.load.table == p.store.table && p.load.table.many == 0;
         // Long on both sides: a part of the rows is written, then all is read once more.
         if (p.matrices.size() == 1 && std::min(p.count, p.rows) > limits.most)
@@ -2214,7 +2332,7 @@ inline Plan plan(const Factor *factors, int64_t count, Limits limits) {
 /// for a matrix that stores where it loads; a pick is `read` where it goes sample by sample.  What repeats is counted.  Sizes, addresses and limits of a machine are not in it.
 inline std::string name_of(const Plan &plan) {
   static const char *const kinds[] = {"line", "inner", "matrix", "copy", "pick",
-                                      "side", "turn",  "fold",   "round"};
+                                      "side", "turn",  "fold",   "round", "call"};
   // The same one after the other, counted.
   const auto listed = [](const std::vector<std::string> &all, const char *between) {
     std::string to;
@@ -2274,7 +2392,7 @@ namespace detail {
 /// Whether two passes do the same, wherever they read and write.
 inline bool like(const std::vector<Weight> &a, const std::vector<Weight> &c) {
   return std::equal(a.begin(), a.end(), c.begin(), c.end(), [](const Weight &u, const Weight &w) {
-    return u.s == w.s && u.step == w.step && u.number == w.number && u.phase == w.phase && u.kernel == w.kernel && u.half == w.half;
+    return u.s == w.s && u.step == w.step && u.number == w.number && u.first == w.first && u.phase == w.phase && u.kernel == w.kernel && u.half == w.half;
   });
 }
 
@@ -2513,7 +2631,7 @@ inline std::vector<Group> beside(const Plan &plan, const std::vector<Group> &gro
 inline int64_t alongside(const Plan &plan, const Part &part, size_t k, int64_t most) {
   const Pass &a = part.passes[k];
   const int64_t left = std::min<int64_t>(most, int64_t(part.passes.size() - k));
-  if (left < 2)
+  if (left < 2 || a.kind == Pass::CALL)
     return 1;
   const Pass &b = part.passes[k + 1];
   const bool one = a.store.image == b.store.image && a.store.array == b.store.array &&
@@ -2766,7 +2884,7 @@ template <class Is> bool unmixed(const Pass &p, int axis, const Is &is) {
     // samples lie all over the long one: weights would be made there for each part.
     return p.kind == Pass::PICK && !makes(p) && p.table.begin == axis && is((p.forward ? p.in : p.out)[axis]) &&
            (p.forward ? p.store.array == Place::OUTPUT : p.load.array == Place::INPUT);
-  bool ok = p.kind != Pass::SIDE && p.kind != Pass::TURN && p.first[axis] == 0 && p.then[axis] == 0 &&
+  bool ok = p.kind != Pass::SIDE && p.kind != Pass::TURN && p.kind != Pass::CALL && p.first[axis] == 0 && p.then[axis] == 0 &&
             ((p.kind != Pass::LINE && p.kind != Pass::ROUND) || p.axis != axis) && (p.kind != Pass::INNER || axis != 2);
   for (const Place *side : {&p.load, &p.store})
     ok = ok && (side->table.many == 0 || axis < side->table.begin || side->table.end <= axis);
@@ -3080,7 +3198,8 @@ inline std::vector<Candidate> plans(const Factor *factors, int64_t count, const 
   if (!lacking)
     return all;
   const int64_t many = int64_t(1) << 40;
-  const Limits none{many, many, nullptr, nullptr, any_cut, true, true, true, true, true};
+  Limits none{many, many, nullptr, nullptr, any_cut, true, true, true, true, true};
+  none.calls = true;
   Limits l = limits;
   l.most = none.most;
   ways(l, "a matrix across too many images");
@@ -3100,6 +3219,8 @@ inline std::vector<Candidate> plans(const Factor *factors, int64_t count, const 
   ways(l, "a row of a matrix beside a transform");
   l = limits, l.tables = none.tables;
   ways(l, "samples added up beside a transform");
+  l = limits, l.calls = none.calls;
+  ways(l, "samples off the grid");
   if (all.empty())
     ways(none, "several kernels");
   if (all.empty()) {

@@ -8,14 +8,14 @@ import time
 from functools import partial
 from pathlib import Path
 
-import torch
-
 import mrlang as mr
+import torch
+from mrlang import _composed, _native, _runtime
+
 from bench.schedule_cg_reuse import SHIFT, reference, relative
 from bench.schedule_cpu_coverage import GRIDS, observe
 from bench.schedule_cpu_routes import _reference
 from bench.schedule_experiment import measure
-from mrlang import _composed, _native, _runtime
 
 STEPS = 8
 CPU = torch.device("cpu")
