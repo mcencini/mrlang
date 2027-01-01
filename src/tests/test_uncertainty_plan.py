@@ -277,3 +277,66 @@ def test_probe_graph_rejects_opaque_code_and_custom_laws(monkeypatch):
 
     d = u.covariance(lambda t: t, Custom(x), method="probes", probes=16, check=False)
     torch.testing.assert_close(c.maps, d.maps, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "device",
+    [
+        "cpu",
+        pytest.param(
+            "cuda",
+            marks=pytest.mark.skipif(
+                not torch.cuda.is_available(), reason="requires physical CUDA"
+            ),
+        ),
+    ],
+)
+@pytest.mark.parametrize("joint,real", [(True, 3), (False, 31)])
+def test_native_group_and_legacy_serial_agree(monkeypatch, joint, real, device):
+    from types import SimpleNamespace
+
+    lib = u.moments_library(device)
+    if not hasattr(lib, f"mrlang_{device}_probe_group"):
+        pytest.skip("needs rebuilt native moments module")
+    gen = torch.Generator().manual_seed(151230)
+
+    def data(width):
+        return [
+            torch.randn(width, 2, 11, 7, generator=gen, dtype=torch.cfloat)
+            .to(device)
+            .conj()
+            .transpose(-1, -2),
+            torch.randn(width, real, 7, 22, generator=gen).to(device)[..., ::2],
+        ]
+
+    made = data(1)
+    first = [x[0] for x in made]
+    outputs = u._Outputs(first, 2, joint)
+    a, b = (u._Moments(outputs, first[0].device, False) for _ in range(2))
+    a.add(first)
+    b.add(first)
+    raw = u._launch
+    enqueued = []
+
+    def record(entry, *args):
+        enqueued.append(entry)
+        raw(entry, *args)
+
+    monkeypatch.setattr(u, "_launch", record)
+    name = f"mrlang_{device}_moments"
+    old = SimpleNamespace(**{name: getattr(lib, name)})
+    for width in range(2, 9):
+        packed = data(width)
+        enqueued.clear()
+        a.add_group(packed)
+        assert enqueued == ["probe_group"] * len(a.groups)
+        with monkeypatch.context() as legacy:
+            legacy.setattr(u, "moments_library", lambda _: old)
+            b.add_group(packed)
+        assert enqueued.count("moments") == len(b.groups) * width
+        assert a.count == b.count
+        torch.testing.assert_close(a.sum, b.sum, rtol=0, atol=0)
+    with pytest.raises(ValueError, match="inconsistent"):
+        a.add_group([packed[0][:-1], packed[1]])
+    with pytest.raises(ValueError, match="inconsistent"):
+        a.add_group(data(9))

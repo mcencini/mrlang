@@ -22,10 +22,21 @@ __global__ void __launch_bounds__(WIDTH) k_draws(Draw d, uint64_t key, int32_t b
     draw_place(d, key, place);
 }
 
-__global__ void __launch_bounds__(WIDTH) k_moments(Sums s, int32_t way) {
-  const int64_t x = mine();
+// One owner per voxel throughout the group. No other thread reads or
+// updates its moments. The same ordered accumulator serves both ABIs.
+__device__ __forceinline__ void apply(const Sums &s, int32_t way, int64_t x) {
   if (x < s.voxels)
     add_voxel(s, way, x);
+}
+
+__device__ __forceinline__ void apply(const Group &g, int32_t lanes, int64_t x) {
+  if (x < g.sums.voxels)
+    for (int32_t lane = 0; lane < lanes; ++lane)
+      add_voxel(g.sums, PRODUCTS, x, g.stride, lane);
+}
+
+template <class T> __global__ void __launch_bounds__(WIDTH) k_moments(T input, int32_t how) {
+  apply(input, how, mine());
 }
 
 dim3 blocks(int64_t count) { return dim3(unsigned((count + WIDTH - 1) / WIDTH)); }
@@ -52,5 +63,14 @@ extern "C" __attribute__((visibility("default"))) int64_t mrlang_cuda_moments(co
   if (!given || !valid(*given, way) || given->voxels > int64_t(INT32_MAX) * WIDTH)
     return 1;
   k_moments<<<blocks(given->voxels), WIDTH, 0, static_cast<cudaStream_t>(queue)>>>(*given, way);
+  return launched();
+}
+
+extern "C" __attribute__((visibility("default"))) int64_t
+mrlang_cuda_probe_group(const Group *given, int32_t lanes, void *queue) {
+  if (!given || !valid(*given, lanes) || given->sums.voxels > int64_t(INT32_MAX) * WIDTH)
+    return 1;
+  k_moments<<<blocks(given->sums.voxels), WIDTH, 0, static_cast<cudaStream_t>(queue)>>>(
+      *given, lanes);
   return launched();
 }

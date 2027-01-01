@@ -130,20 +130,29 @@ From the checkout with Lean 4.19 on PATH, a C++17 compiler and OpenMP:
 
     python verification/diagnostics/check_moments_abi.py --lean
 
-The check compares 60 actual ABI layout fields and constants, 138 native
-guard, counter and centred-law witnesses against Lean, and 506,846 native
+The check compares 66 actual ABI layout fields and constants, 138 native
+guard, counter and centred-law witnesses against Lean, and 651,844 native
 CPU entries against direct reference sums under UBSan. No extreme metadata
 is dereferenced. The law comparison checks the float result against an
 integer within `1e-5` before comparing that integer with `SourcePartition.cross`.
 `shared` and `nonlinear_laws` establish the exact shared-source calculation.
 These checks do not prove compiler correctness or general rounding bounds.
 
-With CPU and CUDA moments libraries built, run:
+The grouped `PRODUCTS` descriptor extends the original ABI only at the
+new `probe_group` entry. It adds a per-output stride for each successive
+lane. The check compares all groups of four against scalar updates with
+different row padding and voxel strides. The host rejects invalid widths,
+mismatched counts and stride overflow before dereferencing any input.
+`Propagation.probes` covers the ordered fold when each direction is
+independent. On the device each voxel keeps one owner across all lanes.
 
-    python -m pytest -q src/tests/test_cpu_moment_reference.py
+After rebuilding the CPU and CUDA modules, run these checks with both the call and moments libraries installed.
+
+    python -m pytest -q src/tests/test_cpu_moment_reference.py src/tests/test_uncertainty_plan.py
     python -m pytest -q src/tests/test_uncertainty.py -k 'replica_law or draw_in_parts'
 
 On CUDA require identical repeated samples on the same device, exact
-variance 2 for the two-stream fixture, and the per-test tolerances for
-finite moment, calibration and partition comparisons. A skipped physical
+variance 2 and grouped second moment 4 for the two-stream fixture, and
+the per-test tolerances for finite moment, calibration and partition
+comparisons. A skipped physical
 stream test gives no evidence about asynchronous allocator reuse.

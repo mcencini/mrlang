@@ -67,6 +67,15 @@ struct Sums {
   int32_t outputs, count;
 };
 
+/// A group of directions through one recorded derivative. The first
+/// lane has the ordinary Sums layout. Subsequent lanes can have different
+/// strides for every output, in real elements like Sums::step. Keep this
+/// separate so the existing Draw and Sums ABIs do not change.
+struct Group {
+  Sums sums;
+  int64_t stride[OUTPUTS];
+};
+
 struct Four {
   uint32_t x[4];
 };
@@ -199,10 +208,23 @@ inline bool valid(const Sums &s, int32_t way) {
   return true;
 }
 
-MRLANG_HD void add_voxel(const Sums &s, int32_t way, int64_t x) {
+inline bool valid(const Group &g, int32_t lanes) {
+  const auto &s = g.sums;
+  if (lanes < 2 || lanes > 8 || s.more != lanes || s.mean || s.other || !valid(s, PRODUCTS))
+    return false;
+  for (int i = 0; i < s.outputs; ++i) {
+    int64_t room = MAX_FLOATS - 1;
+    if (!take(s.voxels - 1, s.step[i], room) || !take(lanes - 1, g.stride[i], room))
+      return false;
+  }
+  return true;
+}
+
+MRLANG_HD void add_voxel(const Sums &s, int32_t way, int64_t x,
+                         const int64_t *stride = nullptr, int32_t lane = 0) {
   float d[OUTPUTS];
   for (int i = 0; i < s.outputs; ++i) {
-    d[i] = s.v[i][x * s.step[i]];
+    d[i] = s.v[i][x * s.step[i] + (stride ? lane * stride[i] : 0)];
     if (way != PRODUCTS) {
       float &mean = s.mean[i * s.voxels + x];
       d[i] -= mean;

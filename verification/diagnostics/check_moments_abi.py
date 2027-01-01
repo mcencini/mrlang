@@ -23,7 +23,7 @@ def declarations():
     tree = ast.parse((ROOT / "src/mrlang/uncertainty.py").read_text())
     selected = []
     for node in tree.body:
-        if isinstance(node, ast.ClassDef) and node.name in ("_Draw", "_Sums"):
+        if isinstance(node, ast.ClassDef) and node.name in ("_Draw", "_Sums", "_Group"):
             selected.append(node)
         if isinstance(node, ast.Assign):
             targets = node.targets
@@ -105,6 +105,35 @@ def moments(run, desc, way, count, n, pairs, stride, draws, threads):
         d.before = k
         assert run(C.byref(d), way, threads) == 0
     return list(total), list(mean)
+
+
+def grouped(run, desc, n, pairs, stride, draws, threads):
+    lanes = len(draws)
+    total = (C.c_float * (len(pairs) * n))()
+    inds = (C.c_int32 * (2 * len(pairs)))(*itertools.chain.from_iterable(pairs))
+    g = desc()
+    s = g.sums
+    s.outputs, s.voxels, s.count, s.more = len(stride), n, len(pairs), lanes
+    s.sum, s.pairs = C.addressof(total), C.addressof(inds)
+    buffers = []
+    for i, step in enumerate(stride):
+        # Independent row padding, deliberately unrelated to the pixel stride.
+        jump = n * step + i + 3
+        data = (C.c_float * (jump * lanes))()
+        buffers.append(data)
+        for k, values in enumerate(draws):
+            for j, value in enumerate(values[i]):
+                data[jump * k + j * step] = value
+        s.step[i], g.stride[i], s.v[i] = step, jump, C.addressof(data)
+    for bad in (1, lanes - 1, 9):
+        assert run(C.byref(g), bad, threads) != 0
+    legal = g.stride[0]
+    for bad in (-1, 2**63 - 1):
+        g.stride[0] = bad
+        assert run(C.byref(g), lanes, threads) != 0
+    g.stride[0] = legal
+    assert run(C.byref(g), lanes, threads) == 0
+    return list(total)
 
 
 def joined(run, desc, n, count, pairs, left, right, threads):
@@ -234,7 +263,7 @@ def main():
     parser.add_argument("--lean", action="store_true")
     args = parser.parse_args()
     env = declarations()
-    types = [("Draw", env["_Draw"]), ("Sums", env["_Sums"])]
+    types = [("Draw", env["_Draw"]), ("Sums", env["_Sums"]), ("Group", env["_Group"])]
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
         layout = tmp / "layout.cpp"
@@ -266,13 +295,16 @@ def main():
         assert [lib.layout(i) for i in range(len(expected))] == expected
         print(
             f"{len(expected)} layout/enum comparisons: Draw={C.sizeof(env['_Draw'])}, "
-            f"Sums={C.sizeof(env['_Sums'])} bytes"
+            f"Sums={C.sizeof(env['_Sums'])}, Group={C.sizeof(env['_Group'])} bytes"
         )
         run = lib.mrlang_cpu_moments
         run.argtypes = [C.POINTER(env["_Sums"]), C.c_int32, C.c_int32]
         run.restype = C.c_int64
         if args.lean:
             guard_witnesses(env, lib, run, tmp)
+        group = lib.mrlang_cpu_probe_group
+        group.argtypes = [C.POINTER(env["_Group"]), C.c_int32, C.c_int32]
+        group.restype = C.c_int64
         checks = 0
         for n, count in [(1, 1), (17, 32), (1025, 3), (2049, 7)]:
             pairs = list(itertools.combinations_with_replacement(range(count), 2))
@@ -311,6 +343,11 @@ def main():
                     run, env["_Sums"], 1, count, n, pairs, stride, draws, threads
                 )
                 assert prod == expect_prod
+                assert (
+                    grouped(group, env["_Group"], n, pairs, stride, draws, threads)
+                    == prod
+                )
+                checks += len(prod)
                 assert all(
                     math.isclose(a, b, rel_tol=1e-6, abs_tol=1e-5)
                     for a, b in zip(cent, expect_center, strict=True)
