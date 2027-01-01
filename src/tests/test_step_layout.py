@@ -330,11 +330,31 @@ def test_whole_permutation(monkeypatch, kind, axis):
     torch.testing.assert_close(x, y, atol=0, rtol=0)
 
 
-def test_native_frame_compression(monkeypatch):
+def _reference_layout(found, size):
+    inner, at = found.inner, found.at
+    part = (*inner[:at], size, *inner[at:])
+    near = list(torch.empty(part, device="meta").stride())
+    own, beside = near.pop(at), []
+    for n, whole, few in zip(inner, found.stride[1:], near, strict=True):
+        if n == 1:
+            continue
+        if beside and beside[-1][1:] == (n * whole, n * few):
+            n *= beside.pop()[0]
+        beside.append((n, whole, few))
+    if len(beside) > 3:
+        return None
+    if len(beside) < 2:  # the second axis is one where an item is in one piece
+        one = beside[0] if beside else (1, 1, 1)
+        beside = [(1, 0, 0), one] if one[1] == 1 else [one, (1, 0, 0)]
+    image, far, near = zip(*beside, strict=True)
+    far, near = (found.stride[0], *far), (own, *near)
+    return {"image": (found.count, *image), "far": far, "near": near}
+
+
+def test_native_frame_compression():
     from mrlang import _items
 
     native = _call.extension().frame_layout
-    monkeypatch.delattr(_call.extension(), "frame_layout")
     # Include insertions in the middle and more than four logical axes.
     for inner in [(1, 1), (3, 7), (2, 3, 7), (2, 3, 4, 5), (2, 1, 7, 5, 3)]:
         for at in range(len(inner) + 1):
@@ -342,7 +362,8 @@ def test_native_frame_compression(monkeypatch):
             view = whole.movedim(at, 0)
             found = _items.Separate(view, None, at, view.ndim)
             for size in (1, 2, 5):
-                ref = _items._lying(found, size)
+                ref = _reference_layout(found, size)
+                assert _items._lying(found, size) == ref
                 actual = native(found.shape, found.stride, at, size)
                 assert actual == (
                     None if ref is None else (ref["image"], ref["far"], ref["near"])

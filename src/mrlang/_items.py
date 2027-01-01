@@ -71,10 +71,9 @@ class Separate:
 
     def arrange(self, image: tuple[int, ...]) -> bool:
         """Bind the frame operator to the native solver's chosen view."""
-        plan = getattr(extension(), "separate_frames", None)
-        if plan is None:
-            return False
-        layout = plan(image, self.shape, tuple(self.stride), self.at)
+        layout = extension().separate_frames(
+            image, self.shape, tuple(self.stride), self.at
+        )
         if layout is None:
             return False
         axes, shape, stride, at = layout
@@ -693,32 +692,11 @@ def _lying(found: Separate, size: int) -> dict | None:
     whole image (``far``) and in a part (``near``). An operator may have them in another
     order than the image: slices excited together before the coefficients of each. None:
     they are too many."""
-    native = getattr(extension(), "frame_layout", None)
-    if native is not None:
-        layout = native(found.shape, tuple(found.stride), found.at, size)
-        if layout is None:
-            return None
-        image, far, near = layout
-        return {"image": image, "far": far, "near": near}
-    # Wheels with the previous host extension.
-    inner, at = found.inner, found.at
-    part = (*inner[:at], size, *inner[at:])
-    near = list(torch.empty(part, device="meta").stride())
-    own, beside = near.pop(at), []
-    for n, whole, few in zip(inner, found.stride[1:], near, strict=True):
-        if n == 1:
-            continue
-        if beside and beside[-1][1:] == (n * whole, n * few):
-            n *= beside.pop()[0]
-        beside.append((n, whole, few))
-    if len(beside) > 3:
+    layout = extension().frame_layout(found.shape, tuple(found.stride), found.at, size)
+    if layout is None:
         return None
-    if len(beside) < 2:  # the second axis is one where an item is in one piece
-        one = beside[0] if beside else (1, 1, 1)
-        beside = [(1, 0, 0), one] if one[1] == 1 else [one, (1, 0, 0)]
-    image, far, near = zip(*beside, strict=True)
-    far, near = (found.stride[0], *far), (own, *near)
-    return {"image": (found.count, *image), "far": far, "near": near}
+    image, far, near = layout
+    return {"image": image, "far": far, "near": near}
 
 
 def _seen(priors: Sequence, terms: Sequence[Gradient], rank: int) -> set[int] | None:
