@@ -101,6 +101,30 @@ PyObject *volume_order(int rank, std::vector<int> axes, bool automatic, PyObject
   return tuple(order, std::move(match)).release();
 }
 
+PyObject *place_candidates(PyObject *base, PyObject *straight, int axis, bool several,
+                           int64_t points, arrange::Solve solve, PyObject *probe) {
+  if (PyErr_Occurred())
+    return nullptr;
+  std::vector<Ref> layouts;
+  arrange::place_candidates(axis, several, points, solve,
+      [&](bool prefer) {
+        PyObject *layout = prefer ? straight : base;
+        if (layout != Py_None)
+          layouts.push_back(Ref::borrowed(layout));
+      },
+      [&](int other) {
+        Ref found(PyObject_CallFunction(probe, "i", other));
+        if (!found)
+          return false;
+        if (found.get() != Py_None)
+          layouts.push_back(std::move(found));
+        return true;
+      });
+  if (PyErr_Occurred())
+    return nullptr;
+  return mapped(layouts, [](const Ref &item) { return Ref::borrowed(item.get()); }).release();
+}
+
 PyObject *bind_places(std::vector<arrange::Product> products, std::vector<arrange::Prior> priors,
                       std::vector<int64_t> terms, arrange::Solve solve, int64_t asked,
                       int order, PyObject *bind) {
@@ -667,6 +691,25 @@ PyObject *patches_judged(std::vector<patches::Change> left, patches::Way now, pa
   if (PyErr_Occurred())
     return nullptr;
   return searched(patches::judged({std::move(left), now, best, known}, rate, load));
+}
+
+PyObject *training_graphs(int64_t bytes, int64_t iterations, bool solves, bool denoiser,
+                          bool card, bool frames, PyObject *budget, bool preview,
+                          int64_t count, int64_t width) {
+  if (PyErr_Occurred())
+    return nullptr;
+  if (preview && !mrlang::budget::consider_whole(solves, denoiser, card, frames))
+    return none();
+  const bool automatic = !PyLong_Check(budget);
+  Ref available = automatic ? Ref(PyObject_CallNoArgs(budget)) : Ref::borrowed(budget);
+  if (!available)
+    return nullptr;
+  const auto room = From<int64_t>::get(available.get());
+  if (PyErr_Occurred())
+    return nullptr;
+  const auto p = mrlang::budget::training(bytes, iterations, solves, denoiser, card, frames,
+                                          room, automatic, count, width);
+  return tuple(p.held, p.keep, p.whole, p.allowance).release();
 }
 
 PyObject *patches_resumed(patches::Way best, double known, int64_t tried, patches::Load load) {

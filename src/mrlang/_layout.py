@@ -922,12 +922,7 @@ def longer(normal: LinearOperator, device) -> LinearOperator | None:
     ways = ("plain", "callbacks") if inside else ("plain",)
     now = min(_choices.predicted(normal, way, device) for way in ways)
     machine = _choices.machine(device)
-    counts = _counts.counted(planned)
-    cached = (
-        counts.cached(_choices._numbers(machine))
-        if hasattr(counts, "cached")
-        else len(counts.passes(1, int(machine.processors))) == 1
-    )
+    cached = _counts.counted(planned).cached(_choices._numbers(machine))
     most = IN_CACHE if cached else LONGER
     if _choices.predicted(planned, "lines", device) > most * now:
         return None

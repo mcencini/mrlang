@@ -168,31 +168,35 @@ def plan(
     inner, real, weight = _layout.about_image(normal)
     card = device.type == "cuda"
     flat = _layout._flat(inner)
-    if flat is None and card:  # a sum goes by the rule of its factors on a processor
-        flat = _layout.several(inner)
-    # The general passes of a processor go by places too, by a rule of the factors.
     plain = type(flat) is _layout.Flat
-    if items and (flat is None or (plain and not card)):
-        how = device, applications, vectors, terms, plain
-        few = _items.plan(normal, priors, b, *how)
-        if few is not None or flat is None:
-            return few
-    if flat is None:
-        return None
+    flat, few = extension().bind_family(
+        items,
+        flat,
+        plain,
+        card,
+        lambda: _layout.several(inner),
+        lambda: _items.plan(
+            normal, priors, b, device, applications, vectors, terms, plain
+        ),
+    )
+    if few is not None or flat is None:
+        return few
     here = card and b.device == device
     folds = here and flat.kernels is None and flat.maps.device == device
     folds = folds and _layout.folded(normal, device)
     # Along another axis where the products are faster so and nothing looks across it.
-    flats = [f for f in (_layout.places(inner, device), flat) if f is not None]
     budget = _stream.budget(device) if card else 0
     rank, seen = b.dim(), [_layout._bits(g.axes, b.dim()) for g in terms]
     solve = card, torch.get_num_threads(), applications, float(vectors), budget
-    if type(flat) is _layout.Flat and extension().crowded(b.numel(), solve):
-        # Any other axis will do before arrays of the solver wait in host memory: slices
-        # behind a prior in their plane go a few at a time.
-        orders = extension().volume_orders(len(flat.order), (), True)
-        rest = [o[0] - flat.lead for o in orders if o[0] != flat.order[0]]
-        flats += [f for a in rest if (f := _layout._flat(inner, (a,))) is not None]
+    flats = extension().place_candidates(
+        flat,
+        _layout.places(inner, device),
+        flat.order[0] - flat.lead,
+        type(flat) is not _layout.Flat,
+        b.numel(),
+        solve,
+        lambda axis: _layout._flat(inner, (axis,)),
+    )
 
     def bind(order):
         moved = [_layout.moved(p, order) for p in priors]
@@ -257,7 +261,7 @@ def _faster(
             for ops, queued in ((whole, False), (few, False), (few, True))
         ]
     whole, few, queued = kept[key]
-    few += (-(-flat.image[0] // size) - 1) * queued
+    few = extension().queued_product(flat.image[0], size, few, queued)
     return extension().apart_on_card(
         flat.said(phased),
         solve,

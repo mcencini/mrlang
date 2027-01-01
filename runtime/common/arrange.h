@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <limits>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -42,6 +43,55 @@ inline std::vector<std::vector<int>> item_orders(Shape image, std::vector<int> s
     return image[a.front()] > image[b.front()];
   });
   return orders;
+}
+
+/// A sum of Cartesian products can share a place layout on a card.
+/// On a processor it goes through the general passes instead. Without
+/// either layout try frames. Also let the passes compete with a plain
+/// product on the processor.
+template <class Several>
+bool frames_first(bool enabled, bool flat, bool plain, bool card, Several several) {
+  if (!flat && card)
+    flat = several();
+  return enabled && (!flat || (plain && !card));
+}
+
+/// Try an independent cut through the general passes before binding an
+/// existing frame decomposition. A larger count means less live data per
+/// item. Only compare the first feasible (largest) axis and preserve the
+/// original split on ties. General cuts on a card still require opt-in.
+/// Earlier ten-step CPU CG measurements (ms, readout vs frame): 20 of
+/// 24 x 128^2, 6 coils, 4 threads 424 vs 941; 4 of 128^3, 4 coils, 4
+/// threads 384 vs 393; 8 of 160^2 x 64, 4 coils, 2 threads 1450 vs 2765.
+template <class Plain, class Summed, class Probe, class Bind>
+bool select_frames(const Shape &image, const std::vector<int> &seen,
+                   const std::vector<int> &axes, int64_t count, bool card, int64_t asked,
+                   bool sure, double vectors, Plain plain, Summed summed, Probe probe, Bind bind) {
+  const bool existing = count >= 0;
+  if ((!card || (!existing && asked > 0)) && (!existing || plain())) {
+    const bool sum = summed();
+    for (const auto &order : item_orders(image, seen)) {
+      if (!probe(order, sure || existing || sum))
+        continue;
+      const int axis = order.front();
+      const bool different = axes.size() != 1 || axes.front() != axis;
+      // A sum can win even when small: ten steps on 96^3, 6 coils,
+      // 3 shots, 4 threads took 184 ms vs 330 ms whole. Override only
+      // the admission estimate, never the live vector count of the solve.
+      if ((!existing || (different && image[axis] > count)) &&
+          bind(true, sum ? std::numeric_limits<double>::infinity() : vectors))
+        return true;
+      break;
+    }
+  }
+  return existing && bind(false, vectors);
+}
+
+/// A single frame may benefit from reordering or a nested linear solve.
+/// Probe for such a layout only when this would change the decision.
+template <class Flat>
+bool direct_parts(bool frames, int64_t width, bool nested, bool card, bool admm, Flat flat) {
+  return !frames || width > 1 || nested || (card && !admm) || !flat();
 }
 
 /// Permutations of a volume into independent planes.  Keep coefficient
@@ -207,6 +257,31 @@ inline int64_t items(int64_t count, int64_t each, bool whole, bool brought, cons
 /// that some of them would wait in host memory and cross in every iteration.
 inline bool crowded(int64_t points, const Solve &s) {
   return s.card && s.budget > 0 && s.vectors * cost::COMPLEX * double(points) > double(s.budget);
+}
+
+/// Prefer a legal straight readout over moving the maps. A sum has
+/// already established a common order. For a single volume that would
+/// spill, admit every other independent axis in the usual priority.
+template <class Add, class Probe>
+void place_candidates(int axis, bool several, int64_t points, const Solve &solve,
+                      Add add, Probe probe) {
+  if (axis < 0 || axis >= 3 || points <= 0)
+    throw std::invalid_argument("invalid volume for place selection");
+  if (solve.card)
+    add(true);
+  add(false);
+  if (!several && crowded(points, solve))
+    for (const auto &order : volume_orders(3, {}, true))
+      if (order.front() != axis && !probe(order.front()))
+        break;
+}
+
+/// Price the first slab with launch costs. Subsequent slabs overlap
+/// submission, including the final full-width slab that starts early.
+inline double queued_product(int64_t places, int64_t width, double first, double queued) {
+  if (width <= 0 || places <= 0 || width > places)
+    throw std::invalid_argument("invalid queued slab width");
+  return first + ((places - 1) / width) * queued;
 }
 
 /// A solve on a card, one way or the other: seconds of its products, all places of the

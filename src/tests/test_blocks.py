@@ -1484,6 +1484,67 @@ def test_a_network_is_on_its_device_before_its_weights_are_recorded(monkeypatch)
     assert seen[:2] == [True, "recorded"]
 
 
+def test_native_training_limits_cover_whole_slabs_and_replay():
+    plan = _unrolled._call.extension().training_graphs
+    size, steps = 13 * 17 * 8, 5
+    for solves, network, card, frames, auto in itertools.product(
+        (False, True), repeat=5
+    ):
+        held = (7 if solves else 4) * size * steps
+        threshold = held * (8 if auto else 1)
+        for room in (0, threshold - 1, threshold, threshold + 29):
+            keep = room >= threshold
+            whole = card and not frames and (network or not solves) and keep
+            # 13 places at width 5 visit 0, 5 and 8. The middle part
+            # commits only three outputs but retains a full graph.
+            allowance = -1
+            if keep and not auto:
+                allowance = (room - held) // 3
+            if auto and not keep:
+                allowance = size * steps
+            budget = (lambda room=room: room) if auto else room
+            found = plan(
+                size, steps, solves, network, card, frames, budget, False, 13, 5
+            )
+            assert found == (held, keep, whole, allowance)
+
+    def query():
+        raise MemoryError("budget changed")
+
+    for solves, network, card, frames in itertools.product((False, True), repeat=4):
+        args = size, steps, solves, network, card, frames, query, True, 1, 1
+        if card and not frames and (network or not solves):
+            with pytest.raises(MemoryError, match="budget changed"):
+                plan(*args)
+        else:
+            assert plan(*args) is None
+    for count, width in ((0, 1), (10, 0), (1, 2)):
+        with pytest.raises(RuntimeError, match="slab"):
+            plan(size, steps, True, True, True, False, 0, False, count, width)
+    with pytest.raises(RuntimeError, match="byte count"):
+        plan(1 << 60, steps, True, False, False, False, 1, False, 13, 5)
+
+
+def test_native_training_rechecks_budget_before_recording(monkeypatch):
+    net = mr.Unrolled(mr.ISTBlock(P.L1(0.1), step=0.5), 3)
+    image = torch.empty(13, 17, dtype=torch.complex64)
+    parts = types.SimpleNamespace(b=image, like=image, count=13, size=5)
+    held = 4 * image.nbytes * net.iterations
+    room = iter([8 * held, 8 * held - 1])
+    monkeypatch.setattr(_stream, "budget", lambda _: next(room))
+    assert not net._rather_whole(parts)  # No host memory query in preview.
+    assert net._waiting(parts)[:3] == (held, True, False)
+    few = copy.copy(net)
+    assert not net._keeps(parts, few)
+    assert few.memory == image.nbytes * net.iterations
+    net.memory = held + 29
+    assert net._keeps(parts, few)
+    assert few.memory == 9
+    monkeypatch.setattr(_unrolled._call, "extension", lambda: None)
+    with pytest.raises(RuntimeError, match="rebuild the call extension"):
+        net._rather_whole(parts)
+
+
 def test_when_a_card_takes_a_gradient_of_the_whole_image(monkeypatch):
     """Where nothing is saved by parts whose graphs all wait."""
     from types import SimpleNamespace as Some

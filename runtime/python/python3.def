@@ -34,6 +34,7 @@ EXPORTS
     PyModule_AddObject
     PyModule_Create2
     PyObject_Call
+    PyObject_CallFunction
     PyObject_CallFunctionObjArgs
     PyObject_CallMethodObjArgs
     PyObject_CallNoArgs
