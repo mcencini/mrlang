@@ -16,7 +16,7 @@ import time
 
 import mrlang as mr
 import torch
-from mrlang import _composed
+from mrlang import _composed, _runtime
 
 
 def spokes(shape, seed):
@@ -61,10 +61,13 @@ def measured(run, x, repeats):
         times.append(time.perf_counter() - start)
     memory = None
     if card:
+        # What the passes work in is the driver's, and not in PyTorch's counts.
+        _runtime.release_scratch(x.device)
         before = torch.cuda.memory_allocated()
         torch.cuda.reset_peak_memory_stats()
         y = run(x)
         memory = torch.cuda.max_memory_allocated() - before - y.nbytes
+        memory += _runtime.release_scratch(x.device)
     return sorted(times)[len(times) // 2], memory
 
 
