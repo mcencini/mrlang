@@ -1771,12 +1771,14 @@ ms and 32 / 32 MiB, `admm` 244 / 277 ms and 64 / 72 MiB, `nmapg` 371 / 656 ms an
 MiB. The loops in PyTorch are left for devices without the module, and as the reference
 of the tests.
 
-On a card, `cg` and `admm` with an encoding of a complex image around which only the
+On a card, `cg`, `fista` and `admm` with an encoding of a complex image around which only the
 constraint to real images stands (`mr.RealImage`, or a phase inside the maps) solve on
 the whole image. The product is the encoding's own, and the step that takes `a q` off the
 residual drops the imaginary part (`Program::is_real` in `runtime/solvers.h`), so there is
 no pass before the product and none behind it, and its last store takes `<p, q>` with the
 differences of the prior. The search direction is real, so `<p, q>` needs no change.
+`fista` takes the real part in the sum behind the product, in the kernel's last store as
+well where that can take a proximal step (`real_part` in `runtime/layers.h`).
 Pairs of real numbers, half the size, stay where they save more than the two volumes
 around each of their products: with several priors, with duals in full precision, or under
 a budget set by hand.

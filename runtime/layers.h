@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -103,6 +104,19 @@ inline bool stepped(const Op &o, const Op &next, mrlang_point::Any<real> &one) {
   return next.kind == STEP && o.kind == SUM && o.dual < 0 && next.out == o.out &&
          next.size == o.size && next.prox->kind != PROX_HOST &&
          pointwise(*next.prox, next.t, o.size, one);
+}
+
+/// The real part as a step of one entry.
+inline mrlang_point::Any<real> real_part() {
+  return {mrlang_point::ABOVE, -std::numeric_limits<real>::max(), 0};
+}
+
+/// Whether the step `then`, behind the product for an image that is known to be real, can
+/// take the real part as well; and with it.
+inline bool takes_real_part(mrlang_point::Any<real> &then) {
+  if (then.kind == mrlang_point::CLAMP)
+    then = {mrlang_point::ABOVE, 0, 0};
+  return then.kind == mrlang_point::ABOVE;
 }
 
 /// The product `o` and the sum behind it as one, where the backend can, with the step `then`
@@ -732,10 +746,15 @@ template <class V> int64_t layer(V &v, Layer &f, Rooms &rooms, bool ahead = fals
       product.out = -1;
       const int64_t next = i + o.part;
       const bool first = rooms.meets(product, buffers), second = rooms.meets(f.ops[next], buffers);
-      const bool step = steps(next), third = step && rooms.meets(f.ops[next + 1], buffers);
+      bool step = steps(next);
+      const bool is_real = o.program->is_real;
+      if (is_real && !(step && takes_real_part(then)))
+        step = false, then = real_part(); // what steps behind it runs by itself
+      const bool third = step && rooms.meets(f.ops[next + 1], buffers);
       if (first || second || third)
         v.flush();
-      if (fused(v, o, f.ops[next], buffers, then)) {
+      const bool leap = f.ops[next].kind == LEAP; // has no place for the real part
+      if (!(is_real && leap) && fused(v, o, f.ops[next], buffers, then)) {
         i = next + step;
         continue;
       }
@@ -746,6 +765,11 @@ template <class V> int64_t layer(V &v, Layer &f, Rooms &rooms, bool ahead = fals
     case RUN:
       if (apply(v, *o.program, o.in[0], o.out))
         return -1;
+      if (o.program->is_real) {
+        const Sum<1> all{{static_cast<const cx *>(out)}, {1}};
+        v.with(real_part(),
+               [&](auto one) { v.assign(StepOf<Sum<1>, decltype(one)>{all, one}, out, o.size); });
+      }
       break;
     case SUM:
       if (o.terms == 0)

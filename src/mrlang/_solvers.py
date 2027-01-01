@@ -53,7 +53,7 @@ from ._autograd import (
 )
 from ._carried import WITHIN
 from ._field import Strained
-from ._linop import Gradient, LinearOperator, _product, real_images
+from ._linop import Gradient, LinearOperator, real_images
 from ._norms import above
 from ._real import Pairs, halved, in_complex, is_real, norm
 from ._rewrite import _plain
@@ -566,13 +566,24 @@ def _dropping(N):
     inside = N.__dict__.get("_inside")
     if inside is None:
         return None
-    made = _product(inside._factors())
-    made.__dict__ |= {
-        k: v for k, v in inside.__dict__.items() if k in ("_in_lines", "_whole")
-    }
-    made._kept.update(inside._kept)
-    made._is_real = True
+    # A mark of its own, as the operator serves complex images too; and the plans and
+    # trials of that operator.
+    made = object.__new__(type(inside))
+    made.__dict__ = inside.__dict__ | {"_is_real": True}
+    made._keeps = inside._kept
     return made
+
+
+def _without_constraint(normal, prior, b, x0):
+    """``normal`` for FISTA, without the passes of its own that keep a real image real
+    where the loop can do that (``_dropping``)."""
+    if b.device.type not in PAIRED or b.dtype != torch.complex64:
+        return normal
+    if not _stays_real(prior) or (N := _halved(normal, b.device)) is None:
+        return normal
+    if any(bool(v.imag.any()) for v in (b, x0) if v is not None):
+        return normal
+    return _dropping(N) or normal
 
 
 def _is_real(normal) -> bool:
@@ -584,7 +595,7 @@ def _stays_real(prior) -> bool:
     from . import priors as P
 
     known = P.TotalVariation, P.TotalGeneralizedVariation, P.Wavelet
-    return type(prior) in (*known, P.L1, P.L2, P.NonNegative)
+    return type(prior) in (*known, P.L1, P.L2, P.NonNegative, P.RealAbove)
 
 
 def _whole_or_pairs(priors, balance, b) -> bool:
@@ -1151,7 +1162,8 @@ def _run_fista(
 
         return _layout.solved(laid, turned, b, x0, monitor=monitor)
     if _native.library(b) is not None and _call.extension() is not None:
-        given = normal, b, prior, x0, steps, tol, check, pqr, monitor
+        N = _without_constraint(normal, prior, b, x0)
+        given = N, b, prior, x0, steps, tol, check, pqr, monitor
         placed = None
         if (
             ordered is not None
