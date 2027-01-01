@@ -674,6 +674,45 @@ def test_admm_solves_for_a_real_image_in_half_the_memory(kind, known, monkeypatc
             close(got, want, 1e-5 if halves == "0" else 1e-3)
 
 
+@pytest.mark.parametrize("kind", ["wavelet", "generalized"])
+def test_priors_that_take_no_pairs_solve_for_a_real_image_whole(kind, monkeypatch):
+    """Their steps look at whole entries, but keep a real image real."""
+    from mrlang import _real, _solvers
+
+    device = torch.get_default_device()
+    g = torch.Generator(device).manual_seed(5)
+    shape = (16, 16, 16)
+    maps = torch.randn(3, *shape, dtype=torch.complex64, generator=g)
+    mask = (torch.arange(16) % 4 < 2)[None, :, None].float().expand(16, 16, 1)
+    N = mr.Sense(maps, mask=mask, phase=torch.ones(shape) + 0j).N
+    if _real.halved(N, device) is None:
+        pytest.skip("the kernels of pairs are not installed")
+    b = N(torch.randn(shape, generator=g) + 0j)
+    axes = (-3, -2, -1)
+    if kind == "wavelet":
+        prior = mr.priors.Wavelet(axes, 0.3, randshift=False)
+    else:
+        prior = mr.priors.TotalGeneralizedVariation(axes, 0.3)
+    how = {"rho": 0.7, "iters": 8, "cg_iters": 3, "precond": None}
+    used, here = [], _solvers._dropping
+
+    def seen(*a):
+        used.append(here(*a))
+        return used[-1]
+
+    monkeypatch.setenv("MRLANG_PLACES", "0")
+    monkeypatch.setattr(_solvers, "_dropping", seen)
+    with torch.no_grad():
+        monkeypatch.setattr(_solvers, "PAIRED", ())
+        want = mr.admm(N, b, prior, **how)
+        assert not used
+        monkeypatch.setattr(_solvers, "PAIRED", (device.type,))
+        got = mr.admm(N, b, prior, **how)
+    assert len(used) == 1 and used[0] is not None
+    assert not got.imag.any()
+    close(got, want, 1e-3)
+
+
 def test_arrays_go_where_the_data_are_whatever_the_default_device(monkeypatch):
     """In ``with torch.device("cuda")`` data on the host are solved for there: here
     ``meta``, where an array made without a device has nothing in it."""
