@@ -91,6 +91,25 @@ PyObject *arrange_fits(arrange::Product product, arrange::Solve solve, int64_t a
     return nullptr;
   return object(arrange::fits(product, solve, asked, order));
 }
+PyObject *plan_frames(std::vector<int64_t> image, std::vector<int64_t> axes,
+                      std::vector<int64_t> shape, std::vector<int64_t> stride, int at,
+                      bool coupled, std::vector<int64_t> reads, bool whole, bool brought,
+                      arrange::Solve solve, int64_t asked) {
+  if (PyErr_Occurred())
+    return nullptr;
+  const auto points = mrlang::list::entries(shape);
+  if (!points || points > std::numeric_limits<int64_t>::max() / 8 || shape.empty() ||
+      shape[0] < 2 || solve.threads <= 0 || !(solve.vectors > 0))
+    return none();
+  auto size = arrange::items(shape[0], points / shape[0], whole, brought, solve, asked);
+  if (!size)
+    return none();
+  const auto p = Step::local_frames(image, axes, shape, stride, at, size, coupled, reads);
+  if (p.tile.image.empty())
+    return none();
+  return tuple(size, p.part, p.order, p.local, p.tile.image, p.tile.stride, p.tile.near).release();
+}
+
 PyObject *arrange_items(int64_t count, int64_t each, bool whole, bool brought,
                         arrange::Solve solve, int64_t asked) {
   if (PyErr_Occurred())

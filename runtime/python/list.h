@@ -330,6 +330,16 @@ PyObject *step_forward(Step &step, PyObject *needs, Flags lent, Flags reads) {
   return holder(compiled_type, step.forward(saved, lent, reads)).release();
 }
 
+PyObject *separate_frames(mrlang::list::Shape image, mrlang::list::Shape shape,
+                          mrlang::list::Shape stride, int at) {
+  if (PyErr_Occurred())
+    return nullptr;
+  const auto f = Step::separate(image, shape, stride, at);
+  if (f.axes.empty())
+    return none();
+  return tuple(f.axes, f.image, f.stride, f.at).release();
+}
+
 PyObject *frame_layout(mrlang::list::Shape shape, mrlang::list::Shape stride, int at,
                        int64_t size) {
   if (PyErr_Occurred())

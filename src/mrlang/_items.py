@@ -69,37 +69,29 @@ class Separate:
         #: Whether an operator is a sum, whose terms read the image once more each.
         self.summed = False
 
-    def apart(self, rest: tuple[int, ...]) -> None:
-        """Images with the axes ``rest`` behind the items, which the operator may have
-        as one: slices excited together and the coefficients of each."""
-        stride = self.stride[1:]
-        if rest == self.inner or list(stride) != sorted(stride, reverse=True):
-            return
-        before = math.prod(self.inner[: self.at])
-        at = [k for k in range(len(rest)) if math.prod(rest[:k]) == before]
-        # Every axis of the operator is one of these or several neighbours.
-        ends = {math.prod(rest[k:]) for k in range(len(rest) + 1)}
-        if not at or any(
-            math.prod(self.inner[k:]) not in ends for k in range(len(self.inner))
-        ):
-            return
-        joined, one, now = self.inner, self.one, self.at
+    def arrange(self, image: tuple[int, ...]) -> bool:
+        """Bind the frame operator to the native solver's chosen view."""
+        plan = getattr(extension(), "separate_frames", None)
+        if plan is None:
+            return False
+        layout = plan(image, self.shape, tuple(self.stride), self.at)
+        if layout is None:
+            return False
+        axes, shape, stride, at = layout
+        self.axes = tuple(axes)
+        if tuple(shape) != self.shape:
+            joined, one, now = self.inner, self.one, self.at
+            rest = tuple(shape[1:])
 
-        def split(first: int, size: int) -> LinearOperator:
-            some = (size,) if size else ()
-            into = *joined[:now], *some, *joined[now:]
-            lay = Reshape(into, (*rest[: at[-1]], *some, *rest[at[-1] :]))
-            return lay.H @ one(first, size) @ lay
+            def split(first: int, size: int) -> LinearOperator:
+                some = (size,) if size else ()
+                into = *joined[:now], *some, *joined[now:]
+                lay = Reshape(into, (*rest[:at], *some, *rest[at:]))
+                return lay.H @ one(first, size) @ lay
 
-        self.one, self.at, self.inner = split, at[-1], rest
-        view = torch.empty(rest, device="meta").stride()
-        # The items lie in front of some of the axes, and behind others.
-        step = self.stride[0]
-        near = [
-            s * self.count if s * n > step else s
-            for s, n in zip(view, rest, strict=True)
-        ]
-        self.shape, self.stride = (self.count, *rest), (step, *near)
+            self.one, self.at, self.inner = split, at, rest
+            self.shape, self.stride = tuple(shape), tuple(stride)
+        return True
 
     def view(self, x: torch.Tensor) -> torch.Tensor:
         """``x``, an image in one piece, with the items in front."""
@@ -295,19 +287,7 @@ def _separate(normal: LinearOperator) -> Separate | None:
         found = _of_blocks(core[0], view, len(shape))
     else:
         found = _of_product(core, view, len(shape))
-    if found is None or found.count < 2:
-        return None
-    # The axes of the image that the items are.
-    stride = torch.empty(shape, device="meta").stride()
-    least, most = found.stride[0], found.stride[0] * found.count
-    axes = [a for a, n in enumerate(shape) if n > 1 and least <= stride[a] < most]
-    if math.prod(shape[a] for a in axes) != found.count:
-        return None
-    if axes != list(range(axes[0], axes[-1] + 1)):
-        return None
-    found.axes = tuple(axes)
-    found.apart(tuple(n for a, n in enumerate(shape) if a not in axes))
-    return found
+    return found if found is not None and found.arrange(shape) else None
 
 
 def _of_blocks(op: _Block, view: torch.Tensor, rank: int) -> Separate | None:
@@ -527,32 +507,18 @@ def _pairs_of(maps: torch.Tensor, image) -> Coils:
     return made
 
 
-def without(prior, found: Separate):
-    """``prior`` on images without the axes of the items; None where it looks
-    along them, or that is not known."""
-    from ._places import _axes
-
-    axes, rank = _axes(prior), found.rank
-    if axes is None or any(a % rank in found.axes for a in axes):
-        return None
-    rest = [a for a in range(rank) if a not in found.axes]
-    other = prior.moved((*found.axes, *rest))
+def _bind_prior(prior, order, local):
+    """Apply the step's coordinate map to a known prior without mutating it."""
+    other = prior.moved(order)
     if other is None:
         return None
     for name in other._named:
-        if getattr(other, name) is not None:
-            less = tuple(a - len(found.axes) for a in getattr(other, name))
-            setattr(other, name, less)
-    return other
-
-
-def _beside(prior, at: int):
-    """A prior on several items: ``without`` its axes, on an image with one more,
-    the ``at``-th."""
-    other = copy.copy(prior)
-    for name in other._named:
-        if getattr(other, name) is not None:
-            setattr(other, name, tuple(a + (a >= at) for a in getattr(other, name)))
+        axes = getattr(other, name)
+        if axes is not None:
+            moved = tuple(local[order[a]] for a in axes)
+            if any(a < 0 for a in moved):
+                return None
+            setattr(other, name, moved)
     return other
 
 
@@ -806,16 +772,9 @@ def _planned(
 ) -> Items | None:
     from . import _places
 
-    if priors or terms:  # they know the image's axes, and those it has left
-        rest = tuple(n for a, n in enumerate(b.shape) if a not in found.axes)
-        # In their order too: two of one length may have changed places.
-        near = [s for s, n in zip(found.stride[1:], found.inner, strict=True) if n > 1]
-        if rest != found.inner or near != sorted(near, reverse=True):
-            return None
-    priors = [without(p, found) for p in priors]
-    if any(p is None for p in priors):
-        return None
-    if any(a in found.axes for g in terms for a in g.axes):
+    reads = _seen(priors, terms, b.dim())
+    plan = getattr(extension(), "plan_frames", None)
+    if reads is None or plan is None:
         return None
     card = device.type == "cuda"
     solve = card, torch.get_num_threads(), applications
@@ -823,23 +782,27 @@ def _planned(
     # A sum however small: 96^3, 6 coils, 3 shots with a phase each, 4 threads, ten
     # steps: 184 ms for 330 of the whole.
     most = math.inf if found.summed else float(vectors)
-    size = extension().items(
-        *(found.count, math.prod(found.inner), found.whole, found.few is not None),
-        *((*solve, most, budget), _places._asked()),
+    result = plan(
+        tuple(b.shape),
+        found.axes,
+        found.shape,
+        tuple(found.stride),
+        found.at,
+        bool(priors or terms),
+        tuple(sorted(reads)),
+        found.whole,
+        found.few is not None,
+        (*solve, most, budget),
+        _places._asked(),
     )
-    flat = _lying(found, size) if size else None
-    if flat is None:
+    if result is None:
         return None
-    if size > 1:
-        priors = [_beside(p, found.at) for p in priors]
-    inner, at = found.inner, found.at
-    part = inner if size == 1 else (*inner[:at], size, *inner[at:])
-    kept = [a for a in range(b.dim()) if a not in found.axes]
-    terms = [
-        Gradient(part, [a + (size > 1 and a >= at) for a in axes], g.scales)
-        for g in terms
-        for axes in ([kept.index(a) for a in g.axes],)
-    ]
+    size, part, order, local, image, far, near = result
+    flat = {"image": image, "far": far, "near": near}
+    priors = [_bind_prior(p, order, local) for p in priors]
+    if any(p is None for p in priors):
+        return None
+    terms = [Gradient(part, [local[a] for a in g.axes], g.scales) for g in terms]
     return Items(found, priors, b, device, size, applications, vectors, terms, flat)
 
 

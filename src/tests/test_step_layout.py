@@ -462,3 +462,93 @@ def test_device_list_before_pairing(shape, order):
             run = step.forward(None, (True,), (True,))
             run.linear_solve(0.1, 1, False, False)
             run.begin(0.0)
+
+
+def test_frame_axis_provenance():
+    """Unjoin only boundaries that really exist in the source image."""
+    import itertools
+    import math
+
+    from mrlang._call import extension
+
+    separate = extension().separate_frames
+    for image in ((2, 3, 5, 7), (3, 1, 5, 2), (7, 2, 3, 5, 2)):
+        x = torch.arange(math.prod(image)).view(image)
+        for start in range(len(image)):
+            for stop in range(start + 1, len(image) + 1):
+                joined = x.flatten(start, stop - 1)
+                for order in itertools.permutations(range(joined.ndim)):
+                    v = joined.permute(order)
+                    source = order[0]
+                    span = (
+                        list(range(start, stop))
+                        if source == start
+                        else [source if source < start else source + stop - start - 1]
+                    )
+                    axes = [a for a in span if image[a] != 1]
+                    layout = separate(image, tuple(v.shape), v.stride(), source)
+                    if not axes or axes[-1] - axes[0] + 1 != len(axes):
+                        assert layout is None
+                        continue
+                    chosen, shape, stride, at = layout
+                    assert list(chosen) == axes
+                    assert 0 <= at < len(shape)
+                    got = x.as_strided(shape, stride)
+                    assert (
+                        torch.equal(got.flatten(1), v.flatten(1))
+                        if v.ndim > 1
+                        else torch.equal(got.flatten(), v)
+                    )
+    # A frame axis crossing only part of an original dimension, an
+    # overlapping view, a count mismatch or a bad insertion position.
+    for shape, stride, at in (
+        ((2, 6), (6, 1), 0),
+        ((3, 4), (1, 1), 0),
+        ((3, 5), (5, 1), 0),
+        ((3, 4), (4, 1), 2),
+    ):
+        assert separate((3, 4), shape, stride, at) is None
+
+
+def test_frame_dependencies_share_the_carry_order():
+    plan = _call.extension().plan_frames
+
+    def choose(reads=(), stride=(3, 18, 1), axes=(1,), coupled=True, grouped=True):
+        return plan(
+            (3, 6, 3),
+            axes,
+            (6, 3, 3),
+            stride,
+            1,
+            coupled,
+            reads,
+            grouped,
+            False,
+            (False, 4, 10, 4.0, 0),
+            2,
+        )
+
+    assert choose((1,)) is None
+    assert choose((0, 2), (3, 1, 18)) is None
+    assert choose((), (3, 1, 18), coupled=False) is not None
+    assert choose(axes=(1, 1)) is None
+    assert choose(axes=(2,)) is None
+    assert (
+        plan(
+            (6, 6),
+            (0,),
+            (6, 6),
+            (1, 6),
+            0,
+            False,
+            (),
+            True,
+            False,
+            (False, 4, 10, 4.0, 0),
+            2,
+        )
+        is None
+    )
+    assert choose(reads=(3,)) is None
+    assert choose((0, 2))[:4] == (2, (3, 2, 3), (1, 0, 2), (0, -2, 2))
+    assert choose((0, 2), grouped=False)[:4] == (1, (3, 3), (1, 0, 2), (0, -2, 1))
