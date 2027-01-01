@@ -134,8 +134,8 @@ def main():
         return one(args)
     for case in CASES:
         again = [sys.executable, __file__, *sys.argv[1:], "--case", case]
-        ran = subprocess.run(again, capture_output=True, text=True)
-        said = (ran.stdout if ran.returncode == 0 else ran.stderr).strip()
+        ran = subprocess.run(again, stdout=subprocess.PIPE, text=True, check=True)
+        said = ran.stdout.strip()
         print(f"{case} | {said.splitlines()[-1]}", flush=True)
 
 

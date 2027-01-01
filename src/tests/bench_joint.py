@@ -22,7 +22,16 @@ import sys
 import time
 
 import torch
-from bench_motion import SHAPE, VOXEL, measured, memory, poses, scene, shots
+from bench_motion import (
+    SHAPE,
+    VOXEL,
+    measured,
+    memory,
+    poses,
+    scene,
+    shots,
+    start_cpu_peak,
+)
 from card_memory import Taken
 
 
@@ -41,16 +50,17 @@ def once(f, device):
         gc.collect()
         _runtime.release_scratch()
         ctypes.CDLL(None).malloc_trim(0)
-        with open("/proc/self/clear_refs", "w") as clear:
-            clear.write("5")
-        base = memory("VmRSS")
+        base = start_cpu_peak()
     start = time.perf_counter()
     f()
     if cuda:
         torch.cuda.synchronize()
     spent = time.perf_counter() - start
     peak = torch.cuda.max_memory_allocated() / 2**20 if cuda else memory("VmHWM")
-    return {"s": round(spent, 2), "added MiB": round(peak - base)}
+    return {
+        "s": round(spent, 2),
+        "added MiB": None if base is None else round(peak - base),
+    }
 
 
 def problem(args):
