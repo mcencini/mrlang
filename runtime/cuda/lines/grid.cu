@@ -96,7 +96,9 @@ bool grid_of(const size_t* n, const int64_t* N, const unsigned* touched, Grid* a
 	return true;
 }
 
-static const MrlangSamples* given = nullptr;
+/* Like the stream in support.cu, this one-shot descriptor belongs to the
+ * submitting thread. Another caller can publish before this one launches. */
+static thread_local const MrlangSamples* given = nullptr;
 
 const MrlangSamples* samples_given(void)
 {

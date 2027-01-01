@@ -107,11 +107,24 @@ class Scan:
         return out.reshape(*samples.shape[:-1], *self.spatial)
 
     def run(
-        self, built, op, x, threads=32, slabs=0, add=None, ends=None, refused=False
+        self,
+        built,
+        op,
+        x,
+        threads=32,
+        slabs=0,
+        add=None,
+        ends=None,
+        refused=False,
+        *,
+        scratch=None,
+        output=None,
+        published=None,
+        token=None,
     ):
         """What a kernel makes of ``x``, and the calls of the samples' side."""
         lib, weights = built(op)
-        p, calls = self.plan.points, []
+        p, calls, streams = self.plan.points, [], []
 
         def with_row(row, each):
             p.row, p.each = row, each
@@ -119,11 +132,17 @@ class Scan:
 
         def gather(_, w, row, each, grid, samples, more, stream):
             calls.append("gather")
+            streams.append(stream)
+            if refused:  # no writes through deliberately overlapping buffers
+                return 1
             at = [ctypes.c_void_p(a) for a in (w, grid, samples)]
             return not self.lib.points_gather(with_row(row, each), *at, more, 1)
 
         def spread(_, w, row, each, samples, grid, stream):
             calls.append("spread")
+            streams.append(stream)
+            if refused:  # no writes through deliberately overlapping buffers
+                return 1
             at = [ctypes.c_void_p(a) for a in (w, samples, grid)]
             return not self.lib.points_spread(with_row(row, each), *at, 1)
 
@@ -136,19 +155,28 @@ class Scan:
             self.fine,
             None if self.touched is None else self.touched.ctypes.data,
             grid.data_ptr(),
-            between.data_ptr(),
+            (between if scratch is None else scratch).data_ptr(),
         )
         args = []
         for w in map(resolved, weights):
             args += _memref(w) if torch.is_tensor(w) else [ctypes.c_int64(int(w))]
         y = self.noise(*op.oshape) if add is None else add.clone()
+        if output is not None:
+            y = output
+        if token is not None:
+            lib.mrlang_lines_stream(ctypes.c_void_p(token))
         lib.mrlang_lines_samples(ctypes.byref(given))
         if ends is not None:
             lib.mrlang_lines_ends(ctypes.byref(ends))
         for what, value in ((0, threads), (5, slabs), (6, int(add is not None))):
             lib.mrlang_lines_tune(what, value)
         x = x.contiguous()
+        if published is not None:
+            published()
         assert lib.k(*_memref(x), *args, *_memref(y)) == int(refused)
+        if token is not None:
+            assert streams == [token] * len(calls)
+            lib.mrlang_lines_stream(None)
         lib.mrlang_lines_tune(6, 0)
         return y, calls
 
@@ -602,3 +630,72 @@ def test_standalone_sample_pass(tmp_path):
 
             _, calls = scan.run(bad_rows, op, x, refused=True)
             assert not calls
+
+            # Writes must not overlap any live input or the other destination.
+            # Even an offset of one element matters. No clear or callback on refusal.
+            shared = scan.noise(x.numel() + math.prod(op.oshape))
+            saved = shared.clone()
+            src = shared[: x.numel()].view_as(x)
+            dst = shared[x.numel() :].view(op.oshape)
+            overlap = shared[x.numel() - 1 : -1].view(op.oshape)
+            for scratch, output in (
+                (None, overlap),
+                (src.flatten()[1:], dst),
+                (dst.flatten()[1:], dst),
+                (A.rows, dst),
+                (B.weights, dst),
+            ):
+                _, calls = scan.run(
+                    built, op, src, refused=True, scratch=scratch, output=output
+                )
+                assert not calls and torch.equal(saved, shared)
+
+            # Adjacent views in one allocation are valid. Scale each complete
+            # coil independently and check each, including the much smaller one.
+            scale = torch.tensor([2.0**30, 2.0**-30])
+            src.copy_(x * scale.reshape(coils, 1, 1, 1, 1))
+            got, _ = scan.run(built, op, src, output=dst)
+            for i_coil in range(coils):
+                expected = ref[i_coil].reshape_as(got[i_coil]) * scale[i_coil]
+                assert off(got[i_coil], expected) < 3e-4
+
+            # A second producer submits between publication and consumption.
+            # Serialize the *host emulator*, which shares block state, and
+            # require each launch to see its own samples, stream and add flag.
+            from concurrent.futures import ThreadPoolExecutor
+
+            def interrupt(op=op, x=x, ref=ref):
+                with ThreadPoolExecutor(1) as pool:
+                    y, calls = pool.submit(scan.run, built, op, x, token=17).result()
+                    assert calls == (["gather"] * 2 + ["spread"] * 3) * coils
+                    assert off(y, ref.reshape_as(y)) < 3e-4
+
+            initial = scan.noise(*op.oshape)
+            y, calls = scan.run(
+                built, op, x, add=initial, token=19, published=interrupt
+            )
+            assert calls == (["gather"] * 2 + ["spread"] * 3) * coils
+            assert off(y, initial + ref.reshape_as(y)) < 3e-4
+
+
+def test_reentrant_grid_arguments(monkeypatch):
+    """Preparing the next launch cannot overwrite a pending launch's memrefs."""
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(torch.cuda, "device", lambda _: nullcontext())
+    calls = []
+    kernel = object.__new__(_gridded._Kernel)
+    kernel.words, kernel.at = [0, 0, 57, 0, 0], 3
+    kernel.run = lambda token, *args: calls.append((token, *args)) or True
+    outer, inner = (torch.empty(2), torch.empty(2)), (torch.empty(3), torch.empty(3))
+
+    def submitting(_):
+        kernel(SimpleNamespace(between=lambda _: (2, [])), *inner)
+        return 1, []
+
+    kernel(SimpleNamespace(between=submitting), *outer)
+    assert calls == [
+        (token, x.data_ptr(), x.data_ptr(), 57, out.data_ptr(), out.data_ptr())
+        for token, (x, out) in [(2, inner), (1, outer)]
+    ]

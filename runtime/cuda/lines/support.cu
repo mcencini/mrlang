@@ -238,15 +238,15 @@ void timed(const Asked& a)
 	w.under_way = false;
 }
 
-static Tune tuned = { 0, 0, 0, 0, 0, 0, 0 };
+static thread_local Tune tuned = { 0, 0, 0, 0, 0, 0, 0 };
 
 Tune& tune(void) { return tuned; }
 
-static unsigned spent = 0;
+static thread_local unsigned spent = 0;
 
 unsigned& spending(void) { return spent; }
 
-static unsigned questioned = 0;
+static thread_local unsigned questioned = 0;
 
 unsigned& query(void) { return questioned; }
 
