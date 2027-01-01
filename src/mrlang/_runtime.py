@@ -13,6 +13,7 @@ import os
 import pathlib
 import platform
 import sys
+import tempfile
 import time
 from collections.abc import MutableMapping
 
@@ -812,19 +813,67 @@ def _jit(text: str, even: bool, kind: str):
     )
     cache.mkdir(parents=True, exist_ok=True)
     path = cache / f"{name}_{kind}{_SUFFIX}"
-    if not (leveled(path, cpu_level()) if kind == "cpu" else path).is_file():
-        build_library([(text, even)], kind, path, levels=(cpu_level(),))
-        _JIT_COMPILES += 1
-        limit = int(os.environ.get("MRLANG_CACHE_KERNELS", "256"))
-        files = sorted(
-            cache.glob(f"mrlang_k_*{_SUFFIX}"), key=lambda p: p.stat().st_atime
-        )
-        for old in files[: max(0, len(files) - limit)]:
-            old.unlink(missing_ok=True)
-    key = str(leveled(path, cpu_level()) if kind == "cpu" else path)
-    if key not in _JIT:
-        _JIT[key] = ctypes.CDLL(key)
+    target = leveled(path, cpu_level()) if kind == "cpu" else path
+    key = str(target)
+    if key in _JIT:
+        return getattr(_JIT[key], name)
+
+    # Load hits while eviction is excluded. Misses build in their own
+    # directories so expensive compilations can run in parallel, even
+    # within the same process (the linker uses PID-based output names).
+    with _jit_publication(cache):
+        if key not in _JIT and target.is_file():
+            _JIT[key] = ctypes.CDLL(key)
+        if key in _JIT:
+            return getattr(_JIT[key], name)
+
+    with tempfile.TemporaryDirectory(dir=cache) as tmp:
+        output = pathlib.Path(tmp) / path.name
+        if _SUFFIX == ".dll":
+            import shutil
+
+            implib = leveled(cache / f"runtime_{kind}.lib", cpu_level())
+            shutil.copyfile(implib, output.parent / implib.name)
+        build_library([(text, even)], kind, output, levels=(cpu_level(),))
+        with _jit_publication(cache):
+            _JIT_COMPILES += 1
+            if key not in _JIT:
+                if not target.is_file():
+                    (output.parent / target.name).replace(target)
+                _JIT[key] = ctypes.CDLL(key)
+                limit = int(os.environ.get("MRLANG_CACHE_KERNELS", "256"))
+                _trim_jit(cache, max(0, limit))
     return getattr(_JIT[key], name)
+
+
+@contextlib.contextmanager
+def _jit_publication(cache):
+    # Already mapped libraries remain callable after unlink on POSIX.
+    with (cache / ".jit.lock").open("a+b") as guard:
+        if sys.platform == "win32":
+            import msvcrt
+
+            guard.seek(0)
+            msvcrt.locking(guard.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(guard, fcntl.LOCK_EX)
+        yield
+
+
+def _trim_jit(cache, limit):
+    files = []
+    for path in cache.glob(f"mrlang_k_*{_SUFFIX}"):
+        with contextlib.suppress(FileNotFoundError):
+            files.append((path.stat().st_atime_ns, path))
+    for _, old in sorted(files)[: max(0, len(files) - limit)]:
+        try:
+            old.unlink(missing_ok=True)
+        except PermissionError:
+            if sys.platform != "win32":
+                raise
+            # A loaded DLL stays locked until the last consumer exits.
 
 
 def _libraries(kind: str, double: bool) -> list[ctypes.CDLL]:
