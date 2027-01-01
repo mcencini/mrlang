@@ -37,6 +37,10 @@ int64_t launched() { return cudaGetLastError() == cudaSuccess ? 0 : 1; }
 extern "C" __attribute__((visibility("default"))) int64_t mrlang_cuda_draws(const Draw *given,
                                                                             int32_t back,
                                                                             void *queue) {
+  if (!given || !valid(*given, back) || given->places() > int64_t(INT32_MAX) * WIDTH)
+    return 1;
+  if (!given->places())
+    return 0;
   k_draws<<<blocks(given->places()), WIDTH, 0, static_cast<cudaStream_t>(queue)>>>(
       *given, key_of(*given), back);
   return launched();
@@ -45,6 +49,8 @@ extern "C" __attribute__((visibility("default"))) int64_t mrlang_cuda_draws(cons
 extern "C" __attribute__((visibility("default"))) int64_t mrlang_cuda_moments(const Sums *given,
                                                                               int32_t way,
                                                                               void *queue) {
+  if (!given || !valid(*given, way) || given->voxels > int64_t(INT32_MAX) * WIDTH)
+    return 1;
   k_moments<<<blocks(given->voxels), WIDTH, 0, static_cast<cudaStream_t>(queue)>>>(*given, way);
   return launched();
 }

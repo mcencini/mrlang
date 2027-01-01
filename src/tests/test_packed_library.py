@@ -162,10 +162,10 @@ def test_no_kernel_asks_for_a_newer_card_than_it_is_written_for(monkeypatch):
     old = b".target sm_60\n ld.relaxed.gpu.global.v2.f32 {a, b}, [c];"
     assert build_lines.too_new(old) == "ld.relaxed.gpu.global.v2.f32"
     assert not build_lines.too_new(old.replace(b"sm_60", b"sm_70"))
-    folder = _runtime._KERNEL_DIR
-    for path in [*folder.glob("*_cuda.so"), *folder.glob("*_cuda.so.xz")]:
-        text = lzma.open(path).read() if path.suffix == ".xz" else path.read_bytes()
-        assert not build_lines.too_new(text), path.name
+    # Installed cards live in two separate distributions. Checking only
+    # mrlang/_kernels silently misses every shipped CUDA library.
+    for path in _runtime.card_libraries():
+        assert not build_lines.too_new(path.read_bytes()), path.name
 
 
 def test_windows_is_told_all_that_line_kernels_call(monkeypatch):
@@ -213,7 +213,9 @@ def test_a_process_shares_nothing_of_our_c_plus_plus_library():
     """A symbol marked unique is one for a whole process, however a library is opened:
     NVIDIA's cuDNN took those of ours and crashed."""
     folder = pathlib.Path(_runtime._KERNEL_DIR)
-    libraries = sorted(folder.glob("*_cpu*.so"))
+    cpu = {p.name.removesuffix(".xz") for p in folder.glob("*_cpu*.so*")}
+    libraries = [_packed.unpacked(folder / n) for n in sorted(cpu) if n.endswith(".so")]
+    libraries += _runtime.card_libraries()
     if not libraries:
         pytest.skip("no libraries of ELF here")
     for path in libraries:

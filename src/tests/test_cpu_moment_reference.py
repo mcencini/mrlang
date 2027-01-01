@@ -248,3 +248,121 @@ def test_descriptor_limits(monkeypatch):
     monkeypatch.setattr(u, "REPLICAS", 1)
     with pytest.raises(ValueError, match="sources"):
         u.covariance(unreachable, source, source)
+
+
+def test_moment_partition_guards(monkeypatch):
+    x = torch.zeros(4, 3, 5)
+    source = u.Noisy(x, coils=torch.eye(4))
+    outputs = u._Outputs([x, x], 3, True)
+    centred = u._Moments(outputs, x.device, True)
+    centred.add([x, x])
+    wrong = u._Moments(outputs, x.device, False)
+    wrong.add([x, x])
+    other = u._Moments(u._Outputs([x, x], 3, False), x.device, True)
+    other.add([x, x])
+
+    def unreachable(*args):
+        pytest.fail("invalid descriptors must not reach a native launch")
+
+    monkeypatch.setattr(u, "_launch", unreachable)
+    for first, count in [(-1, 1), (4, 1), (1, 4), (2**64, 1), (0, 2**64)]:
+        with pytest.raises(ValueError, match="partition"):
+            source._drawn(0, 0, 0).part(first, count)
+    with pytest.raises(ValueError, match="partition"):
+        source._back(x[:2])
+    with pytest.raises(ValueError, match="noise buffer"):
+        source._back(x.double())
+    for bad in (centred, wrong, other):
+        with pytest.raises(ValueError, match="partitions"):
+            centred.merge(bad)
+    with pytest.raises(ValueError, match="other shapes"):
+        centred.add([x.double(), x])
+    outputs.pairs[1] = (0, 2)
+    with pytest.raises(ValueError, match="pair outside"):
+        u._Moments(outputs, x.device, True)
+
+
+def test_native_moment_owners_follow_the_consumer_stream(monkeypatch):
+    """Trace real descriptor construction without launching device work.
+    In a merge the other sums and means are separate borrowed pointers."""
+    import contextlib
+    import ctypes
+    from types import SimpleNamespace
+
+    x = torch.ones(3, 4)
+    source = u.Noisy(x, x, torch.eye(3))
+    outputs = u._Outputs([x], 2, True)
+    left, right = (u._Moments(outputs, x.device, True) for _ in range(2))
+    stream = SimpleNamespace(cuda_stream=42)
+    launch = u._launch
+    seen, queued = set(), []
+
+    def record(tensor, queue):
+        assert queue is stream
+        seen.add(tensor.data_ptr())
+
+    def raw(given, way, queue):
+        d = ctypes.cast(given, ctypes.POINTER(u._Sums)).contents
+        assert queue == 42
+        required = {d.v[0], d.mean, d.sum, d.pairs}
+        if way == u.MERGE:
+            required.add(d.other)
+        assert required == seen
+        seen.clear()
+        queued.append(way)
+        return 0
+
+    def draw(given, _back, queue):
+        d = ctypes.cast(given, ctypes.POINTER(u._Draw)).contents
+        assert queue == 42 and seen == {d.out, d.scale, d.factor}
+        seen.clear()
+        queued.append("draw")
+        return 0
+
+    def on_card(entry, _device, problem, way):
+        launch(entry, torch.device("cuda", 0), problem, way)
+
+    lib = SimpleNamespace(mrlang_cuda_draws=draw, mrlang_cuda_moments=raw)
+    monkeypatch.setattr(u, "moments_library", lambda _: lib)
+    monkeypatch.setattr(u, "_launch", on_card)
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda _: True))
+    monkeypatch.setattr(torch.Tensor, "record_stream", record)
+    monkeypatch.setattr(torch.cuda, "device", contextlib.nullcontext)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: stream)
+    source.draw(0, 0, 0)
+    left.add([x])
+    right.add([x])
+    left.merge(right)
+    assert queued == ["draw", u.CENTRED, u.CENTRED, u.MERGE]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs physical CUDA streams")
+def test_moment_consumers_keep_other_streams_allocations():
+    """Order the producer explicitly and release its storage immediately
+    after enqueue. Further allocations on that producer must not reuse it
+    before the last native consumer finishes."""
+    producer, consumer = torch.cuda.Stream(), torch.cuda.Stream()
+    shape = (4, 65539)
+    with torch.cuda.stream(producer):
+        a = torch.full(shape, 2.0, device="cuda")
+        scale = torch.full_like(a, 0.125)
+        source = u.Noisy(a, scale, torch.eye(4, device="cuda"))
+        expected = source.draw(11, 0, 3)
+        outputs = u._Outputs([a], 2, True)
+        other = u._Moments(outputs, a.device, True)
+        other.add([a])
+    consumer.wait_stream(producer)
+    with torch.cuda.stream(consumer):
+        sampled = source.draw(11, 0, 3)
+        here = u._Moments(outputs, a.device, True)
+        here.add([torch.zeros_like(a)])
+        here.merge(other)
+        result = here.maps()
+    del source, scale, a, other
+    with torch.cuda.stream(producer):
+        scratch = [torch.full(shape, -7.0, device="cuda") for _ in range(8)]
+    consumer.synchronize()
+    producer.synchronize()
+    assert torch.equal(expected, sampled)
+    assert result.eq(2).all()
+    del scratch

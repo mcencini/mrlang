@@ -1002,6 +1002,8 @@ PyMethodDef functions[] = {
     answers<mrlang::cost::by_sets>("by_sets", "by_sets(spatial, whole, library): nanoseconds"),
     answers<mrlang::cost::by_lines>("by_lines", "by_lines(spatial, lengths, library): "
                                                 "nanoseconds"),
+    python<uncertainty_plan>("uncertainty_plan", "cost of pullbacks and streamed moments"),
+    answers<mrlang::budget::draw_parts>("draw_parts", "indexed sources under one draw budget"),
     answers<mrlang::budget::allowed>("allowed", "allowed(free, own, headroom, asked or -1): bytes"),
     answers<mrlang::budget::waiting>("waiting", "waiting(vectors, parts, one, room, need): how "
                                                 "many of a solver's arrays wait on the host"),

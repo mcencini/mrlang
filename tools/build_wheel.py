@@ -171,6 +171,10 @@ def main() -> None:
                 elif path.name.endswith("_cuda.so.xz"):  # of a checkout
                     # Always the packed one: a library beside it may be older.
                     shutil.copy(path, cards[path.name.startswith(SECOND)] / path.name)
+                elif path.name.endswith(f"{suffix}.xz"):
+                    # CPU artifacts may already be packed too. An unpacked
+                    # cache beside them may be stale and is skipped below.
+                    shutil.copy(path, kernels / path.name)
                 elif path.suffix == suffix and not packed:
                     put(path, kernels)
                 elif path.name.startswith("LICENSE"):

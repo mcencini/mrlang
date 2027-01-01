@@ -100,6 +100,11 @@ MRLANG_HD uint64_t key_of(const Draw &d) {
   return uint64_t(k.x[0]) << 32 | k.x[1];
 }
 
+/// One counter word for each pair of channels. valid(Draw) checks both fields.
+MRLANG_HD uint64_t counter_word(uint64_t number, int k) {
+  return number << 20 | uint64_t(k / 2);
+}
+
 /// The channels of a place that are asked for, each a sum over those before it.
 MRLANG_HD void draw_place(const Draw &d, uint64_t key, int64_t place) {
   const int last = d.first + d.channels;
@@ -110,7 +115,7 @@ MRLANG_HD void draw_place(const Draw &d, uint64_t key, int64_t place) {
   for (int k = d.factor ? 0 : d.first; k < last; ++k) {
     // Two channels share the bits of one call.
     if (k % 2 == 0 || (k == d.first && !d.factor))
-      bits = philox(key, uint64_t(place + d.from), d.number << 20 | uint64_t(k / 2));
+      bits = philox(key, uint64_t(place + d.from), counter_word(d.number, k));
     const Complex<float> z = normal(bits.x[k % 2 * 2], bits.x[k % 2 * 2 + 1]);
     const float y = d.parts == 2 ? z.y : 0.f;
     for (int c = d.factor && k < d.first ? d.first : k; c < (d.factor ? last : k + 1); ++c) {
@@ -148,6 +153,51 @@ MRLANG_HD void back_place(const Draw &d, int64_t place) {
 }
 
 enum Way : int32_t { PRODUCTS, CENTRED, MERGE };
+
+// Host checks shared by the CPU and CUDA ABIs. The caller owns storage
+// covering the declared shapes. No byte offset may overflow signed int64.
+constexpr int64_t MAX_FLOATS = INT64_MAX / sizeof(float);
+
+inline bool take(int64_t index, int64_t step, int64_t &room) {
+  if (step < 0 || (index && step > room / index))
+    return false;
+  room -= index * step;
+  return true;
+}
+
+inline bool valid(const Draw &d, int32_t back) {
+  if ((back != 0 && back != 1) || d.outer < 0 || d.inner < 0 || d.from < 0 ||
+      d.C <= 0 || d.C > (d.factor ? 32768 : 1 << 21) || d.channels <= 0 ||
+      d.first < 0 || d.first > d.C - d.channels || (back && d.channels != d.C) ||
+      (d.parts != 1 && d.parts != 2) || d.number >= (uint64_t(1) << 44))
+    return false;
+  if (!d.outer || !d.inner)
+    return true;
+  if (!d.out || d.outer > MAX_FLOATS / d.inner / d.channels / d.parts ||
+      d.from > INT64_MAX - d.places())
+    return false;
+  if (!d.scale)
+    return true;
+  int64_t room = MAX_FLOATS - 1;
+  return take((d.from + d.places() - 1) / d.inner, d.step[0], room) &&
+         take(d.first + d.channels - 1, d.step[1], room) &&
+         take(d.inner - 1, d.step[2], room);
+}
+
+inline bool valid(const Sums &s, int32_t way) {
+  if (way < PRODUCTS || way > MERGE || s.outputs < 1 || s.outputs > OUTPUTS ||
+      s.count < 1 || s.count > OUTPUTS * (OUTPUTS + 1) / 2 || s.voxels <= 0 ||
+      s.voxels > MAX_FLOATS / s.count || s.voxels > MAX_FLOATS / s.outputs ||
+      !s.sum || !s.pairs || (way != PRODUCTS && !s.mean) || (way == MERGE && !s.other) ||
+      !(s.before >= 0 && s.more > 0 && s.before + s.more <= double(uint64_t(1) << 44)))
+    return false;
+  for (int i = 0; i < s.outputs; ++i) {
+    int64_t room = MAX_FLOATS - 1;
+    if (!s.v[i] || !take(s.voxels - 1, s.step[i], room))
+      return false;
+  }
+  return true;
+}
 
 MRLANG_HD void add_voxel(const Sums &s, int32_t way, int64_t x) {
   float d[OUTPUTS];
