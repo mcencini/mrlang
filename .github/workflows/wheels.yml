@@ -535,6 +535,9 @@ jobs:
           (cd /tmp && python check_wheel.py)
           pip install "$(ls dist/mrlang-*.whl)[cuda]" dist/mrlang_cuda*.whl
           cd /tmp && python check_wheel.py
+          if [ "${{ matrix.part }}" = 0 ]; then
+            python -I /tmp/repo/tools/check_precision_cuda.py --distribution
+          fi
           pip install numpy pytest
           cd /tmp/repo/src/tests && python -m pytest -q -rs --durations=20 -p no:cacheprovider \
             $(ls test_*.py | awk 'NR % 4 == ${{ matrix.part }}')
