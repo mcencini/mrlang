@@ -105,3 +105,37 @@ def test_shape_and_storage_guards(device):
         with pytest.raises(ValueError):
             screen.match(x.cfloat().to(device))
     assert padded(torch.ones(1, 62)).shape == (1, 64)
+
+
+def test_wide_arithmetic_preserves_independent_matmul_controls():
+    backend = torch.backends.cuda.matmul
+    if not hasattr(backend, "allow_fp16_reduced_precision_reduction_split_k"):
+        pytest.skip("this PyTorch has no independent split-K setting")
+    names = [f"allow_{fmt}_reduced_precision_reduction" for fmt in ("fp16", "bf16")]
+
+    def reductions():
+        return [(getattr(backend, n), getattr(backend, n + "_split_k")) for n in names]
+
+    saved = reductions()
+    precision, accumulation = backend.fp32_precision, backend.allow_fp16_accumulation
+    try:
+        backend.fp32_precision = "tf32"
+        backend.allow_fp16_accumulation = True
+        setattr(backend, names[0], (False, False))
+        setattr(backend, names[1], (True, True))
+        with pytest.raises(RuntimeError, match="abort"), torch.autocast("cpu"):
+            with arithmetic():
+                assert backend.fp32_precision == "ieee"
+                assert not backend.allow_fp16_accumulation
+                assert reductions() == [(False, False), (False, True)]
+                x = torch.eye(32)
+                assert contract(x, x).dtype == torch.float32
+                raise RuntimeError("abort")
+        assert backend.fp32_precision == "tf32"
+        assert backend.allow_fp16_accumulation
+        assert reductions() == [(False, False), (True, True)]
+    finally:
+        backend.fp32_precision = precision
+        backend.allow_fp16_accumulation = accumulation
+        for n, value in zip(names, saved, strict=True):
+            setattr(backend, n, value)
