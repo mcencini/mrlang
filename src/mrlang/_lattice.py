@@ -640,7 +640,9 @@ def stand_in(op: LinearOperator, device: torch.device, dtype=torch.complex64):
     if (gridded := ("gridded", device)) not in op._kept:
         from . import _gridded
 
-        op._kept[gridded] = _gridded.whole(op, device)
+        made = op._kept[gridded] = _gridded.whole(op, device)
+        if made is not None:  # it stands in for itself, or each look makes another
+            made._kept.update({gridded: None, ("short", device): None})
     if op._kept[gridded] is not None:
         return op._kept[gridded]
     if (filters := _of_pairs(op, device)) is not None:

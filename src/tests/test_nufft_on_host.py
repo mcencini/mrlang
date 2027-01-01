@@ -6,6 +6,7 @@ import ctypes
 import math
 import re
 import sys
+import threading
 
 import card_on_host
 import numpy as np
@@ -244,6 +245,76 @@ def test_forward_reads_the_exact_sum(lib, modes, sigma, tolerance, error):
             coils,
         )
         assert off(out - add * there, exact) < error
+
+
+@pytest.mark.parametrize("modes", [(18, 13), (16, 24), (12, 9, 14)])
+@pytest.mark.parametrize("weighted", [False, True])
+def test_passes_with_the_cards_samples(lib, modes, weighted):
+    """The general passes around these kernels, and with the transform of the kernel as
+    cuFINUFFT gives it: signs that take k = 0 to the middle of the grid, where the
+    centred transform of the passes has it already.  Samples were read half a grid off.
+    """
+    import mrlang as mr
+    import torch
+    from mrlang import _composed, _nufft
+
+    rng = np.random.default_rng(3)
+    plan = Plan(modes, positions(rng, len(modes)), 1.25, 1e-3)
+    spatial, count = modes[::-1], plan.k.shape[1]
+    traj = np.stack([x * n / (2 * np.pi) for x, n in zip(plan.k, modes, strict=True)])
+    maps, weights = noise(rng, 3, *spatial), noise(rng, count)
+    given = {"weights": torch.from_numpy(weights)} if weighted else {}
+    traj = torch.from_numpy(traj.T.astype(np.float32))
+    F = mr.NUFFT(traj, (3, *spatial), **given)
+
+    class OnACard:
+        kind, given = "cuda", (traj, spatial)
+
+        def _framed(self):
+            lines = zip(plan.kernel, modes, strict=True)
+            lines = [torch.from_numpy(line[: n // 2 + 1]) for line, n in lines]
+            return tuple(plan.fine[::-1]), lines[::-1]
+
+    alone = threading.Lock()  # the emulated card has one shared memory
+    place, whole = ctypes.c_void_p, ctypes.c_int64
+    numbers = (place, place, place, whole, place, place)
+
+    def gather(_, w, row, each, grid, samples, add, stream):
+        here = ctypes.byref(plan.points)
+        with alone:
+            return not lib.points_gather(here, *map(place, (w, grid, samples)), add, 1)
+
+    def spread(_, w, row, each, samples, grid, stream):
+        ctypes.memset(grid, 0, 8 * plan.grid)  # a processor's writes
+        here = ctypes.byref(plan.points)
+        with alone:
+            return not lib.points_spread(here, *map(place, (w, samples, grid)), 1)
+
+    points = _nufft._Centred(OnACard())
+    calls = (
+        ctypes.CFUNCTYPE(ctypes.c_int, *numbers, ctypes.c_int, place)(gather),
+        ctypes.CFUNCTYPE(ctypes.c_int, *numbers, place)(spread),
+    )
+    points.told.gather, points.told.spread = (ctypes.cast(f, place) for f in calls)
+    points.told.count = count
+    points.told.size[:] = [*[1] * (3 - len(modes)), *points.fine]
+    F._points.passes = points
+
+    A = F @ mr.Coils(torch.from_numpy(maps), spatial)
+    x, y = noise(rng, *spatial), noise(rng, 3, count)
+    E = plan.exact() / math.sqrt(math.prod(modes))
+    E = E * weights[:, None] if weighted else E
+    flat = maps.reshape(3, -1)
+    there = (flat * x.reshape(-1)) @ E.T
+    back = (flat.conj() * (y @ E.conj())).sum(0)
+    both = (flat.conj() * (there @ E.conj())).sum(0)
+    device = torch.device("cpu")
+    for op, v, want in ((A, x, there), (A.H, y, back), (A.H @ A, x, both)):
+        ways = _composed.ways(op, device, lacking=False)
+        assert ways
+        for name, way in ways.items():
+            got = way._apply_native(torch.from_numpy(v)).numpy()
+            assert off(got.reshape(want.shape), want) < 4e-3, name
 
 
 @every_plan
