@@ -43,7 +43,8 @@ extern "C" int __wrap_posix_memalign(void **p, size_t align, size_t size) {
 }
 
 int main() {
-  constexpr uint64_t header = 64;
+  // What the block says of itself, and the way to the border of a cache line.
+  constexpr uint64_t header = 64 + 64;
   constexpr uint64_t limit = std::numeric_limits<size_t>::max();
   constexpr uint64_t big = 256 * 1024;
   mrlang_give_back();

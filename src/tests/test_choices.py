@@ -1541,7 +1541,8 @@ def test_a_budget_asks_for_another_way(monkeypatch):
         return seen[-1]
 
     monkeypatch.setattr(_stream, "choose", noted)
-    for budget in (works[wide] - 1, entry // 4):  # the second is less than any way needs
+    # The second is less than any way needs.
+    for budget in (works[wide] - 1, entry // 4):
         with mr.memory(budget=budget):
             got = N(x)
             lean = way_taken(N)
