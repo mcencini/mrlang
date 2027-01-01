@@ -111,14 +111,18 @@ def separate(normal: LinearOperator) -> Separate | None:
     return kept["_separate"]
 
 
-def by_passes(normal: LinearOperator, device, seen: set[int]) -> Separate | None:
+def by_passes(
+    normal: LinearOperator, device, seen: set[int], sure: bool = False
+) -> Separate | None:
     """The places along an axis of the image that no factor of ``normal`` and nothing
     else looks along (``seen``), by a rule of the factors alone (runtime/common/cut.h):
-    whatever kind of product it is, where the general passes take it."""
+    whatever kind of product it is, where the general passes take it.  ``sure``: nothing
+    else is as fast for a few of them, so there is no need to try."""
     if live(normal) or normal.ishape != normal.oshape:
         return None
     op = _lattice.stand_in(normal, device)
-    passes = _composed.chosen(op, device, torch.complex64)
+    passes = _composed.by_rules(op, device) if sure else None
+    passes = passes or _composed.chosen(op, device, torch.complex64)
     if passes is None or op.ishape != normal.ishape:
         return None
     view = torch.empty(normal.ishape, device="meta")
@@ -667,8 +671,10 @@ def plan(
     applications: int,
     vectors: float,
     terms: Sequence[Gradient] = (),
+    sure: bool = False,
 ) -> Items | None:
-    """How to solve for one item after another, or None; see ``_places.plan``."""
+    """How to solve for one item after another, or None; see ``_places.plan``, and
+    ``by_passes`` for ``sure``."""
     from . import _places
 
     device = _stream._device(device)
@@ -676,7 +682,7 @@ def plan(
     # Not timed on a card yet: there only where places are asked for.
     if found is None and (device.type == "cpu" or _places._asked() > 0):
         seen = _seen(priors, terms, b.dim())
-        found = None if seen is None else by_passes(normal, device, seen)
+        found = None if seen is None else by_passes(normal, device, seen, sure)
     if found is None:
         return None
     if priors or terms:  # they know the image's axes, and those it has left

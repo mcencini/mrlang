@@ -462,6 +462,11 @@ parts (`kernels`):
   place, and says which arrays move with the place and which stay (`mrlang_lines_any_places`).
   It is legal where no pass changes the places. A product whose axes were turned for a solve and that
   has no compiled kernel runs this way, not coil slab by coil slab through whole images.
+- **All steps of a solve on a few places** before the next ones are looked at, on a processor:
+  `_composed.few` asks the rule of the factors (runtime/common/cut.h) for the passes of some places
+  along an axis that nothing looks along, for whatever product it is. `Few.at` packs the weights of
+  those places, which are read from there in every step. The passes wait for the next solve, the
+  packed weights do not. Plain Cartesian products go this way too, without a trial (`by_rules`).
 
 `_composed.told(op, device)` tells the candidates, what is known of each, the times, what was
 taken and why. `_composed.force(op, device, name)` takes one by hand; wisdom is neither asked

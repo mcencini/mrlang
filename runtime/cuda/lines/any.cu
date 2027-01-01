@@ -2059,7 +2059,7 @@ struct Any {
 	std::vector<const char*> given;	/* and the arrays of those that are told with it */
 	std::vector<compose::Cut::Move> moves;	/* whose places they are (`mrlang_lines_any_at`) */
 #ifdef MRLANG_LINES_LIBRARY
-	std::vector<Working<char>> packs;	/* and what is packed for so many of them */
+	std::vector<std::vector<char, Unset<char>>> packs;	/* and what is packed for so many of them */
 	/* The passes of one place along an axis that no factor looks along (`PLACES`), and how many
 	 * entries of the image lie in front of that axis, along it and behind. */
 	std::unique_ptr<Any> one;
@@ -5815,6 +5815,9 @@ extern "C" int64_t mrlang_lines_any_counts(const void* any, double* rows, int64_
 /* Places after one another (`mrlang_lines_any_few`), each with the arrays that are its own. */
 static int row(const Any* a, const cplx* src, cplx* dst, int64_t places, int64_t from, bool keep)
 {
+	if (a->packs.size() != a->moves.size())	/* nobody said which places */
+		return 1;
+
 	const int64_t image = a->plan.inputs * a->plan.input[0] * a->plan.input[1] * a->plan.input[2];
 	std::atomic<int> bad{ 0 };
 
@@ -5978,8 +5981,8 @@ extern "C" int mrlang_lines_any_at(void* any, int64_t first)
 }
 
 /* The passes of `size` neighbours along `axis` of the image, where no factor looks from one place
- * to another (runtime/common/cut.h), or null: `why` there are none.  They are the first ones until
- * `mrlang_lines_any_at` says which.  A card runs them together, on an image whose axes lie as they
+ * to another (runtime/common/cut.h), or null: `why` there are none.  `mrlang_lines_any_at` says
+ * which; on a card they are the first ones until then.  A card runs them together, on an image whose axes lie as they
  * did, and reads the weights where they are.  A processor has the places in front, and runs one
  * after the other (`mrlang_lines_any_row`), whose weights stay in its cache. */
 extern "C" void* mrlang_lines_any_few(const void* any, int64_t axis, int64_t size, int64_t* found, const char** why)
@@ -5997,13 +6000,18 @@ extern "C" void* mrlang_lines_any_few(const void* any, int64_t axis, int64_t siz
 
 		static_cast<Any*>(few)->moves = c.moves;
 		static_cast<Any*>(few)->places = size;
+#ifndef MRLANG_LINES_LIBRARY
 		mrlang_lines_any_at(few, 0);
+#endif
 	}
 
 	return few;
 }
 
 #ifdef MRLANG_LINES_LIBRARY
+/* Gives back what `mrlang_lines_any_at` packed, until it is called again. */
+extern "C" void mrlang_lines_any_rest(void* any) { static_cast<Any*>(any)->packs = {}; }
+
 /* So many of the places of `mrlang_lines_any_few` from `from` on, each a problem of its own. */
 extern "C" int mrlang_lines_any_row(const void* src, const void*, void* dst, void*, int64_t places, int64_t any, int64_t from)
 {

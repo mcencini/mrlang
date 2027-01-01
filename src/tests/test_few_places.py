@@ -249,3 +249,39 @@ def test_a_network_learns_on_a_few_places_after_others(monkeypatch):
 
     for got, want in zip(run("3"), run("0"), strict=True):
         assert _rel(got, want) < 1e-3
+
+
+@pytest.mark.parametrize("threads", [1, 3, 4])
+def test_parts_are_brought_and_put_back_by_all_threads(threads, monkeypatch):
+    """Places along the last axis, what lies beside them in one piece: every thread has
+    some of it, and none of them another's."""
+    g = torch.Generator().manual_seed(7)
+    shape = (70, 66, 20)
+    pattern = (torch.rand(70, 66, 1, generator=g) < 0.5).float()
+    A = mr.Sense(_complex((2, *shape), g), mask=pattern)
+    b = _complex(shape, g)
+    want = mr.cg(A.N, b, iters=30, lam=0.5)
+    monkeypatch.setenv("MRLANG_PLACES", "7")
+    parts = _places.plan(A.N, [], b, CPU, 12, 4)
+    assert isinstance(parts, _items.Items) and parts.few is not None
+    before = torch.get_num_threads()
+    torch.set_num_threads(threads)
+    try:
+        assert _rel(mr.cg(A.N, b, iters=30, lam=0.5), want) < 1e-3
+    finally:
+        torch.set_num_threads(before)
+
+
+def test_the_passes_of_a_few_places_wait_for_the_next_solve():
+    """Without what they packed, which would be maps that nobody reads."""
+    N, _ = _phased()
+    passes = _composed.composed(N, CPU)
+    few = _composed.few(passes, 2, 3, CPU)
+    at = few.at(4)._passes.at
+    other = _composed.few(passes, 2, 3, CPU)
+    assert other._passes.at != at  # two solves at once have one each
+    del few
+    again = _composed.few(passes, 2, 3, CPU)
+    assert again._passes.at == at
+    with pytest.raises(RuntimeError, match="did not run"):
+        again._apply_native(torch.zeros(again.ishape, dtype=torch.complex64))
