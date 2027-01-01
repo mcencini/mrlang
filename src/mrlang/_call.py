@@ -261,8 +261,6 @@ def launch(
         passes,
     )
     if before is not None:
-        if not hasattr(made, "borrow"):  # old packaged extension
-            return Launch(steps, dtype, device, before, made)
         made.borrow(before)
     return made
 
@@ -426,8 +424,8 @@ class Launch:
     """What the extension's ``Launch`` does, for what is not a plain function
     of pointers and integers, and where there is no extension."""
 
-    def __init__(self, steps, dtype, device, before=None, legacy=None) -> None:
-        self.before, self.legacy = before, legacy
+    def __init__(self, steps, dtype, device, before=None) -> None:
+        self.before = before
         self.stages = [
             (fn, [ctypes.c_int64(w) for w in words], at, tuple(oshape))
             for fn, words, at, oshape in steps
@@ -445,8 +443,6 @@ class Launch:
         return self.over[i]
 
     def attempt(self, x: torch.Tensor) -> torch.Tensor | None:
-        if self.legacy is not None and self.legacy.takes(x):
-            return self.run(x, None)
         return None
 
     def _added(self, fn, args, out: torch.Tensor) -> bool:
@@ -466,10 +462,7 @@ class Launch:
     ) -> torch.Tensor:
         finish = self.before(x, out) if self.before is not None else None
         try:
-            if self.legacy is not None:
-                result = self.legacy.run(x, out, spend, add)
-            else:
-                result = self._submit(x, out, spend, add)
+            result = self._submit(x, out, spend, add)
         except BaseException as error:
             _unwind(finish, error)
             raise
