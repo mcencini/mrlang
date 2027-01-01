@@ -282,19 +282,8 @@ both ways and the faster one is remembered; the others go by the memory. `MRLANG
 turns it off. To those who call them, a processor's passes are a line kernel like any other
 (`mrlang_lines_any_call`): repeated calls and the solvers' loops start them without Python.
 
-Samples off the grid (step d): a non-uniform transform is weights along each axis
-(the transform of what spreads the samples), a zero-fill, a centred transform and a pass of a kind
-of its own, `CALL`, in which FINUFFT reads the samples off the grid or spreads them, on a card the
-kernels of `runtime/cuda/nufft_points.cuh` (`runtime/cuda/lines/called.cuh`). Everything but that
-pass is planned like any other factor. No points are moved: FINUFFT has k = 0 in the middle of its
-grid, as a centred transform does. On a card the weights of the samples and those of a basis go
-into the same launch and it adds to what is there; what it cannot do itself, such as rows with
-gaps, goes through one image of samples, which counts as memory of the plan. How long such a pass
-takes on a card the score does not say, so these ways are timed against the kernels, and where
-there is no patience for that the kernels run. For tolerances finer than 1e-5 a card has
-cuFINUFFT's own kernels in place of these, and no passes.
-
-It refuses terms with different factors, and a roll of an image, or samples of a grid, of which only a part is there.
+It does not know samples off the grid (step d). It refuses
+terms with different factors, and a roll of an image, or samples of a grid, of which only a part is there.
 
 `src/tests/test_composed.py` draws products of up to 24 factors and compares them with every
 factor written out in double precision, for the processor's code and for the card's.
