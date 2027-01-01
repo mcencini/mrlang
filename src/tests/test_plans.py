@@ -227,6 +227,39 @@ def test_the_transforms_along_the_outer_axes_go_in_either_order(planner, monkeyp
     assert names and not any(re.search("line1.*line0", name) for name in names)
 
 
+def test_the_transform_along_the_last_axis_goes_beside_the_image_too(
+    planner, monkeypatch
+):
+    """Its pass then has the maps, whichever way the outer two go: with as many bytes,
+    not by the rules, and not where a weight keeps the transforms apart."""
+    n, whole = (8, 12, 10), (2, 8, 12, 10)
+    C = mr.Coils(torch.randn(whole, dtype=torch.complex64), n)
+    F = FFT(whole, (1, 2, 3))
+    w = Multiply(torch.rand(*n).to(torch.complex64), whole)
+    line = r"line(\d)(?:\(\d\|\d\))?"
+
+    def orders(which, *factors):
+        found = _plans(planner, monkeypatch, which, factors)
+        run = [c for c in found if c.state == ELIGIBLE and c.name.startswith("3d")]
+        got = {}
+        for c in run:
+            if len(axes := re.findall(line, c.name)) == 3 and "inner" not in c.name:
+                got.setdefault("".join(axes), c)
+        return got
+
+    for factors, rules, more in (
+        ([C, F, w], "012", {"102", "201", "210"}),
+        ([w, F.H, C.H], "210", {"201", "102", "012"}),
+    ):
+        assert set(orders(0, *factors)) == {rules}
+        got = orders(1, *factors)
+        assert set(got) == {rules} | more and got[rules].chosen
+        assert len({c.bytes for c in got.values()}) == 1
+    v = Multiply(torch.rand(*n).to(torch.complex64), whole)
+    apart = orders(1, C, FFT(whole, (1, 2)), v, FFT(whole, (3,)))
+    assert apart and all(axes.endswith("2") for axes in apart)
+
+
 def test_no_plan_has_a_part_for_every_row(planner, monkeypatch):
     """Maps alone keep nothing between passes: more parts are only more launches."""
     maps = [mr.Coils(torch.ones(2, 6, 8, 4, dtype=torch.complex64), (6, 8, 4))]
