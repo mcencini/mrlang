@@ -59,9 +59,19 @@ struct Cut {
       const int64_t n = shape.back(), all = bytes() / entry, apart = step / entry, jump = far.back();
       const T *const a = reinterpret_cast<const T *>(from);
       T *const b = reinterpret_cast<T *>(to);
-      for (int64_t k = 0; k < n; ++k)
+      // Eight entries of every place at a time.  Where each of them is a line of memory of
+      // its own, those some blocks ahead are asked for meanwhile.
+      const bool ahead = jump * entry >= 64;
+      for (int64_t lo = 0; lo < n; lo += 8) {
+        const int64_t hi = std::min(lo + 8, n);
+#ifndef _MSC_VER
+        for (int64_t k = lo; ahead && k < hi; ++k)
+          __builtin_prefetch(a + (k + 16) * jump);
+#endif
         for (int64_t p = 0; p < places; ++p)
-          b[p * all + k] = a[k * jump + p * apart];
+          for (int64_t k = lo; k < hi; ++k)
+            b[p * all + k] = a[k * jump + p * apart];
+      }
     }
   };
   std::vector<Factor> factors; ///< of `size` places, with the numbers of `moves` as addresses

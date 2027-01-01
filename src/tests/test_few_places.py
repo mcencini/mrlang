@@ -51,7 +51,7 @@ def test_a_few_places_alone_are_the_product_there(seed):
         pytest.skip(passes)
     count = op.ishape[axis]
     size = int(torch.randint(1, count + 1, (1,), generator=g))
-    few = _composed.few(passes, axis, size)
+    few = _composed.few(passes, axis, size, CPU)
     assert few is not None
     want = passes._apply_native(x)
     for first in {0, (count - size) // 2, count - size}:
@@ -60,6 +60,26 @@ def test_a_few_places_alone_are_the_product_there(seed):
         there = want.narrow(axis, first, size).movedim(axis, few.axis)
         there = there.reshape(got.shape)
         assert (got - there).norm() <= 2e-6 * there.norm() + 1e-30
+        # Its adjoint, which gradients ask for, is of these places too.
+        again = few.H._apply_native(given.movedim(axis, few.axis))
+        assert again.shape == got.shape
+        assert (again - got).norm() <= 2e-6 * got.norm() + 1e-30
+
+
+def test_the_adjoint_of_a_few_places_that_is_another_product():
+    """Weights on one side of the product alone: no product of a solve, but the plainest
+    that is not its own adjoint."""
+    N, x = _phased()
+    g = torch.Generator().manual_seed(3)
+    op = N @ Diagonal(_complex(x.shape, g), x.shape)
+    few = _composed.few(_composed.composed(op, CPU), 2, 3, CPU)
+    back, want = few.H, op.H(x)
+    assert back is not few
+    for first in (5, 0, 7):
+        few.at(first)
+        given = x.narrow(2, first, 3).movedim(2, 0).contiguous()
+        there = want.narrow(2, first, 3).movedim(2, 0)
+        assert _rel(back._apply_native(given), there) < 1e-5
 
 
 @pytest.mark.parametrize("grid", [(12, 12), (12, 10), (10, 12)])
@@ -74,7 +94,7 @@ def test_places_of_slices_excited_together(grid):
     A = mr.Sense(maps, mask=mask, slice_phase=phase / phase.abs(), basis=(basis,))
     x = _complex(A.ishape, g)
     want = A.H(A(x))
-    few = _composed.few(_composed.composed(A.N, CPU), 3, 2)
+    few = _composed.few(_composed.composed(A.N, CPU), 3, 2, CPU)
     got = torch.stack(
         [
             few.at(k)._apply_native(x[..., k : k + 2].movedim(-1, 0).contiguous())
@@ -115,7 +135,7 @@ def test_axes_that_a_factor_looks_along_are_refused():
     op, _, axis, _ = _swapped(1)
     passes = _composed.composed(op, CPU)
     for a in range(3):
-        assert (_composed.few(passes, a, 2) is not None) == (a == axis)
+        assert (_composed.few(passes, a, 2, CPU) is not None) == (a == axis)
 
 
 def _phased(shape=(12, 14, 10), coils=3, seed=0, varies=True):
@@ -169,3 +189,39 @@ def test_a_whole_solver_takes_a_few_places_after_others(prior, monkeypatch):
     monkeypatch.setenv("MRLANG_PLACES", "5")
     got = mr.admm(N, b, [p()], iters=12)
     assert (got - want).norm() <= 2e-3 * want.norm()
+
+
+def test_the_step_of_every_part_is_its_own(monkeypatch):
+    """What one part's largest eigenvalue allows is far too long a step for the next,
+    whose maps are larger."""
+    N, b = _phased((12, 14, 12))
+    louder = Diagonal(torch.linspace(0.3, 2, 12).expand(12, 14, 12).contiguous())
+    N = louder @ N @ louder
+    prior = mr.priors.TotalVariation((0, 1), 0.02 * float(b.abs().mean()))
+    monkeypatch.setenv("MRLANG_PLACES", "0")
+    want = mr.pridu(N, b, prior, iters=3000)
+    monkeypatch.setenv("MRLANG_PLACES", "3")
+    parts = _places.plan(N, [prior], b, CPU, 12, 4)
+    assert isinstance(parts, _items.Items) and parts.few is not None
+    assert _rel(mr.pridu(N, b, prior, iters=3000), want) < 1e-2
+
+
+def test_a_network_learns_on_a_few_places_after_others(monkeypatch):
+    """The gradient goes back through the adjoint of every part's product: it was
+    that of the whole image, and wrote past the arrays of the part."""
+    N, b = _phased()
+    weight = 0.02 * float(b.abs().mean())
+
+    def run(places):
+        monkeypatch.setenv("MRLANG_PLACES", places)
+        given = b.clone().requires_grad_()
+        prior = mr.priors.TotalVariation(
+            (0, 1), torch.nn.Parameter(torch.tensor(weight))
+        )
+        block = mr.ADMMBlock(prior, rho=0.5, cg_iters=60, cg_tol=1e-7)
+        x = mr.Unrolled(block.requires_grad_(), 3)(N, given)
+        value = (x * x.conj().roll(3, 1)).real.sum()
+        return torch.autograd.grad(value, [given, *block.parameters()])
+
+    for got, want in zip(run("3"), run("0"), strict=True):
+        assert _rel(got, want) < 1e-3
