@@ -87,7 +87,7 @@ def error(kind, x, b, maps, mask, count):
 KINDS = ("cg", "fista", "pogm")
 
 
-def check(cases, admm, device):
+def _verified(kind, normal, b, count, native):
     pack = _native.parts_of
     seen = []
 
@@ -95,6 +95,14 @@ def check(cases, admm, device):
         seen.append(getattr(parts, "placed", None) is not None)
         return pack(parts, *args)
 
+    with patch.object(_native, "parts_of", observe):
+        x = solve(kind, normal, b, count)
+    if seen != [native]:
+        raise RuntimeError(f"{kind} expected native={native}, observed {seen}")
+    return x
+
+
+def check(cases, admm, device):
     worst = dict.fromkeys(("admm",) if admm else KINDS, 0.0)
     for i in range(cases):
         kind = "admm" if admm else KINDS[i % 3]
@@ -102,54 +110,68 @@ def check(cases, admm, device):
         shape = (7 + i % 4, 9 + i % 5, 11 + i % 6)
         os.environ["MRLANG_PLACES"] = str(2 + i % 4)
         inputs = problem((6000 if admm else 5000) + i, shape, (i // 3) % 3, device)
-        with patch.object(_native, "parts_of", observe):
-            x = solve(kind, *inputs[:2], count)
-        assert seen == [True], (i, seen)
-        seen.clear()
+        x = _verified(kind, *inputs[:2], count, True)
         e = error(kind, x, *inputs[1:], count)
         assert e < (1.1e-5 if kind == "cg" else 4e-6), (kind, i, e)
         worst[kind] = max(e, worst[kind])
     print("solves", cases, "max relative errors", worst)
 
 
-def paired(admm, device):
+def paired(admm, device, pairs=16):
     """Warm same-process runs in alternating order. Release images between runs."""
     os.environ["MRLANG_PLACES"] = "5"
     can_place = _loops._can_place
     clock = time.process_time if device == "cpu" else time.perf_counter
     normal, b, _, _ = problem(190, (48, 64, 32), 2, device)
+    if pairs < 2 or pairs % 2:
+        raise ValueError("use a positive even pair count to balance both orders")
     for kind in ("admm",) if admm else KINDS:
         times = {key: [] for key in ("legacy", "native")}
-        for i in range(17):
+        for i in range(pairs + 1):
             for name in list(times)[:: (-1) ** i]:
                 policy = can_place if name == "native" else lambda _: False
                 with patch.object(_loops, "_can_place", policy):
+                    if not i:
+                        # Fail if the build bypassed placement in both arms.
+                        _verified(kind, normal, b, 12, name == "native")
+                        continue
                     if device == "cuda":
                         torch.cuda.synchronize()
                     start = clock()
                     solve(kind, normal, b, 12)
                     if device == "cuda":
                         torch.cuda.synchronize()
-                    if i:
-                        times[name].append(1000 * (clock() - start))
-        print(kind, device + "_ms", {k: statistics.median(v) for k, v in times.items()})
+                    times[name].append(1000 * (clock() - start))
+        diffs = [
+            new - old for old, new in zip(times["legacy"], times["native"], strict=True)
+        ]
+        print(
+            kind,
+            device + "_ms",
+            {k: statistics.median(v) for k, v in times.items()},
+            "paired_delta_ms",
+            "quartiles",
+            statistics.quantiles(diffs, method="inclusive"),
+        )
 
 
 def time_arm(kind, legacy, device):
-    if legacy:
-        _loops._can_place = lambda _: False
+    policy = (lambda _: False) if legacy else _loops._can_place
     os.environ["MRLANG_PLACES"] = "5"
     normal, b, maps, mask = problem(190, (48, 64, 32), 2, device)
     times = []
     if device == "cuda":
         torch.cuda.synchronize()
         torch.cuda.reset_peak_memory_stats()
-    for _ in range(8):
-        start = time.perf_counter()
-        x = solve(kind, normal, b, 12)
-        if device == "cuda":
-            torch.cuda.synchronize()
-        times.append(1000 * (time.perf_counter() - start))
+    with patch.object(_loops, "_can_place", policy):
+        for i in range(8):
+            start = time.perf_counter()
+            x = solve(kind, normal, b, 12)
+            if device == "cuda":
+                torch.cuda.synchronize()
+            times.append(1000 * (time.perf_counter() - start))
+            if i < 7:
+                del x
     if device == "cuda":
         print(
             "peak_allocated_bytes",
@@ -179,12 +201,13 @@ if __name__ == "__main__":
     parser.add_argument("--time", choices=(*KINDS, "admm"))
     parser.add_argument("--admm", action="store_true")
     parser.add_argument("--paired", action="store_true")
+    parser.add_argument("--pairs", type=int, default=16)
     parser.add_argument("--legacy", action="store_true")
     args = parser.parse_args()
     torch.set_num_threads(1)
     os.environ["MRLANG_HALVES"] = "0"
     if args.paired:
-        paired(args.admm, args.device)
+        paired(args.admm, args.device, args.pairs)
     elif args.time:
         time_arm(args.time, args.legacy, args.device)
     else:

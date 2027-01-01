@@ -2025,6 +2025,36 @@ public:
     return dense_frames(f.image, f.stride) ? f : Frames{};
   }
 
+  // The frame loop and a list specialized to its batch must use the same
+  // copy geometry. Only combine axes contiguous in both address spaces.
+  using CarryAxis = std::array<int64_t, 3>;
+  static std::vector<CarryAxis> carry_axes(const Shape &shape, const Shape &stride,
+                                          const Shape &near) {
+    std::vector<CarryAxis> beside;
+    for (std::size_t i = 1; i < shape.size(); ++i) {
+      if (shape[i] == 1)
+        continue;
+      const int64_t far = stride[i], few = near[i];
+      if (far <= 0 || far > std::numeric_limits<int64_t>::max() / shape[i])
+        return {};
+      if (!beside.empty() && beside.back()[1] == shape[i] * far &&
+          beside.back()[2] == shape[i] * few) {
+        beside.back() = {beside.back()[0] * shape[i], far, few};
+      } else {
+        beside.push_back({shape[i], far, few});
+      }
+    }
+    if (beside.size() > 3)
+      return {};
+    if (beside.empty())
+      beside.push_back({1, 1, 1});
+    if (beside.size() == 1) {
+      const CarryAxis one{1, 0, 0};
+      beside.insert(beside.front()[1] == 1 ? beside.begin() : beside.end(), one);
+    }
+    return beside;
+  }
+
   /// The loop over frames has four indices. Collapse adjacent dimensions
   /// whenever both the image and the frame operator see them as one. In the
   /// result image still has all frames, while near describes just the batch.
@@ -2043,29 +2073,10 @@ public:
     }
     const int64_t own = near[at];
     near.erase(near.begin() + at);
-    using Axis = std::array<int64_t, 3>;
-    std::vector<Axis> beside;
-    for (std::size_t i = 1; i < shape.size(); ++i) {
-      if (shape[i] == 1)
-        continue;
-      const int64_t far = stride[i], few = near[i - 1];
-      if (far <= 0 || far > std::numeric_limits<int64_t>::max() / shape[i])
-        return {};
-      if (!beside.empty() && beside.back()[1] == shape[i] * far &&
-          beside.back()[2] == shape[i] * few) {
-        beside.back() = {beside.back()[0] * shape[i], far, few};
-      } else {
-        beside.push_back({shape[i], far, few});
-      }
-    }
-    if (beside.size() > 3)
-      return {};
+    near.insert(near.begin(), own);
+    const auto beside = carry_axes(shape, stride, near);
     if (beside.empty())
-      beside.push_back({1, 1, 1});
-    if (beside.size() == 1) {
-      const Axis one{1, 0, 0};
-      beside.insert(beside.front()[1] == 1 ? beside.begin() : beside.end(), one);
-    }
+      return {};
     Tile t{{shape[0]}, {}, {stride[0]}, {own}};
     for (auto [extent, far, few] : beside) {
       t.image.push_back(extent);
@@ -2211,6 +2222,20 @@ public:
     }
     for (int i = 0; i < rank; ++i)
       t.near[i ? i + 4 - rank : 0] = local[batched(i)];
+    if (frames) {
+      // Preserve the operator rank and dependencies in t.image. Only
+      // the four-index gather/scatter descriptor may lose dimensions.
+      const auto beside = carry_axes(t.shape, t.stride, t.near);
+      if (beside.empty())
+        return {};
+      for (size_t i = 1; i < 4; ++i) {
+        const size_t j = i + beside.size();
+        const auto axis = j < 4 ? CarryAxis{1, 0, 0} : beside[j - 4];
+        t.shape[i] = axis[0];
+        t.stride[i] = axis[1];
+        t.near[i] = axis[2];
+      }
+    }
     if (drop)
       t.image.erase(t.image.begin() + at);
     for (const What &w : whats) {
