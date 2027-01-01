@@ -409,6 +409,35 @@ struct Boxed {
   }
 };
 
+/// The two broadcast views of a Box, laid out over the real components
+/// (also the last axis of a complex array). See _native._TensorBounds.
+struct TensorBounds {
+  const void *low, *high;
+  int64_t rank, shape[9], lower[9], upper[9];
+};
+
+template <class T, int Width = 1> struct Projected {
+  static constexpr int In = 0, Out = 0;
+  T *x;
+  TensorBounds b;
+  template <class S> MRLANG_HD void operator()(int64_t i, S *) const {
+    for (int j = 0; j < Width; ++j) {
+      const int64_t k = Width * i + j;
+      int64_t rest = k, lo = 0, hi = 0;
+      for (int64_t d = b.rank; d-- > 0;) {
+        const int64_t at = rest % b.shape[d];
+        rest /= b.shape[d];
+        lo += at * b.lower[d];
+        hi += at * b.upper[d];
+      }
+      const T l = static_cast<const T *>(b.low)[lo];
+      const T h = static_cast<const T *>(b.high)[hi];
+      const T raised = x[k] < l ? l : x[k];
+      x[k] = l != l ? l : h != h || raised > h ? h : raised;
+    }
+  }
+};
+
 /// <s, a - 2 b>;  r = b - a.  For a = N s that is the misfit but for |y|^2,
 /// and what the adjoint of the derivative is applied to.  r may be a.
 struct Misfit {
