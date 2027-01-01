@@ -59,18 +59,23 @@ loop, their agreement, or that descriptors encode legal addresses.
   different source IDs. Existing tests
   `test_a_draw_depends_on_nothing_else`, `test_a_draw_in_parts_is_the_draw`
   and `test_a_budget_makes_draws_a_coil_at_a_time` check examples.
-  Still required: checked descriptor and counter ranges; explicit statistical
-  assumptions about the finite-bit generator and float normal transform; proof
-  of source-ID allocation and partition correspondence for every admitted layout.
-  Do not claim bitwise CPU/CUDA equality from the common integer generator alone.
-- **Shape, dtype and memory:** independently check the ctypes/C++ field
-  layout, output dtype/strides, offset and size arithmetic, input pointer
-  ownership across asynchronous dispatch and actual CUDA launch limits. The
-  shared header stores float pointers; #385 corrects the ambient-default-dtype
-  mismatch in Python allocations. At the follow-up commit, `_Moments.__init__`
-  explicitly allocates float32 sums and means, as required by `_Sums`.
-  Native proof and overflow gates remain unchecked. A test passing with the
-  usual dtype does not certify all admitted descriptors.
+  `SourcePartition.source`, `planes`, `channels` and `scale` give the
+  positional and slab identities. `unpack` and `counter_injective` recover
+  the draw and channel from the native counter word and lane. These results
+  concern the generator inputs. Independence, normality and agreement of
+  rounded transforms across devices remain separate statistical assumptions.
+- **Shape, dtype and memory.** Both entry points check the shared
+  `runtime/moments.h` descriptors before signed products or offset
+  arithmetic. `SourcePartition.extent`, `at_bounded`, `scale_bounded`,
+  `sigma_bounded` and `view_bounded` cover declared float offsets.
+  `grid` covers the one-dimensional CUDA grid capped at `2^31-1` blocks
+  of 256 threads. Empty draws return without a launch. CPU checks the
+  pair indices directly. CUDA relies on the table checked by `_Moments`
+  before device transfer. The raw ABI still assumes valid storage and
+  an unchanged table. No pointer extent is inferred from a raw address.
+  The caller orders producers before the consumer. CUDA dispatch records
+  the consuming stream on all borrowed tensors for allocator retirement.
+  Host tracing checks the pointer set. Physical reuse needs the CUDA test.
 - **Reduction:** prove or test the CPU blocked path and CUDA per-voxel path
   against independent direct sums, not only against each other; include
   complex quadratures, single/multiple pair groups, empty partition merge,
@@ -118,3 +123,27 @@ corresponding paths/test identifiers were checked on the pinned main.
 This document covers the initial theorem-to-function table requested in
 #230; it leaves the actual compiler/native proof correspondence, statistical
 extension, fused execution, source ranges, and memory safety gates open.
+
+## Executable correspondence for #173 and #230
+
+From the checkout with Lean 4.19 on PATH, a C++17 compiler and OpenMP:
+
+    python verification/diagnostics/check_moments_abi.py --lean
+
+The check compares 60 actual ABI layout fields and constants, 138 native
+guard, counter and centred-law witnesses against Lean, and 506,846 native
+CPU entries against direct reference sums under UBSan. No extreme metadata
+is dereferenced. The law comparison checks the float result against an
+integer within `1e-5` before comparing that integer with `SourcePartition.cross`.
+`shared` and `nonlinear_laws` establish the exact shared-source calculation.
+These checks do not prove compiler correctness or general rounding bounds.
+
+With CPU and CUDA moments libraries built, run:
+
+    python -m pytest -q src/tests/test_cpu_moment_reference.py
+    python -m pytest -q src/tests/test_uncertainty.py -k 'replica_law or draw_in_parts'
+
+On CUDA require identical repeated samples on the same device, exact
+variance 2 for the two-stream fixture, and the per-test tolerances for
+finite moment, calibration and partition comparisons. A skipped physical
+stream test gives no evidence about asynchronous allocator reuse.

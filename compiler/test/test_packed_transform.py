@@ -26,7 +26,10 @@ class Packed(test_lowering.Form):
         n = self.dims
         small = (*n[:-1], n[-1] // 2)
         pair = self.emit(f"mri.pairs as {self.linop(small,n)}"), small, n
-        axes = ", ".join(map(str, range(len(n))))
+        self.axes = tuple(range(len(n)))
+        if self.dual is None and self.seed % 3 == 1:
+            self.axes = self.axes[1:] or self.axes
+        axes = ", ".join(map(str, self.axes))
         how = ", centered" * self.centered + ", inverse" * self.inverse
         name = self.emit(
             f"mri.fft {{axes = array<i64: {axes}>{how}, mri.packed_real}} : "
@@ -34,7 +37,12 @@ class Packed(test_lowering.Form):
         )
         if self.dual is None:
             fft = (name, n, n)
-            diagonal = self.weights(n, w=n, kind="complex")
+            layout = n[1:] if self.seed % 3 == 2 and len(n) > 1 else n
+            diagonal = self.weights(
+                n, w=layout, kind="real" if self.seed % 4 == 2 else "complex"
+            )
+            if self.seed % 5 == 1:
+                diagonal = self.adjoint(diagonal)
             return self.kernel(
                 self.product(self.adjoint(pair), self.adjoint(fft), diagonal, fft, pair)
             )
@@ -44,14 +52,17 @@ class Packed(test_lowering.Form):
     def meant(self, _):
         def transform(x, dual=False):
             if self.centered:
-                x = np.fft.ifftshift(x)
+                x = np.fft.ifftshift(x, axes=self.axes)
             f = np.fft.ifftn if self.inverse != dual else np.fft.fftn
-            y = f(x, norm="ortho")
-            return np.fft.fftshift(y) if self.centered else y
+            y = f(x, axes=self.axes, norm="ortho")
+            return np.fft.fftshift(y, axes=self.axes) if self.centered else y
 
         x = self.x.astype(np.complex128)
         if self.dual is None:
-            x = transform(x.view(np.float64)) * self.values[0]
+            weights = self.values[0]
+            x = transform(x.view(np.float64)) * (
+                weights.conj() if self.seed % 5 == 1 else weights
+            )
         if self.dual is not False:
             y = transform(x, True).real
             return y[..., ::2] + 1j * y[..., 1::2]
@@ -72,8 +83,13 @@ def test_half_length_fft(card, monkeypatch):
             )
         )
     ]
-    for inverse, double in itertools.product((False, True), repeat=2):
-        cases.append(Packed(len(cases), (5, 7, 18), True, inverse, None, double))
+    for dims, centered, inverse, double in itertools.product(
+        ((2,), (3, 10), (5, 7, 18), (2, 6, 16)),
+        (False, True),
+        (False, True),
+        (False, True),
+    ):
+        cases.append(Packed(len(cases), dims, centered, inverse, None, double))
     monkeypatch.setattr(
         test_lowering, "rewritten", lambda text: {f"s{c.seed}": None for c in cases}
     )
@@ -99,8 +115,17 @@ def test_packed_ir():
     scaled = text.replace("mri.pairs as", f"mri.pairs scale %x : {scalar} as")
     assert run(scaled) == 1
 
+    chain = Packed(0, (5, 7, 18), True, False, None, False).text
+    lowered = subprocess.check_output(
+        [str(test_lowering.OPT), "--canonicalize", "--mri-lower-to-linalg"],
+        input=chain,
+        text=True,
+    )
+    assert lowered.count("mri.fft_kernel") == 2
+    assert lowered.count("linalg.generic") == 1
 
-@pytest.mark.parametrize("dual", [False, True])
+
+@pytest.mark.parametrize("dual", [False, True, None])
 @pytest.mark.parametrize("double", [False, True])
 def test_device_image(tmp_path, dual, double):
     """Assemble the actual deployed images even on hosts without a driver."""
@@ -145,7 +170,8 @@ def test_device_image(tmp_path, dual, double):
     reference = case.meant(None)
     x = torch.from_numpy(case.x).cuda()
     y = x.new_empty(reference.shape)
-    args = _apply._memref(x) + _apply._memref(y)
+    weights = [torch.from_numpy(a).cuda() for a in case.values]
+    args = [p for a in (x, *weights, y) for p in _apply._memref(a)]
     for label, text in (("full", full), ("packed", packed)):
         fn = getattr(library, _compile.symbol(text, False))
         fn.restype = None

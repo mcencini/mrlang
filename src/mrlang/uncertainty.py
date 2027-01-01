@@ -107,7 +107,14 @@ def _launch(entry: str, device: torch.device, problem, how: int) -> None:
         failed = run(*given, torch.get_num_threads())
     else:
         with torch.cuda.device(device):
-            failed = run(*given, torch.cuda.current_stream().cuda_stream)
+            stream = torch.cuda.current_stream()
+            # A native launch receives raw pointers. The caller establishes
+            # producer ordering, and the allocator must also know the stream
+            # using each borrowed allocation before the last owner goes away.
+            for tensor in problem.owners:
+                if tensor is not None:
+                    tensor.record_stream(stream)
+            failed = run(*given, stream.cuda_stream)
     if failed:
         raise RuntimeError(f"covariances: {entry} did not start on {device}")
 
@@ -195,7 +202,28 @@ class Noisy:
         number = _counter(number, "number", DRAWS)
         outer, C, inner = self._lay
         first, channels, place = 0, C, 0
+        if (
+            into.device != self.data.device
+            or into.dtype != self.data.dtype
+            or not into.is_contiguous()
+            or into.is_conj()
+            or into.is_neg()
+        ):
+            raise ValueError("invalid noise buffer")
+        at = operator.index(at)
         whole = into.shape == self.data.shape
+        if (whole and at != 0) or (
+            not whole
+            and (
+                not into.ndim
+                or into.ndim != self.data.ndim
+                or into.shape[1:] != self.data.shape[1:]
+                or at < 0
+                or at + into.shape[0] > self.data.shape[0]
+                or (back and self._factor is not None and self.axis == 0)
+            )
+        ):
+            raise ValueError("invalid noise source partition")
         if not whole and self._factor is not None and self.axis == 0:
             first, channels = at, into.shape[0]
         elif not whole and self._factor is not None:
@@ -216,6 +244,8 @@ class Noisy:
             problem.scale = self._scale.data_ptr()
         if self._factor is not None:
             problem.factor = self._factor.data_ptr()
+        if into.is_cuda:
+            problem.owners = (into, self._scale, self._factor)
         _launch("draws", into.device, problem, int(back))
         return into
 
@@ -223,6 +253,9 @@ class Noisy:
         """A draw, or the data with ``by`` times it, made where it is read."""
 
         def draw(first: int, count: int) -> torch.Tensor:
+            size = self.data.shape[0] if self.data.dim() else 1
+            if first < 0 or count < 0 or first + count > size:
+                raise ValueError("invalid noise source partition")
             shape = (count, *self.data.shape[1:]) if self.data.dim() else ()
             into = self.data.new_empty(shape)
             return self._run(into, seed, source, number, False, first)
@@ -460,6 +493,9 @@ class _Moments:
             last = min(first + OUTPUTS, n)
             inside = [p for p, (i, _) in enumerate(outputs.pairs) if first <= i < last]
             pairs = [[v - first for v in outputs.pairs[p]] for p in inside]
+            # A CUDA pair table cannot be read back by the host at launch.
+            if any(not (0 <= i <= j < last - first) for i, j in pairs):
+                raise ValueError("moment pair outside its output group")
             pairs = torch.tensor(pairs, dtype=torch.int32, device=device)
             self.groups.append((first, last, inside[0], pairs))
 
@@ -475,6 +511,14 @@ class _Moments:
             if other is not None:
                 s.other = other.sum[pair].data_ptr()
             s.sum, s.pairs = self.sum[pair].data_ptr(), pairs.data_ptr()
+            if self.sum.is_cuda:
+                s.owners = (
+                    *views[first:last],
+                    self.sum,
+                    self.mean,
+                    pairs,
+                    other.sum if other is not None else None,
+                )
             _launch("moments", self.sum.device, s, way)
         self.count += more
 
@@ -483,6 +527,7 @@ class _Moments:
             raise ValueError(
                 "covariance outputs must all be on the same device as the moments"
             )
+        self.outputs.alike(made)
         made = [t.resolve_conj().resolve_neg().contiguous() for t in made]
         views = [self.outputs.view(made, i) for i in range(len(self.outputs.names))]
         self._run(PRODUCTS if self.mean is None else CENTRED, views, 1)
@@ -491,6 +536,15 @@ class _Moments:
         """The sums of draws made elsewhere, as if they had been made here."""
         if not other.count:
             return
+        if (
+            other is self
+            or self.sum.device != other.sum.device
+            or (self.mean is None) != (other.mean is None)
+            or self.outputs.like != other.outputs.like
+            or self.outputs.space != other.outputs.space
+            or self.outputs.pairs != other.outputs.pairs
+        ):
+            raise ValueError("moments need distinct, compatible partitions to merge")
         if self.mean is None:
             self.sum += other.sum
             self.count += other.count

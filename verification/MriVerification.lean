@@ -864,6 +864,50 @@ import MriVerification.Slabs
 #guard_msgs in
 #print axioms MriVerification.SourcePartition.factor
 
+/-- info: 'MriVerification.SourcePartition.unpack' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.SourcePartition.unpack
+
+/-- info: 'MriVerification.SourcePartition.counter_injective' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.SourcePartition.counter_injective
+
+/-- info: 'MriVerification.SourcePartition.fits_iff' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.SourcePartition.fits_iff
+
+/-- info: 'MriVerification.SourcePartition.scale_bounded' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.SourcePartition.scale_bounded
+
+/-- info: 'MriVerification.SourcePartition.grid' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.SourcePartition.grid
+
+/-- info: 'MriVerification.SourcePartition.shared' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.SourcePartition.shared
+
+/-- info: 'MriVerification.SourcePartition.nonlinear_laws' does not depend on any axioms -/
+#guard_msgs in
+#print axioms MriVerification.SourcePartition.nonlinear_laws
+
+/-- info: 'MriVerification.SourcePartition.extent' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms MriVerification.SourcePartition.extent
+
+/-- info: 'MriVerification.SourcePartition.at_bounded' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.SourcePartition.at_bounded
+
+/-- info: 'MriVerification.SourcePartition.view_bounded' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.SourcePartition.view_bounded
+
+/-- info: 'MriVerification.SourcePartition.sigma_bounded' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.SourcePartition.sigma_bounded
+
 /-- info: 'MriVerification.Slabs.into_slabs' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in
 #print axioms MriVerification.Slabs.into_slabs
