@@ -43,6 +43,7 @@ import shutil
 import subprocess
 import sys
 
+import cuda_provenance
 from build_modules import READY
 from toolchain import (
     FOREIGN,
@@ -450,6 +451,12 @@ def main() -> None:
             cmd[cmd.index("-MT") + 1] = str(sense_obj)
         cmd.append(f'-DMRLANG_FINE_IMAGE="{image}"')
         subprocess.run(cmd, check=True, cwd=entry["directory"])
+        # Fingerprint the actual compile command without temporary build paths.
+        flags = [
+            c.replace(str(build), "<build>").replace(str(src), "<src>") for c in cmd[1:]
+        ]
+        info = cuda_provenance.description(nvcc, cxx, cudart, flags, "nufft")
+        stamp = cuda_provenance.stamp(build, cxx, info)
         dst = out / "nufft_cuda.so"
         tmp = dst.with_suffix(f".{os.getpid()}.tmp")
         run(
@@ -464,6 +471,7 @@ def main() -> None:
                 f"-I{include}",
                 ROOT / "runtime" / "cuda" / "nufft.cpp",
                 sense_obj,
+                stamp,
                 build / "libcufinufft.a",
                 build / "src" / "common" / "libfinufft_common.a",
                 cudart,

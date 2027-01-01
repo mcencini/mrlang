@@ -424,3 +424,56 @@ CUDA fields are unknown.
   and checks both embedded cubin and PTX-only inputs. It needs no GPU.
   Run `python -m pytest bench/test_schedule_kernel_records.py` with
   `cuobjdump`, `ptxas`, `fatbinary` and `c++filt` on PATH.
+
+### CUDA launch attribution and calibration (#412 S1, S2, S6)
+
+Run on a build host with MRLang's compiler, LLVM 18 and CUDA tools on PATH.
+These checks also work with no device. They compile a sampling operator,
+extract its compressed PTX and assemble it for sm_86, exercise both native
+and mixed fatbins, round-trip a stripped build note through library packing,
+and exercise the driver query fallback with stand-ins.
+
+```sh
+export PYTHONPATH=$PWD:$PWD/src:$PWD/src/tests
+CUDA_VISIBLE_DEVICES='' MRLANG_JIT=0 MRLANG_OPT=$PWD/build/compiler/mrlang-opt \
+  python -m pytest -q -rs src/tests/test_cuda_{runtime,target}.py bench/test_schedule_kernel_records.py
+python -m bench.schedule_kernel_records --arch sm_86 --library "$LIB" --kernel "$SYMBOL"
+```
+
+For the second command supply the unpacked library and the full mangled or
+demangled name. Repeat either argument for multiple names or libraries.
+Duplicate or unavailable matches stay unknown. A mixed library can supply
+exact-architecture cubins for some names and offline PTX for others.
+Only the device can show which code actually ran. New native CUDA libraries
+record the toolchain, static runtime and flags. MLIR libraries record the
+compiler and pipeline digest. Older libraries can have unknown build facts.
+
+Use an otherwise idle CUDA host with the installed CUDA artifacts, profiler
+support and CUDA tools. Start two processes using the same fresh wisdom file.
+
+```sh
+python -m pytest -q -rs src/tests/test_cuda_target.py::test_device_limits
+dir=$(mktemp -d)
+for run in 1 2; do
+  MRLANG_JIT=0 MRLANG_WISDOM="$dir/wisdom.json" \
+    python -m bench.schedule_kernel_records --device 0 > "$dir/run-$run.json" || exit 1
+done
+```
+
+This fixed 16 × 24 × 32 four-coil weighted Cartesian normal is independent
+of the schedule-search experiments. Require relative L2 error ≤ 2e-5 against
+the CPU complex128 FFT and a valid decision with actual launches. Inspect
+the build hashes, stream, correlation, dimensions, registers, stack and
+shared bytes for each kernel. Preserve every unknown including vendor
+kernels. Verify the selected plan and trial origin across starts when a
+winner was cached. A single legal plan need not produce a trial. Check the
+reported device capacities against the driver. New measurements, planner
+or CUDA artifacts, or changed device, runtime or launch settings invalidate
+the corresponding cache entries. The allocation granularity in fitted.h
+is an estimate. Missing live attributes use the capability fallback for
+launch heuristics only and stay unknown in the query report.
+
+Timing is the median of seven CUDA-event batches of 32 warm applications.
+The peak is additional PyTorch-allocator memory only. Neither substitutes
+for the end-to-end memory budget or independent performance criteria of
+#412. No schedule-search protocol or candidate is exercised here.
