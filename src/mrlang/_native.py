@@ -158,6 +158,7 @@ class Pool:
         self.within: dict[int, tuple[int, int]] = {}
         self.error: BaseException | None = None
         self._pointers = None
+        self._kernel_stream = None
         #: Memory nobody needs while a prior runs, lent to it (``lend``).
 
     moves = 0  #: so many of the first arrays change places as a list runs
@@ -692,11 +693,19 @@ class Program:
         if lines is not None and step.fleeting:
             self._through(op, x, y, "has a weight written out for each run")
             return
+        first = len(self._kept)
         scattered = _scattered(step, self._kept)
         moves = scattered and _moves(step, *scattered)
         if moves is None:  # not a place at a time: a scattered weight is copied
             scattered = None
         words, slot = scattered or step.words(self.device, self._kept)
+        if self.device.type == "cuda":
+            # Cached memrefs retain their arrays in step.made, scattered and
+            # ephemeral ones in this program. Neither belongs to the pool.
+            stream = torch.cuda.current_stream(self.device)
+            for weight in itertools.chain(step.made or (), self._kept[first:]):
+                if isinstance(weight, torch.Tensor) and weight.is_cuda:
+                    weight.record_stream(stream)
         if len(words) > MAX_ARGS:
             self._through(op, x, y, "takes too many arrays")
             return
@@ -748,6 +757,21 @@ class Program:
         """A function called as compiled kernels are: ``words``, of which the
         first two and the two at ``slot`` are filled in with ``x`` and ``y``.
         ``plain`` runs where ``fn`` answers that it does not take the product."""
+        if self.device.type == "cuda":
+            # The argument words can embed the stream and raw pointers into
+            # arrays owned by an operator rather than the solver's pool.
+            stream = torch.cuda.current_stream(self.device)
+            if self.pool._kernel_stream is None:
+                self.pool._kernel_stream = stream
+            elif self.pool._kernel_stream != stream:
+                raise RuntimeError("native steps must share a CUDA stream")
+            for owner in keep if isinstance(keep, tuple) else (keep,):
+                if hasattr(type(owner), "_record_stream"):
+                    owner._record_stream(stream)
+                elif isinstance(owner, _composed.Composed):
+                    for weight in owner._held:
+                        if isinstance(weight, torch.Tensor) and weight.is_cuda:
+                            weight.record_stream(stream)
         packed = (ctypes.c_int64 * len(words))(*words)
         self._kept += [packed, fn, keep]
         self.steps.append(
@@ -1543,10 +1567,16 @@ def _launch(name: str, pool: Pool, *args):
             getattr(lib, f"mrlang_cpu_{name}")(*args, torch.get_num_threads())
         )
     with torch.cuda.device(pool.device):
+        current = torch.cuda.current_stream()
+        if pool._kernel_stream is not None and pool._kernel_stream != current:
+            raise RuntimeError("native steps must launch on their recorded CUDA stream")
+        for tensor in pool.buffers:
+            if tensor.is_cuda:
+                tensor.record_stream(current)
         runtime("cuda").mrlang_cuda_clear_error()
         room = lib.mrlang_cuda_solver_scalars()
         scalars = torch.empty(room, dtype=torch.float64, device=pool.device)
-        stream = torch.cuda.current_stream().cuda_stream
+        stream = current.cuda_stream
         fn = getattr(lib, f"mrlang_cuda_{name}")
         return pool.finish(fn(*args, scalars.data_ptr(), stream))
 
@@ -2489,15 +2519,20 @@ RUN = 256  # entries of an array in halves that share a unit
 def halve(x: torch.Tensor) -> torch.Tensor:
     """The entries of ``x`` in half precision and then the units of every ``RUN`` of
     them (``Stored`` in runtime/common/halves.h)."""
-    x, n = x.contiguous(), x.numel()
+    if x.dtype != torch.complex64:
+        raise ValueError("halve expects complex64")
+    x, n = x.resolve_conj().resolve_neg().contiguous(), x.numel()
     out = x.new_empty(n + -(-n // RUN), dtype=torch.float32)
     _converted("halve", x, out, n)
     return out
 
 
 def unhalve(half: torch.Tensor, shape) -> torch.Tensor:
+    n = math.prod(shape)
+    if half.dtype != torch.float32 or half.numel() != n + -(-n // RUN):
+        raise ValueError("packed half buffer does not match the output shape")
     x = torch.empty(shape, dtype=torch.complex64, device=half.device)
-    _converted("unhalve", half, x, x.numel())
+    _converted("unhalve", half.resolve_neg().contiguous(), x, n)
     return x
 
 
@@ -2520,13 +2555,19 @@ def from_halves(half: torch.Tensor, unit: float) -> torch.Tensor:
 
 def _converted(name: str, given: torch.Tensor, out: torch.Tensor, n: int) -> None:
     kind = given.device.type
+    if kind not in ("cpu", "cuda"):
+        raise ValueError("half conversion needs CPU or CUDA storage")
+    if n == 0:
+        return
     fn = getattr(solver_library(kind), f"mrlang_{kind}_{name}")
     at = given.data_ptr(), out.data_ptr(), n
     if kind == "cpu":
         fn(*at, torch.get_num_threads())
         return
     with torch.cuda.device(given.device):
-        fn(*at, None, torch.cuda.current_stream().cuda_stream)
+        stream = torch.cuda.current_stream()
+        given.record_stream(stream)
+        fn(*at, None, stream.cuda_stream)
 
 
 def describe(normal, priors, like: torch.Tensor) -> str:

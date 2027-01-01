@@ -11,6 +11,7 @@ coefficients per frequency.
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import itertools
 import math
@@ -223,7 +224,7 @@ class Circulant:
             both = torch.where(i == j, 1.0, 2.0) * R[i, j]
         else:
             both = R.diagonal()
-        seen = torch.zeros(c.shape[1:], device=w.device)
+        seen = torch.zeros(c.shape[1:], device=w.device, dtype=torch.float32)
         for a, b in zip(both.to(torch.complex64), c, strict=True):
             seen += (a * b).real
         seen.clamp_(min=0.0)
@@ -440,11 +441,36 @@ def _voxel_pass(name: str, device: torch.device):
     return getattr(series_library(kind), f"mrlang_{kind}_{name}"), stream
 
 
-def _run_within(name: str, x, y: torch.Tensor, problem: _Within) -> None:
-    run, stream = _voxel_pass(name, y.device)
-    ends = None if x is None else x.data_ptr(), None, y.data_ptr(), None
-    if run(*ends, ctypes.byref(problem), *stream):
-        raise RuntimeError("a pass within the voxels failed or could not be launched")
+def _run_within(
+    name: str, x: torch.Tensor, y: torch.Tensor, problem: _Within, *borrowed
+) -> None:
+    with torch.cuda.device(y.device) if y.is_cuda else contextlib.nullcontext():
+        if y.is_cuda:
+            stream = torch.cuda.current_stream(y.device)
+            for tensor in (x, *borrowed):
+                if tensor is not None:
+                    tensor.record_stream(stream)
+        run, stream_args = _voxel_pass(name, y.device)
+        ends = x.data_ptr(), None, y.data_ptr(), None
+        if run(*ends, ctypes.byref(problem), *stream_args):
+            raise RuntimeError(
+                "a pass within the voxels failed or could not be launched"
+            )
+
+
+def _check_voxel_input(tensor, dtype, device, elements):
+    if (
+        tensor.dtype != dtype
+        or tensor.device != device
+        or device.type not in ("cpu", "cuda")
+        or not tensor.is_contiguous()
+        or tensor.is_conj()
+        or tensor.is_neg()
+        or tensor.numel() < elements
+    ):
+        raise ValueError(
+            f"voxel pass requires {elements} contiguous {dtype} entries on {device}"
+        )
 
 
 class WithinVoxels(LinearOperator):
@@ -487,7 +513,24 @@ class WithinVoxels(LinearOperator):
     ) -> None:
         self.ishape = self.oshape = tuple(shape)
         P, apart = len(order), apart or {}
-        scale = scale.expand(self.ishape[1:]).contiguous()
+        maps = P + len(apart)
+        if (
+            not 1 <= P <= _Within.MOST
+            or not 0 <= reals <= P
+            or not shape
+            or min(shape) < 1
+            or maps > min(8, shape[0])
+            or sorted((*order, *apart)) != list(range(maps))
+        ):
+            raise ValueError("invalid voxel map layout")
+        scale = scale.expand(self.ishape[1:]).resolve_conj().resolve_neg().contiguous()
+        _check_voxel_input(scale, torch.complex64, B.device, scale.numel())
+        if rss is not None:
+            _check_voxel_input(rss, torch.float32, B.device, scale.numel())
+        last = max(order)
+        _check_voxel_input(
+            B, torch.float32, B.device, scale.numel() * (last + 1) * (last + 2) // 2
+        )
         problem = _Within(voxels=scale.numel(), pages=shape[0], count=P, reals=reals)
         problem.maps, problem.shift, problem.other = P + len(apart), shift, other
         problem.scale = scale.data_ptr()
@@ -511,7 +554,7 @@ class WithinVoxels(LinearOperator):
                 held + (P - reals) * (P - reals + 1) // 2,
             )
         self.factor = torch.empty((held, *self.ishape[1:]), **half)
-        _run_within("factor", B, self.factor, problem)
+        _run_within("factor", B, self.factor, problem, scale, rss)
         problem.factor, problem.rss = self.factor.data_ptr(), None
         self.scale, self.problem = scale, problem
         if self.filter is not None:
@@ -523,11 +566,17 @@ class WithinVoxels(LinearOperator):
         return self
 
     def _apply_native(self, x: torch.Tensor) -> torch.Tensor:
+        x = x.resolve_conj().resolve_neg().contiguous()
+        _check_voxel_input(
+            x, torch.complex64, self.factor.device, math.prod(self.ishape)
+        )
+        if tuple(x.shape) != self.ishape:
+            raise ValueError("unexpected voxel input shape")
         out = torch.empty_like(x)
-        _run_within("within", x, out, self.problem)
+        _run_within("within", x, out, self.problem, self.scale, self.factor)
         if self.filter is not None:
             self._filtered(out, out)
-            _run_within("within", out, out, self.back)
+            _run_within("within", out, out, self.back, self.scale, self.factor)
         return out
 
     def _filtered(self, x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
@@ -539,10 +588,16 @@ class WithinVoxels(LinearOperator):
         return out
 
     def _as_steps(self, program, x: int, y: int) -> None:
+        if self.factor.device != program.device:
+            raise ValueError("voxel factors and solver must share a device")
         self._half(program, self.problem, x, y)
         if self.filter is not None:
             program.host(self._filtered, y, y, "transforms of single maps", self)
             self._half(program, self.back, y, y)
+
+    def _record_stream(self, stream):
+        self.factor.record_stream(stream)
+        self.scale.record_stream(stream)
 
     def _half(self, program, problem: _Within, x: int, y: int) -> None:
         run, stream = _voxel_pass("within", self.factor.device)
@@ -1033,14 +1088,14 @@ def _symbol(g: LinearOperator, shape, ndim: int, device) -> torch.Tensor:
     to one voxel.  Along the axes in front, the diagonal stands for the operator."""
     if type(g) is Gradient:  # |exp(i 2 pi k / n) - 1|^2 along each axis
         spatial = shape[len(shape) - ndim :]
-        out = torch.zeros(spatial, device=device)
+        out = torch.zeros(spatial, device=device, dtype=torch.float32)
         for axis, scale in zip(g.axes, g.scales, strict=True):
             d = axis - len(shape)
             if d < -ndim:
                 out += 2 * scale**2 * (shape[axis] > 1)
                 continue
             n = shape[axis]
-            k = torch.arange(n, device=device) - n // 2
+            k = torch.arange(n, device=device, dtype=torch.float32) - n // 2
             line = 2 * scale**2 * (1 - torch.cos(2 * math.pi / n * k))
             out += line.reshape(-1, *(1,) * (-1 - d))
         return out
@@ -1087,7 +1142,7 @@ def _correlation(maps, spatial, device, coarse: int, against: int | None = None)
 
         def phase(bits) -> torch.Tensor:
             """exp(-i pi bits . x / n)"""
-            angle = torch.zeros((1,) * ndim, device=device)
+            angle = torch.zeros((1,) * ndim, device=device, dtype=torch.float32)
             for d, (bit, r) in enumerate(zip(bits, ramps, strict=True)):
                 if bit:
                     angle = angle - math.pi * r.reshape(-1, *(1,) * (ndim - 1 - d))

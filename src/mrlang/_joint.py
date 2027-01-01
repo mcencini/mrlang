@@ -154,9 +154,9 @@ class LookLocker(NonlinearOperator):
         """Per voxel, on the basis: 1, ``exp(-t R1*)`` and ``t exp(-t R1*)``."""
         t = self.times.to(R1s.device)
         B = None if self.basis is None else self.basis.to(R1s.device)
-        one = torch.ones(len(t), device=R1s.device) if B is None else B.sum(1)
+        one = R1s.new_ones(len(t)) if B is None else B.sum(1)
         flat = R1s.reshape(-1)
-        decay = torch.empty(self.oshape[0], flat.numel(), device=flat.device)
+        decay = flat.new_empty(self.oshape[0], flat.numel())
         slope = torch.empty_like(decay) if derivative else None
         # A few voxels at a time: all their samples are held at once.
         for i in range(0, flat.numel(), 1 << 14):
@@ -218,8 +218,12 @@ class LookLocker(NonlinearOperator):
             return None
         x = x.detach().resolve_conj()
         # Of the unknowns for each image: a + b exp(-t R1*).
-        a = torch.tensor([0.0, 1.0, 0.0]).expand(len(self.times), 3)
-        b = torch.tensor([0.0, -1.0, -1.0]).repeat(len(self.times), 1)
+        a = torch.tensor([0.0, 1.0, 0.0], dtype=torch.float32).expand(
+            len(self.times), 3
+        )
+        b = torch.tensor([0.0, -1.0, -1.0], dtype=torch.float32).repeat(
+            len(self.times), 1
+        )
         b[:, 0] = self.times
         w = Factors(x, a, b, self.times, x[:1].real)
         return w, RealPart(self.ishape, 1, x[1] + x[2])
@@ -783,7 +787,9 @@ class FrameByFrame:
         if self._density is None:
             like = self.y.new_empty((1, *self.shape[1:]))
             g = torch.Generator(like.device).manual_seed(1)
-            turns = torch.rand(like.shape, generator=g, device=like.device)
+            turns = torch.rand(
+                like.shape, generator=g, device=like.device, dtype=torch.float32
+            )
             v = torch.polar(torch.ones_like(turns), turns.mul_(2 * math.pi))
             self._density = [
                 abs(a) ** 2 * float(torch.vdot(v.flatten(), A.N(v).flatten()).real)
@@ -807,7 +813,9 @@ class FrameByFrame:
         for a, A in self.terms:
             seen.add_(A._slab(1, None).N(point), alpha=abs(a) ** 2)
         for axis, n in enumerate(spatial, 1):
-            fade = 1 - (torch.arange(n, device=seen.device) - n // 2).abs() * (2 / n)
+            fade = 1 - (
+                torch.arange(n, device=seen.device, dtype=torch.float32) - n // 2
+            ).abs() * (2 / n)
             seen *= fade.view(-1, *(1,) * (len(spatial) - axis))
         axes = tuple(range(1, len(spatial) + 1))
         d = FFT(seen.shape, axes=axes, centred=True)(seen).real[0].clamp(min=0)
@@ -1374,7 +1382,7 @@ class _CoilByCoil(LinearOperator):
 
     def within(self, precond: Voxelwise, ridge: float, recorded: bool):
         """See ``_within``."""
-        rss = torch.zeros(self.ishape[1:], device=self.at.device)
+        rss = torch.zeros(self.ishape[1:], dtype=torch.float32, device=self.at.device)
         for c in range(len(self.at)):
             rss += self.there(self.at[c : c + 1])[0].abs().square()
         return _within(self, rss, precond, ridge, recorded)
