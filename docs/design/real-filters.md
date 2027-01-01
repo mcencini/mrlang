@@ -132,8 +132,13 @@ transform and V its conjugate at the reflected frequency, the even
 and odd components are (U + V)/2 and (U − V)/(2i). The two diagonal
 values a half-row apart therefore act in one pointwise pass reading
 U and V. This still needs a distinct packed destination for the reflected
-reads. Scaled pairs, repeated-row or pair-stored weights, and unrelated
-intervening operators do not take this compact rule. The individual
+reads. The diagonal can store the real and imaginary parts as BF16
+pairs. For groups of weights shared by neighbouring bins (`each`), the
+index is reflected and shifted before identifying the group. The static
+verifier requires the second logical weight axis to divide the aligned
+extent. For dynamic shapes the producer must ensure nonempty groups
+and exact division. Scaled input pairs and unrelated intervening
+operators do not take this compact rule. The individual
 transforms may still expose full spectra. No production form requests it.
 Run with LLVM 18, the current optimizer and ptxas in PATH.
 
@@ -144,7 +149,8 @@ PYTHONPATH=$PWD:$PWD/src python -m pytest -qs compiler/test/test_packed_transfor
 The host controls include a complex diagonal between a transform and
 its dual. The CUDA image check assembles both precisions offline.
 On a CUDA host with the matching runtime it also compares full and
-packed 17 × 127 × 190 transforms to NumPy (relative error below 2e-5
+packed 17 × 127 × 190 transforms and 7 × 126 × 190 grouped
+diagonals to NumPy (relative error below 2e-5
 or 1e-11 for double), checks input preservation and reports synchronized
 first and warm times and retained bytes. These counts exclude transient
 peaks. Compare complete chains and peak memory before considering

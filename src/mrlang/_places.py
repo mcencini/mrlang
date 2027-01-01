@@ -133,9 +133,12 @@ def each(run: Callable, priors: Sequence, stack, x0=None) -> torch.Tensor:
     else:
         out = torch.empty_like(stack, memory_format=torch.contiguous_format)
     back = replay(priors)
-    for i, b in enumerate(stack):
+
+    def step(first, owned, i):
         back()
-        out[i] = run(b, None if x0 is None else x0[i])
+        out[i] = run(stack[i], None if x0 is None else x0[i])
+
+    _items.schedule(1, 1, len(stack), True, step)
     return out
 
 
@@ -163,7 +166,7 @@ def plan(
         return None
     device = _stream._device(device)
     inner, real, weight = _layout.about_image(normal)
-    card, found = device.type == "cuda", None
+    card = device.type == "cuda"
     flat = _layout._flat(inner)
     if flat is None and card:  # a sum goes by the rule of its factors on a processor
         flat = _layout.several(inner)
@@ -189,22 +192,27 @@ def plan(
         # behind a prior in their plane go a few at a time.
         rest = [a for a in (2, 1, 0) if a != flat.order[0] - flat.lead]
         flats += [f for a in rest if (f := _layout._flat(inner, (a,))) is not None]
-    while flats and found is None:
-        k, size = extension().places(
-            tuple(f.said(weight is not None, folds) for f in flats),
-            tuple(_layout.looks(p, rank) for p in priors),
-            tuple(seen),
-            solve,
-            *(asked, _layout._asked(_layout.ORDERED)),
-        )
-        if not size:
-            return None
-        flat = flats.pop(k)
-        found = [_layout.moved(p, flat.order) for p in priors]
-        if any(p is None for p in found):  # another order may do
-            found = None
-    if found is None:
+
+    def bind(order):
+        moved = [_layout.moved(p, order) for p in priors]
+        return None if any(p is None for p in moved) else moved
+
+    select = getattr(extension(), "bind_places", None)
+    if select is None:
+        raise RuntimeError("rebuild the call extension for native layout selection")
+    choice = select(
+        tuple(f.said(weight is not None, folds) for f in flats),
+        tuple(_layout.looks(p, rank) for p in priors),
+        tuple(seen),
+        solve,
+        asked,
+        _layout._asked(_layout.ORDERED),
+        bind,
+    )
+    if choice is None:
         return None
+    k, size, found = choice
+    flat = flats[k]
     here = here and asked < 0
     how = weight is not None, device, turns
     if here and not _faster(normal, flat, solve, size, *how):
@@ -234,7 +242,8 @@ def _faster(
     one = flat.terms[0][1] if several else flat
     if one.kernels is not None or one.maps.device != device:
         return True  # the maps are made for a few places, or cross once in a solve
-    kept, key = normal._kept, ("places", size, str(device))
+    machine = _choices.machine(device)
+    kept, key = normal._kept, ("places", size, str(device), flat.order, machine)
     if key not in kept:
         inner = _layout.about_image(normal)[0]
         terms = [t for _, t in inner.terms] if several else [inner]
@@ -252,7 +261,7 @@ def _faster(
         flat.said(phased),
         solve,
         *(whole, few, size, one.maps.numel() * one.maps.element_size()),
-        *(len(flat.terms) if several else 1, _choices.machine(device).memory),
+        *(len(flat.terms) if several else 1, machine.memory),
         turns,
     )
 
@@ -356,8 +365,7 @@ class Places(_Solve):
     def starts(self) -> list[int]:
         """The last part begins earlier and not all of it is new, so that one
         operator, with its plans, serves them all."""
-        last = self.count - self.size
-        return [*range(0, last, self.size), last]
+        return _items.starts(self)
 
     def _bring(self, x: torch.Tensor | None, at: int) -> torch.Tensor | None:
         if x is None:
@@ -375,9 +383,13 @@ class Places(_Solve):
     def largest(self, value: Callable) -> float:
         """The largest of ``value(normal, b)`` over the parts."""
         found = 0.0
-        for at in self.starts():
+
+        def step(at, owned, i):
+            nonlocal found
             self._open(at)
             found = max(found, value(self.normal, self._bring(self.b, at)))
+
+        _items.visit(self, step)
         return found
 
     def at(self, at: int) -> LinearOperator:
@@ -402,13 +414,17 @@ class Places(_Solve):
             how = {"memory_format": torch.contiguous_format}
             out = torch.empty_like(given, **how)
         sizes = [_items.size(whole, tol) for whole in given]
-        for at in self.starts():
-            self._open(at)
-            for i, whole in enumerate(given):
-                self._replay()
-                b = self._bring(whole, at)
-                limit = _items.limit(self, at, tol, sizes[i], b)
-                start = None if x0 is None else self._bring(x0[i], at)
-                x = run(self.normal, b, self.priors, start, limit)
-                self.of(out[i], at).copy_(x)
+
+        def step(at, owned, i):
+            if i == 0:
+                self._open(at)
+            self._replay()
+            b = self._bring(given[i], at)
+            limit = _items.limit(self, at, tol, sizes[i], b, owned)
+            start = None if x0 is None else self._bring(x0[i], at)
+            x = run(self.normal, b, self.priors, start, limit)
+            # Leave the widened tail intact until its own start has been read.
+            self.of(out[i], at)[:owned].copy_(x[:owned])
+
+        _items.visit(self, step, len(given), reuse=True)
         return out[0] if stack is None else out

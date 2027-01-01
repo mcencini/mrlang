@@ -220,3 +220,40 @@ def test_phase_stream():
         assert all(t.device == stream.device for t in finite)
         assert finite_calls(scan, op, op, finite, 4) > 14
     stream.synchronize()
+
+
+def test_release_previous_outputs_before_next_implicit_solve():
+    import weakref
+
+    from bench.phase_response import _implicit
+
+    class Probe:
+        rate = torch.empty(1)
+        last = None
+
+        def products(self, acquire, op, mode):
+            assert mode == "implicit"
+            assert self.last is None or self.last() is None
+            value = torch.empty(1)
+            self.last = weakref.ref(value)
+            return [value]
+
+    scan = Probe()
+    result, times = _implicit(scan, None, None, 2, lambda start: 1)
+    assert times == [1, 1, 1]
+    assert scan.last() is result[0]
+
+
+def test_device_sweep_rejects_host_outputs_and_compilation(monkeypatch):
+    from types import SimpleNamespace
+
+    from bench.phase_response import _check_device
+
+    card = SimpleNamespace(is_cuda=True)
+    monkeypatch.setattr(_runtime, "jit_compile_count", lambda: 0)
+    assert _check_device([card]) == 0
+    with pytest.raises(RuntimeError, match="CUDA"):
+        _check_device([card, torch.empty(1)])
+    monkeypatch.setattr(_runtime, "jit_compile_count", lambda: 1)
+    with pytest.raises(RuntimeError, match="compiler-free"):
+        _check_device([card])

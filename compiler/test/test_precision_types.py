@@ -82,8 +82,24 @@ def test_each_uses_logical_axes():
 
 @pytest.mark.parametrize(
     "weights, domain, codomain",
-    [("2x0x2xbf16", "0", "2x0"), ("2x3x4x2xbf16", "4", "2x3x4")],
+    [
+        ("2x0x2xbf16", "0", "2x0"),
+        ("2x3x2xbf16", "4", "2x4"),
+        ("2x3x4x2xbf16", "4", "2x3x4"),
+    ],
 )
 def test_invalid_each_extent(weights, domain, codomain):
     result = multiply(weights, C, "pairs, each", domain=domain, codomain=codomain)
     assert result.returncode > 0 and "second weight axis" in result.stderr
+
+
+def test_static_groups_cover_the_full_row():
+    result = multiply(
+        "2x3x2xbf16",
+        C,
+        "pairs, each",
+        "--mri-lower-to-linalg",
+        domain="6",
+        codomain="2x6",
+    )
+    assert result.returncode == 0, result.stderr

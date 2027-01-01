@@ -168,3 +168,128 @@ def test_fresh_tail_solves(monkeypatch):
         x = mr.cg(A.N, b, x0=x0, lam=LAM, tol=tol, iters=150, check=1)
         assert any(p[1] == count and p[3] for p in calls), (seed, calls)
         assert relative_residual(x, b, maps, mask, frames) <= 1.01 * tol, seed
+
+
+def test_native_partition_and_early_exit():
+    visit = _items.extension().visit_parts
+    for n in range(1, 32):
+        for size in range(1, n + 1):
+            for reuse in (False, True):
+                seen = []
+                visit(
+                    n,
+                    size,
+                    3,
+                    reuse,
+                    lambda at, width, image, seen=seen: seen.append((at, width, image)),
+                )
+                expected = list(range(n))
+                for i in range(3):
+                    assert [
+                        p
+                        for at, width, j in seen
+                        if j == i
+                        for p in range(at, at + width)
+                    ] == expected
+                assert all(
+                    0 <= at <= n - size and 0 < width <= size for at, width, _ in seen
+                )
+                assert seen == sorted(
+                    seen, key=lambda x: (x[0], x[2]) if reuse else (x[2], x[0])
+                )
+    for count, size in [(0, 1), (3, 4), (1, 0)]:
+        with pytest.raises(RuntimeError, match="invalid split"):
+            visit(count, size, 1, False, lambda *_: None)
+    seen = []
+
+    def failed(at, owned, i):
+        seen.append((at, owned, i))
+        if i == 1:
+            raise ValueError("stop at first failure")
+
+    visit(5, 4, 0, True, failed)
+    with pytest.raises(ValueError, match="stop at first"):
+        visit(5, 4, 3, True, failed)
+    assert seen == [(0, 1, 0), (0, 1, 1)]
+
+
+@pytest.mark.parametrize("frames", [False, True])
+def test_overlapping_starts_keep_the_original_seed(monkeypatch, frames):
+    A, b, _, _ = problem(933026, 5, frames=frames)
+    monkeypatch.setenv("MRLANG_PLACES", "4")
+    parts = _places.plan(A.N, [], b, b.device, 100, 4)
+    assert parts.count % parts.size
+    initial = torch.stack([b, 2 * b])
+    expected = initial.clone()
+    stack = torch.stack([b, -b])
+    # Each solve observes the original x0 even where the last window
+    # begins inside the previous one. A reused prefix would add twice.
+    out = parts.solve(
+        lambda normal, rhs, priors, start, tol: start + rhs, x0=[initial], stack=stack
+    )
+    assert out.data_ptr() == initial.data_ptr()
+    torch.testing.assert_close(out, expected + stack, atol=0, rtol=0)
+
+
+def test_native_layout_fallback_skips_unbindable_axes():
+    choose = _items.extension().bind_places
+
+    def product(order):
+        return order, (9, 7, 5), 3, 1, 0, 0, False, False, False
+
+    axes = ((0, 1, 2), (1, 0, 2), (2, 1, 0))
+
+    def select(bind):
+        return choose(
+            tuple(map(product, axes)), (), (1,), (False, 4, 10, 4.0, 0), 3, -1, bind
+        )
+
+    seen = []
+
+    def bind(order):
+        seen.append(order)
+        return "kept" if order == axes[-1] else None
+
+    assert select(bind) == (2, 3, "kept")
+    assert seen == list(axes[1:])
+    assert select(lambda _: None) is None
+    with pytest.raises(ValueError, match="stop"):
+        select(lambda order: (_ for _ in ()).throw(ValueError("stop")))
+
+
+@pytest.mark.parametrize("frames", [False, True])
+def test_tail_derivative_commits_every_output_once(monkeypatch, frames):
+    from mrlang import _parts
+
+    A, b, _, _ = problem(933027, 5, frames=frames)
+    monkeypatch.setenv("MRLANG_PLACES", "4")
+    parts = _places.plan(A.N, [], b, b.device, 100, 4)
+    assert parts.count % parts.size
+    module = SimpleNamespace(
+        _with=lambda *args: SimpleNamespace(
+            _run=lambda op, rhs, start: rhs.square() + 3 * start
+        ),
+        _keeps=lambda *_: True,
+        _seen=lambda *_: None,
+    )
+
+    def run(x, y):
+        given = _parts.Parts(module, parts, 1, 4, (True, True), 0, [])
+        return _parts.InParts.apply(given, x, y)
+
+    y = b.flip(-1).clone().requires_grad_()
+    b = b.requires_grad_()
+    g = b.detach().roll(1, -1)
+    actual = run(b, y)
+    ref = b.square() + 3 * y
+    torch.testing.assert_close(actual, ref)
+    torch.testing.assert_close(
+        torch.autograd.grad(actual, (b, y), g), torch.autograd.grad(ref, (b, y), g)
+    )
+    ad = torch.autograd.forward_ad
+    with ad.dual_level():
+        dx = ad.make_dual(b.detach(), g)
+        dy = ad.make_dual(y.detach(), g.conj().resolve_conj())
+        torch.testing.assert_close(
+            ad.unpack_dual(run(dx, dy)).tangent, 2 * b * g + 3 * g.conj()
+        )

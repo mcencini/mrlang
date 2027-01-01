@@ -185,8 +185,10 @@ def iterations(scan, acquire, op, result):
     with patch.object(_native, "_program", counted):
         replay = scan.products(acquire, op, "implicit")
     validate(replay, result)
-    if not steps or min(steps) <= 0:
-        raise AssertionError("missing normal calls")
+    if len(steps) != 6 or not 0 < min(steps) <= max(steps) <= 80:
+        raise AssertionError(
+            f"expected six implicit solves of 1..80 steps, got {steps}"
+        )
     return steps
 
 
@@ -207,9 +209,36 @@ def finite_calls(scan, acquire, op, result, interval):
         replay = scan.products(acquire, op, 14, interval)
     for got, want in zip(replay, result, strict=True):
         torch.testing.assert_close(got, want, atol=3e-5, rtol=3e-4)
-    if applications < 14 or (interval is not None and applications == 14):
-        raise AssertionError("missing finite normal calls or checkpoint replay")
+    if interval is None and applications != 14:
+        raise AssertionError(f"expected 14 finite normal calls, got {applications}")
+    if interval is not None and applications <= 14:
+        raise AssertionError("missing checkpoint replay")
     return applications
+
+
+def _implicit(scan, acquire, op, rounds, elapsed):
+    """Time one live result at a time, retaining only the last for comparison."""
+    times = []
+    for i in range(rounds + 1):
+        start = time.perf_counter_ns()
+        result = scan.products(acquire, op, "implicit")
+        times.append(elapsed(start))
+        if scan.rate.is_cuda:
+            _check_device(result)
+        if i < rounds:
+            del result
+    return result, times
+
+
+def _check_device(products):
+    if any(not t.is_cuda for t in products):
+        raise RuntimeError("expected CUDA reconstruction and derivative outputs")
+    count = _runtime.jit_compile_count()
+    if count:
+        raise RuntimeError(
+            f"expected compiler-free CUDA replay, got {count} JIT compilations"
+        )
+    return count
 
 
 def measure(n, kind, snr, compact, rounds, budget, device="cpu"):
@@ -247,11 +276,7 @@ def measure(n, kind, snr, compact, rounds, budget, device="cpu"):
         op = scan.op(compact)
         scan.calibrate(acquire)
         setup = elapsed(start)
-        times = []
-        for _ in range(rounds + 1):
-            start = time.perf_counter_ns()
-            result = scan.products(acquire, op, "implicit")
-            times.append(elapsed(start))
+        result, times = _implicit(scan, acquire, op, rounds, elapsed)
         measured = peak()
         jit = _runtime.jit_compile_count()
         if cuda:
@@ -287,6 +312,7 @@ def measure(n, kind, snr, compact, rounds, budget, device="cpu"):
                     replay = scan.products(acquire, op, 14, interval)
                     samples.append(elapsed(start))
                     peaks.append(torch.cuda.max_memory_allocated(device) - base)
+                    _check_device(replay)
                     for got, want in zip(replay, late, strict=True):
                         torch.testing.assert_close(got, want, atol=3e-5, rtol=3e-4)
                     del got, replay
@@ -296,7 +322,7 @@ def measure(n, kind, snr, compact, rounds, budget, device="cpu"):
                     median_ms=statistics.median(samples[1:]),
                     normal_calls=finite_calls(scan, acquire, op, late, interval),
                 )
-            extra["total_jit"] = _runtime.jit_compile_count()
+            extra["total_jit"] = _check_device((*full, *early, *late))
     return dict(
         size=n,
         kind=kind,

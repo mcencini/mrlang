@@ -98,11 +98,18 @@ LogicalResult MultiplyOp::verify() {
   if (static_cast<int64_t>(wshape.size()) > codomain.getRank())
     return emitOpError("weights have more dimensions than the codomain");
   auto aligned = codomain.getShape().take_back(wshape.size());
-  for (auto [w, c] : llvm::zip(wshape, aligned))
-    if (w != 1 && w != c && !ShapedType::isDynamic(w) &&
-        !ShapedType::isDynamic(c))
+  for (size_t j = 0; j < wshape.size(); ++j) {
+    auto w = wshape[j], c = aligned[j];
+    if (ShapedType::isDynamic(w) || ShapedType::isDynamic(c))
+      continue;
+    if (getEach() && j == 1) {
+      if (c % w)
+        return emitOpError("second weight axis must divide the grouped extent");
+    } else if (w != 1 && w != c) {
       return emitOpError("weights ")
              << weights << " do not broadcast to the codomain " << codomain;
+    }
+  }
   return success();
 }
 

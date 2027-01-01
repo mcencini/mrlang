@@ -380,3 +380,58 @@ def test_images_in_double_precision_in_parts(monkeypatch):
             assert close(parts[1], whole[1], 1e-15)
     none = torch.empty(4, 0, 3, dtype=torch.complex128)
     assert d.match(none).index.shape == (0, 3) and d.project(none).shape == none.shape
+
+
+@pytest.mark.parametrize("dtype", [torch.float64, torch.complex128])
+def test_cones_must_not_hide_the_longer_row(device, dtype):
+    # The compiler recognizes argmax on general rows, too. The farther
+    # direction wins because its first component is just a little longer.
+    rows = torch.tensor([[1.0, 0.0], [1 + 1e-7, 7e-4]], dtype=dtype)
+    rows = rows.repeat_interleave(64, dim=0)
+    x = torch.tensor([[1.0, -0.5], [0.0, 0.0]], dtype=dtype, device=device)
+
+    def equation(s):
+        return (s @ rows.mH).abs().argmax(-1, keepdim=True)
+
+    expected = equation(x.T.cpu()).flatten()
+    assert expected.tolist() == [64, 64]
+    compiled = _formula.Along(equation)
+    result = torch.empty(2, dtype=torch.float32, device=device)
+    compiled.run(_formula.SIGNAL, x, 0, y=(result,))
+    assert torch.equal(result.cpu(), expected)
+    (search,) = compiled._tables
+    assert isinstance(search, _equation.Nearest)
+    # Both the CPU and the mixed-width card packing must request all rows.
+    for together in (False, True):
+        _, how = search.on(torch.device("cpu"), together)
+        assert how == 1
+        # A genuinely normalized table must still admit the search.
+        normalized = rows / rows.norm(dim=1, keepdim=True)
+        other = _equation.Nearest(normalized, False, True)
+        _, how = other.on(torch.device("cpu"), together)
+        assert how != 1
+
+
+def test_nearly_parallel_atoms_cover_their_full_angle():
+    # In 511 dimensions, accumulating the cosine in double can underestimate
+    # a group radius of 1e-7 radians by 20%. Check both sides of the bisector.
+    n = 511
+    pair = torch.ones(2, n, dtype=torch.float64)
+    pair[0, 0] += 1e-7 * math.sqrt(n)
+    pair[1, 0] -= 1e-7 * math.sqrt(n)
+    pair /= pair.norm(dim=1, keepdim=True)
+    center = torch.ones(n, dtype=torch.float64) / math.sqrt(n)
+    tangent = torch.zeros_like(center)
+    tangent[0] = 1
+    tangent -= center * center[0]
+    tangent /= tangent.norm()
+
+    def direction(theta):
+        return center[:, None] * theta.cos() + tangent[:, None] * theta.sin()
+
+    far = direction(torch.tensor(0.2, dtype=torch.float64))
+    atoms = torch.cat([pair.repeat_interleave(32, dim=0), far.T.repeat(64, 1)])
+    x = direction(torch.tensor([0.1 + 4.5e-8, 0.1 + 5.5e-8], dtype=torch.float64))
+    expected = ((atoms @ x).abs() / atoms.norm(dim=1, keepdim=True)).argmax(0)
+    assert expected.tolist() == [0, 64]
+    assert torch.equal(mr.Dictionary(atoms).match(x).index, expected)

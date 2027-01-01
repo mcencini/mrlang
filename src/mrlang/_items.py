@@ -527,14 +527,36 @@ def size(b: torch.Tensor, tol: float) -> float:
     return float(torch.linalg.vector_norm(b.detach())) if tol > 0 else 0.0
 
 
-def limit(parts, first: int, tol: float, whole: float, b: torch.Tensor) -> float:
+def visit(parts, run, copies=1, *, reuse=False):
+    """Visits a slab at a time. Reuse its maps over a stack when requested."""
+    schedule(parts.count, parts.size, copies, reuse, run)
+
+
+def schedule(count, width, copies, reuse, run):
+    native = getattr(extension(), "visit_parts", None)
+    if native is None:
+        raise RuntimeError("rebuild the call extension for native slab execution")
+    native(count, width, copies, reuse, run)
+
+
+def starts(parts):
+    """Expose the native schedule for diagnostics."""
+    first = []
+    visit(parts, lambda at, owned, index: first.append(at))
+    return first
+
+
+def limit(
+    parts, first: int, tol: float, whole: float, b: torch.Tensor, committed=None
+) -> float:
     """The tolerance of the part starting at ``first``, so that the committed
     parts together are as far off as one solve to ``tol``; ``whole`` is ``size`` of all.
-    Python writes the final, widened part over the preceding overlap, so the
+    The final, widened part owns the preceding overlap, so the
     preceding part commits only its prefix. Its full local norm still bounds
     the residual of that prefix."""
-    last = parts.count - parts.size
-    committed = min(parts.size, last - first) if first < last else parts.size
+    if committed is None:
+        last = parts.count - parts.size
+        committed = min(parts.size, last - first) if first < last else parts.size
     own = size(b, tol)
     return tol * math.sqrt(committed / parts.count) * whole / own if own > 0 else tol
 
@@ -639,8 +661,7 @@ class Items:
 
     def starts(self) -> list[int]:
         """The last part begins earlier and not all of it is new."""
-        last = self.count - self.size
-        return [*range(0, last, self.size), last]
+        return starts(self)
 
     def of(self, x: torch.Tensor, first: int) -> torch.Tensor:
         """The items of ``x`` from ``first`` on, as they lie there, in the order of
@@ -656,29 +677,41 @@ class Items:
 
     def largest(self, value: Callable) -> float:
         """The largest of ``value(normal, b)`` over the items."""
-        return max(value(self.at(i), self._bring(self.b, i)) for i in self.starts())
+        largest = -math.inf
+
+        def step(i, owned, index):
+            nonlocal largest
+            largest = max(largest, value(self.at(i), self._bring(self.b, i)))
+
+        visit(self, step)
+        return largest
 
     def solve(self, run: Callable, x0=None, tol: float = 0.0, stack=None):
         """The image, from ``run(normal, b, priors, x0, tol)`` of every part."""
         given = self.b[None] if stack is None else stack
-        apart = self.count % self.size == 0  # no item is solved for twice
-        if ours := isinstance(x0, list):  # nobody else holds it
-            x0 = x0.pop().reshape(given.shape)
-        elif x0 is not None and stack is None:
-            x0 = x0[None]
-        out = x0
-        if not (ours and apart):
+        if isinstance(x0, list):
+            out = x0 = x0.pop().reshape(given.shape).contiguous()
+        else:
+            if x0 is not None and stack is None:
+                x0 = x0[None]
             out = torch.empty_like(given, memory_format=torch.contiguous_format)
-        for i, whole in enumerate(given):
-            all_ = size(whole, tol)
-            for first in self.starts():
-                self._replay()
-                b = self._bring(whole, first)
-                start = None if x0 is None else self._bring(x0[i], first)
-                own = limit(self, first, tol, all_, b)
-                x = run(self.at(first), b, self.priors, start, own)
-                into = self.of(out[i], first)
-                into.copy_(x.reshape(into.shape))
+        sizes = [size(whole, tol) for whole in given]
+
+        def step(first, owned, i):
+            self._replay()
+            b = self._bring(given[i], first)
+            start = None if x0 is None else self._bring(x0[i], first)
+            own = limit(self, first, tol, sizes[i], b, owned)
+            x = run(self.at(first), b, self.priors, start, own)
+            into = self.of(out[i], first)
+            result = x.reshape(into.shape)
+            # If x0 is lent to the result, preserve the next window's input.
+            if owned < self.size:
+                into = into.narrow(self.axis, 0, owned)
+                result = result.narrow(self.axis, 0, owned)
+            into.copy_(result)
+
+        visit(self, step, len(given))
         return out[0] if stack is None else out
 
 

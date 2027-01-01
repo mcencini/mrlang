@@ -137,19 +137,22 @@ class Parts:
             return self.once(x0)
         out = torch.empty_like(b, memory_format=torch.contiguous_format)
         with _stream.reserve(parts.like, self.vectors):
-            for at in parts.starts():
-                x, leaves = self.recorded(at, b, x0)
+
+            def step(at, owned, index):
+                x, leaves = self.recorded(at, b, x0, owned)
                 place = parts.of(out, at)
                 place.copy_(x.detach().reshape(place.shape))
                 self.graphs[at] = torch.autograd.graph.get_gradient_edge(x), leaves
+
+            _items.visit(parts, step)
         return out
 
-    def recorded(self, at: int, b, x0):
+    def recorded(self, at: int, b, x0, owned):
         """The image of the part from ``at`` on, and what it is a function of."""
         parts, few = self.parts, self.few
         parts._replay()
         leaves = [parts._bring(x, at) for x in (b, x0)]
-        few.tol = _items.limit(parts, at, self.tol, self.size, leaves[0])
+        few.tol = _items.limit(parts, at, self.tol, self.size, leaves[0], owned)
         for x, need in zip(leaves, self.needs, strict=False):
             if need:
                 x.requires_grad_()
@@ -164,19 +167,20 @@ class Parts:
         from one part after another."""
         parts, found = self.parts, [None] * len(self.needs)
         wanted = [i for i, need in enumerate(self.needs) if need]
-        starts, whole = parts.starts(), _items.size(g, 1.0)
+        whole = _items.size(g, 1.0)
         now = [(g, g.get_state()) for g in _places.generators(parts.priors)]
         again = torch._C._autograd._get_current_graph_task_keep_graph()
-        for at, after in zip(starts, [*starts[1:], None], strict=True):
+
+        def step(at, owned, index):
             back = parts._bring(g, at)
-            if after is not None and after < at + parts.size:  # the next one's
+            if owned < parts.size:  # the next one's
                 back = back.clone()
                 back.narrow(
-                    getattr(parts, "axis", 0), after - at, at + parts.size - after
+                    getattr(parts, "axis", 0), owned, parts.size - owned
                 ).zero_()
             kept = self.graphs.get(at) if again else self.graphs.pop(at, None)
             if kept is None:
-                kept = self.recorded(at, b, x0)
+                kept = self.recorded(at, b, x0, owned)
             else:
                 parts.at(at)  # its graph has the operator, not what fills it
             (x, leaves), kept = kept, None
@@ -184,7 +188,7 @@ class Parts:
             how = {"allow_unused": True, "retain_graph": at in self.graphs}
             back = back.reshape(parts.like.shape)
             if (tol := getattr(self.module, "backward_tol", None)) is not None:
-                self.few.backward_tol = _items.limit(parts, at, tol, whole, back)
+                self.few.backward_tol = _items.limit(parts, at, tol, whole, back, owned)
             made = torch.autograd.grad([x], some, [back], **how)
             self.module._seen(self.few)
             del x, leaves, some
@@ -199,8 +203,12 @@ class Parts:
                     found[i] = torch.zeros_like(b, **how)
                 place = parts.of(found[i], at)
                 place += d.reshape(place.shape).to(place.device)
-        for generator, state in now:
-            generator.set_state(state)
+
+        try:
+            _items.visit(parts, step)
+        finally:
+            for generator, state in now:
+                generator.set_state(state)
         return found
 
     def push(self, b, x0, moved) -> torch.Tensor:
@@ -211,10 +219,11 @@ class Parts:
         some = [i for i, d in enumerate(moved) if d is not None]
         whole = _items.size(moved[some[0]], 1.0)
         now = [(g, g.get_state()) for g in _places.generators(parts.priors)]
-        for at in parts.starts():
+
+        def step(at, owned, index):
             kept = self.graphs.get(at)
             if kept is None:
-                kept = self.recorded(at, b, x0)
+                kept = self.recorded(at, b, x0, owned)
             else:
                 parts.at(at)  # its graph has the operator, not what fills it
             (x, leaves), kept = kept, None
@@ -227,7 +236,9 @@ class Parts:
                 )
             here = [parts._bring(moved[i], at) for i in some]
             if (tol := getattr(self.module, "backward_tol", None)) is not None:
-                self.few.backward_tol = _items.limit(parts, at, tol, whole, here[0])
+                self.few.backward_tol = _items.limit(
+                    parts, at, tol, whole, here[0], owned
+                )
             pairs = [
                 (g, d.reshape(g.shape))
                 for g, d in zip(back, here, strict=True)
@@ -241,8 +252,12 @@ class Parts:
             else:
                 place.zero_()
             self.module._seen(self.few)
-        for generator, state in now:
-            generator.set_state(state)
+
+        try:
+            _items.visit(parts, step)
+        finally:
+            for generator, state in now:
+                generator.set_state(state)
         return out
 
 
@@ -256,6 +271,7 @@ class InParts(Once):
     def forward(ctx, given, b, x0, *parameters):
         ctx.given = given
         ctx.save_for_backward(b, x0, *parameters)
+        ctx.save_for_forward(b, x0)
         return given.solve(constant(b), x0 if x0 is None else constant(x0))
 
     @staticmethod

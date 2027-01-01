@@ -43,6 +43,20 @@ inline int64_t allowed(int64_t free, int64_t own, double headroom, int64_t asked
   return asked < 0 ? room : std::min(room, asked);
 }
 
+/// An otherwise dead pure artifact may bridge an edit if there is room
+/// for it beside the next call (including replacing it on a miss). Compare
+/// byte traffic: the cost of checking every input against the expected
+/// work avoided. Count one hit and one miss before any observations.
+inline bool retain(int64_t room, int64_t workspace, int64_t bytes, int64_t inspect,
+                   int64_t work, int64_t hits, int64_t attempts) {
+  if (room < 0 || workspace < 0 || bytes < 0 || inspect < 0 || work < 0 || hits < 0 ||
+      attempts < hits)
+    throw std::invalid_argument("invalid artifact costs or reuse counts");
+  if (!bytes || workspace > room || bytes > room - workspace)
+    return false;
+  return double(work) * (double(hits) + 1) > double(inspect) * (double(attempts) + 2);
+}
+
 /// How many of the arrays that a solver can do without on the card wait on the host: the
 /// first of `parts` until the rest of its `vectors` fits in `room` beside what an
 /// operator needs, `need` bytes where that is known (negative if not).  Sizes in arrays

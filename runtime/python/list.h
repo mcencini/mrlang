@@ -330,6 +330,18 @@ PyObject *step_forward(Step &step, PyObject *needs, Flags lent, Flags reads) {
   return holder(compiled_type, step.forward(saved, lent, reads)).release();
 }
 
+PyObject *visit_parts(int64_t count, int64_t width, int64_t copies, bool reuse, PyObject *run) {
+  if (PyErr_Occurred())
+    return nullptr;
+  const bool ok = Step::visitParts(count, width, copies, reuse,
+      [&](int64_t at, int64_t owned, int64_t i) {
+        Ref args = tuple(at, owned, i);
+        Ref result(args ? PyObject_CallObject(run, args.get()) : nullptr);
+        return bool(result);
+      });
+  return ok ? none() : nullptr;
+}
+
 PyObject *separate_frames(mrlang::list::Shape image, mrlang::list::Shape shape,
                           mrlang::list::Shape stride, int at) {
   if (PyErr_Occurred())
