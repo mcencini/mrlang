@@ -274,3 +274,50 @@ def test_calibration_sizes_are_independent_of_torch_defaults(target, monkeypatch
     assert [r for r in requests if r.get("pin_memory")] == [
         dict(device="cpu", dtype=torch.float32, pin_memory=True)
     ]
+
+
+def test_capacity_is_not_scaled_or_cached_with_rates(target, monkeypatch):
+    from mrlang import _counts, _stencil_walk
+    from test_choices import cartesian
+    from test_stencil_walk import laplacian
+
+    props, _, limits = target
+    props.name = "NVIDIA A40"
+    monkeypatch.setattr(_wisdom, "_ON", False)
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+    volume = cartesian(8, 160, 192, 160)
+    slices = cartesian(8, 12, 256, 256, over=2)
+    steps = [(laplacian(64), False)] * 2
+
+    def costs(sm, block, optin):
+        limits.update(
+            shared_per_sm=sm << 10,
+            shared_per_block=block << 10,
+            shared_optin=optin << 10,
+            blocks_per_sm=16,
+            reserved_per_block=1024,
+        )
+        _cuda_target.facts.cache_clear()
+        m = _choices.machine(CARD)
+        assert _choices._numbers(m)[12:] == (
+            sm << 10,
+            optin << 10,
+            16,
+            1024,
+            block << 10,
+        )
+        return (
+            _choices.predicted(volume, "lines", CARD),
+            _choices.predicted(slices, "lines", CARD, queued=True),
+            _stencil_walk.best(steps, CARD),
+            _counts.counted(slices).cached(_choices._numbers(m)),
+        )
+
+    large = costs(164, 48, 163)
+    small = costs(64, 48, 63)
+    tiny = costs(64, 1, 1)
+    assert large[0] != tiny[0]
+    assert large[1] != small[1]
+    assert large[2] is not None and tiny[2] is None
+    assert large[3] and not small[3]
+    assert costs(164, 48, 163) == large

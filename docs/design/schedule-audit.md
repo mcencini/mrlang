@@ -431,7 +431,12 @@ Line launch and plane scoring now query per-SM capacity, resident block
 limits, per-block opt-in memory and driver reservation. Rebuild line support
 and all line objects together after the private limits structure changes.
 The estimates guide choices. The launch still needs the actual kernel's
-occupancy and dynamic shared memory check.
+occupancy and dynamic shared memory check. Rebuild the native call module
+for the matching compiler estimates. It accepts both the original twelve
+rate/profile values for offline estimates and five extra live limits
+for cooperative planes, columns, cube cuts and stencil tiles. Hardware
+capacities come from the selected device after calibration. They are
+never multiplied by fitted rate factors.
 
 Run on a build host with MRLang's compiler, LLVM 18 and CUDA tools on PATH.
 These checks also work with no device. They compile a sampling operator,
