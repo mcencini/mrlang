@@ -59,7 +59,7 @@ scope is complete.
   optimization across encoding, signal model, solvers and priors, and shared
   scheduling, cost and memory planning. Verify actual current code before
   treating earlier gaps as still open.
-- [ ] Complete the CPU-executable or compile-only portions of the residual
+- [x] Complete the CPU-executable or compile-only portions of the residual
   matrix below. Develop CUDA-targeted code and tests offline when possible;
   compile, inspect generated IR/PTX, run emulation, independent references,
   static proofs and negative controls. Do not equate CUDA-targeted code with
@@ -115,7 +115,7 @@ Physical checks transfer to Claude once the relevant build is available.
    application, grid transfer composition, prior and signal boundaries,
    budget rejection and general alternatives. Check #173 ownership and
    asynchronous lifetime obligations against those actual paths.
-4. [ ] In parallel use the residual matrix below for #254, #294,
+4. [x] In parallel use the residual matrix below for #254, #294,
    #287 and #412. After integration verify compiler-free packaging,
    numerical pipelines, launch attribution and cross-target commands.
 5. [x] Review all open trackers for independent closure. No tracker
@@ -315,6 +315,45 @@ Physical checks transfer to Claude once the relevant build is available.
   target and verify invalidation across devices, modes and processes.
   Static limits alone cannot establish sustained throughput.
 
+- [x] #1103, #1105 and #1110. 128 host and emulated shear checks,
+  85 direct and solver checks, then 60 launch checks after exception
+  handling changes. Run
+  `python verification/diagnostics/check_solver_order.py --lean` for
+  832 failure traces, 25 distinct signatures and four Lean results.
+  Verify actual events, partial launches, borrowed-weight reuse and
+  output values under side-stream allocator pressure with
+  `python -m pytest -q -rs src/tests/test_{launch_lifetime,voxel_abi}.py`.
+  Default-stream handoff during side-stream graph capture is unsupported.
+  A failed event destruction or failure of both drains cannot certify
+  retirement. Stop using the affected context. Rebuild the solver and
+  call libraries together.
+- [x] #1104 and #1108. Shared-memory estimates now use per-target
+  capacities for planes, volumes, layout and stencils. 77 checks passed,
+  including all 29 length cases after compiling two actual catalog
+  forms with CUDA 13.2. Four hardware skips. Follow the #1100 replay,
+  record any difference between predicted and reported occupancy and
+  time the complete calls on the intended GPU.
+- [x] #1106 and #1111. [Native volume selection, shifted blocks and
+  first-use slot replay](step-layout.md#volume-axis-selection-and-first-use).
+  A 29-place, width-26, shift-six failure now agrees with full FISTA.
+  309 integrated checks before the final native width change, 46 series
+  checks after. Run both commands for #956, including the deliberate
+  zero-filled slot. Use the complete line catalog with matching call ABI.
+- [x] #1107. All six zero-start training comparisons below passed.
+  The stopped TGV case on 5 × 7 × 9 took 16 forward and 15 backward
+  steps for both implementations.
+- [x] #1109. The offline `--distribution` check passed with three
+  installed local manylinux_2_41 wheels, 25 CUDA libraries (190,368,136
+  uncompressed bytes), all six cuFFTDx signatures for SM86/89, and 16
+  cuFINUFFT ABI entries. Empty PATH, JIT off, no driver initialization.
+  15 installed-library tests passed. This used a bounded catalog,
+  including real CUDA 12.6 and MathDx 25.6.0 artifacts. Rebuild current
+  production wheels in release CI before the #1078–79 device commands.
+- [x] #1112. The #1057 ten-file command now places branch refusals,
+  saved buffers and checkpoint controls on both targets and keeps the
+  independent reference fits on the host. 139 host tests passed, 69
+  hardware skips. All 21 affected host controls passed JIT-free too.
+
 For **173.04 and 173.05**, run the numerical replay below as well as the
 device probe and pytest cases. The new runner passed both CPU controls
 cold and warm, using [the original bounds](cpu-numerical-audit.md).
@@ -475,26 +514,49 @@ for mode in 0 1; do
 done
 ```
 
+For #1111 use a fresh directory, a Linux host with scratch space and
+the same number of CPU workers for each process. The script keeps
+frame preparation on the CPU and measures complete file-to-file
+execution with the requested solve device. Include physical memory
+traces as above. The working-set target covers image payloads with a
+minimum of one iteration. Compare time and peak to the matching base.
+Keep the three-step CG timing control separate. Different per-slab
+CG coefficients gave 8.24e-4 relative difference on a small CPU case
+and about 1% in the [original comparison](solvers.md). For accuracy
+use the longer inner solve. Require the error field against the CPU
+whole image and report any failure of 3e-4 relative L2 for TV or 2e-5
+for low rank. The smaller host FISTA regression retains its 2e-6 gate.
+
+```bash
+series=$(mktemp -d)
+for way in llr tv; do
+  opts=(--folder "$series" --way "$way" --case mb1mm --frames 17 --iters 20)
+  if [[ $way == tv ]]; then opts+=(--cg-iters 60); fi
+  python bench/joint_series.py "${opts[@]}" --device cpu
+  python bench/joint_series.py "${opts[@]}" --device cuda
+  python bench/joint_series.py "${opts[@]}" --device cuda --memory 64
+done
+```
+
 ### Residual phase 1 ownership matrix
 
-The classification below is a **starting audit**, not proof every applicable
-device path is implemented. Codex must inspect current code and close
-offline gaps or document existing evidence. Claude owns the actual GPU
-observations, not known missing offline implementation.
+The second column records the offline scope and supporting changes.
+A check here applies only to preparation and offline controls. The
+numbered parent boxes still require their own physical evidence.
 
 | ID | Codex before handoff | Claude on physical hardware |
 |---|---|---|
-| 294.02 | Complete/verify device-compatible finite and stationary products, branch/checkpoint/replay test parametrization and native tape gaps within scope. | Execute device products, independent derivative references, replay and branch checks. |
-| 254.05 | Extend CPU-only installed-package checker to CUDA; inspect exported AOT symbols, bounded variant coverage and compiler-free package contents. | Install/run CUDA wheel without compiler or JIT, verify real device results and peak. |
-| 254.07 | Extend CPU-only four-format dictionary benchmark to GPU-compatible FP32/FP16/BF16/scaled INT8 contractions, using vendor libraries or general generated passes, with independent references and bounded memory. | Verify actual Tensor Core arithmetic, accurate outputs, synchronized time, peak and any benefit; retain wide path when not justified. |
-| 254.08 | Audit/complete GPU candidate exclusion, near-tie FP32 rescoring, conservative guard and exhaustive fallback; test ranking and adversarial ties offline. | Measure device-specific omissions, actual fallback, arithmetic and performance. |
-| 254.14 | Prepare native low-precision GPU experiment with wide accumulation and matched-accuracy reference; do not assume storage-only conversion is native arithmetic. | Measure Tensor Core/other native arithmetic, full-program impact and whether a rewrite is justified. |
-| 287.02 | Generated CUDA stencils/adjoints, offline build and emulation already exist; complete only missing static/test/package coverage. | Run generated 2D/3D routes/adjoints on GPU; numerical, timing and peak checks. |
-| 287.05 | Existing halo/time-blocking generation, formula and benchmark: preserve offline checks, coordinate with #1052 and avoid duplicating it. | Run and validate changed tiles, resource use and measured direct/separable/FFT or repeated-step comparisons; hardware tuning. |
-| 173.03 | Extend applicable static correspondence for emitted device memory access, ownership, synchronization, atomics, stream visibility and retirement; state premises and refusals. Hardware stress tests alone do not prove ordering. | Run concurrent, multi-stream and asynchronous lifetime tests with real driver/runtime; confirm actual execution and investigate observed defects. |
-| 412.01 | Complete/verify offline codegen resource extraction, plan identity/trace linkage, ordered finalists and launch attribution. Retain unknowns explicitly. | Verify actual library, launched symbols, registers, stack, shared memory and execution against the plan. |
-| 412.02 | Complete CUDA target facts, cache/calibration identity and invalidation on architecture, compiler/flags, driver/runtime, variant and calibration changes; remove unjustified fixed resource assumptions, mock queries offline. | Measure hardware calibration and verify live queries, choices and cross-run invalidation. |
-| 412.06 | Audit/complete offline backend lowering, packaging, library and regression coverage. Track AMD/Metal gaps in #590 without claiming hardware evidence. | Verify physical CUDA lowering/runtime, numerical, capacity, calibration and performance; other targets only with hardware or agreed scope. |
+| 294.02 | [x] #1057, #1112. Complete/verify device-compatible finite and stationary products, branch/checkpoint/replay test parametrization and native tape gaps within scope. | Execute device products, independent derivative references, replay and branch checks. |
+| 254.05 | [x] #1078–79, #1109. Extend CPU-only installed-package checker to CUDA; inspect exported AOT symbols, bounded variant coverage and compiler-free package contents. | Install/run CUDA wheel without compiler or JIT, verify real device results and peak. |
+| 254.07 | [x] #1055, #1084. Extend CPU-only four-format dictionary benchmark to GPU-compatible FP32/FP16/BF16/scaled INT8 contractions, using vendor libraries or general generated passes, with independent references and bounded memory. | Verify actual Tensor Core arithmetic, accurate outputs, synchronized time, peak and any benefit; retain wide path when not justified. |
+| 254.08 | [x] #1067, #1087. Audit/complete GPU candidate exclusion, near-tie FP32 rescoring, conservative guard and exhaustive fallback; test ranking and adversarial ties offline. | Measure device-specific omissions, actual fallback, arithmetic and performance. |
+| 254.14 | [x] #1067, #1084, #1090. Prepare native low-precision GPU experiment with wide accumulation and matched-accuracy reference; do not assume storage-only conversion is native arithmetic. | Measure Tensor Core/other native arithmetic, full-program impact and whether a rewrite is justified. |
+| 287.02 | [x] #1063. Generated CUDA stencils/adjoints, offline build and emulation already exist; complete only missing static/test/package coverage. | Run generated 2D/3D routes/adjoints on GPU; numerical, timing and peak checks. |
+| 287.05 | [x] #1063, #1052 staged. Existing halo/time-blocking generation, formula and benchmark: preserve offline checks, coordinate with #1052 and avoid duplicating it. | Run and validate changed tiles, resource use and measured direct/separable/FFT or repeated-step comparisons; hardware tuning. |
+| 173.03 | [x] #1060, #1073, #1105, #1110. Extend applicable static correspondence for emitted device memory access, ownership, synchronization, atomics, stream visibility and retirement; state premises and refusals. Hardware stress tests alone do not prove ordering. | Run concurrent, multi-stream and asynchronous lifetime tests with real driver/runtime; confirm actual execution and investigate observed defects. |
+| 412.01 | [x] #1059, #1100. Complete/verify offline codegen resource extraction, plan identity/trace linkage, ordered finalists and launch attribution. Retain unknowns explicitly. | Verify actual library, launched symbols, registers, stack, shared memory and execution against the plan. |
+| 412.02 | [x] #1059, #1100, #1104, #1108. Complete CUDA target facts, cache/calibration identity and invalidation on architecture, compiler/flags, driver/runtime, variant and calibration changes; remove unjustified fixed resource assumptions, mock queries offline. | Measure hardware calibration and verify live queries, choices and cross-run invalidation. |
+| 412.06 | [x] #1074, #1076, #1085, #1088, #1109. Audit/complete offline backend lowering, packaging, library and regression coverage. Track AMD/Metal gaps in #590 without claiming hardware evidence. | Verify physical CUDA lowering/runtime, numerical, capacity, calibration and performance; other targets only with hardware or agreed scope. |
 
 The precision experiments must preserve the original error contract,
 explicit user locks, reference checks and no voxel-by-atom score array
