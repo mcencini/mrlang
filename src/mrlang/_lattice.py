@@ -913,8 +913,8 @@ def _convolution(step, weights, axes, shape, device) -> list | None:
     n, last = step.ishape[-1], len(shape) - 1
     if n < 2 or n != shape[-1] or step.oshape != step.ishape or axes[-1] != last:
         return None
-    size = _runtime.line_length(2 * n - 1) if device.type == "cuda" else 0
-    size = size or _cost.zero_filled(n, _runtime.fft_library())
+    grid = _runtime.line_grid((n,)) if device.type == "cuda" else ()
+    size = grid[0] if grid else _cost.zero_filled(n, _runtime.fft_library())
     R = step.matrix.to("cpu", torch.complex64).contiguous()
     by = torch.empty(size, dtype=torch.float32)
     if not extension().readout_convolution(R.data_ptr(), n, size, by.data_ptr()):

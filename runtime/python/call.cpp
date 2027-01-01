@@ -1134,6 +1134,10 @@ PyMethodDef functions[] = {
                                              "copies, lend, asked): the maps as they lie, 1 with "
                                              "a copy of them, 2 turned where they lie"),
     answers<mrlang::cost::line>("line", "line(n, library): nanoseconds a point"),
+    answers<mrlang::cost::line_length>("line_length", "Preferred padded transform length"),
+    answers<mrlang::cost::line_grid>("line_grid", "One supported convolution grid or none"),
+    answers<mrlang::cost::line_callbacks>("line_callbacks", "Whether to compare cuFFT callbacks"),
+    answers<mrlang::cost::longer_grid>("longer_grid", "Whether a padded line kernel wins"),
     answers<mrlang::cost::zero_filled>("zero_filled", "zero_filled(n, library): a length"),
     answers<mrlang::cost::by_sets>("by_sets", "by_sets(spatial, whole, library): nanoseconds"),
     answers<mrlang::cost::by_lines>("by_lines", "by_lines(spatial, lengths, library): "

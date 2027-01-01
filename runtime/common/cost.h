@@ -503,6 +503,67 @@ inline double line(int64_t n, Library library) {
   return n == 1 ? std::min(LINE_LARGE, PRIME_BASE + PRIME_MORE * largest) : LINE_LARGE;
 }
 
+/// Preferred padded lengths for a convolution by line kernels. This is
+/// a performance shortlist, not all the radices the transform supports.
+/// The cap matches mrlang_lines_takes in cuda/lines/support.cu.
+constexpr int64_t LINE_LIMIT = 1024;
+inline int64_t line_length(int64_t need) {
+  if (need <= 0 || need > LINE_LIMIT)
+    return 0;
+  int64_t shortest = LINE_LIMIT, fast = LINE_LIMIT;
+  for (int64_t odd : {1, 3, 5, 7, 9, 15, 21, 25})
+    for (int64_t n = 4 * odd; n <= LINE_LIMIT; n *= 2)
+      if (n >= need) {
+        shortest = std::min(shortest, n);
+        if (odd <= 3)
+          fast = std::min(fast, n);
+        break;
+      }
+  return 8 * fast <= 9 * need ? fast : shortest;
+}
+
+/// One grid for both Cartesian circulants and nonuniform convolutions.
+/// Unchanged axes need no padding. A single missing length rules out
+/// the entire grid. Check the cap before forming 2*n-1.
+inline Shape line_grid(Shape spatial, const std::vector<bool> &whole, bool available) {
+  alike(spatial.size(), whole.size());
+  for (std::size_t a = 0; a < spatial.size(); ++a) {
+    auto &n = spatial[a];
+    if (n <= 0)
+      return {};
+    if (!whole[a]) {
+      if (!available || n > LINE_LIMIT / 2)
+        return {};
+      n = line_length(2 * n - 1);
+    }
+  }
+  return spatial;
+}
+
+/// With an odd centered transform, cuFFT callbacks are underestimated
+/// for primes above 13 (40 x 255 x 255 took 11.1 ms for 7.6 predicted).
+inline bool line_callbacks(const Shape &spatial, bool even) {
+  if (even)
+    return true;
+  for (int64_t n : spatial) {
+    if (n <= 0)
+      return false;
+    for (int p : {2, 3, 5, 7, 11, 13})
+      while (n % p == 0)
+        n /= p;
+    if (n != 1)
+      return false;
+  }
+  return true;
+}
+
+/// A padded grid competes against the fastest admissible unpadded
+/// kernel, allowing the measured margin for a cache-resident grid.
+inline bool longer_grid(double plain, double callbacks, double padded, bool cached,
+                        double outside, double inside) {
+  return padded <= (cached ? inside : outside) * std::min(plain, callbacks);
+}
+
 /// The length an axis of `n` is zero-filled to on the CPU for a convolution, at
 /// least `2 n - 1`: the cheapest one, and twice the axis where that is within a
 /// tenth of it, as its function can be made by parity.

@@ -1390,20 +1390,18 @@ def room(size: int, device):
 
 
 def line_length(need: int) -> int:
-    """The shortest length the line kernels transform that is at least
-    ``need``, or 0: an odd number up to 25 times 2^k, k at least 2 here
-    (runtime/cuda/lines/transform.h), up to the 1024 whose tile of four lines
-    fits a block's shared memory.  Among them the lengths with the smallest
-    odd part are the faster ones, so a length is taken only if no 2^k or
-    3 2^k lies within an eighth above what is needed."""
-    if lines() is None:
-        return 0
-    fits = [p << k for k in range(2, 11) for p in (1, 3) if need <= p << k <= 1024]
-    if fits and min(fits) * 8 <= need * 9:
-        return min(fits)
-    odd = (5, 7, 9, 15, 21, 25)
-    fits += [p << k for k in range(2, 11) for p in odd if need <= p << k <= 1024]
-    return min(fits, default=0)
+    """A preferred padded length, or zero without a suitable line kernel."""
+    from ._call import extension
+
+    return extension().line_length(need) if lines() is not None else 0
+
+
+def line_grid(spatial, whole=()) -> tuple[int, ...]:
+    """The native planner's padded convolution grid, or an empty tuple."""
+    from ._call import extension
+
+    keep = tuple(whole) or (False,) * len(spatial)
+    return extension().line_grid(tuple(spatial), keep, lines() is not None)
 
 
 #: How often a line kernel ran, and how often it handed over to the plain
