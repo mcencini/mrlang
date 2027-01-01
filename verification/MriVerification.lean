@@ -15,6 +15,7 @@ import MriVerification.LocalEdges
 import MriVerification.PlanOwnership
 import MriVerification.CacheRelease
 import MriVerification.Incremental
+import MriVerification.Propagation
 import MriVerification.StreamLifetime
 import MriVerification.ViewBounds
 import MriVerification.ParallelProducts
@@ -290,6 +291,14 @@ import MriVerification.Slabs
 /-- info: 'MriVerification.Incremental.geometry' does not depend on any axioms -/
 #guard_msgs in
 #print axioms MriVerification.Incremental.geometry
+
+/-- info: 'MriVerification.Propagation.live' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.Propagation.live
+
+/-- info: 'MriVerification.Propagation.cover' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.Propagation.cover
 
 /-- info: 'MriVerification.StreamLifetime.initialized' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in

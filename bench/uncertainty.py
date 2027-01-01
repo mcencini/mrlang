@@ -4,6 +4,8 @@
     python bench/uncertainty.py echoes probes --draws 50
     python bench/uncertainty.py joint replicas --draws 50 --device cuda --budget 8GB
     python bench/uncertainty.py unrolled region --size 384
+    python bench/uncertainty.py varpro region --regions 8 --size 128 --save /tmp/full
+    python bench/uncertainty.py varpro region --regions 8 --size 128 --budget 2MiB
 
 ``echoes``: CG for each echo, then a fit of R2; ``joint`` and ``irgnm``: the same maps
 straight from the samples, by Gauss-Newton and by ``mr.irgnm``; ``varpro``: a fit of
@@ -24,10 +26,12 @@ import ctypes
 import gc
 import threading
 import time
+from unittest.mock import patch
+
+import torch
 
 import mrlang as mr
-import torch
-from mrlang.uncertainty import Noisy, covariance, replicas
+from mrlang.uncertainty import Noisy, _estimate, covariance, replicas
 
 
 def scan(n: int, coils: int, echoes: int, device: str):
@@ -127,6 +131,7 @@ class Peak:
             ctypes.CDLL(None).malloc_trim(0)  # what the first run gave back
         self.first = self.most = self._now()
         if self.cuda:
+            torch.cuda.synchronize()
             torch.cuda.reset_peak_memory_stats()
         else:
             self.done = False
@@ -151,6 +156,9 @@ def main() -> None:
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("program", choices=["echoes", "joint", "irgnm", "varpro", *IMAGES])
     p.add_argument("way", choices=["once", "probes", "replicas", "region"])
+    p.add_argument(
+        "--regions", type=int, default=1, help="joint strip means in region mode"
+    )
     p.add_argument("--draws", type=int, default=50)
     p.add_argument("--size", type=int, default=256)
     p.add_argument("--coils", type=int, default=8)
@@ -162,6 +170,10 @@ def main() -> None:
     p.add_argument("--against")
     p.add_argument("--weight", type=float, default=WEIGHT, help="of total variation")
     a = p.parse_args()
+    if a.regions != 1 and (
+        a.way != "region" or not 2 <= a.regions <= 16 or a.size < 32
+    ):
+        p.error("--regions needs region mode, 2 to 16 strips and size >= 32")
     globals()["WEIGHT"] = a.weight
 
     y, program = programs(a.program, a.size, a.coils, a.echoes, a.device)
@@ -172,7 +184,13 @@ def main() -> None:
     def region(y):
         made = program(y)
         made = made if isinstance(made, tuple) else (made,)
-        return tuple(m[middle, middle].mean() for m in made)
+        if a.regions == 1:
+            return tuple(m[middle, middle].mean() for m in made)
+        return tuple(
+            strip.mean()
+            for m in made
+            for strip in m[middle, middle].tensor_split(a.regions)
+        )
 
     budget = mr.memory(budget=a.budget) if a.budget else contextlib.nullcontext()
     with budget:
@@ -187,14 +205,39 @@ def main() -> None:
                 found = covariance(program, noise, **how)
             elif a.way == "replicas":
                 found = replicas(program, noise, count=a.draws)
+            elif a.regions > 1:
+                plans = []
+
+                def capture(*args):
+                    plan = _estimate(*args)
+                    plans.append(plan)
+                    return plan
+
+                with patch("mrlang.uncertainty._estimate", capture):
+                    found = covariance(
+                        region, noise, joint=True, method="gradients", check=False
+                    )
             else:
                 found = covariance(region, noise, check=False)
+        if a.regions > 1:
+            (plan,) = plans
+            print(f"{plan.live} live gradients, {plan.pulls} pullbacks")
     print(
         f"{a.program} {a.way} {a.device} {a.size}^2, {a.coils} coils, "
         f"{a.budget or 'no'} budget: {peak.seconds:.2f} s, {peak.added:.0f} MiB",
         flush=True,
     )
     if a.way == "once":
+        return
+    if a.regions > 1:
+        # Keep signed cross terms in the comparison.
+        values = found.maps.cpu()
+        if a.save:
+            torch.save(values, a.save)
+        if a.against:
+            want = torch.load(a.against, weights_only=True)
+            torch.testing.assert_close(values, want, rtol=3e-5, atol=1e-12)
+            print("  maximum covariance difference", float((values - want).abs().max()))
         return
     std = found.maps.clamp(min=0).sqrt().cpu()
     if found.linearity:

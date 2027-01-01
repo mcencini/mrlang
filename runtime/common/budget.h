@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace mrlang::budget {
@@ -90,6 +91,111 @@ inline int64_t kept(int64_t memory, int64_t calls, int64_t later, int64_t patche
   cost += cost / 64;
   const int64_t most = room / std::max<int64_t>(cost, 1);
   return most <= later ? 0 : std::min(most - later, patches);
+}
+
+/// A single in-flight draw. Only indexed Gaussian sources can be remade
+/// from their counters. Reuse whole buffers for the others and split the
+/// largest eligible draws first until their joint allowance is respected.
+inline std::vector<int64_t> draw_parts(std::vector<int64_t> bytes,
+                                       std::vector<int64_t> indexed, int64_t room,
+                                       int64_t threshold) {
+  if (room < 0 || threshold < 1 || bytes.size() != indexed.size())
+    throw std::invalid_argument("invalid uncertainty source budget");
+  std::vector<int64_t> parts(bytes.size());
+  std::vector<size_t> candidates;
+  int64_t left = room / 4;
+  for (size_t i = 0; i < bytes.size(); ++i) {
+    if (bytes[i] < 0 || (indexed[i] != 0 && indexed[i] != 1))
+      throw std::invalid_argument("invalid uncertainty source");
+    if (indexed[i])
+      candidates.push_back(i);
+    else
+      left = std::max<int64_t>(0, left - bytes[i]);
+  }
+  std::stable_sort(candidates.begin(), candidates.end(),
+                   [&](size_t i, size_t j) { return bytes[i] < bytes[j]; });
+  for (auto i : candidates) {
+    if (bytes[i] >= threshold || bytes[i] > left)
+      parts[i] = 1;
+    else
+      left -= bytes[i];
+  }
+  return parts;
+}
+
+struct Propagation {
+  enum { Auto, Gradients, Probes, Replicas };
+  int method;
+  int64_t checks, pulls, live, moments, working;
+  std::vector<std::pair<int64_t, int64_t>> panels;
+};
+
+/// One list of covariance products, stored in the user's upper-triangle
+/// order. To compute rows [a,b), retain their gradients and stream one
+/// later column at a time. Every pair belongs to exactly one panel.
+/// Count pullbacks including recomputation and the locality test before
+/// committing to it. Only Auto may choose a different estimator, and only
+/// within the first-order family. A replica has no derivative graph.
+inline Propagation propagation(int method, int64_t outputs, int64_t voxels, bool joint,
+                                int64_t draws, int64_t checks, int64_t source,
+                                int64_t largest, bool diagnostic, int64_t room) {
+  using P = Propagation;
+  if (method < P::Auto || method > P::Replicas || outputs < 1 || voxels < 1 ||
+      (joint && outputs > 32) || draws < 1 || draws > (int64_t(1) << 44) ||
+      (method == P::Replicas && (draws < 2 || diagnostic)) || checks < -1 ||
+      checks > 128 || source < 0 || largest < 0 || largest > source || room < 0)
+    throw std::invalid_argument("invalid uncertainty dimensions or policy");
+  auto add = [](int64_t a, int64_t b) {
+    if (b > INT64_MAX - a)
+      throw std::overflow_error("uncertainty byte count");
+    return a + b;
+  };
+  auto mul = [](int64_t a, int64_t b) {
+    if (a && b > INT64_MAX / a)
+      throw std::overflow_error("uncertainty byte count");
+    return a * b;
+  };
+  const auto pairs = joint ? outputs * (outputs + 1) / 2 : outputs;
+  const auto row = mul(4, voxels), values = mul(outputs, row), maps = mul(pairs, row);
+  const auto means = method == P::Replicas ? values : 0;
+  P p{method, 0, 0, 0, add(maps, means), 0, {}};
+  if (method != P::Probes && method != P::Replicas && checks >= 0) {
+    // The seed and (if requested) diagnostic direction accompany the
+    // gradients. Include a factor application, two for a scalar cross term.
+    const auto fixed = add(add(maps, values), add(diagnostic ? values : 0,
+                            mul(voxels == 1 && joint && outputs > 1 ? 2 : 1, largest)));
+    const int64_t slots = source ? std::max<int64_t>(0, room - fixed) / source : outputs;
+    const auto live = joint ? std::min(outputs, std::max<int64_t>(2, slots)) : 1;
+    if (joint) {
+      for (int64_t a = 0; a < outputs;) {
+        const auto b = outputs - a <= live ? outputs : a + live - 1;
+        p.panels.emplace_back(a, b);
+        p.pulls += outputs - a;
+        a = b;
+      }
+    } else {
+      p.pulls = outputs;
+    }
+    if (method == P::Gradients || (p.pulls <= draws && checks <= draws - p.pulls)) {
+      p.method = P::Gradients;
+      p.checks = checks;
+      p.live = live;
+      p.working = add(fixed, mul(live, source));
+      return p;
+    }
+  }
+  if (method == P::Gradients)
+    throw std::invalid_argument("nonlocal gradient covariance");
+  if (method == P::Auto)
+    p.method = P::Probes;
+  p.panels.clear();
+  p.pulls = p.method == P::Probes ? 1 : 0; // one recorded pullback, reused for all draws
+  // Whole-source upper estimate before indexed draws, not the opaque
+  // program's own graph, allocator, or operator scratch.
+  p.working = add(add(p.moments, values), source);
+  if (p.method == P::Probes)
+    p.working = add(p.working, add(source, values));
+  return p;
 }
 
 } // namespace mrlang::budget

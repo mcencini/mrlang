@@ -35,10 +35,13 @@ import math
 import operator
 import warnings
 from collections.abc import Callable, Sequence
+from typing import NamedTuple
 
 import torch
 
+from . import _drawn, _stream
 from ._autograd import transposing
+from ._call import extension
 from ._carried import within
 from ._drawn import Drawn, entries_at_once, in_parts
 from ._real import norm
@@ -711,8 +714,87 @@ def _sum_voxel_products(into, a, b) -> None:
         into[start:stop].copy_(total)
 
 
+_METHODS = ("auto", "gradients", "probes", "replicas")
+
+
+class _Estimate(NamedTuple):
+    method: str
+    checks: int
+    pulls: int
+    live: int
+    moments: int
+    working: int | None
+    panels: tuple[tuple[int, int], ...]
+
+
+def _planner():
+    compiled = extension()
+    if compiled is not None and (
+        not hasattr(compiled, "uncertainty_plan") or not hasattr(compiled, "draw_parts")
+    ):
+        warnings.warn(
+            "Older mrlang call module. Using the legacy uncertainty crossover. "
+            "Install matching modules or run python tools/build_modules.py --only call "
+            "in a source checkout, then restart Python.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        return None
+    return compiled
+
+
+def _estimate(method, sources, outputs, draws, check):
+    """Plan first-order products or a locked nonlinear replica estimator."""
+    n, v = len(outputs.names), outputs.voxels
+    joint = len(outputs.pairs) > n
+    local = 0
+    if v != 1 and method in ("auto", "gradients"):
+        local = _sets(v) + 1
+        if method == "auto" and not all(s._locally(outputs.space) for s in sources):
+            local = -1
+    sizes = [s.data.numel() * s.data.element_size() for s in sources]
+    plan = getattr(_planner(), "uncertainty_plan", None)
+    if plan is not None:
+        room = _stream.budget(sources[0].data.device)
+        kind, *record = plan(
+            _METHODS.index(method),
+            n,
+            v,
+            joint,
+            min(draws, DRAWS),
+            local,
+            sum(sizes),
+            max(sizes),
+            bool(check),
+            room,
+        )
+        return _Estimate(_METHODS[kind], *record)
+    # Free-threaded Python without the call module. Preserve the earlier
+    # crossover and use at most two gradients when memory is constrained.
+    if method == "auto":
+        method = "gradients" if 0 <= local <= draws - n else "probes"
+    moments = 4 * v * (len(outputs.pairs) + (n if method == "replicas" else 0))
+    if method != "gradients":
+        return _Estimate(method, 0, int(method == "probes"), 0, moments, None, ())
+    live = n if joint else 1
+    room = _stream.given_budget()
+    if joint and room is not None and moments + n * sum(sizes) > room:
+        live = 2
+    panels = (
+        (*((a, a + 1) for a in range(n - 2)), (n - 2, n))
+        if live < n and joint
+        else ((0, n),) if joint else ()
+    )
+    pulls = sum(n - a for a, _ in panels) if joint else n
+    return _Estimate(method, local, pulls, live, moments, None, panels)
+
+
 def _by_gradients(
-    J: _Sensitivity, sources: Sequence[Noisy], outputs: _Outputs, test=None
+    J: _Sensitivity,
+    sources: Sequence[Noisy],
+    outputs: _Outputs,
+    plan: _Estimate,
+    test=None,
 ) -> tuple[torch.Tensor, list[torch.Tensor]]:
     """``sum (L^T J^T w_i) (L^T J^T w_j)``, with ``w_i`` output i of all voxels: exact
     for one voxel, and for more where a voxel depends on its own data only
@@ -720,7 +802,6 @@ def _by_gradients(
     device, n = J.made[0].device, len(outputs.names)
     out = torch.zeros(len(outputs.pairs), outputs.voxels, dtype=torch.float32)
     out = out.to(device)
-    waits: dict[int, list[torch.Tensor]] = {}  # until its last pair is done
     single = {"dtype": torch.float32, "device": device}
     along = [torch.zeros(outputs.voxels, **single) for _ in range(n if test else 0)]
 
@@ -748,28 +829,44 @@ def _by_gradients(
         into += total
 
     one = outputs.voxels == 1
-    last = {i: max(j for a, j in outputs.pairs if a == i) for i in range(n)}
-    for j in range(n):
+
+    def gradient(j, diagnose):
         g = J.back(outputs.ones(j, 1.0, device))
         direction = 0.0
         for i, (s, v) in enumerate(zip(sources, g, strict=True)):
-            if test and one:
+            if diagnose and one:
                 drawn = s._drawn(test[0], i, test[1])
                 for some in s._pieces():
                     more = drawn.part(some.start, some.stop - some.start)
                     direction += _total(_part(v, some), more)
                     del more
-            elif test:  # for each output: beside two gradients it would be a third
+            elif diagnose:  # for each output: beside two gradients it would be a third
                 summed(along[j], [v], [s.draw(test[0], i, test[1])])
             del v
-        if test and one:
+        if diagnose and one:
             along[j] += direction
-        waits[j] = g if one else [s._back(g.pop(0)) for s in sources]
-        del g
-        for p, (i, k) in enumerate(outputs.pairs):
-            if k == j:
-                (numbers if one else _sum_voxel_products)(out[p], waits[i], waits[j])
-        waits = {i: v for i, v in waits.items() if last[i] > j}
+        return g if one else [s._back(g.pop(0)) for s in sources]
+
+    product = numbers if one else _sum_voxel_products
+    if not plan.panels:  # diagonal only
+        for j in range(n):
+            g = gradient(j, test)
+            product(out[j], g, g)
+            del g
+    else:
+        index = {p: i for i, p in enumerate(outputs.pairs)}
+        for first, end in plan.panels:
+            waits = {}
+            for j in range(first, n):
+                # Only one diagnostic contribution per row even where a
+                # later column is recomputed for several panels.
+                current = gradient(j, test and j < end)
+                if j < end:
+                    waits[j] = current
+                for i in waits:
+                    product(out[index[i, j]], waits[i], current)
+                del current
+            del waits
     return out.reshape(-1, *outputs.space), along
 
 
@@ -827,14 +924,30 @@ def _custom(s: Noisy) -> bool:
     return getattr(s.draw, "__func__", None) is not Noisy.draw
 
 
-def _places(sources: Sequence[Noisy]) -> list[torch.Tensor | None]:
-    """An array for the draws of each source, or None where they are large, and made in
-    parts."""
-    # Only the native Gaussian law has an indexed sampler. A user draw may
-    # couple distant entries and must survive repeated reads and overlapping slabs.
-    return [
-        None if not _custom(s) and in_parts(s.data) else torch.empty_like(s.data)
+def _parts(sources, held=0):
+    # A custom law can couple distant entries and is never split.
+    choose = getattr(_planner(), "draw_parts", None)
+    if choose is None:
+        return [not _custom(s) and in_parts(s.data) for s in sources]
+    sizes = [s.data.numel() * s.data.element_size() for s in sources]
+    indexed = [
+        int(
+            not _custom(s)
+            and s.data.dtype == torch.complex64
+            and s.data.dim() >= 2
+            and s.data.shape[0] >= 2
+        )
         for s in sources
+    ]
+    room = max(0, _stream.budget(sources[0].data.device) - held)
+    return choose(tuple(sizes), tuple(indexed), room, _drawn.PARTS_FROM)
+
+
+def _places(sources: Sequence[Noisy], held=0) -> list[torch.Tensor | None]:
+    """One reusable set of whole buffers, or indexed draws where legal."""
+    return [
+        None if part else torch.empty_like(s.data)
+        for s, part in zip(sources, _parts(sources, held), strict=True)
     ]
 
 
@@ -1047,8 +1160,10 @@ def covariance(
         map over a region, has none, and its covariance takes a gradient for each
         number.
     method : str
-        ``"gradients"``: one gradient for each output of a voxel, exact to first order,
-        for numbers and for fits voxel by voxel.  ``"probes"``: the program's derivative
+        ``"gradients"``: a gradient for each output of a voxel, exact to first order,
+        for numbers and for fits voxel by voxel. A joint covariance under a
+        tight budget can recompute gradients from the same recorded primal.
+        ``"probes"``: the program's derivative
         along random draws of the noise, one after another; the working memory is that
         of one, whatever their number.  ``"auto"`` takes gradients where they are exact
         and fewer.  That a voxel depends on its own data alone is found out with
@@ -1081,27 +1196,25 @@ def covariance(
         raise ValueError("probes: no room for all requested source numbers")
     J = _Sensitivity(program, sources)
     outputs = _Outputs(J.made, space, joint)
-    if method != "probes" and (method == "gradients" or len(outputs.names) <= probes):
-        most = math.inf if method == "gradients" else probes - len(outputs.names)
-        exact = outputs.voxels == 1 or _local(J, sources, outputs, seed, most)
-        if not exact and method == "gradients":
+    plan = _estimate(method, sources, outputs, probes, check)
+    if plan.checks and not _local(J, sources, outputs, seed, plan.checks):
+        if method == "gradients":
             raise ValueError(
                 "gradients are for numbers, and for maps whose voxels depend on their "
                 "own data alone; these do not: take probes"
             )
-        method = "gradients" if exact else "probes"
-    else:
-        method = "probes"
+        plan = _estimate("probes", sources, outputs, probes, check)
+    method = plan.method
     if method == "probes":
         J.record()
     # The program is checked along a draw that no probe is, in the memory of theirs.
     draw, along, moved = (seed, probes), [], None
     if method == "gradients":
-        maps, along = _by_gradients(J, sources, outputs, draw if check else None)
+        maps, along = _by_gradients(J, sources, outputs, plan, draw if check else None)
         probes = 0
     else:
         sums = _Moments(outputs, J.made[0].device, centred=False)
-        moved = _places(sources)
+        moved = _places(sources, plan.moments)
         for k in range(probes + check):
             made = J.forth(
                 [
@@ -1179,8 +1292,15 @@ def replicas(
         made = _again(program, sources, into, (seed, k, REPLICAS))
         if sums is None:
             outputs = _Outputs(made, space, joint)
+            plan = _estimate("replicas", sources, outputs, count, False)
+            # There is no separate shape probe. The first nonlinear run
+            # counts, then release indexed buffers displaced by its moments.
+            for i, split in enumerate(_parts(sources, plan.moments)):
+                if split:
+                    into[i] = None
             sums = _Moments(outputs, made[0].device, centred=True)
         sums.add(outputs.alike(made))
+        del made
     value = [torch.empty(s, dtype=d, device=sums.mean.device) for s, d in outputs.like]
     for i, mean in enumerate(sums.mean):
         outputs.view(value, i).copy_(mean)
