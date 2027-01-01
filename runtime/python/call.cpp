@@ -1006,6 +1006,8 @@ PyMethodDef functions[] = {
     python<uncertainty_plan>("uncertainty_plan", "cost of pullbacks and streamed moments"),
     answers<mrlang::budget::draw_parts>("draw_parts", "indexed sources under one draw budget"),
     answers<mrlang::budget::allowed>("allowed", "allowed(free, own, headroom, asked or -1): bytes"),
+    answers<mrlang::budget::retain>("retain", "retain(room, workspace, bytes, inspect, work, "
+                                            "hits, attempts): keep a reusable artifact"),
     answers<mrlang::budget::waiting>("waiting", "waiting(vectors, parts, one, room, need): how "
                                                 "many of a solver's arrays wait on the host"),
     answers<mrlang::budget::kept>("kept", "kept(memory, calls, later, patches, cost, inside, "
