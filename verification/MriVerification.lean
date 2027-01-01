@@ -301,6 +301,10 @@ import MriVerification.SlabExecution
 #guard_msgs in
 #print axioms MriVerification.Propagation.cover
 
+/-- info: 'MriVerification.Propagation.probes' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.Propagation.probes
+
 /-- info: 'MriVerification.StreamLifetime.initialized' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in
 #print axioms MriVerification.StreamLifetime.initialized

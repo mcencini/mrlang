@@ -137,6 +137,39 @@ inline std::vector<int64_t> draw_parts(std::vector<int64_t> bytes,
   return parts;
 }
 
+/// Independent directions through one recorded tensor pullback. Reserve
+/// for all visible intermediates and the source and result of each lane,
+/// plus the resident moments. Never allocate in proportion to an unbounded
+/// Monte Carlo count. At width one the original, streamable path applies.
+inline int64_t probe_width(int64_t probes, int64_t room, int64_t moments,
+                           int64_t source, int64_t values, int64_t graph,
+                           int64_t cache) {
+  if (probes < 1 || probes > (int64_t(1) << 44) || room < 0 || moments < 0 ||
+      source < 0 || values < 0 || graph < 0 || cache < 0)
+    throw std::invalid_argument("invalid uncertainty probe budget");
+  if (probes < 2 || room <= moments || !source || !values || !graph)
+    return 1;
+  room -= moments;
+  int64_t cost = 0;
+  for (auto bytes : {source, values, graph}) {
+    if (bytes > room - cost)
+      return 1;
+    cost += bytes;
+  }
+  // On CPU, avoid multiplying traffic for directions whose recorded
+  // intermediates already exceed a core's cache. Bound the group of
+  // simultaneously live inputs and outputs by that same capacity.
+  // Whole draw buffers share the same quarter as in draw_parts.
+  const auto lanes = std::min<int64_t>({8, probes, room / cost, room / 4 / source});
+  if (lanes < 2)
+    return 1;
+  if (!cache)
+    return lanes;
+  if (cost > cache)
+    return 1;
+  return std::min(lanes, cache / (source + values));
+}
+
 struct Propagation {
   enum { Auto, Gradients, Probes, Replicas };
   int method;

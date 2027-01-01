@@ -477,7 +477,7 @@ class _Outputs:
 
 
 class _Moments:
-    """Sums over draws, one draw in memory at a time."""
+    """Sums over draws, one ordered update per draw."""
 
     def __init__(self, outputs: _Outputs, device: torch.device, centred: bool) -> None:
         self.outputs, self.count = outputs, 0
@@ -578,6 +578,56 @@ class _Along(torch.autograd.Function):
         return None, *ctx.along
 
 
+# Restrict vectorization to ordinary, deterministic PyTorch arithmetic and
+# views. In particular a solver transpose can overwrite its direction or
+# read one slab at a time. Unknown nodes keep their original scalar path.
+_BATCHABLE = {
+    "torch::autograd::AccumulateGrad",
+    "ViewBackward0",
+    "ViewAsRealBackward0",
+    "ViewAsComplexBackward0",
+    "CloneBackward0",
+    "ConjBackward0",
+    "NegBackward0",
+    "AddBackward0",
+    "SubBackward0",
+    "MulBackward0",
+    "DivBackward0",
+    "RollBackward0",
+    "PermuteBackward0",
+    "TransposeBackward0",
+    "SelectBackwardBackward0",
+    "SliceBackwardBackward0",
+    "SqueezeBackward1",
+    "UnsqueezeBackward0",
+    "ExpandBackward0",
+}
+
+
+def _probe_graph(edges):
+    """Logical bytes at recorded edges. Opaque or unavailable implies serial."""
+    nodes, seen, cost = [e.node for e in edges], set(), 0
+    while nodes:
+        node = nodes.pop()
+        if node is None or node in seen:
+            continue
+        if type(node).__module__ != "builtins" or node.name() not in _BATCHABLE:
+            return 0
+        metadata = getattr(node, "_input_metadata", ())
+        if not metadata:
+            return 0
+        for spec in metadata:
+            if getattr(spec, "is_nested_tensor", True) or spec.dtype not in (
+                torch.float32,
+                torch.complex64,
+            ):
+                return 0
+            cost += math.prod(spec.shape) * spec.dtype.itemsize
+        seen.add(node)
+        nodes.extend(n for n, _ in node.next_functions)
+    return cost if cost < (1 << 63) else 0
+
+
 class _Sensitivity:
     """The derivative of a program at its data, after one run of it.
 
@@ -637,8 +687,31 @@ class _Sensitivity:
                         "probes. Use gradients for numbers, or uncertainty.replicas"
                     )
             # Only publish a reusable plan once every source can contribute.
+            # Edges carry no gradient payload. The scalar path still accepts
+            # lazy indexed sources without materializing a batch.
+            self._edges = [torch.autograd.graph.get_gradient_edge(g) for g in pulled]
             self._pulled = _Along.apply(self._moved, *pulled)
             self._along = along
+
+    def batch(self, moved):
+        """Apply independent whole directions through the same recorded edges."""
+        found = torch.autograd.grad(
+            self._edges,
+            self._along,
+            moved,
+            is_grads_batched=True,
+            retain_graph=True,
+            allow_unused=True,
+        )
+        out = dict(zip(self._moves, found, strict=True))
+        return [
+            (
+                torch.zeros_like(t).expand(len(moved[0]), *t.shape)
+                if out.get(k) is None
+                else out[k].to(t.dtype)
+            )
+            for k, t in enumerate(self.made)
+        ]
 
     def forth(self, moved: Sequence[torch.Tensor]) -> list[torch.Tensor]:
         """``J moved``.  The arrays may be written over: a step of a solver uses the
@@ -951,6 +1024,55 @@ def _places(sources: Sequence[Noisy], held=0) -> list[torch.Tensor | None]:
     ]
 
 
+def _probe_width(J, sources, probes, held):
+    native = extension()
+    width = getattr(native, "probe_width", None)
+    if width is None:
+        if hasattr(native, "uncertainty_plan"):
+            warnings.warn(
+                "Older mrlang call module. Using serial probes. Install matching "
+                "modules or run python tools/build_modules.py --only call in a "
+                "source checkout, then restart Python.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+        return 1
+    if probes == 1 or any(
+        type(s) is not Noisy or type(s.data) is not torch.Tensor or _custom(s)
+        for s in sources
+    ):
+        return 1
+    if any(_parts(sources, held)):
+        return 1
+    graph = _probe_graph(J._edges)
+    if not graph:
+        return 1
+    return width(
+        probes,
+        _stream.budget(sources[0].data.device),
+        held,
+        sum(s.data.nbytes for s in sources),
+        sum(t.nbytes for t in J.made),
+        graph,
+        native.core_cache() if sources[0].data.device.type == "cpu" else 0,
+    )
+
+
+def _batched(J, sources, probes, seed, sums, width):
+    """Keep the original counter order and native single-draw reduction order."""
+    buffers = [s.data.new_empty((width, *s.data.shape)) for s in sources]
+    end = probes - probes % width
+    for start in range(0, end, width):
+        for lane in range(width):
+            for i, s in enumerate(sources):
+                s.draw(seed, i, start + lane, buffers[i][lane])
+        made = J.batch(buffers)
+        for lane in range(width):
+            sums.add([t[lane] for t in made])
+        del made
+    return end
+
+
 def _again(program, sources, into, draw, by: float = 1.0) -> tuple[torch.Tensor, ...]:
     """The program with ``by`` times a draw, its seed and number, on the data."""
     given = []
@@ -1214,8 +1336,11 @@ def covariance(
         probes = 0
     else:
         sums = _Moments(outputs, J.made[0].device, centred=False)
-        moved = _places(sources, plan.moments)
-        for k in range(probes + check):
+        width = _probe_width(J, sources, probes, plan.moments)
+        first = _batched(J, sources, probes, seed, sums, width) if width > 1 else 0
+        if first < probes + check:
+            moved = _places(sources, plan.moments)
+        for k in range(first, probes + check):
             made = J.forth(
                 [
                     s._drawn(seed, i, k) if v is None else s.draw(seed, i, k, v)

@@ -87,8 +87,7 @@ pair for this schedule. [The implementation tests](../../src/tests/test_uncertai
 enumerate every joint output count and capacity through 32 and compare
 actual VJP lifetimes, values, automatic choices and diagnostics.
 
-One draw is in flight regardless of the total draw count. A single
-recorded pullback serves all tangent probes. For replicas the first
+A single recorded pullback serves all tangent probes. For replicas the first
 run determines the output sizes and already contributes to the estimate.
 One quarter of the available bytes is shared across whole draw buffers.
 Fixed sources, including custom laws, take precedence. Indexed Gaussian
@@ -97,6 +96,29 @@ An opaque reader can still materialize the whole input. Graph storage,
 workspace inside the program, allocator overhead, widening temporaries
 and the minimum number of gradients can all exceed the requested budget.
 This bounds the gradient slots and does not guarantee a process-wide peak.
+
+For ordinary tensor arithmetic and views, the native planner can group
+up to eight tangent directions. It charges source, result and all visible
+edge sizes per lane, subject to the same quarter for draw buffers. On CPU
+one direction must fit the estimated per-core cache, as must the group's
+inputs and outputs together. Solver transposes, custom or indexed draws,
+unknown graph nodes and missing planner support stay serial. Full groups
+use PyTorch's batched gradient edges. The remainder and independent
+diagnostic are scalar. The native moment store consumes one direction at a
+time in counter order. `Propagation.probes` proves that this ordering
+preserves any accumulator, assuming each lane computes the same value.
+Run `python -m pytest -q src/tests/test_uncertainty_plan.py` with matching
+modules on each target. Require exact agreement for every signed covariance
+and diagnostic in the permutation and conjugation test, including tails.
+A CUDA skip leaves device validation open.
+
+A development check used 65 probes through `x*y + (x-y).roll(1,2).conj()`
+for two complex inputs of shape `(4,h,h+1)` on one CPU worker. At `h=11`
+two pairs of runs used 39–42 ms of process time at width one and 22–24 ms
+at width eight. At `h=81` the larger group cost 438–502 ms against
+408–409 ms serially, motivating the cache check. On this host the final
+selector kept width eight for the first shape and chose one for the second.
+Every covariance entry matched bitwise. This is local evidence only.
 
 With matching modules, one CPU worker, 128 by 128 variable projection,
 eight strip means and all 36 signed covariance entries, the full run
@@ -263,9 +285,9 @@ A gradient by the data, for a number, is still as large as they are. On a card, 
 than `mr.memory(budget=)` in the end is said in a warning, with both sizes: the budget is kept
 by every operator and solve, not by what a program of the user's own holds between them.
 
-In memory: the graph of one run, one draw and one set of outputs, the chosen sums. Never `J`, a
-covariance between voxels, or all draws. Joint covariances of `T` numbers hold `T` gradients of the
-size of the data.
+Memory includes the graph of one run, a bounded group of directions and outputs,
+and the chosen sums. No full Jacobian or covariance between voxels is formed.
+Joint covariances of `T` numbers retain at most `T` source gradients.
 
 ## What is supported
 
@@ -338,7 +360,7 @@ with the check at the end:
 | CG for each echo, then the fit | 64 MiB | 66 MiB | 85 MiB |
 | straight to the samples (four times that of 128 x 128) | 76 MiB | 78 MiB | |
 
-A draw has the size of the data, so there is one at a time and one array for it: the
+These solver transposes use one draw at a time and one array for it. The
 recorded `J^T w`, as large and never read, is not kept (`_Along`), the check draws into the
 same array, and the recorded program is given back before it. With a draw for the check and
 these it was 172 and 150 MiB on an A40, where replicas had the same 64 and 76.
@@ -527,5 +549,5 @@ beside the object, while the ratio inside was right.
 
 ## Next
 
-- Several draws at once where memory allows (M5).
+- Simultaneous probes through solver and other opaque transposes require independent batched derivative rules (M5).
 - The derivative of a converged Gauss-Newton fit with the curvature it leaves out (M4).
