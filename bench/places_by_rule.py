@@ -6,7 +6,7 @@
 
 A line a case, solver and way: ms an iteration, the peak beside the data in MiB, places
 at a time, and how far the image is from that of the whole after ten times the steps.
-``kinds``: what main does when it takes places; ``rule``: the same by the general rule;
+``kinds``: specialized place and frame layouts; ``rule``: the same by the general rule;
 ``whole``: all places at once; ``default``: what the planner takes today.
 """
 
@@ -25,22 +25,35 @@ PLAN = _places.plan
 
 def by_rule(sizes, normal, priors, b, device, applications, vectors, terms=(), **_):
     device = _stream._device(device)
-    seen = _items._seen(priors, terms, b.dim())
-    found = None
-    if seen is not None and b.dtype == torch.complex64 and applications >= 4:
-        found = _items.by_passes(normal, device, seen, True)
     made = None
-    if found is not None:
-        made = _items._planned(
-            found, priors, b, device, applications, float(vectors), terms
+    if b.dtype == torch.complex64 and applications >= 4:
+        made = _items.plan(
+            normal,
+            priors,
+            b,
+            device,
+            applications,
+            float(vectors),
+            terms,
+            sure=True,
+            rule_only=True,
         )
-    sizes.append(getattr(made, "size", 0))
+    record(sizes, made)
     return made
+
+
+def record(sizes, made):
+    if made is None:
+        sizes.append(("whole", 0))
+    elif isinstance(made, _items.Items):
+        sizes.append(("rule" if made.few is not None else "frames", made.size))
+    else:
+        sizes.append(("places", made.size))
 
 
 def by_kinds(sizes, *args, **how):
     made = PLAN(*args, **how)
-    sizes.append(getattr(made, "size", 0))
+    record(sizes, made)
     return made
 
 
@@ -53,12 +66,18 @@ def way(name, sizes, few):
         "whole": lambda *a, **k: None,
     }[name]
     asked = few if name in ("kinds", "rule") else -1
-    was = _places.plan, _places._asked
+    was = _places.plan, _places._asked, _items._few_of
+    if name == "kinds":
+        # A plain CPU product would otherwise reuse the general rule in
+        # both arms. Leave the existing separate-frame binder available.
+        _items._few_of = lambda *a, **k: None
+    if name == "whole":
+        sizes.append(("whole", 0))
     _places.plan, _places._asked = plan, lambda: asked
     try:
         yield
     finally:
-        _places.plan, _places._asked = was
+        _places.plan, _places._asked, _items._few_of = was
 
 
 def cases(shape, coils, device):
@@ -100,14 +119,15 @@ def main():
     p.add_argument("--only", nargs="*")
     p.add_argument("--coils", type=int, default=8)
     a = p.parse_args()
+    torch.manual_seed(151)
     device = torch.device(a.device)
     for shape in [(20, 48, 40)] if a.small else SHAPES:
         for name, A, image in cases(shape, a.coils, device):
             if a.only and name not in a.only:
                 continue
-            sizes: dict = {}
             solvers = solves(A, A.H(A(image)), 0.2 if name == "shots" else 0.5)
             for solver, run in solvers.items():
+                sizes: dict = {}
 
                 def one(w, n, run=run, sizes=sizes):
                     with way(w, sizes.setdefault(w, []), 4 if a.small else 1):
@@ -118,7 +138,13 @@ def main():
                     for w in ("whole", "kinds", "rule", "default")
                 }
                 compare(f"{shape} {name} {solver}", ways, a.device, 10)
-                print("  places:", {w: max(s, default=0) for w, s in sizes.items()})
+                routes = {w: sorted(set(s)) for w, s in sizes.items()}
+                print("  routes and widths:", routes, flush=True)
+                if not any(route == "rule" for route, _ in routes.get("rule", [])):
+                    print(
+                        "  no general cut: exclude from replacement evidence",
+                        flush=True,
+                    )
 
 
 if __name__ == "__main__":

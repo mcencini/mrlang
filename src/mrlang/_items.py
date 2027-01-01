@@ -717,13 +717,17 @@ def plan(
     vectors: float,
     terms: Sequence[Gradient] = (),
     sure: bool = False,
+    *,
+    rule_only: bool = False,
 ) -> Items | None:
     """Bind the decomposition selected by arrange::select_frames. When
     ``sure``, the general passes need no timing trial for a few items."""
     from . import _places
 
     device = _stream._device(device)
-    found = separate(normal)
+    # For the controlled comparison omit the pre-existing frame split.
+    # The native cut, legality and budget passes remain identical.
+    found = None if rule_only else separate(normal)
     reads = _seen(priors, terms, b.dim())
     if reads is None:
         return None
