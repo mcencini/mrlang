@@ -895,10 +895,8 @@ def longer(normal: LinearOperator, device) -> LinearOperator | None:
     if tuple(F.axes) != tuple(range(len(shape) - d, len(shape))):
         return None
     small = shape[-d:]
-    long = [
-        n if _runtime.transforms(n) else _runtime.line_length(2 * n - 1) for n in small
-    ]
-    if not all(long):
+    long = _runtime.line_grid(small, map(_runtime.transforms, small))
+    if not long:
         return None
     wide = (*shape[:-d], *long)
 
@@ -916,15 +914,14 @@ def longer(normal: LinearOperator, device) -> LinearOperator | None:
             return None
     except NotImplementedError:
         return None
-    # Odd lengths go inside cuFFT too (`_runtime.odd_kernel`), but with a prime above 13
-    # its time is told too short: 40 x 255 x 255 takes 11.1 ms, not 7.6.
-    inside = normal._even() or all(pow(30030, 64, n) == 0 for n in small)
-    ways = ("plain", "callbacks") if inside else ("plain",)
-    now = min(_choices.predicted(normal, way, device) for way in ways)
+    plain = _choices.predicted(normal, "plain", device)
+    callbacks = math.inf
+    if extension().line_callbacks(small, normal._even()):
+        callbacks = _choices.predicted(normal, "callbacks", device)
     machine = _choices.machine(device)
     cached = _counts.counted(planned).cached(_choices._numbers(machine))
-    most = IN_CACHE if cached else LONGER
-    if _choices.predicted(planned, "lines", device) > most * now:
+    padded = _choices.predicted(planned, "lines", device)
+    if not extension().longer_grid(plain, callbacks, padded, cached, LONGER, IN_CACHE):
         return None
     made = filled(_on_longer(w.float(), small, long, F.centered))
     made._in_lines = True

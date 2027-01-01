@@ -110,3 +110,11 @@ def test_callbacks_lose_at_odd_lengths_with_a_large_prime(shape, flat, plain):
 def test_many_coils_leave_the_readout_out_sooner():
     assert _cost.columned(8, (64, 64, 80), True)  # 0.43 ms for 0.63
     assert not _cost.columned(2, (128, 96, 64), True)  # 0.42 for 0.40
+
+
+def test_native_padding_uses_lengths_taken_by_the_linked_transform():
+    for need in range(1, 1025):
+        n = _runtime.line_length(need)
+        assert need <= n <= 1024 and _runtime.transforms(n)
+    assert _runtime.line_length(1025) == 0
+    assert _runtime.line_grid((164, 255, 160), (False, False, True)) == (336, 512, 160)
