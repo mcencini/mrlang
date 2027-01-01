@@ -32,7 +32,13 @@ RUNS = [
 ]
 
 
-def run(case, way, frames, memory, iters, folder):
+def run(case, way, frames, memory, iters, folder, device="cpu", cg_iters=None):
+    if min(frames, iters) < 1 or (memory is not None and memory <= 0):
+        raise ValueError("positive frames, iterations and memory required")
+    card = device == "cuda"
+    if card and not torch.cuda.is_available():
+        raise RuntimeError("joint series replay needs a CUDA device")
+    torch.manual_seed(151)
     shape, ry, rz, pf = CASES[case]
     maps, image = scene(shape, 12)
     A = mr.Sense(maps, mask=lattice(shape, ry, rz, pf)[:, :, None].float())
@@ -55,41 +61,62 @@ def run(case, way, frames, memory, iters, folder):
     else:
         prior = mr.priors.TotalVariation(0, 1e-3 * float(b.abs().max()))
         how = {"iters": iters, "cg_iters": 3}
+        if cg_iters is not None:
+            how.update(cg_iters=cg_iters, cg_tol=0.0)
     solve = mr.fista if way == "llr" else mr.admm
-    solve(A.N, b[None].repeat(8, 1, 1, 1), prior, **(how | {"iters": 2}))
+    solve(A.N, b[None].repeat(8, 1, 1, 1).to(device), prior, **(how | {"iters": 2}))
     with open(data, "rb") as f:
         os.posix_fadvise(f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
-    out = (
-        folder / f"joint-{case}-{way}-{frames}{'-whole' if memory is None else ''}.npy"
-    )
+    name = f"joint-{case}-{way}-{frames}-{iters}"
+    if way == "tv" and cg_iters is not None:
+        name += f"-fixed{cg_iters}"
+    whole = folder / f"{name}-cpu-whole.npy"
+    mode = "whole" if memory is None else str(memory)
+    out = folder / f"{name}-{device}-{mode}.npy"
+    if card:
+        torch.cuda.synchronize()
+        torch.cuda.reset_peak_memory_stats()
+        base = torch.cuda.memory_allocated()
     rss_reset()
     before = rss("VmRSS")
     t = time.perf_counter()
     if memory is None:
         # The images at once, but the samples a frame at a time.
         given = mr.series(lambda b: b, np.load(data, mmap_mode="r"), prepare=A.H)
-        np.save(out, solve(A.N, given, prior, **how).numpy())
+        np.save(out, solve(A.N, given.to(device), prior, **how).cpu().numpy())
     else:
         given = np.load(data, mmap_mode="r")
         how |= {"memory": memory << 20, "scratch": str(folder), "prepare": A.H}
-        mr.joint_series(A.N, given, prior, out, **how)
+        mr.joint_series(A.N, given, prior, out, device=device, **how)
+    if card:
+        torch.cuda.synchronize()
     took = time.perf_counter() - t
     row = {
         "case": case,
+        "device": device,
         "way": way,
         "frames": frames,
         "iters": iters,
+        "cg_iters": how.get("cg_iters"),
         "allowed_MiB": memory,
-        "seconds": round(took, 1),
+        "seconds": took,
         "peak_MiB": round(rss("VmHWM") - before),
         "images_MiB": round(frames * image.numel() * 8 / 2**20),
     }
-    whole = folder / f"joint-{case}-{way}-{frames}-whole.npy"
-    if memory is not None and whole.exists():
+    if card:
+        peak = torch.cuda.max_memory_allocated()
+        row.update(
+            allocated_peak_bytes=peak,
+            added_peak_bytes=peak - base,
+            reserved_peak_bytes=torch.cuda.max_memory_reserved(),
+        )
+    if out != whole and whole.exists():
         a, b = (np.load(p, mmap_mode="r") for p in (out, whole))
         off = sum(float(np.linalg.norm(p - q)) ** 2 for p, q in zip(a, b, strict=True))
         size = sum(float(np.linalg.norm(q)) ** 2 for q in b)
-        row["error"] = float(f"{(off / size) ** 0.5:.1e}")
+        if not np.isfinite(off) or not np.isfinite(size) or size <= 0:
+            raise ValueError("invalid joint series result or reference")
+        row["error"] = (off / size) ** 0.5
     return row
 
 
@@ -100,21 +127,39 @@ def main():
     parser.add_argument("--frames", type=int, default=100)
     parser.add_argument("--iters", type=int, default=20)
     parser.add_argument("--memory", type=int)
+    parser.add_argument(
+        "--cg-iters", type=int, help="fixed TV inner iterations with zero tolerance"
+    )
     parser.add_argument("--folder", default="/tmp")
+    parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
     parser.add_argument("--all", action="store_true")
     a = parser.parse_args()
     if not a.all:
-        given = a.case, a.way, a.frames, a.memory, a.iters, a.folder
+        given = (
+            a.case,
+            a.way,
+            a.frames,
+            a.memory,
+            a.iters,
+            a.folder,
+            a.device,
+            a.cg_iters,
+        )
         print(json.dumps(run(*given)))
         return
     for case, way, frames, memory in RUNS:
         command = [sys.executable, __file__, "--case", case, "--way", way]
         command += ["--frames", str(frames), "--folder", a.folder]
+        command += ["--device", a.device, "--iters", str(a.iters)]
+        if a.cg_iters is not None:
+            command += ["--cg-iters", str(a.cg_iters)]
         command += [] if memory is None else ["--memory", str(memory)]
         # So that freed memory goes back, and the peak is what is in use.
         env = os.environ | {"MALLOC_MMAP_THRESHOLD_": "1048576"}
         done = subprocess.run(command, capture_output=True, text=True, env=env)
-        print(done.stdout.strip() or done.stderr[-300:], flush=True)
+        if done.returncode:
+            raise RuntimeError(done.stderr[-1000:])
+        print(done.stdout.strip(), flush=True)
 
 
 if __name__ == "__main__":
