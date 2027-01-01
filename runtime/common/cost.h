@@ -423,7 +423,8 @@ inline int64_t items_at_once(bool card, int64_t items, int64_t each, bool whole,
   int64_t size = asked > 0 ? asked : (full + each - 1) / each;
   if (card && asked <= 0)
     size = std::max(size, int64_t(MODEST / (vectors * COMPLEX * each)));
-  if (card && asked <= 0 && budget > 0) { // beside the whole image, which goes out
+  // The vectors of all do not fit: so many as do beside the whole image, which goes out.
+  if (card && asked <= 0 && budget > 0 && vectors * COMPLEX * items * each > double(budget)) {
     const double left = double(budget) - double(COMPLEX * items * each);
     size = std::min(size, int64_t(std::max(left, 0.0) / ((vectors + 2) * COMPLEX * each)));
   }

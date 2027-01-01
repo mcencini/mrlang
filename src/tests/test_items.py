@@ -269,9 +269,35 @@ def test_a_card_takes_as_many_frames_as_the_budget_holds():
         return extension().items(16, 1 << 16, True, False, solve, -1)
 
     one = 8 << 16  # of an image
-    assert at_once(0) == at_once(1 << 40) == 0  # all
+    assert at_once(0) == at_once(1 << 40) == at_once(4 * 16 * one) == 0  # all
     assert at_once(2 * 16 * one) == 2  # beside the image that they go into
     assert at_once(16 * one) == at_once(1) == 1
+
+
+@pytest.mark.parametrize("prior", [None, "pixels", "plane", "time"])
+def test_frames_that_share_their_maps_go_as_the_budget_says(prior, monkeypatch):
+    """16 frames of 256^2 with lines of their own, in half the memory: conjugate
+    gradients took 3.2 times as long with arrays in host memory, and FISTA did not keep
+    to the budget (A40)."""
+    from mrlang import _stream
+
+    mask = (torch.rand(16, 24, 1) < 0.5).float().expand(16, 24, 32)
+    N = mr.Sense(cplx(4, 24, 32), mask=mask, basis=(None,)).N
+    b = cplx(16, 24, 32)
+    sizes = []
+    # Without a card: what is asked for, and not the arrays of it.
+    monkeypatch.setattr(_stream, "_device", lambda d: torch.device("cuda"))
+    monkeypatch.setattr(_items, "Items", lambda *a: sizes.append(a[4]))
+    priors = {
+        None: [],
+        "pixels": [mr.priors.L1(0.1)],
+        "plane": [mr.priors.TotalVariation((-2, -1), 0.1)],
+        "time": [mr.priors.TotalVariation((0,), 0.1)],
+    }[prior]
+    for images in (100, 3, 2, 1):
+        monkeypatch.setattr(_stream, "budget", lambda d, n=images: n * 8 * b.numel())
+        _places.plan(N, priors, b, "cuda", 50, 4)
+    assert sizes == ([] if prior == "time" else [4, 2, 1])
 
 
 @pytest.mark.parametrize("seen", [(-2, -1), (-3,), (-3, -2, -1)])
