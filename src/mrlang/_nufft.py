@@ -20,6 +20,7 @@ from collections.abc import Sequence
 
 import torch
 
+from . import _runtime
 from ._algebra import total
 from ._autograd import (
     Samples,
@@ -231,12 +232,11 @@ class _Points:
             return
         with torch.cuda.device(self.device):
             how.stream = torch.cuda.current_stream().cuda_stream
-            # The fine grid, and what cuFFT works in: PyTorch's memory, so that
-            # it serves other steps between two transforms and is in its counts.
+            # The fine grid, and what cuFFT works in.
             room = self._sorted(how.stream, lambda: self._size(how))
             size = self._size(how)  # more, now that the samples are counted
             if room is None or room.numel() < size:
-                room = torch.empty(size, dtype=torch.uint8, device=self.device)
+                room = _runtime.room(size, self.device)
             how.room = room.data_ptr()
             if self._apply(self.handle, ctypes.byref(how)):
                 raise RuntimeError(self._error().decode())
@@ -328,7 +328,7 @@ class _Points:
         size = 8 * math.prod(self.grid()[0])
         room = self._sorted(stream, lambda: size)
         if room is None or room.numel() < size:
-            room = torch.empty(size, dtype=torch.uint8, device=self.device)
+            room = _runtime.room(size, self.device)
         touched, known = self._look(stream)
         told, held = SamplesOfGrid(), [room]
         if not self.lib.mrlang_cuda_nufft_samples(

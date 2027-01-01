@@ -1336,6 +1336,25 @@ def release_scratch(device=None) -> int:
     return freed
 
 
+#: The most bytes that one kernel took from PyTorch to work in, since ``most_room``.
+_ROOM = [0]
+
+
+def room(size: int, device):
+    """Bytes for a kernel to work in, of PyTorch's memory, so that they serve other
+    steps between two launches and are in its counts."""
+    import torch
+
+    _ROOM[0] = max(_ROOM[0], size)
+    return torch.empty(size, dtype=torch.uint8, device=device)
+
+
+def most_room() -> int:
+    """The most that one kernel took by ``room`` since this was last asked."""
+    most, _ROOM[0] = _ROOM[0], 0
+    return most
+
+
 def line_length(need: int) -> int:
     """The shortest length the line kernels transform that is at least
     ``need``, or 0: an odd number up to 25 times 2^k, k at least 2 here

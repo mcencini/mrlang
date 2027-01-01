@@ -1394,6 +1394,16 @@ def test_what_kernels_work_in_by_themselves_is_read_after_a_run(monkeypatch):
     monkeypatch.setattr(_apply, "_run", lambda *of: ran.append(of) or given(*of))
     monkeypatch.setattr(_choices, "_give_back", lambda device: kept.pop(0))
     assert _composed._own_of(parts, A, HOST) == 40 and len(ran) == 2
+    kept += [70, 40]
+    takes = iter([[300], [200, 250]])  # of PyTorch's memory, kernel after kernel
+
+    def run(*of):
+        for size in next(takes):
+            _runtime.room(size, HOST)
+
+    monkeypatch.setattr(_apply, "_run", run)
+    assert _composed._own_of(parts, A, HOST) == 40 + 250
+    monkeypatch.undo()
     monkeypatch.setattr(_choices, "example", lambda *of: None)  # no room for a trial
     assert _composed._own_of(parts, A, HOST) == 0
 
