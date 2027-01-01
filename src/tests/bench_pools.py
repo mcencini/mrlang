@@ -1,24 +1,28 @@
 # ruff: noqa: B008, E402, E501
 """Where the time of several pools goes: making the intervals' operators, or
 the kernel.  With "tables", two pools' operators are made ahead of the kernel
-too, instead of inside it.
+too, instead of inside it. "generated" compares the same table boundary using
+generated rates and the matrix library. Start at side 8 for this comparison.
 
-    python tests/bench_pools.py [cpu|cuda] [voxels per side] [tables]
+    python tests/bench_pools.py [cpu|cuda] [voxels per side] [tables|generated]
 """
 
 import collections
+import functools
 import statistics
 import sys
 import time
 
 import mrlang as mr
 import torch
-from mrlang import _epg
+from mrlang import _epg, _pools
 
 device = torch.device(sys.argv[1] if len(sys.argv) > 1 else "cpu")
 cuda = device.type == "cuda"
 side = int(sys.argv[2]) if len(sys.argv) > 2 else (256 if cuda else 64)
-_epg.FORMED = "tables" not in sys.argv
+_epg.FORMED = "tables" not in sys.argv and "generated" not in sys.argv
+if "generated" in sys.argv:
+    _pools._compiled = functools.partial(_pools._compiled, generated=True)
 spent = collections.defaultdict(float)
 
 
@@ -65,6 +69,7 @@ second = {
     "poolB_T2": between(10, 25),
     "poolB_shift": between(-10, 20),
 }
+third = {k.replace("poolB", "poolC"): v for k, v in second.items()}
 flips = 60 * torch.rand(500, generator=g)
 basis = torch.linalg.qr(torch.randn(500, 5, dtype=torch.complex64, generator=g))[0].mT
 shape = mr.PulseShape.sinc(1.0)
@@ -80,6 +85,7 @@ for title, sequence, known in (
     ("dipolar", alike, order),
     ("both", alike, {**second, **bound}),
     ("both, dipolar", alike, {**second, **order}),
+    ("two exchanges", alike, {**second, **third, **bound}),
     ("bound, TR varies", apart, bound),
     ("second, TR varies", apart, second),
     ("dipolar, TR varies", apart, order),
