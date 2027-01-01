@@ -1,9 +1,8 @@
 """Broadcast box constraints without Python calls during the projection."""
 
+import mrlang as mr
 import pytest
 import torch
-
-import mrlang as mr
 from mrlang import _native
 
 

@@ -1,9 +1,8 @@
 """Rearrangements inside complete CPU solves, including the transposed moves."""
 
+import mrlang as mr
 import pytest
 import torch
-
-import mrlang as mr
 from mrlang import _native
 
 

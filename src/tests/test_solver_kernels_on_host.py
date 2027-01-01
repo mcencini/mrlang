@@ -576,6 +576,7 @@ def test_halves(card):
     assert torch.equal(card(lambda: _native.unhalve(want, x.shape)), back)
     assert rel(back, x) < 1e-3
 
+
 def test_bound_moves(library, tmp_path, monkeypatch):
     """Card steps have one extra argument, the caller's stream."""
     import ctypes

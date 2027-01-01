@@ -1,9 +1,8 @@
 """Weighted samples stay in native forward and adjoint solver programs."""
 
+import mrlang as mr
 import pytest
 import torch
-
-import mrlang as mr
 from mrlang import _runtime
 
 
