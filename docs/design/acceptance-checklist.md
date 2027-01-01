@@ -48,7 +48,7 @@ scope is complete.
 
 ### One continuous completion plan — Codex
 
-- [ ] Inventory current #151 architecture, linked outstanding issues, open
+- [x] Inventory current #151 architecture, linked outstanding issues, open
   PRs and the component gaps below; maintain one dependency-ordered TODO
   list here or in a linked versioned ledger. Assign each action an owner,
   evidence and blocker, update it as work lands, and execute until exhausted.
@@ -92,6 +92,49 @@ not separate requests for permission after each microchunk. Continue
 autonomously across the list; pause only for genuinely unavailable resources,
 scientific/scope decisions or a required approval. Until the GPU returns,
 do not start speculative new features, public API redesign or broad docs work.
+
+### Dependency order and closure decisions
+
+Codex owns the unchecked implementation and offline checks below. Each
+line refers to the original tracker, including its validation section.
+Physical checks transfer to Claude once the relevant build is available.
+
+1. [x] Inventory at 43480d24. #992–995 and #997 are merged. Reuse
+   #1005 slab loops, #1008 final stores, #1022 joint reductions,
+   #1025 scalar steps, #1030 fits, #1035/#1043 sampling and #1048 place
+   comparisons. Reconcile older local branches against these first.
+2. [ ] Integrate validated compiler and runtime changes. Check #1050
+   map packing against unrestricted and constrained solves. Review #1051
+   solver staging and #1053 trial workspace counts together. Stage #1049
+   pending real-image TV parity, #1052 pending the changed stencil tile.
+   Compare #369 → #378 → #383 patch kernels and #422 shears before
+   replacing existing routes. Keep #1011 separate until independently
+   measured. Audit #610 against current dispatch. #618 is historical
+   protocol work, excluded from current acceptance.
+3. [ ] On matching libraries, finish native layout and execution-order
+   application, grid transfer composition, prior and signal boundaries,
+   budget rejection and general alternatives. Check #173 ownership and
+   asynchronous lifetime obligations against those actual paths.
+4. [ ] In parallel use the residual matrix below for #254, #294,
+   #287 and #412. After integration verify compiler-free packaging,
+   numerical pipelines, launch attribution and cross-target commands.
+5. [x] Review all open trackers for independent closure. No tracker
+   qualifies on the numbered CPU decisions alone. Recheck each affected
+   row after integration or new physical evidence.
+
+| Tracker | Original gate still outstanding |
+|---|---|
+| #259 | Matched setup, convergence, time and host/device peak under both A40 budgets for automatic and locked choices. [CPU evidence](solver-workload.md) covers the host decision. |
+| #290 | [A40 baseline](https://github.com/mcencini/mrlang/issues/290#issuecomment-8258484879) needs the constrained replay with corrected counts (#961), true residuals, state and total peaks. Keep explicit solver locks. |
+| #151, #173, #254, #287, #294, #412 | Implementation and device gates in the matrix and parent decisions below. #590 separately needs AMD and Apple query, build and execution evidence on each backend. |
+| #257 | #993 fixes one invalidation and ownership path. Whole-program dependency tracking, targeted reuse and measured benefit after edits remain open. |
+| #230 | Whole-program sensitivity reuse, nonlinear replica agreement and statistical contracts across composed solves remain open. #881 needs volume variance peaks. |
+| #258 | Legal partitioning, communication and placement costs, equivalence and scaling on multiple devices. |
+| #283 | End-to-end training graph, memory scheduling and matched loss, gradient and optimizer-state evidence under budgets. |
+| #256, #291 | Selectable recurrence scans and general state integration respectively, with derivatives, event semantics and comparison against direct evolution. |
+| #260, #261 | Net benefit on related systems with safe recycling, and independently checked bounded global rewrite search, respectively. |
+| #288, #289, #295 | Composable sparse representation selection with duplicate semantics, shared conservative property inference, and safe transparent and opaque extension contracts. Each requires validation in consuming passes. |
+| #297 → #232 | Cross-feature integration precedes a locked manuscript protocol and independent end-to-end experiments. Neither is satisfied by unit tests. |
 
 ### Residual phase 1 ownership matrix
 
@@ -412,7 +455,7 @@ MRLANG_JIT=0 MRLANG_WISDOM=0 OMP_NUM_THREADS=1 python -m pytest -q src/tests/tes
   - [x] CPU scope. [Generate strided CPU gathers](local-sparse-contract.md#decimated-cpu-stencils) on 2D and 3D grids and replay odd Haar bands with JIT disabled (#929).
   - [x] Generate CPU gathers for routed field and coefficient adjoints, including prebuilt bundle replay with JIT disabled (#919).
   - [x] [Generate the same stencils for a card](local-sparse-contract.md#stencils-on-a-card), with every adjoint, and check them on an emulated card and with NVIDIA's assembler.
-  - [ ] Run them on a card and record time and peak memory.
+  - [ ] Device scope. Run them on a card and record time and peak memory.
   - [x] [Generate products of two samples](local-sparse-contract.md#products-of-two-local-samples) and all three CPU adjoints. Compare quadratic fields, mixed derivatives and prebuilt forms (#924).
 - [x] **287.03** Generate race-free adjoints with boundary multiplicities, nonlinear and coefficient derivatives, weighted normals and linearizations without avoidable intermediates.
   - [x] [Check generated real and complex responses and adjoints](stencil-stages.md).
@@ -425,7 +468,7 @@ MRLANG_JIT=0 MRLANG_WISDOM=0 OMP_NUM_THREADS=1 python -m pytest -q src/tests/tes
   - [x] CPU scope. [Fuse periodic taps, plan routed tiles and reduce energy](stencil-stages.md#composing-periodic-taps). Device shared memory remains open.
   - [x] [Plan repeated scalar CPU stencils and tiled energy](stencil-planning.md). Compare direct, separable and FFT routes. Broader native fusion remains open.
   - [x] [Take several steps in one launch](stencil-planning.md#several-steps-in-one-launch-on-a-card) on a card, halos in shared memory, tile and depth by a formula. Checked on an emulated card.
-  - [ ] Run it on a card, compare its time and peak memory with a launch for each step, and correct the formula.
+  - [ ] Device scope. Run it on a card, compare its time and peak memory with a launch for each step, and correct the formula.
 - [x] **287.06** Validate #258 halo exchange, ownership, synchronization and time blocking without changing the update order or treating coupled tiles as independent solves.
   - [x] [Exchange owned rows and transpose their communication](stencil-halos.md) for finite CPU Jacobi updates. Check blocking and preserve ordering.
 - [x] **287.07** Integrate memory, solver and derivative planning with reach, legality, tiling and fallback diagnostics and explicit scheduling controls.
