@@ -834,7 +834,7 @@ def _run(
         if not held:
             plan.launch = launch
     if plan.launch is not None and dtype == torch.complex64:
-        split = None if op.__dict__.get("_whole") else _stream.find_split(op)
+        split = _split_of(op, x.device)
         asked._kept["again"] = plan.launch, split, x.device, plan.made
     # Kernels run on PyTorch's own stream, on the current card.
     with torch.cuda.device(x.device) if kind == "cuda" else contextlib.nullcontext():
@@ -1029,7 +1029,9 @@ def _split_of(part: LinearOperator, device: torch.device):
     """What says before each run whether ``part`` still runs whole."""
     if (passes := part._kept.get(("composed", device))) is not None:
         return _composed.allowed(part, passes, device)
-    return None if part.__dict__.get("_whole") else _stream.find_split(part)
+    split = None if part.__dict__.get("_whole") else _stream.find_split(part)
+    limit = _composed._limit(part, device)
+    return split if limit is None else _stream.Kernels(split, limit)
 
 
 def _asked(

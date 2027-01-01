@@ -587,7 +587,9 @@ def share(device: torch.device, split: Split | None) -> int:
         return budget(device) // 4
     free = dataclasses.replace(settings, budget=None)
     room = _allowed(free_memory(device), _own(device), free) // 4
-    return min(room, max(asked, least(split)))
+    # Search below the one-slab estimate too. A generated way may need
+    # less than a slab. The minimum applies only after search fails.
+    return min(room, asked)
 
 
 def _pool(device: torch.device) -> tuple[int, int]:
@@ -987,9 +989,7 @@ class Limit(NamedTuple):
     budget: int | None
 
     def _at(self, budget: int | None) -> int:
-        return (
-            self.usual if budget is None else min(self.usual, max(budget, self.least))
-        )
+        return self.usual if budget is None else min(self.usual, budget)
 
     def passed(self, work: int | None, device: torch.device) -> bool:
         """Whether the budget of now asks for another choice: it leaves more than there
@@ -1030,9 +1030,12 @@ class Passes:
             return True
         if self.divisible and self.work > self.least:
             return False
-        if not self.divisible and self.scratch > left:
+        # A divisible way can be kept at the one-entry floor when only the
+        # solver's estimated reservations cross the limit. The pass scratch
+        # itself must still fit even if all those vectors could be lent.
+        if self.scratch > (s.budget if self.divisible else left):
             raise WorkspaceError(
-                f"indivisible passes require {self.scratch} bytes of scratch, "
+                f"selected passes require {self.scratch} bytes of scratch, "
                 f"mr.memory budget leaves {left} bytes after solver reservations"
             )
         _over(self.work, left, "passes")
@@ -1049,10 +1052,24 @@ def _over(working: int, left: int, what: str) -> None:
     )
 
 
-def whole(split: Split | Passes, device: torch.device) -> bool:
+@dataclasses.dataclass
+class Kernels:
+    """A kernel fallback can lose to passes when the budget changes."""
+
+    split: Split | None
+    limit: Limit
+
+
+def whole(split: Split | Passes | Kernels, device: torch.device) -> bool:
     """Whether what ``split`` divides runs in one go now."""
     if type(split) is Passes:
         return split.whole(device)
+    if type(split) is Kernels:
+        if split.limit.passed(None, device):
+            return False
+        split = split.split
+        if split is None:
+            return True
     return choose(split, device).whole
 
 
@@ -1065,7 +1082,9 @@ def stands(splits, device: torch.device) -> float | None:
         return 0.0
     now, seconds = time.monotonic(), math.inf
     for split in splits:
-        if type(split) is not Passes:
+        if type(split) is Kernels:
+            split = split.split
+        if split is not None and type(split) is not Passes:
             kept = split.cache.get(_kept_key(_device(device), _SETTINGS.get(), True, 0))
             seconds = min(seconds, 0.0 if kept is None else kept[0] + RECHECK - now)
     return seconds

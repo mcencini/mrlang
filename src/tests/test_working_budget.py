@@ -50,8 +50,10 @@ def test_divisible_minimum_is_reported():
     assert _stream.least(split) == 64
     with mr.memory(budget=32):
         assert not _stream.Passes(split, 65).whole(CPU)
+        with pytest.raises(_stream.WorkspaceError, match="64 bytes.*32 bytes"):
+            _stream.Passes(split, 64).whole(CPU)
         with pytest.warns(RuntimeWarning, match="64 bytes.*32 bytes"):
-            assert _stream.Passes(split, 64).whole(CPU)
+            assert _stream.Passes(split, 64, scratch=16).whole(CPU)
 
 
 def test_stage_limit_before_any_device_allocation(monkeypatch):
@@ -100,3 +102,36 @@ def test_required_room_fails_before_allocation_and_preserves_peak(monkeypatch):
         with pytest.raises(_stream.WorkspaceError, match="33 bytes.*32 bytes"):
             _runtime.room(33, CPU)
         assert peak() == 32
+
+
+def test_lower_a_cached_limit_even_below_a_single_slab(monkeypatch):
+    split = SimpleNamespace(count=4, core=[SimpleNamespace(oshape=(4, 8))])
+    monkeypatch.setattr(_stream, "free_memory", lambda _: 1 << 20)
+    limit = _stream.Limit(1024, 64, 48)
+    with mr.memory(budget=32):
+        assert _stream.share(CPU, split) == 32
+        assert limit.passed(48, CPU)
+        assert not limit.passed(32, CPU)
+
+
+def test_cartesian_basis_below_minimum_rechecks_retained_launch(monkeypatch):
+    # Isolate the passes from optional whole-product kernels and timing.
+    from mrlang import _choices
+
+    monkeypatch.setattr(_choices, "tries", lambda: False)
+    monkeypatch.setattr(_composed, "_apart_from", lambda *args: None)
+    g = torch.Generator().manual_seed(151)
+    shape = 24, 32
+    basis = torch.randn(3, 7, dtype=torch.complex64, generator=g)
+    maps = torch.randn(6, *shape, dtype=torch.complex64, generator=g)
+    mask = (torch.rand(7, *shape, generator=g) < 0.4).float()
+    normal = mr.Sense(maps, mask=mask, basis=basis).N
+    x = torch.randn(normal.ishape, dtype=torch.complex64, generator=g)
+    want = normal(x)
+    passes = normal._kept.get(("composed", CPU))
+    if passes is None:
+        pytest.skip("needs native CPU line passes")
+    assert passes.work > 0
+    with mr.memory(budget=1), pytest.raises(_stream.WorkspaceError, match="1 bytes"):
+        normal(x)
+    torch.testing.assert_close(normal(x), want, rtol=2e-5, atol=1e-4)
