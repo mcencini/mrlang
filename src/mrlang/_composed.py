@@ -689,10 +689,10 @@ def _entries(lib):
     if hasattr(lib, "mrlang_lines_any_cut"):
         lib.mrlang_lines_any_cut.argtypes = [place] * 8
         lib.mrlang_lines_any_cut.restype = place
-    if hasattr(lib, "mrlang_lines_any_few"):
-        lib.mrlang_lines_any_few.argtypes = [place, *[count] * 3, *[place] * 2]
-        lib.mrlang_lines_any_few.restype = place
-        lib.mrlang_lines_any_at.argtypes = [place, count, place, count]
+    if hasattr(lib, "mrlang_lines_any_few_v2"):
+        lib.mrlang_lines_any_few_v2.argtypes = [place, *[count] * 3, *[place] * 2]
+        lib.mrlang_lines_any_few_v2.restype = place
+        lib.mrlang_lines_any_at_v2.argtypes = [place, count, place, count]
     if hasattr(lib, "mrlang_lines_any_rest"):
         lib.mrlang_lines_any_rest.argtypes = [place]
         lib.mrlang_lines_any_rest.restype = None
@@ -918,7 +918,7 @@ class Few(Composed):
         """``others``: of the same places already, whose weights are read and not packed
         again where they are those of these passes too.  They outlive this one."""
         there = (ctypes.c_void_p * len(others))(*(o._passes.at for o in others))
-        self._lib.mrlang_lines_any_at(self._passes.at, first, there, len(others))
+        self._lib.mrlang_lines_any_at_v2(self._passes.at, first, there, len(others))
         self._first = first
         if (back := self._kept.get("H")) is not None:
             back.at(first)
@@ -958,7 +958,7 @@ def few(passes: Composed, axis: int, size: int, device, most: int = 0) -> Few | 
     that are made are made once for all runs on the same places where they take no more
     than ``most`` bytes, and in every run otherwise."""
     lib, idle = passes._lib, passes._kept.setdefault("few", {})
-    ask = getattr(lib, "mrlang_lines_any_few", None)
+    ask = getattr(lib, "mrlang_lines_any_few_v2", None)
     if ask is None or passes.oshape != passes.ishape:
         return None
     made = idle.pop((axis, size, most), None)  # nobody else's meanwhile

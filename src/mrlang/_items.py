@@ -579,7 +579,16 @@ class Items:
     maps, phase = None, None
 
     def __init__(
-        self, found, priors, b, device, size: int, applications: int, held=4, terms=()
+        self,
+        found,
+        priors,
+        b,
+        device,
+        size: int,
+        applications: int,
+        held=4,
+        terms=(),
+        flat=None,
     ) -> None:
         from ._places import replay
 
@@ -597,7 +606,8 @@ class Items:
         self._replay = replay(priors)
         self._own: list | None = None
         self.lock = threading.Lock()  # one solve at a time has the vectors
-        flat = _lying(found, size)
+        if flat is None:
+            flat = _lying(found, size)
         self.flat = types.SimpleNamespace(**flat, fill=lambda *_: None)
         # What a budget leaves beside the solver's vectors is for maps that are made.
         budget = _stream.given_budget()
@@ -712,6 +722,14 @@ def _lying(found: Separate, size: int) -> dict | None:
     whole image (``far``) and in a part (``near``). An operator may have them in another
     order than the image: slices excited together before the coefficients of each. None:
     they are too many."""
+    native = getattr(extension(), "frame_layout", None)
+    if native is not None:
+        layout = native(found.shape, tuple(found.stride), found.at, size)
+        if layout is None:
+            return None
+        image, far, near = layout
+        return {"image": image, "far": far, "near": near}
+    # Wheels with the previous host extension.
     inner, at = found.inner, found.at
     part = (*inner[:at], size, *inner[at:])
     near = list(torch.empty(part, device="meta").stride())
@@ -809,7 +827,8 @@ def _planned(
         *(found.count, math.prod(found.inner), found.whole, found.few is not None),
         *((*solve, most, budget), _places._asked()),
     )
-    if not size or _lying(found, size) is None:
+    flat = _lying(found, size) if size else None
+    if flat is None:
         return None
     if size > 1:
         priors = [_beside(p, found.at) for p in priors]
@@ -821,7 +840,7 @@ def _planned(
         for g in terms
         for axes in ([kept.index(a) for a in g.axes],)
     ]
-    return Items(found, priors, b, device, size, applications, vectors, terms)
+    return Items(found, priors, b, device, size, applications, vectors, terms, flat)
 
 
 class Turns:

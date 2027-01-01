@@ -444,7 +444,7 @@ static int64_t block_for(CUfunction function, int64_t total, int64_t given) {
     kernels[at].registers = registers;
     kernels[at].most = most;
     kernels[at].processors = processors;
-    kernels[at].limits = mrlang_limits_of(major, minor);
+    kernels[at].limits = mrlang_queried_limits(major, minor, device, cu_DeviceGetAttribute);
   }
   int registers = kernels[at].registers, most = kernels[at].most,
       processors = kernels[at].processors;

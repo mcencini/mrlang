@@ -978,6 +978,8 @@ PyMethodDef functions[] = {
                                        "processor has its axes in the order of the product"),
     answers<mrlang::arrange::open>("may_part", "may_part(applications, asked): whether a solve "
                                                "may go a few places at a time at all"),
+    python<frame_layout>("frame_layout", "frame_layout(shape, stride, at, size): axes of the "
+                                         "frames and their strides before and after the carry"),
     python<arrange_items>("items", "items(count, each, whole, brought, solve, asked): so many "
                                    "frames, phases or contrasts at a time; 0 for all"),
     python<arrange_crowded>("crowded", "crowded(points, solve): whether the vectors of a solve "

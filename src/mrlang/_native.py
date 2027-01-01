@@ -379,6 +379,67 @@ def _pieces_of(op: _Block) -> list[tuple[int, int]] | None:
     return list(zip(*ends, strict=True))
 
 
+class _Copy(ctypes.Structure):
+    """Mirrors SolverCopy in runtime/solvers.h."""
+
+    _fields_ = [
+        *((n, ctypes.c_int64 * 4) for n in ("shape", "source", "into", "shift")),
+        *((n, ctypes.c_int64) for n in ("read", "write", "clear", "threads")),
+    ]
+
+
+def _copy_of(op) -> _Copy | None:
+    """One strided move between distinct contiguous solver buffers."""
+    from ._shape import Extract, Permute, Roll
+
+    if type(op) not in (Permute, Extract, Roll):
+        return None
+    if min((*op.ishape, *op.oshape), default=0) <= 0:
+        return None
+    q = _Copy()
+    q.threads = torch.get_num_threads()
+    src = torch.empty(op.ishape, device="meta").stride()
+    dst = torch.empty(op.oshape, device="meta").stride()
+    shape = list(op.oshape)
+    shift = [0] * len(shape)
+    if type(op) is Permute:
+        src = tuple(src[i] for i in op.order)
+    elif type(op) is Extract:
+        if op.adjoint:
+            shape = list(op.ishape)
+            q.write = sum(i * s for i, s in zip(op.start, dst, strict=True))
+            q.clear = math.prod(op.oshape)
+        else:
+            q.read = sum(i * s for i, s in zip(op.start, src, strict=True))
+    elif op.mode == "wrap":
+        shift[op.axis] = op.shift % shape[op.axis]
+    elif op.mode == "constant" and abs(op.shift) < shape[op.axis]:
+        delta = -op.shift if op.adjoint else op.shift
+        q.read = max(-delta, 0) * src[op.axis]
+        q.write = max(delta, 0) * dst[op.axis]
+        q.clear = math.prod(shape)
+        shape[op.axis] -= abs(delta)
+    else:
+        return None
+
+    # Collapse adjacent axes only when they are contiguous in both views.
+    axes = []
+    for n, a, b, d in zip(shape, src, dst, shift, strict=True):
+        if n == 1:
+            continue
+        if axes and not d and axes[-1][1:] == (n * a, n * b, 0):
+            n *= axes.pop()[0]
+        axes.append((n, a, b, d))
+    if len(axes) > 4:
+        return None
+    # roll() copies the innermost axis in contiguous spans.
+    if any(shift) and axes[-1][1:3] != (1, 1):
+        return None
+    axes = [(1, 0, 0, 0)] * (4 - len(axes)) + axes
+    q.shape[:], q.source[:], q.into[:], q.shift[:] = zip(*axes, strict=True)
+    return q
+
+
 class Program:
     """``op``, an operator or a function of a tensor, as steps between the
     arrays of ``pool``: the solver's own, and the intermediate ones, which are
@@ -492,6 +553,32 @@ class Program:
                 if (x, y) == (INPUT, OUTPUT):
                     self.ends = Ends()  # the last one may have a solver's sums
                 return
+
+            if (
+                self.device.type in ("cpu", "cuda")
+                and x != y
+                and self.pool.dtype == torch.complex64
+                and getattr(op, "_on_grid", False)
+            ):
+                from ._sampled import Sampled
+
+                if type(op) is Sampled and op._solver_step(self, x, y):
+                    return
+            if (
+                self.device.type in ("cpu", "cuda")
+                and x != y
+                and (copy := _copy_of(op))
+            ):
+                lib = library(self.pool.buffers[0], self.device)
+                fn = getattr(lib, f"mrlang_{self.device.type}_solver_copy", None)
+                if fn is not None:
+                    words = [0, 0, 0, 0, ctypes.addressof(copy)]
+                    if self.device.type == "cuda":
+                        words.append(torch.cuda.current_stream(self.device).cuda_stream)
+                    self.call(
+                        ctypes.cast(fn, ctypes.c_void_p), words, 2, x, y, keep=copy
+                    )
+                    return
             if getattr(op, "_into", False):  # writes where the loop wants it
                 self.direct.add(len(self.steps))
             self._host(op._apply_native, x, y, repr(op), op)
@@ -901,7 +988,55 @@ class Prox(ctypes.Structure):
     PROX_NORMALIZED,
     PROX_BALL,
     PROX_BOX,
-) = range(13)
+    PROX_TENSOR_BOX,
+) = range(14)
+
+
+class _TensorBounds(ctypes.Structure):
+    """Broadcast views over real components. Mirrors TensorBounds in common/passes.h."""
+
+    _fields_ = [
+        ("low", ctypes.c_void_p),
+        ("high", ctypes.c_void_p),
+        ("rank", ctypes.c_int64),
+        *((n, ctypes.c_int64 * (MAX_RANK + 1)) for n in ("shape", "lower", "upper")),
+    ]
+
+    @classmethod
+    def available(cls, dtype, device):
+        lib = solver_library(device.type, dtype == torch.complex128)
+        size = getattr(lib, f"mrlang_{device.type}_tensor_bounds", None)
+        return size is not None and size() == ctypes.sizeof(cls)
+
+    @classmethod
+    def of(cls, prior, shape, dtype, device):
+        if dtype in (torch.complex64, torch.complex128):
+            shape = (*shape, 2)
+            dtype = torch.float32 if dtype == torch.complex64 else torch.float64
+        if len(shape) > MAX_RANK + 1 or dtype not in (torch.float32, torch.float64):
+            return None
+        b = cls(rank=len(shape))
+        b.shape[: b.rank] = shape
+        for field, stride in (("low", b.lower), ("high", b.upper)):
+            value = getattr(prior, field)
+            if (
+                not isinstance(value, torch.Tensor)
+                or value.dtype != dtype
+                or value.device != device
+                or value.layout != torch.strided
+                or value.is_neg()
+                or value.requires_grad
+            ):
+                return None
+            try:
+                view = value.expand(shape)
+            except RuntimeError:
+                return None
+            stride[: b.rank] = view.stride()
+            setattr(b, field, view.data_ptr())
+        # Own both tensors even if a monitor replaces a bound between iterations.
+        b.keep = prior.low, prior.high
+        return b
 
 
 def pieces(prior, shape) -> list[tuple[int, tuple[int, ...], object]] | None:
@@ -979,6 +1114,15 @@ class ProxStep:
             return
         elif kind is P.Box and _number(prior.low) and _number(prior.high):
             c.kind, c.weight, c.high = PROX_BOX, float(prior.low), float(prior.high)
+            return
+        elif kind is P.Box:
+            self.bounds = _TensorBounds.of(prior, self.shape, pool.dtype, pool.device)
+            if self.bounds is not None and _TensorBounds.available(
+                pool.dtype, pool.device
+            ):
+                c.kind, c.function = PROX_TENSOR_BOX, ctypes.addressof(self.bounds)
+            else:
+                self.why = "its bounds need Python"
             return
         elif kind is P.Ball and _number(prior.radius) and float(prior.radius) > 0:
             self._soft(PROX_BALL, layout(self.shape, prior.joint_axes))
@@ -1328,17 +1472,21 @@ def parts_of(places, pool: Pool, turn: Callable | None = None) -> Parts:
     else to do when the places from ``first`` on have their turn."""
     flat, room, c = places.flat, places.maps, Parts()
     c.count, c.size = places.count, places.size
-    ones = 4 - len(flat.image)
-    size = (places.size, *flat.image[1:])
-    # The places first, then ones, then what is left of the image.
-    c.shape[:] = (size[0], *(1,) * ones, *size[1:])
-    far = getattr(flat, "far", None)
-    if far is None:
-        stride = torch.empty(flat.shape, device="meta").stride()
-        far = [stride[a] for a in flat.order]
-    c.stride[:] = (far[0], *(0,) * ones, *far[1:])
-    near = getattr(flat, "near", None) or torch.empty(size, device="meta").stride()
-    c.near[:] = (near[0], *(0,) * ones, *near[1:])
+    placed = getattr(places, "placed", None)
+    if placed is not None:
+        c.shape[:], c.stride[:], c.near[:] = placed.shape, placed.stride, placed.near
+    else:
+        ones = 4 - len(flat.image)
+        size = (places.size, *flat.image[1:])
+        # The places first, then ones, then what is left of the image.
+        c.shape[:] = (size[0], *(1,) * ones, *size[1:])
+        far = getattr(flat, "far", None)
+        if far is None:
+            stride = torch.empty(flat.shape, device="meta").stride()
+            far = [stride[a] for a in flat.order]
+        c.stride[:] = (far[0], *(0,) * ones, *far[1:])
+        near = getattr(flat, "near", None) or torch.empty(size, device="meta").stride()
+        c.near[:] = (near[0], *(0,) * ones, *near[1:])
     plain = room is not None and places.phase is None and flat.kernels is None
     # C++ copies single precision, and leaves maps in another to PyTorch.
     single = plain and not flat.pairs and flat.maps.dtype == torch.complex64
@@ -2052,7 +2200,7 @@ def _energy(prior, pool: Pool, valued: bool):
     return _ENERGY(energy)
 
 
-BETWEEN, BALL, HOST_SIDE = range(3)
+BETWEEN, BALL, HOST_SIDE, TENSOR_BOX = range(4)
 
 
 class Unknown(ctypes.Structure):
@@ -2130,6 +2278,13 @@ class Moving:
         elif of is Box and all(_number(v) for v in (prior.low, prior.high)):
             own.low, own.high = float(prior.low), float(prior.high)
         else:
+            if of is Box:
+                self.bounds = _TensorBounds.of(
+                    prior, self.x.shape, self.x.dtype, self.x.device
+                )
+                if self.bounds is not None:
+                    own.constraint, own.w = TENSOR_BOX, ctypes.addressof(self.bounds)
+                    return None
             axes = getattr(prior, "joint_axes", ())
             at = None
             if of is Ball and _number(prior.radius):
@@ -2143,7 +2298,9 @@ class Moving:
 
     def along(self, g: torch.Tensor | None) -> list[torch.Tensor]:
         """Takes the gradient; what has to live until the update."""
-        self.struct.g = self.struct.w = None
+        self.struct.g = None
+        if self.struct.constraint != TENSOR_BOX:
+            self.struct.w = None
         if g is None:
             return []
         held = [g.resolve_conj().resolve_neg().contiguous()]
@@ -2181,6 +2338,15 @@ def descent(
     unknown its gradient and says whether that is enough.  Or it is None and ``fit =
     (normal, b, lam, prior)`` has all of the objective: only the prior's energy and
     ``monitor(i, value)`` are called from C++ then."""
+    # All unknowns share the module selected by the first, even when
+    # their real precision differs. Older modules do not know TENSOR_BOX.
+    like = unknowns[0].x
+    if any(
+        u.struct.constraint == TENSOR_BOX for u in unknowns
+    ) and not _TensorBounds.available(like.dtype, like.device):
+        for u in unknowns:
+            if u.struct.constraint == TENSOR_BOX:
+                u.struct.constraint, u.struct.w = HOST_SIDE, None
     of = (Unknown * len(unknowns))(*(u.struct for u in unknowns))
     for u, own in zip(unknowns, of, strict=True):
         u.struct = own  # where C++ looks

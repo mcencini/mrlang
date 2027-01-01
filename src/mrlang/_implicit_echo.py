@@ -188,7 +188,7 @@ def implicit_echo_fit(
     encoding: LinearOperator | None = None,
     gains: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Attach implicit derivatives to a detached CPU echo fit.
+    """Attach implicit derivatives to a detached CPU or CUDA echo fit.
 
     Supply a stationary solution of ||model(x) - y||² + lam ||x - x0||²
     with a positive penalty, from the solver of your choice. The returned
@@ -197,7 +197,7 @@ def implicit_echo_fit(
     the Newton correction norm at most tol * max(1, ||x||).
 
     Supports unsmoothed MultiEcho and InversionMultiEcho, and LookLocker
-    and LookLockerT1 without interpolation. One complex64 CPU fit,
+    and LookLockerT1 without interpolation. One complex64 CPU or CUDA fit,
     torch.autograd.forward_ad and mixed reverse products.
     For sensitivities with a shared Cartesian Sense encoding,
     pass encoding=mr.Sense(maps) and y of shape (echoes, coils, *spatial).
@@ -205,7 +205,7 @@ def implicit_echo_fit(
     mask may select a regular product grid of at most four aliases,
     with constant nonzero acquired magnitude per coil. Optional gains
     of shape (echoes, coils) multiply the predicted samples, leaving y
-    in measured coordinates. Use finite float32 or complex64 CPU values.
+    in measured coordinates. Use finite float32 or complex64 values on the same device.
     These gains can be learned and can vanish.
     Checks are local to the supplied branch. The candidate must carry
     neither a gradient history nor a forward tangent. For finite
@@ -239,10 +239,12 @@ def implicit_echo_fit(
         if (
             not isinstance(gains, torch.Tensor)
             or gains.dtype not in (torch.float32, torch.complex64)
-            or gains.device.type != "cpu"
+            or gains.device != x0.device
             or gains.layout != torch.strided
         ):
-            raise TypeError("gains must be float32 or complex64 CPU tensors")
+            raise TypeError(
+                "gains must be float32 or complex64 tensors on the start device"
+            )
         if gains.shape != y.shape[:2]:
             raise ValueError("gains must have shape (echoes, coils)")
         if not bool(torch.isfinite(gains).all()):
@@ -277,7 +279,7 @@ def implicit_echo_fit(
         _fold(solution, grid),
         y,
         x0,
-        torch.as_tensor(lam, dtype=torch.float32),
+        torch.as_tensor(lam, dtype=torch.float32, device=x0.device),
         normal,
         *params,
     )

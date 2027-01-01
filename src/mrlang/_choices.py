@@ -29,7 +29,6 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
-import ctypes
 import functools
 import math
 import os
@@ -114,19 +113,8 @@ def _numbers(m: Machine) -> tuple[float, ...]:
 # --- the machine ------------------------------------------------------------
 
 
-def _driver() -> int:
-    """The version of CUDA the card's driver speaks, such as 12080."""
-    version = ctypes.c_int(0)
-    file = "nvcuda.dll" if os.name == "nt" else "libcuda.so.1"
-    with contextlib.suppress(OSError, AttributeError):
-        ctypes.CDLL(file).cuDriverGetVersion(ctypes.byref(version))
-    return version.value
-
-
 @functools.cache
 def _name(kind: str, index: int) -> str:
-    if kind == "cuda":
-        return f"{torch.cuda.get_device_properties(index).name}|{_driver()}"
     from ._runtime import cpu_level
 
     said: dict[str, str] = {}
@@ -147,7 +135,11 @@ def name(device: torch.device) -> str:
     processor, its instruction level and the threads in use."""
     index = 0
     if device.type == "cuda":
-        index = torch.cuda.current_device() if device.index is None else device.index
+        from . import _cuda_target
+
+        index = _cuda_target.index(device)
+        facts = _cuda_target.facts(index)
+        return f"{facts['name']}|{facts['architecture']}|{_cuda_target.identity(index)}"
     called = _name(device.type, index)
     if device.type == "cpu":
         from ._cpu_target import signature
@@ -219,9 +211,11 @@ def _probe_operator(n: int, device: torch.device):
 
 def measured(device: torch.device) -> Machine:
     """The raw speeds of a card, timed in about half a second."""
-    # Its cache is not something PyTorch tells.  6 MiB on an A40 (and an RTX
-    # 3090), 8 on an RTX 4060, 40 to 96 on newer large cards.
-    holds = 6.0 * 2**20
+    from . import _cuda_target
+
+    limits = _cuda_target.facts(_cuda_target.index(device))["limits"]
+    # One byte gives zero cache credit for every complex64 entry.
+    holds = float(limits["l2_bytes"] or 1)
 
     def moving(size: float) -> float:
         n = max(int(size) // 24, 1024)
@@ -231,7 +225,8 @@ def measured(device: torch.device) -> Machine:
 
     small = torch.ones(8, device=device)
     launch = _best(lambda: small.add_(1.0), device, least=5e-4)
-    memory, cache = moving(256 * 2**20), moving(holds / 2)
+    memory = moving(256 * 2**20)
+    cache = moving(holds / 2) if holds > 1 else memory
     n = 64  # 2 MiB: what the arithmetic takes, without the way to the memory
     x = torch.ones((n, n, n), dtype=torch.complex64, device=device)
 
@@ -241,9 +236,7 @@ def measured(device: torch.device) -> Machine:
 
     library, apart = transform((0, 1, 2)), transform((0, 1))
     m = Machine(memory, cache, holds, library, apart, library, launch)
-    if device.type == "cuda":
-        found = torch.cuda.get_device_properties(device).multi_processor_count
-        m = replace(m, processors=float(found))
+    m = replace(m, processors=float(limits["processors"] or 0))
     waiting = torch.ones(1 << 24).pin_memory()
     there = torch.empty_like(waiting, device=device)
     took = _best(lambda: there.copy_(waiting), device)
@@ -267,16 +260,32 @@ def measured(device: torch.device) -> Machine:
 def raw(device: torch.device) -> Machine:
     """A card's raw speeds: from wisdom, from those we ship, or timed."""
     called = name(device)
+    from . import _cuda_target
+
+    limits = _cuda_target.facts(_cuda_target.index(device))["limits"]
     known = _wisdom.get("machines", called)
-    if known is not None:
-        names = [f.name for f in fields(Machine)]
-        if all(isinstance(known.get(n), int | float) for n in names):
-            return Machine(**{n: float(known[n]) for n in names})
     shipped = _known()["MACHINES"].get(called.partition("|")[0])
-    if shipped is not None:
-        return shipped
-    if not _wisdom.on():
-        return next(iter(_known()["MACHINES"].values()))
+    profile = None
+    if isinstance(known, dict):
+        names = [f.name for f in fields(Machine)]
+        # Corrupt calibration must not become a zero divisor or a NaN cost.
+        optional = {"products", "fast", "folds", "processors"}
+        with contextlib.suppress(OverflowError):
+            if all(
+                type(known.get(n)) in (int, float)
+                and math.isfinite(known[n])
+                and (known[n] >= 0 if n in optional else known[n] > 0)
+                for n in names
+            ):
+                profile = Machine(**{n: float(known[n]) for n in names})
+    if profile is not None or shipped is not None or not _wisdom.on():
+        # A foreign card's shipped rates can only be an initial estimate,
+        # never a source of hardware capacities.
+        m = profile or shipped or next(iter(_known()["MACHINES"].values()))
+        holds = limits["l2_bytes"] or (m.holds if profile or shipped else 1)
+        return replace(
+            m, holds=float(holds), processors=float(limits["processors"] or 0)
+        )
     m = measured(device)
     _wisdom.put("machines", called, asdict(m))
     return m
@@ -457,6 +466,12 @@ def _case(what: str, case: tuple, among, device: torch.device) -> tuple[str, str
     """The machine, and the name that the choice ``what`` in ``case`` has there."""
     machine_name = name(device)
     version = _runtime.identity(torch.device(device).type)
+    if device.type == "cuda" and _wisdom.on():
+        from . import _cuda_target
+
+        version = version, _cuda_target.calibration(
+            _wisdom.get("machines", machine_name)
+        )
     if device.type == "cpu" and _wisdom.on():
         # A new calibration of the same host changes the fitted costs.
         # Avoid starting a measurement solely to look up an old choice.
@@ -943,9 +958,7 @@ def hear(lib, device: torch.device, said: int, launch: int, what, us) -> None:
     What it finds is remembered here as the other choices are, and given to it when
     it meets the launch in another process."""
     kind, length, count, lines, *found = what
-    machine_name = name(device)
-    version = _runtime.identity(torch.device(device).type)
-    key = _wisdom.key(machine_name, version, "blocks", launch)
+    machine_name, key = _case("blocks", (launch,), (), device)
     if said == 2:
         pick, rule = ("{}x{}".format(*w) for w in (found[:2], found[2:]))
         pick = pick if found[0] else rule
