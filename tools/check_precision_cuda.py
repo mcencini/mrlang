@@ -133,6 +133,79 @@ def forms():
     return kernels, name(normal), name(mr.RealPart((2, 3), 1))
 
 
+def fast_forms():
+    """All six cuFFTDx Toeplitz signatures, reconstructed from host descriptors."""
+    import mrlang as mr
+    import torch
+    from mrlang._linop import Pad, form
+    from mrlang._nufft import _Ramp
+    from mrlang._runtime import symbol
+
+    def c(*shape):
+        return torch.zeros(shape, dtype=torch.complex64)
+
+    image = (2, 2, 2)
+    coils = mr.Coils(c(2, 1, *image), (2, *image))
+    small = (2, 2, *image)
+    for splits in range(3):
+        grid = (2,) * splits + (4,) * (3 - splits)
+        shape = (2, 2, *grid)
+        pad = Pad(small, shape, corner=True)
+        fft = mr.FFT(shape, axes=(2, 3, 4), centred=False)
+        for runs in (False, True):
+            places = torch.zeros(*grid[:2], 2, dtype=torch.int32) if runs else None
+            weights = torch.zeros(3, 1) if runs else torch.zeros(3, *grid)
+            mix = mr.Mix(
+                weights,
+                shape,
+                axis=1,
+                storage=torch.bfloat16,
+                packed=True,
+                places=places,
+                runs=runs,
+            )
+            normal = pad.H @ fft.H @ mix @ fft @ pad
+            for axis in range(splits):
+                ramp = _Ramp(c(2, *(1,) * (2 - axis)), small)
+                normal = ramp.H @ normal @ ramp
+            yield symbol(form(coils.H @ normal @ coils, even=True)[0], True)
+
+
+def unplanned(nufft):
+    """The host half of cuFINUFFT setup, before any driver or plan call."""
+    modes = (ctypes.c_int64 * 2)(3, 5)
+    turn = (ctypes.c_float * 2)(1.0, 1.0)
+    # The trajectory lives on the card. Only planning can dereference it.
+    params = (modes, 7, None, turn, 1e-5, 2.0, 0, 1)
+    if (
+        nufft.mrlang_cuda_nufft_create(0, *params)
+        or not nufft.mrlang_cuda_nufft_last_error()
+    ):
+        raise ValueError("invalid rank accepted by cuFINUFFT")
+    handles = []
+    try:
+        for _ in range(2):
+            h = nufft.mrlang_cuda_nufft_create(2, *params)
+            if not h:
+                raise ValueError("cannot create cuFINUFFT descriptor")
+            handles.append(h)
+            if (
+                nufft.mrlang_cuda_nufft_planned(h)
+                or nufft.mrlang_cuda_nufft_bits(h)
+                or nufft.mrlang_cuda_nufft_room(h, None) != -1
+                or not nufft.mrlang_cuda_nufft_apply(h, None)
+            ):
+                raise ValueError("cuFINUFFT descriptor usable before planning")
+        if nufft.mrlang_cuda_nufft_matches(*handles) or nufft.mrlang_cuda_nufft_take(
+            *handles, None, None
+        ):
+            raise ValueError("transferred a nonexistent cuFINUFFT plan")
+        nufft.mrlang_cuda_nufft_release(handles[0])
+    finally:
+        for h in handles:
+            nufft.mrlang_cuda_nufft_destroy(h)
+
+
 def verify_loaded(path, loaded):
     """Compare actual bytes, including when the loader reuses an unpacked copy."""
     if path.suffix == ".xz":
@@ -198,9 +271,11 @@ def installed(dist, artifacts, full, device):
 
     if full:
         fast = rt._fast_lines()
-        checked("lines_fast", fast, ["mrlang_lines_archs"])
-        if not rt.compiled_for(fast).strip():
-            raise ValueError("no cuFFTDx architectures")
+        checked("lines_fast", fast, ["mrlang_lines_archs", *fast_forms()])
+        archs = [int(a) for a in rt.compiled_for(fast).split()]
+        if not archs or min(archs) <= 0:
+            raise ValueError("invalid cuFFTDx architectures")
+        artifacts["lines_fast"]["architectures"] = archs
         for stem in (
             "block_transform",
             "low_rank",
@@ -225,16 +300,37 @@ def installed(dist, artifacts, full, device):
         nufft = (
             rt.nufft_library("cuda")
             if device
-            else ctypes.CDLL(str(rt.kernel_path("nufft_cuda.so")), mode=os.RTLD_LAZY)
+            else rt._nufft_entries(
+                ctypes.CDLL(str(rt.kernel_path("nufft_cuda.so")), mode=os.RTLD_LAZY),
+                "cuda",
+            )
         )
         checked(
             "nufft",
             nufft,
             [
                 f"mrlang_cuda_nufft_{entry}"
-                for entry in ("create", "plan", "samples", "apply", "take", "release")
+                for entry in (
+                    "last_error",
+                    "create",
+                    "plan",
+                    "planned",
+                    "samples",
+                    "apply",
+                    "matches",
+                    "take",
+                    "release",
+                    "destroy",
+                    "room",
+                    "bits",
+                    "grid",
+                    "kernel",
+                    "tune",
+                    "stages",
+                )
             ],
         )
+        unplanned(nufft)
     exercise("cpu")
     if device:
         torch.cuda.synchronize()

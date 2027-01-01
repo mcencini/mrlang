@@ -275,61 +275,66 @@ def nufft_library(kind: str = "cpu") -> ctypes.CDLL:
                 ctypes.cast(shared.mrlang_take, ctypes.c_void_p),
                 ctypes.cast(shared.mrlang_give, ctypes.c_void_p),
             )
-        pre = f"mrlang_{kind}_nufft_"
-        getattr(lib, pre + "last_error").restype = ctypes.c_char_p
-        create = getattr(lib, pre + "create")
-        create.restype = ctypes.c_void_p
-        create.argtypes = [
-            ctypes.c_int,
-            ctypes.c_void_p,
-            ctypes.c_int64,
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-            ctypes.c_double,
-            ctypes.c_double,
-            ctypes.c_int,
-        ]
-        if kind == "cuda":  # the trajectory as it is, and a bound for a batch
-            create.argtypes = create.argtypes[:5] + create.argtypes[6:] + [ctypes.c_int]
-            lib.mrlang_cuda_nufft_plan.argtypes = [ctypes.c_void_p] * 3
-            lib.mrlang_cuda_nufft_planned.argtypes = [ctypes.c_void_p]
-            room = lib.mrlang_cuda_nufft_room
-            room.restype = ctypes.c_int64
-            room.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
-            lib.mrlang_cuda_nufft_bits.restype = ctypes.c_int64
-            lib.mrlang_cuda_nufft_bits.argtypes = [ctypes.c_void_p]
-            lib.mrlang_cuda_nufft_tune.argtypes = [ctypes.c_int, ctypes.c_int]
-            lib.mrlang_cuda_nufft_tune.restype = None
-            lib.mrlang_cuda_nufft_stages.argtypes = [ctypes.c_void_p]
-            lib.mrlang_cuda_nufft_stages.restype = None
-            lib.mrlang_cuda_nufft_samples.argtypes = [
-                *[ctypes.c_void_p] * 3,
-                ctypes.c_int,
-                ctypes.c_void_p,
-            ]
-            lib.mrlang_cuda_nufft_grid.argtypes = [ctypes.c_void_p] * 2
-            lib.mrlang_cuda_nufft_kernel.argtypes = [
-                ctypes.c_void_p,
-                ctypes.c_int,
-                ctypes.c_void_p,
-            ]
-            lib.mrlang_cuda_nufft_release.argtypes = [ctypes.c_void_p]
-            lib.mrlang_cuda_nufft_release.restype = None
-        getattr(lib, pre + "destroy").argtypes = [ctypes.c_void_p]
-        getattr(lib, pre + "destroy").restype = None
-        take = getattr(lib, pre + "take")
-        take.argtypes = [ctypes.c_void_p] * (4 if kind == "cuda" else 2)
-        take.restype = ctypes.c_int
-        if hasattr(lib, pre + "matches"):
-            getattr(lib, pre + "matches").argtypes = [ctypes.c_void_p] * 2
-        getattr(lib, pre + "apply").argtypes = (
-            [ctypes.c_void_p, ctypes.c_void_p]
-            if kind == "cuda"
-            else [ctypes.c_void_p, *[ctypes.c_int] * 2, *[ctypes.c_void_p] * 2]
-        )
-        _NUFFT[kind] = lib
+        _NUFFT[kind] = _nufft_entries(lib, kind)
     return _NUFFT[kind]
+
+
+def _nufft_entries(lib, kind):
+    """Bind the host ABI separately from driver initialization and setup."""
+    pre = f"mrlang_{kind}_nufft_"
+    getattr(lib, pre + "last_error").restype = ctypes.c_char_p
+    create = getattr(lib, pre + "create")
+    create.restype = ctypes.c_void_p
+    create.argtypes = [
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_int64,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_double,
+        ctypes.c_double,
+        ctypes.c_int,
+    ]
+    if kind == "cuda":  # the trajectory as it is, and a bound for a batch
+        create.argtypes = create.argtypes[:5] + create.argtypes[6:] + [ctypes.c_int]
+        lib.mrlang_cuda_nufft_plan.argtypes = [ctypes.c_void_p] * 3
+        lib.mrlang_cuda_nufft_planned.argtypes = [ctypes.c_void_p]
+        room = lib.mrlang_cuda_nufft_room
+        room.restype = ctypes.c_int64
+        room.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        lib.mrlang_cuda_nufft_bits.restype = ctypes.c_int64
+        lib.mrlang_cuda_nufft_bits.argtypes = [ctypes.c_void_p]
+        lib.mrlang_cuda_nufft_tune.argtypes = [ctypes.c_int, ctypes.c_int]
+        lib.mrlang_cuda_nufft_tune.restype = None
+        lib.mrlang_cuda_nufft_stages.argtypes = [ctypes.c_void_p]
+        lib.mrlang_cuda_nufft_stages.restype = None
+        lib.mrlang_cuda_nufft_samples.argtypes = [
+            *[ctypes.c_void_p] * 3,
+            ctypes.c_int,
+            ctypes.c_void_p,
+        ]
+        lib.mrlang_cuda_nufft_grid.argtypes = [ctypes.c_void_p] * 2
+        lib.mrlang_cuda_nufft_kernel.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_void_p,
+        ]
+        lib.mrlang_cuda_nufft_release.argtypes = [ctypes.c_void_p]
+        lib.mrlang_cuda_nufft_release.restype = None
+    getattr(lib, pre + "destroy").argtypes = [ctypes.c_void_p]
+    getattr(lib, pre + "destroy").restype = None
+    take = getattr(lib, pre + "take")
+    take.argtypes = [ctypes.c_void_p] * (4 if kind == "cuda" else 2)
+    take.restype = ctypes.c_int
+    if hasattr(lib, pre + "matches"):
+        getattr(lib, pre + "matches").argtypes = [ctypes.c_void_p] * 2
+    getattr(lib, pre + "apply").argtypes = (
+        [ctypes.c_void_p, ctypes.c_void_p]
+        if kind == "cuda"
+        else [ctypes.c_void_p, *[ctypes.c_int] * 2, *[ctypes.c_void_p] * 2]
+    )
+    return lib
 
 
 _ON_BLOCKS: dict[tuple[str, str], ctypes.CDLL | None] = {}
