@@ -833,3 +833,10 @@ def test_the_choice_of_a_card_is_made_once_for_an_operator(monkeypatch):
         how = _layout._flat(inner), solve, 4, True, torch.device("cpu")
         _places._faster(N, *how)
     assert len(made) == 3
+    # A retained operator must not reuse prices from another calibration.
+    from dataclasses import replace
+
+    card = replace(card, launch=card.launch * 2 + 1e-6)
+    _places._faster(N, *how)
+    _places._faster(N, *how)
+    assert len(made) == 6

@@ -242,7 +242,8 @@ def _faster(
     one = flat.terms[0][1] if several else flat
     if one.kernels is not None or one.maps.device != device:
         return True  # the maps are made for a few places, or cross once in a solve
-    kept, key = normal._kept, ("places", size, str(device))
+    machine = _choices.machine(device)
+    kept, key = normal._kept, ("places", size, str(device), flat.order, machine)
     if key not in kept:
         inner = _layout.about_image(normal)[0]
         terms = [t for _, t in inner.terms] if several else [inner]
@@ -260,7 +261,7 @@ def _faster(
         flat.said(phased),
         solve,
         *(whole, few, size, one.maps.numel() * one.maps.element_size()),
-        *(len(flat.terms) if several else 1, _choices.machine(device).memory),
+        *(len(flat.terms) if several else 1, machine.memory),
         turns,
     )
 
