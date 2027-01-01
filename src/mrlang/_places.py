@@ -190,7 +190,8 @@ def plan(
     if type(flat) is _layout.Flat and extension().crowded(b.numel(), solve):
         # Any other axis will do before arrays of the solver wait in host memory: slices
         # behind a prior in their plane go a few at a time.
-        rest = [a for a in (2, 1, 0) if a != flat.order[0] - flat.lead]
+        orders = extension().volume_orders(len(flat.order), (), True)
+        rest = [o[0] - flat.lead for o in orders if o[0] != flat.order[0]]
         flats += [f for a in rest if (f := _layout._flat(inner, (a,))) is not None]
 
     def bind(order):

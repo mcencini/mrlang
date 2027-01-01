@@ -1262,7 +1262,7 @@ def _left(normal: LinearOperator) -> int | None:
     return 3 - found[0] - found[5][0]
 
 
-def _flat(normal: LinearOperator, axes: Sequence[int] = (2, 1, 0)):
+def _flat(normal: LinearOperator, axes: Sequence[int] | None = None):
     """The normal operator ``C.H F.H K F C`` of a volume where ``K``, a
     pattern or a matrix across coefficients, is alike along one axis, as a
     ``Flat``; None where it is not one.  The transform may be zero-filled along
@@ -1272,12 +1272,12 @@ def _flat(normal: LinearOperator, axes: Sequence[int] = (2, 1, 0)):
     written into, as every solve asks several times and a card has to be waited for."""
     found = normal.__dict__.get("_apart")
     if found is not None:  # made in this form (_encodings._stacked)
-        return found if found.order[0] - found.lead in axes else None
+        return found if axes is None or found.order[0] - found.lead in axes else None
     # VolumeIntoPlanes requires at least three input axes. Reject a plane
     # before walking its weights, even on a hit in the layout cache.
     if len(normal.ishape) < 3:
         return None
-    factors, key = normal._factors(), ("flat", *axes)
+    factors, key = normal._factors(), ("flat", None if axes is None else tuple(axes))
     seen = _written(factors)
     kept = None if seen is None else normal._kept.get(key)
     if kept is None or kept[0] != seen:
@@ -1304,7 +1304,7 @@ def _written(factors) -> tuple | None:
     return tuple(out)
 
 
-def _flattened(factors, axes: Sequence[int]):
+def _flattened(factors, axes: Sequence[int] | None):
     C = factors[-1]
     kernels = type(C) is _coils.CoilKernels
     if len(factors) < 5 or not (kernels or type(C) is Coils):
@@ -1320,22 +1320,23 @@ def _flattened(factors, axes: Sequence[int]):
         getattr(f, "pairs", 0) or getattr(f, "places", None) is not None for f in inner
     ):
         return None
-    # Read along one axis at a time: the first that will do is taken.
-    for axis in axes:
-        found = planes(factors, lambda f, axis=axis: _alike(f, axis))
+
+    def probe(axis):
+        found = planes(factors, lambda f: _alike(f, axis))
         # Flat images alike along their own readout are for `series`.
         if found and found[0] == axis and (axis == 0 or len(found[2].axes) == 3):
-            break
-    else:
+            return found
         return None
-    _, _, F, fill, between, _ = found
+
     rank = len(C.ishape)
+    choice = extension().volume_order(rank, tuple(axes or ()), axes is None, probe)
+    if choice is None:
+        return None
+    order, (axis, _, F, fill, between, _) = choice
     lead = rank - 3
     if len(F.axes) == 2 and not kernels and C._ones and not lead:
         return None  # frames that share their maps
     volume = F.oshape[-3:]
-    kept = [a for a in range(3) if a != axis]
-    order = (lead + axis, *range(lead), *(lead + a for a in kept))
 
     if kernels:
         maps = C

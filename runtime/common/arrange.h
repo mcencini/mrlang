@@ -22,6 +22,39 @@ namespace mrlang::arrange {
 
 using cost::Shape;
 
+/// Permutations of a volume into independent planes.  Keep coefficient
+/// axes ahead of the remaining spatial axes. Prefer the fastest axis,
+/// unless a caller requested a specific sequence (including no axes).
+inline std::vector<std::vector<int>> volume_orders(int rank, std::vector<int> axes,
+                                                    bool automatic) {
+  if (rank < 3 || rank > 32)
+    return {};
+  if (automatic)
+    axes = {2, 1, 0};
+  std::vector<std::vector<int>> result;
+  for (int axis : axes) {
+    if (axis < 0 || axis >= 3)
+      return {};
+    int first = rank - 3 + axis;
+    auto &order = result.emplace_back();
+    order.push_back(first);
+    for (int i = 0; i < rank; ++i)
+      if (i != first)
+        order.push_back(i);
+  }
+  return result;
+}
+
+/// Probe lazily. Reading all the weights to establish every legal
+/// direction would synchronize a card even after the first success.
+template <class Probe>
+inline std::vector<int> volume(int rank, std::vector<int> axes, bool automatic, Probe probe) {
+  for (const auto &order : volume_orders(rank, std::move(axes), automatic))
+    if (probe(order.front() - (rank - 3)))
+      return order;
+  return {};
+}
+
 /// A product that falls apart into places along the axis `order[0]`.
 struct Product {
   std::vector<int> order; // of the caller's axes
