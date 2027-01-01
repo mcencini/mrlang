@@ -2,5 +2,5 @@
    function there is one for a whole process, however a library is opened (GCC's unique
    symbols): NVIDIA's cuDNN took ours and crashed. */
 {
-  local: _ZZNSt*; _ZZNKSt*; _ZGVZNSt*; _ZGVZNKSt*;
+  local: _ZSt*; _ZZNSt*; _ZZNKSt*; _ZGVZNSt*; _ZGVZNKSt*;
 };
