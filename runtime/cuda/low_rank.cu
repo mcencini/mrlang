@@ -27,13 +27,13 @@ namespace {
 
 /// R: the joint entries if they are few and the shorter side; else 0.
 template <int R, int KIND>
-__global__ void k_blocks(Problem p, List a, Shared s, double *total) {
+__global__ void k_blocks(Problem p, Shared s, double *total) {
   double slope[List::SLOPES] = {};
   using Where = Blocks<(R > 0), !R>; // few columns at a time, but for few rows
-  Where blocks(p, s.wide < a.V);
-  const Steps<KIND, LOWER, Where> steps(a, s, blocks, slope);
-  if (!R)
-    SHARE_STEPS(a, s);
+  const int v = int(p.by_joint ? p.voxels : p.joint);
+  Where blocks(p, s.wide < v);
+  const Step one{LOWER, true, p.t};
+  const Steps<KIND, LOWER, Where> steps(1, p.k, v, one, s, blocks, slope);
   // More image blocks than one launch takes: each thread block does several.
   for (int64_t b = blockIdx.x; b < p.blocks; b += gridDim.x) {
     blocks.take(b);
@@ -805,7 +805,7 @@ void every_block(const Problem &p, double *slope, cudaStream_t stream) {
       using Here = Blocks<(k > 0), !k>;
       const Shared s = k ? Steps<KIND, LOWER, Here>::few(k)
                          : Shared(a, KIND, Here::own(p.k), many, 0, SIZE_MAX, 0, Here::TABLED);
-      k_blocks<k, KIND><<<blocks(p.blocks), many, s.bytes, stream>>>(p, a, s, slope);
+      k_blocks<k, KIND><<<blocks(p.blocks), many, s.bytes, stream>>>(p, s, slope);
     };
     if (p.along)
       run(std::integral_constant<int, ALONG>{}, 64);

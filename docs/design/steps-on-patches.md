@@ -182,6 +182,43 @@ step beside the image of 30 MiB:
 Low rank is the same code in both columns: its difference is that of two runs. Reading takes
 4 ms for the first row, at every call of `prox`, but once in a solve.
 
+## Qualifying the combined drafts on the A40
+
+The candidate combines #369, #378 through 66d4ab97 and #383 through fc63c0ff.
+Only an isolated candidate build may replace the production modules before
+the comparison above. A single known lowering step now gives the same
+general loop one immutable entry. It no longer copies a variable-length
+list into shared memory. On CUDA 13.2 for sm_86 the isolated forward
+`k_blocks<0, STEP>` went from 10,456 to 9,304 static instructions with
+48 registers and zero stack and spills. The handwritten `k_low_rank<0>`
+had 8,824 static instructions and 56 registers. These counts include
+branches that a given block will never run.
+
+On a quiet card, run the tests on the candidate and the benchmarks in
+handwritten, candidate, candidate, handwritten order in separate processes.
+Point `PYTHONPATH` and `MRLANG_KERNELS` to each revision's own Python and
+rebuilt libraries, including its matching wavelet and solver kernels. Use
+the same toolkit and clocks. With the candidate as the working directory,
+the benchmark sources are the same in both runs.
+
+```sh
+export MRLANG_JIT=0 MRLANG_WISDOM=0
+python -m pytest -q -rs src/tests/test_{block_steps,blockwise,blocks,similar}.py
+python bench/low_rank_step.py --device cuda
+python bench/low_rank_step.py --device cuda --gradient
+python bench/block_priors.py --device cuda
+python bench/similar_step.py --device cuda --size 192
+```
+
+Check every CUDA result against the test tolerances, including relative
+errors below 3e-6 and 3e-5 for Blockwise steps and gradients. Keep both
+allocator and device peaks where reported. Similar-step reports the
+PyTorch peak only. [The earlier A40 comparison](https://github.com/mcencini/mrlang/pull/378#issuecomment-8183610663)
+measured 17.89 vs 20.01 ms for 32 × 128³ with 8³ blocks on the preceding
+revision, at equal peaks. Check that row, both 32 × 256² block sizes,
+and the first-axis transform in particular. A remaining slowdown or
+larger peak blocks retirement of the corresponding handwritten kernel.
+
 ## Order
 
 1. Processor: where, what and back as above, with `SPECTRAL` alone. Similar patches and locally

@@ -9,6 +9,7 @@ import statistics
 import time
 
 import torch
+
 from mrlang import _similar
 
 CASES = [  # contrasts, patches, side, step, what is lowered
@@ -28,10 +29,11 @@ def main() -> None:
     p.add_argument("--runs", type=int, default=3)
     a = p.parse_args()
     cuda = a.device.startswith("cuda")
+    gen = torch.Generator(device=a.device).manual_seed(0)
     for joint, K, side, step, t in CASES:
         shape = (joint, a.size, a.size, a.size)
         search = _similar.Search(shape, (1, 2, 3), (0,), (side,) * 3, (2,) * 3, step, K)
-        x = torch.randn(shape, dtype=torch.complex64, device=a.device)
+        x = torch.randn(shape, dtype=torch.complex64, device=a.device, generator=gen)
         places = [search.places(x.device)]
         counts = [torch.empty(search.n, device=a.device)]
         search.run(x.clone(), (0.1, 0.1), places=places, counts=counts)
@@ -49,14 +51,15 @@ def main() -> None:
             for _ in range(a.runs + 1):
                 y.copy_(x)
                 if cuda:
-                    torch.cuda.synchronize()
-                    torch.cuda.reset_peak_memory_stats()
-                    held = torch.cuda.memory_allocated()
+                    torch.cuda.synchronize(x.device)
+                    torch.cuda.reset_peak_memory_stats(x.device)
+                    held = torch.cuda.memory_allocated(x.device)
                 start = time.perf_counter()
                 way(y)
                 if cuda:
-                    torch.cuda.synchronize()
-                    peak = (torch.cuda.max_memory_allocated() - held) / 2**20
+                    torch.cuda.synchronize(x.device)
+                    high = torch.cuda.max_memory_allocated(x.device)
+                    peak = max(peak, (high - held) / 2**20)
                 times.append(1e3 * (time.perf_counter() - start))
             beside = f" {peak:.0f} MiB" if cuda else ""
             line.append(f"{name} {statistics.median(times[1:]):.1f} ms{beside}")

@@ -282,6 +282,11 @@ template <int KIND, int DOES, class Where> struct Steps {
       : K(a.K), L(a.L), V(a.V), count(a.count), s(s), where(where), slope(slope), team(),
         step(Shared::there<const Step>(s.steps)) {}
 
+  /// A single operation has a known index and can stay in registers.
+  __device__ __forceinline__ Steps(int k, int l, int v, const Step &one, const Shared &s,
+                                   const Where &where, double *slope)
+      : K(k), L(l), V(v), count(1), s(s), where(where), slope(slope), team(), step(&one) {}
+
   /// The piece of the array, and that of what a derivative is along.
   __device__ __forceinline__ cx *X() const { return Shared::there<cx>(s.held); }
   __device__ __forceinline__ cx *D() const { return X() + size(); }
