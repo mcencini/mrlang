@@ -159,7 +159,7 @@ def training(case, normal, b, axes, report, native):
     )
     block = mr.PRIDUBlock(penalty(axes, weight))
     block.native = native
-    tolerance = 1e-3 if mode == "stopped" else 0.0
+    tolerance = 0.05 if mode == "stopped" else 0.0
     model = (
         mr.Unrolled(block, 6)
         if mode == "unroll"

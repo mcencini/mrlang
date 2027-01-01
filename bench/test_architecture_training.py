@@ -19,4 +19,6 @@ def test_from_zero(case):
         values.append(first)
         histories.append(report["iterations"])
     assert histories[0] == histories[1]
+    if case.startswith("stopped"):
+        assert all(0 < n < 24 for n in histories[0][0])
     torch.testing.assert_close(*values, rtol=2e-4, atol=2e-5)

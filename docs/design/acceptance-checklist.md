@@ -430,7 +430,7 @@ times. Keep both drafts staged until the matched measurements are available.
 For #308, #331, #339–341 and #351, run the zero-start primal-dual
 training steps below in fresh processes. These pair finite unrolling
 with its own control, and the implicit gradient with its own control
-both with and without a stopping tolerance. They do not compare a
+both at a fixed cap and with a 0.05 change tolerance to exercise early exit. They do not compare a
 finite derivative with a stationary one. Each pair uses the same
 synthetic eight-coil input and trainable penalty. Check the recorded
 iteration counts, loss, right-hand side and penalty gradients. The
