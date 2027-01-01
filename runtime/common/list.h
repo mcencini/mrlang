@@ -1726,6 +1726,19 @@ public:
         inputs.push_back(v);
   }
 
+  // Loop over an opaque transition whose scratch cannot be kept across
+  // evaluations (e.g. relinearization before an inner solver). The final
+  // transition can be a different list or a recorded step. At most one
+  // previous carry is live while its successor is evaluated.
+  template <class Carry, class Transition>
+  static Carry recurrence(int64_t steps, Carry state, Transition apply) {
+    if (steps < 0)
+      throw std::invalid_argument("negative recurrence length");
+    for (int64_t left = steps; left && state; --left)
+      state = apply(state, left == 1);
+    return state;
+  }
+
   // Execute callbacks for stages that still need a framework object
   // (autograd graphs, custom priors, I/O). A final full-width slab
   // starts early. Its predecessor commits only a prefix, so the cores

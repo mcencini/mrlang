@@ -609,7 +609,8 @@ Calls back to Python remain for
   layouts, and the moves above with older modules;
 - custom smooth maps, a missing generated matrix orientation, other
   parameter projections and the separate coil-by-coil path of a joint fit;
-- the outer steps of a joint fit with `mr.Voxelwise`: about a twentieth at 32 x 32.
+- model linearization and binding each variable-size inner problem with
+  `mr.Voxelwise`. The native list drives the recurrence and its terminal step.
 
 ### What a step does beside its products
 
@@ -1405,11 +1406,23 @@ image for every map and image of the series:
 
 What is preconditioned is the same to 4e-6.
 
-The loop over these Newton steps is still a few lines of Python (`IRGNMBlock._split`),
-unlike that with `fista`. ADMM and its linear solves run in C++. Around them are the
-model's derivative, which comes from PyTorch either way, two operators put together, and
-four passes over the unknowns. In C++ the loop would call back for the first two, and ADMM's
-arrays would have to be given back while the derivative is made, or the peak would rise.
+The native list advances the opaque states of a joint fit and calls a
+distinct terminal step when the derivative is recorded or the last
+solver changes. A new derivative and its preconditioned solve do not
+retain the previous ADMM workspace. The nonlinear model, operator
+binding and arbitrary user functions remain PyTorch callbacks. The
+ordinary fused Newton path still takes precedence where eligible.
+Inference across a series writes into its final tensor directly.
+Recorded series retain a single stack operation for the backward pass.
+
+On matching libraries run
+`python -m pytest -q src/tests/test_native_gauss_newton.py -k 'irgnm or fit_series or opaque'`,
+`python -m pytest -q src/tests/test_joint.py::test_irgnm_preconditioned_within_voxels`
+and `python -m pytest -q src/tests/test_models.py::test_irgnm_steps_can_be_unrolled`.
+The voxel control requires the series library. Compare full fits on the
+card with `python src/tests/bench_fits.py cuda 128` and report both time
+and peak memory. A framework callback is a barrier for its own lifetime,
+not a reason to disable fusion inside the adjoining lists.
 
 ### Shorter steps
 
