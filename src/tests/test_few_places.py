@@ -11,8 +11,9 @@ from test_one_place import _complex, _product
 CPU = torch.device("cpu")
 
 
-def _swapped(seed: int):
-    """An operator whose places lie along an axis in the middle or at the end."""
+def _swapped(seed: int, kernels: bool = False):
+    """An operator whose places lie along an axis in the middle or at the end, with
+    coil maps or with ``kernels`` that they are made from."""
     g = torch.Generator().manual_seed(seed)
 
     def some(low, high):
@@ -22,6 +23,11 @@ def _swapped(seed: int):
     axis, coils = some(0, 3), some(1, 5)
     full = (coils, *shape)
     C = mr.Coils(_complex(full, g), shape)
+    if kernels:
+        size = [some(1, min(n, 9) + 1) for n in shape]
+        scale = 0.5 + torch.rand(shape, generator=g) if some(0, 2) else None
+        over = float(some(1, 3))
+        C = mr.CoilKernels(_complex((coils, *size), g), shape, over, scale)
     axes = tuple(a - 3 for a in range(3) if a != axis)
     F = FFT(full, axes=axes, centred=bool(some(0, 2)))
     pattern = [1 if a == axis and some(0, 2) else n for a, n in enumerate(shape)]
@@ -40,9 +46,11 @@ def _swapped(seed: int):
 
 
 @pytest.mark.parametrize("seed", range(80))
-def test_a_few_places_alone_are_the_product_there(seed):
-    if seed % 2:
-        op, x, axis, g = _swapped(seed)
+@pytest.mark.parametrize("kernels", [False, True])
+def test_a_few_places_alone_are_the_product_there(seed, kernels, monkeypatch):
+    if seed % 2 or kernels:
+        monkeypatch.setattr(_composed, "WHOLE_MAPS", 0)  # however small they are
+        op, x, axis, g = _swapped(seed, kernels)
     else:
         op, x = _product(seed)
         axis, g = 0, torch.Generator().manual_seed(seed)

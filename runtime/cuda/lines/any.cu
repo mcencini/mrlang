@@ -1494,7 +1494,12 @@ static bool listed(const std::vector<compose::Weight>& w, const compose::Triple&
 
 		if (one.made()) {
 #ifdef MRLANG_LINES_LIBRARY
-			*all[l->n++] = expanded(one, box, (size_t)images);
+			compose::Weight w = one;
+
+			if (!told(given, &w.data))
+				return false;
+
+			*all[l->n++] = expanded(w, box, (size_t)images);
 			continue;
 #else
 			if (one.half < 0)
@@ -2556,7 +2561,7 @@ struct Any {
 #ifdef MRLANG_LINES_LIBRARY
 	/* Weights that are made for items which go together, one item's behind the other's: they are
 	 * found there when they are asked for. */
-	static bool beside(const compose::Pass& p, const compose::Pass& next, size_t items)
+	bool beside(const compose::Pass& p, const compose::Pass& next, size_t items) const
 	{
 		const compose::Place *const here[] = { &p.load, &p.store }, *const there[] = { &next.load, &next.store };
 
@@ -2572,6 +2577,10 @@ struct Any {
 					return false;
 
 				w.step = there[k]->weights[i].data - w.data;
+
+				if (!told(given, &w.data))
+					return false;
+
 				expanded(w, (0 == k) ? p.in : p.out, items);
 			}
 
@@ -5151,6 +5160,7 @@ struct Any {
 	{
 		const int64_t before = around[0], count = around[1], behind = around[2];
 		const int64_t some = at_a_time(), size = place();
+		const uint64_t outer_run = ++Expanding::runs();
 		std::atomic<bool> ok{ true };
 
 		over_threads((size_t)((count + some - 1) / some), [&](size_t begin, size_t end) {
@@ -5198,6 +5208,9 @@ struct Any {
 						here[k] = (0 != m.entry) ? packs[k] + ((0 != m.step) ? p * m.bytes() : 0) : m.data + (first + p) * m.step;
 					}
 
+					Expanding::alone() = ++Expanding::runs();
+					Expanding::within() = outer_run;
+
 					if (0 != one->run(x + p * size, y + p * size, false))
 						ok = false;
 				}
@@ -5207,6 +5220,7 @@ struct Any {
 						put(dst + (b * count + first + p) * behind, y + p * size + b * behind, behind, keep);
 			}
 
+			Expanding::alone() = 0;
 			arrays_here() = outer;
 		});
 
@@ -5222,7 +5236,8 @@ struct Any {
 #ifdef MRLANG_LINES_LIBRARY
 		const size_t parts = plan.parts.size();
 
-		Expanding::runs()++;
+		if (0 == Expanding::alone())
+			Expanding::runs()++;
 
 		if (strip.any()) {
 
