@@ -241,3 +241,45 @@ def test_segments_in_one_operator_or_chains_as_an_a40_timed_them():
         assert beside(segments, coils * n**3, room, True)
         assert not beside(segments, coils * n**3, room, False)
         assert not beside(segments, coils * n**3, 1 << 29, True)
+
+
+def test_native_line_grid_and_callbacks():
+    """Compare every padding threshold against direct enumeration of
+    admissible lengths, including the 1/8 preference for smooth lengths."""
+    from mrlang._call import extension
+
+    planner = extension()
+    smooth, lengths = [], []
+    for n in range(4, 1025, 4):
+        odd = n // (n & -n)
+        if odd in (1, 3):
+            smooth.append(n)
+        if odd in (1, 3, 5, 7, 9, 15, 21, 25):
+            lengths.append(n)
+    for need in range(1, 1025):
+        fastest = next(n for n in smooth if n >= need)
+        shortest = next(n for n in lengths if n >= need)
+        expected = fastest if fastest <= 1.125 * need else shortest
+        assert planner.line_length(need) == expected
+        # The original modular test recognizes factors of 2,3,5,7,11,13 only.
+        callback = pow(30030, 64, need) == 0
+        assert planner.line_callbacks((4, need, 15), False) == callback
+        assert planner.line_callbacks((4, need, 15), True)
+    for need in (0, -1, 1025, 2**63 - 1):
+        assert planner.line_length(need) == 0
+        assert planner.line_grid((3, need), (False, False), True) == ()
+    assert planner.line_grid((512, 514), (False, True), True) == (1024, 514)
+    assert planner.line_grid((512, 514), (False, False), True) == ()
+    assert planner.line_grid((3, 5), (False, True), False) == ()
+    assert planner.line_grid((3, 5), (True, True), False) == (3, 5)
+
+
+def test_native_longer_cost_boundaries():
+    from mrlang._call import extension
+
+    planner = extension()
+    for cached, threshold in ((False, 0.9), (True, 1.05)):
+        for plain, callbacks in ((1.0, math.inf), (2.0, 1.0), (1.0, 3.0)):
+            assert planner.longer_grid(plain, callbacks, threshold, cached, 0.9, 1.05)
+            above = math.nextafter(threshold, math.inf)
+            assert not planner.longer_grid(plain, callbacks, above, cached, 0.9, 1.05)

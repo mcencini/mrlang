@@ -1968,11 +1968,7 @@ class NUFFT(LinearOperator):
             and rank <= 8
             and not all(whole)
             and not by_hand
-            and _runtime.lines() is not None
-            and all(
-                w or _runtime.line_length(2 * k - 1)
-                for k, w in zip(n, whole, strict=True)
-            )
+            and _runtime.line_grid(n, whole)
         ):
             has.append("lines")
 
@@ -2392,7 +2388,7 @@ class NUFFT(LinearOperator):
                 not (real and 2 <= rank <= 8)
                 or _runtime.lines() is None
                 or _runtime.line_length(n[0]) != n[0]
-                or not all(_runtime.line_length(2 * m - 1) for m in n)
+                or not _runtime.line_grid(n)
             ):
                 return 0
         elif _runtime.cpu_lines() is None:
@@ -3008,13 +3004,8 @@ def _line_lengths(spatial, device: torch.device, whole=()) -> tuple[int, ...]:
     from . import _cost, _runtime
 
     whole = whole or (False,) * len(spatial)
-    if device.type == "cuda":
-        long = tuple(
-            n if w else _runtime.line_length(2 * n - 1)
-            for n, w in zip(spatial, whole, strict=True)
-        )
-        if all(long):
-            return long
+    if device.type == "cuda" and (long := _runtime.line_grid(spatial, whole)):
+        return long
     library = _runtime.fft_library()
     return tuple(
         n if w else _cost.zero_filled(n, library)

@@ -1092,6 +1092,7 @@ PyMethodDef functions[] = {
     answers<mrlang::arrange::volume_orders>("volume_orders", "volume_orders(rank, axes, automatic): "
                                                             "candidate plane permutations"),
     python<bind_family>("bind_family", "Bind a summed layout and decide when to try frames"),
+    answers<arrange::unit_axes>("unit_axes", "Unit axes removable across all product edges"),
     python<bind_frames>("bind_frames", "Select and bind an independent axis or original frames"),
     python<direct_parts>("direct_parts", "Whether a solver should run directly over the parts"),
     python<place_candidates>("place_candidates", "Order legal layouts under the solve budget"),
@@ -1130,6 +1131,10 @@ PyMethodDef functions[] = {
                                              "copies, lend, asked): the maps as they lie, 1 with "
                                              "a copy of them, 2 turned where they lie"),
     answers<mrlang::cost::line>("line", "line(n, library): nanoseconds a point"),
+    answers<mrlang::cost::line_length>("line_length", "Preferred padded transform length"),
+    answers<mrlang::cost::line_grid>("line_grid", "One supported convolution grid or none"),
+    answers<mrlang::cost::line_callbacks>("line_callbacks", "Whether to compare cuFFT callbacks"),
+    answers<mrlang::cost::longer_grid>("longer_grid", "Whether a padded line kernel wins"),
     answers<mrlang::cost::zero_filled>("zero_filled", "zero_filled(n, library): a length"),
     answers<mrlang::cost::by_sets>("by_sets", "by_sets(spatial, whole, library): nanoseconds"),
     answers<mrlang::cost::by_lines>("by_lines", "by_lines(spatial, lengths, library): "

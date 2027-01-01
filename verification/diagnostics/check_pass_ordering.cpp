@@ -93,6 +93,13 @@ struct Probe : Passes<Probe> {
     require(std::accumulate(pq.begin(), pq.end(), 0.) == 4 * (entries + 8) + extra);
   }
   void *queue() { return this; }
+  template <class F> int ordered(const Step &step, F run) {
+    require(step.kind == LINES);
+    const auto before = launches.size();
+    const int status = run(queue());
+    require(launches.size() == before + 1);
+    return status;
+  }
   bool joins(const Program &, int32_t, int32_t) { return false; }
   struct Scope { ~Scope() {} };
   Scope trips(const Program &) { return {}; }
