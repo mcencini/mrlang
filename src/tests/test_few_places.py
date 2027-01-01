@@ -384,3 +384,19 @@ def test_sums_and_frames_go_a_few_places_at_a_time(kind, size, kernels, monkeypa
     monkeypatch.setenv("MRLANG_PLACES", "0")
     for got, want in zip(few, run(), strict=True):
         assert _rel(got, want) < 1e-3
+
+
+def test_refuse_unversioned_place_packing():
+    """The old five-argument ABI interprets the new byte limit as a pointer."""
+
+    class OldLibrary:
+        @staticmethod
+        def mrlang_lines_any_few(*args):
+            pytest.fail("unsafe call to old place packing ABI")
+
+    class Passes:
+        _lib = OldLibrary()
+        _kept = {}
+        ishape = oshape = (3, 5)
+
+    assert _composed.few(Passes(), 0, 1, CPU, most=32) is None

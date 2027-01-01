@@ -2059,7 +2059,7 @@ struct Any {
 	std::vector<compose::Planes> planes;	/* for a card, which may take them a plane at a time */
 	std::vector<double> numbers;	/* of the weights that follow from their place, of the next run */
 	std::vector<const char*> given;	/* and the arrays of those that are told with it */
-	std::vector<compose::Cut::Move> moves;	/* whose places they are (`mrlang_lines_any_at`) */
+	std::vector<compose::Cut::Move> moves;	/* whose places they are (`mrlang_lines_any_at_v2`) */
 #ifdef MRLANG_LINES_LIBRARY
 	std::vector<std::vector<char, Unset<char>>> packs;	/* and what is packed for so many of them */
 	int64_t packed = -1;	/* from this one on */
@@ -5902,7 +5902,7 @@ extern "C" int64_t mrlang_lines_any_counts(const void* any, double* rows, int64_
 }
 
 #ifdef MRLANG_LINES_LIBRARY
-/* Places after one another (`mrlang_lines_any_few`), each with the arrays that are its own. */
+/* Places after one another (`mrlang_lines_any_few_v2`), each with the arrays that are its own. */
 static int row(const Any* a, const cplx* src, cplx* dst, int64_t places, int64_t from, bool keep)
 {
 	if (a->packs.size() != a->moves.size())	/* nobody said which places */
@@ -6060,10 +6060,10 @@ static void make_whole(const compose::Cut::Move& m, int64_t first, int64_t place
 }
 #endif
 
-/* From now on the passes of `mrlang_lines_any_few` are those of the places from `first` on.
+/* From now on the passes of `mrlang_lines_any_few_v2` are those of the places from `first` on.
  * `others`, `count` of them, are there already, as the terms of a sum before this one: weights
  * that they have packed are read there, for as long as they stay at these places. */
-extern "C" int mrlang_lines_any_at(void* any, int64_t first, const void* const* others, int64_t count)
+extern "C" int mrlang_lines_any_at_v2(void* any, int64_t first, const void* const* others, int64_t count)
 {
 	Any& a = *static_cast<Any*>(any);
 
@@ -6130,12 +6130,12 @@ extern "C" int mrlang_lines_any_at(void* any, int64_t first, const void* const* 
 }
 
 /* The passes of `size` neighbours along `axis` of the image, where no factor looks from one place
- * to another (runtime/common/cut.h), or null: `why` there are none.  `mrlang_lines_any_at` says
+ * to another (runtime/common/cut.h), or null: `why` there are none.  `mrlang_lines_any_at_v2` says
  * which; on a card they are the first ones until then.  A card runs them together, on an image whose axes lie as they
  * did, and reads the weights where they are.  A processor has the places in front, and runs one
  * after the other (`mrlang_lines_any_row`), whose weights stay in its cache.  Those that are made
  * it makes once for all runs on the same places, where they take no more than `most` bytes. */
-extern "C" void* mrlang_lines_any_few(const void* any, int64_t axis, int64_t size, int64_t most, int64_t* found, const char** why)
+extern "C" void* mrlang_lines_any_few_v2(const void* any, int64_t axis, int64_t size, int64_t most, int64_t* found, const char** why)
 {
 #ifdef MRLANG_LINES_LIBRARY
 	const auto places = [&](bool whole) { return compose::cut(static_cast<const Any*>(any)->factors, axis, 1, nullptr, nullptr, true, whole); };
@@ -6162,7 +6162,7 @@ extern "C" void* mrlang_lines_any_few(const void* any, int64_t axis, int64_t siz
 		static_cast<Any*>(few)->moves = c.moves;
 		static_cast<Any*>(few)->places = size;
 #ifndef MRLANG_LINES_LIBRARY
-		mrlang_lines_any_at(few, 0, nullptr, 0);
+		mrlang_lines_any_at_v2(few, 0, nullptr, 0);
 #endif
 	}
 
@@ -6170,10 +6170,10 @@ extern "C" void* mrlang_lines_any_few(const void* any, int64_t axis, int64_t siz
 }
 
 #ifdef MRLANG_LINES_LIBRARY
-/* Gives back what `mrlang_lines_any_at` packed, until it is called again. */
+/* Gives back what `mrlang_lines_any_at_v2` packed, until it is called again. */
 extern "C" void mrlang_lines_any_rest(void* any) { static_cast<Any*>(any)->packs = {}, static_cast<Any*>(any)->packed = -1; }
 
-/* So many of the places of `mrlang_lines_any_few` from `from` on, each a problem of its own. */
+/* So many of the places of `mrlang_lines_any_few_v2` from `from` on, each a problem of its own. */
 extern "C" int mrlang_lines_any_row(const void* src, const void*, void* dst, void*, int64_t places, int64_t any, int64_t from)
 {
 	return queried() ? ABLE | ADDS : row((const Any*)any, (const cplx*)src, (cplx*)dst, places, from, keeps());
