@@ -116,7 +116,8 @@ class Fits:
         like = few(like, 0, 1)
         again = _places.replay([] if self.prior is None else [self.prior])
         with _stream.reserve(like, self.held):
-            for at in parts.starts():
+
+            def step(at, owned, index):
                 again()
                 model, images = self.model._voxels(self.axis, at, size), few(b, at, 1)
                 if self.order != tuple(range(b.dim())):
@@ -128,6 +129,8 @@ class Fits:
                     part, few(x0, at), few(centre, at), size / parts.count, self.prior
                 )
                 few(out, at).copy_(x)
+
+            _items.visit(parts, step)
         return out
 
 

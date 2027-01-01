@@ -1726,6 +1726,30 @@ public:
         inputs.push_back(v);
   }
 
+  // Execute callbacks for stages that still need a framework object
+  // (autograd graphs, custom priors, I/O). A final full-width slab
+  // starts early. Its predecessor commits only a prefix, so the cores
+  // partition the original axis in forward, tangent and reverse runs.
+  template <typename Visit>
+  static bool visitParts(int64_t count, int64_t width, int64_t copies,
+                         bool reuseMaps, Visit visit) {
+    if (count < 1 || width < 1 || width > count || copies < 0)
+      throw std::invalid_argument("invalid split execution extent");
+    const int64_t last = count - width;
+    for (int64_t i = 0; i < (reuseMaps ? 1 : copies); ++i) {
+      for (int64_t start = 0;;) {
+        const int64_t owned = start == last ? width : std::min(width, last - start);
+        for (int64_t j = 0; j < (reuseMaps ? copies : 1); ++j)
+          if (!visit(start, owned, reuseMaps ? j : i))
+            return false;
+        if (start == last || copies == 0)
+          break;
+        start += owned;
+      }
+    }
+    return true;
+  }
+
   /// Apply a permutation and a split to a freshly finished image-only list before
   /// repeated() assigns storage.  The caller binds the operator and proximal handles
   /// on the returned tile.  As in Parts, the place comes first, before any padding.

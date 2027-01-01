@@ -24,7 +24,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import torch
 
-from . import _files, _layout, _places, _stream
+from . import _files, _items, _layout, _places, _stream
 
 #: Of the free memory, what a series takes when no ``memory`` is given.
 SHARE = 4
@@ -141,7 +141,9 @@ def joint_series(
                 size = min(size, image[1], 4 * torch.get_num_threads())
                 few = _few(flat, ends, like, device, size)
                 again = _places.replay(turned)
-                for at in few.starts():
+
+                def run_at(at, owned, index):
+
                     few._open(at)
                     again()
                     c = b.read(at, size).to(device)
@@ -149,9 +151,11 @@ def joint_series(
                         ps = turned if several else turned[0]
                         c = _solvers.admm(few.normal, c, ps, iters=iters, **how)
                     else:
-                        how |= {"step": step, "iters": iters}
-                        c = _solvers.fista(few.normal, c, turned[0], **how)
+                        options = how | {"step": step, "iters": iters}
+                        c = _solvers.fista(few.normal, c, turned[0], **options)
                     x.write(at, c.cpu())
+
+                _items.visit(few, run_at)
             out = _files._made(out, count, like[None])
             back = [flat.order.index(a) for a in range(3)]
             for t in range(count):

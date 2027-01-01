@@ -969,6 +969,8 @@ PyMethodDef functions[] = {
                                                                 "chains, one)"),
     answers<mrlang::cost::segments_in_cache>("segments_in_cache", "segments_in_cache(segments, "
                                                                   "points, budget, card)"),
+    python<bind_places>("bind_places", "bind_places(products, priors, terms, solve, asked, order, "
+                                       "bind): select the first legal bindable layout"),
     python<arrange_places>("places", "places(products, priors, terms, solve, asked, order): which of "
                                      "the products, and so many places at a time; 0 for all"),
     python<arrange_apart>("apart_on_card", "apart_on_card(product, solve, whole, few, size, maps, "
@@ -980,6 +982,8 @@ PyMethodDef functions[] = {
                                                "may go a few places at a time at all"),
     python<plan_frames>("plan_frames", "plan_frames(image, axes, shape, stride, at, coupled, "
                                      "reads, whole, brought, solve, asked): frame program"),
+    python<visit_parts>("visit_parts", "visit_parts(count, width, copies, reuse, run): "
+                                       "execute run(first, committed, image) for each slab"),
     python<separate_frames>("separate_frames", "separate_frames(image, shape, stride, at): "
                                              "original axes and frame view for a solver"),
     python<frame_layout>("frame_layout", "frame_layout(shape, stride, at, size): axes of the "

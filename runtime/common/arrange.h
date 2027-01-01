@@ -77,10 +77,11 @@ inline bool turned(const Product &p, const Solve &s, Asked order) {
 
 /// A few places at a time: which of the products, best first, and so many; no places for
 /// all of them at once.  `terms`: the axes of finite differences beside the product.
-inline std::pair<int, int64_t> places(const std::vector<Product> &products,
+template <class Bind>
+inline std::pair<int, int64_t> select_places(const std::vector<Product> &products,
                                       const std::vector<Prior> &priors,
                                       const std::vector<uint32_t> &terms, const Solve &s,
-                                      int64_t asked, Asked order) {
+                                      int64_t asked, Asked order, Bind bind) {
   if (!open(s.applications, asked))
     return {0, 0};
   const int64_t many = asked > 1 ? asked : 0;
@@ -93,8 +94,11 @@ inline std::pair<int, int64_t> places(const std::vector<Product> &products,
     if (rather_whole(p, s, asked))
       return {0, 0};
     const int64_t all = p.image[0];
-    if (p.at_once > 0 && !many)
-      return {int(k), std::min(p.at_once, all)};
+    if (p.at_once > 0 && !many) {
+      if (bind(k))
+        return {int(k), std::min(p.at_once, all)};
+      continue;
+    }
     // On a processor neither its size nor the memory of the solver's vectors speaks for a
     // sum as it lies.  A card takes as many places as fill it, of a sum too.
     const double vectors =
@@ -108,9 +112,19 @@ inline std::pair<int, int64_t> places(const std::vector<Product> &products,
     const double whole = s.vectors * p.count * cost::COMPLEX * cost::entries(plane);
     if (p.maps && !many && size * (p.maps + whole) >= all * whole)
       size = 0;
-    return {int(k), size};
+    // A prior may only know how to bind some legal permutations.
+    // Once the model chooses the whole image, do not probe alternatives.
+    if (!size || bind(k))
+      return {int(k), size};
   }
   return {0, 0};
+}
+
+inline std::pair<int, int64_t> places(const std::vector<Product> &products,
+                                      const std::vector<Prior> &priors,
+                                      const std::vector<uint32_t> &terms, const Solve &s,
+                                      int64_t asked, Asked order) {
+  return select_places(products, priors, terms, s, asked, order, [](std::size_t) { return true; });
 }
 
 /// Of fits of a signal model (_fits.py), each a solve of its own; 0 for all at once.
