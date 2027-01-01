@@ -26,7 +26,8 @@ and only where the module is built: device code is emitted as portable PTX
 code for A100, A40 and the RTX 30 and 40 series beside it, the CUDA runtime is
 linked statically, and cuFFT is the one PyTorch ships.  The shipped module was
 built with conda-forge's cuda-nvcc 12.4, cuda-cudart-static and libcufft-dev,
-and GCC 12.
+and GCC 12. Set MRLANG_SEPARABLE_POINTS=1 at build time to use the
+generic separable sampling pass in place of the original inner loops.
 
 Needs cmake, ninja, git and a GCC.  For a library that runs on old Linux
 distributions, point CC and CXX at a toolchain with an old glibc sysroot
@@ -450,6 +451,8 @@ def main() -> None:
         if "-MT" in cmd:
             cmd[cmd.index("-MT") + 1] = str(sense_obj)
         cmd.append(f'-DMRLANG_FINE_IMAGE="{image}"')
+        if os.environ.get("MRLANG_SEPARABLE_POINTS") == "1":
+            cmd.append("-DMRLANG_SEPARABLE_POINTS")
         subprocess.run(cmd, check=True, cwd=entry["directory"])
         # Fingerprint the actual compile command without temporary build paths.
         flags = [

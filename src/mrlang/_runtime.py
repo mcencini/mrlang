@@ -1355,6 +1355,14 @@ def room(size: int, device):
     """Allocate temporary storage and charge the active trial after success."""
     import torch
 
+    from . import _stream
+
+    left = _stream.manual(device)
+    if left is not None and size > left:
+        raise _stream.WorkspaceError(
+            f"temporary storage requires {size} bytes, mr.memory budget "
+            f"leaves {left} bytes after solver reservations"
+        )
     out = torch.empty(size, dtype=torch.uint8, device=device)
     trial = _ROOM.get()
     if trial is not None and out.device == trial[0] and size > trial[1]:

@@ -115,7 +115,11 @@ def memory(
 
     ``budget``: working memory an operator may use on the device it runs on
     (bytes, or text such as ``"512MiB"``); by default the memory free at the
-    time, less the headroom.  ``headroom``: the share of memory left unused
+    time, less the headroom. The input and result do not count as scratch.
+    If an indivisible pass or required staging buffers cannot fit a manual
+    budget, execution raises MemoryError. Slab estimates can exceed the
+    budget at the minimum granularity, reported as a RuntimeWarning.
+    ``headroom``: the share of memory left unused
     (default 0.2), on a card of what is free and what the program holds.
     ``slab``: entries of the split axis per slab.  ``streams``: 1 disables the
     overlap of transfers and arithmetic.
@@ -559,15 +563,33 @@ def least(split: Split | None) -> int:
     return 8 * max(math.prod(f.oshape) for f in split.core) // split.count
 
 
+class WorkspaceError(MemoryError):
+    """A known allocation would itself exceed the requested budget."""
+
+
+def manual(device: torch.device) -> int | None:
+    """A user limit less solver vectors on this device. No driver query."""
+    asked = _SETTINGS.get().budget
+    if asked is None:
+        return None
+    solve = _SOLVE.get()
+    if solve is not None and solve.device == _device(device):
+        asked -= solve.state
+    return max(asked, 0)
+
+
 def share(device: torch.device, split: Split | None) -> int:
     """Bytes that one way through what ``split`` divides may work in: a quarter of what
     a schedule may plan with, or all of a budget set by hand where that is less."""
     settings = _SETTINGS.get()
-    if settings.budget is None:
-        return available(device) // 4
+    asked = manual(device)
+    if asked is None:
+        return budget(device) // 4
     free = dataclasses.replace(settings, budget=None)
     room = _allowed(free_memory(device), _own(device), free) // 4
-    return min(room, max(settings.budget, least(split)))
+    # Search below the one-slab estimate too. A generated way may need
+    # less than a slab. The minimum applies only after search fails.
+    return min(room, asked)
 
 
 def _pool(device: torch.device) -> tuple[int, int]:
@@ -967,14 +989,12 @@ class Limit(NamedTuple):
     budget: int | None
 
     def _at(self, budget: int | None) -> int:
-        return (
-            self.usual if budget is None else min(self.usual, max(budget, self.least))
-        )
+        return self.usual if budget is None else min(self.usual, budget)
 
-    def passed(self, work: int | None) -> bool:
+    def passed(self, work: int | None, device: torch.device) -> bool:
         """Whether the budget of now asks for another choice: it leaves more than there
         was, or less than the way works in (None: not known)."""
-        now, then = self._at(_SETTINGS.get().budget), self._at(self.budget)
+        now, then = self._at(manual(device)), self._at(self.budget)
         return now > then or (now < then and (work is None or work > now))
 
 
@@ -983,25 +1003,73 @@ class Passes:
     so only what the user sets by hand is asked: entries of a slab, a budget, or
     another device for the arithmetic."""
 
-    def __init__(self, split: Split, work: int, limit: Limit | None = None) -> None:
+    def __init__(
+        self,
+        split: Split | None,
+        work: int,
+        limit: Limit | None = None,
+        *,
+        scratch: int | None = None,
+    ) -> None:
         self.work, self.least = work, least(split)
         self.limit = limit
+        self.divisible = split is not None
+        self.scratch = work if scratch is None else scratch
 
     def whole(self, device: torch.device) -> bool:
         s = _SETTINGS.get()
-        if s.slab is not None:
+        if self.divisible:
+            if s.slab is not None:
+                return False
+            if s.device and _device(torch.device(s.device)) != _device(device):
+                return False
+        if self.limit is not None and self.limit.passed(self.work, device):
             return False
-        if s.device and _device(torch.device(s.device)) != _device(device):
+        left = manual(device)
+        if left is None or self.work <= left:
+            return True
+        if self.divisible and self.work > self.least:
             return False
-        if self.limit is not None and self.limit.passed(self.work):
-            return False
-        return s.budget is None or self.work <= max(s.budget, self.least)
+        # A divisible way can be kept at the one-entry floor when only the
+        # solver's estimated reservations cross the limit. The pass scratch
+        # itself must still fit even if all those vectors could be lent.
+        if self.scratch > (s.budget if self.divisible else left):
+            raise WorkspaceError(
+                f"selected passes require {self.scratch} bytes of scratch, "
+                f"mr.memory budget leaves {left} bytes after solver reservations"
+            )
+        _over(self.work, left, "passes")
+        return True
 
 
-def whole(split: Split | Passes, device: torch.device) -> bool:
+def _over(working: int, left: int, what: str) -> None:
+    warnings.warn(
+        f"{what} estimated working memory {working} bytes exceeds the "
+        f"remaining mr.memory budget of {left} bytes. The budget cannot be "
+        "guaranteed at this granularity.",
+        RuntimeWarning,
+        stacklevel=3,
+    )
+
+
+@dataclasses.dataclass
+class Kernels:
+    """A kernel fallback can lose to passes when the budget changes."""
+
+    split: Split | None
+    limit: Limit
+
+
+def whole(split: Split | Passes | Kernels, device: torch.device) -> bool:
     """Whether what ``split`` divides runs in one go now."""
     if type(split) is Passes:
         return split.whole(device)
+    if type(split) is Kernels:
+        if split.limit.passed(None, device):
+            return False
+        split = split.split
+        if split is None:
+            return True
     return choose(split, device).whole
 
 
@@ -1014,7 +1082,9 @@ def stands(splits, device: torch.device) -> float | None:
         return 0.0
     now, seconds = time.monotonic(), math.inf
     for split in splits:
-        if type(split) is not Passes:
+        if type(split) is Kernels:
+            split = split.split
+        if split is not None and type(split) is not Passes:
             kept = split.cache.get(_kept_key(_device(device), _SETTINGS.get(), True, 0))
             seconds = min(seconds, 0.0 if kept is None else kept[0] + RECHECK - now)
     return seconds
@@ -1136,6 +1206,15 @@ def choose(split: Split, input_device: torch.device, lock: bool = True) -> Choic
             free, own = free_memory(device), _own(device)
             budget = max(_allowed(free, own, s) - sum(masks.values()), 0)
             slab, slabs, streams, working, wanted, why = planned(walks)
+    if s.budget is not None and streams == 2 and working > budget and s.streams is None:
+        # A second staging buffer is optional. Try one before reporting a shortfall.
+        pinned = False
+        slab, slabs, streams, working, wanted, why = planned(walks)
+    if s.budget is not None and working > budget:
+        why += (
+            f", estimated working memory exceeds remaining budget by "
+            f"{working - budget} bytes"
+        )
     c = Choice(
         device, slab, slabs, streams, host, input_on_host, working, budget, free,
         s.headroom, why, state,
@@ -1298,7 +1377,7 @@ def _in_one(split: Split, device: torch.device) -> bool:
         return False
     if _runtime.lines() is None and _runtime.callback_lines() is None:
         return False
-    key = "one", device, _SETTINGS.get().budget  # which ways fit depends on it
+    key = "one", device, manual(device)  # which ways fit depends on it
     if key not in split.cache:
         from ._apply import _step
 
@@ -1465,6 +1544,19 @@ def run(op: LinearOperator, x: torch.Tensor, run_whole, into=None, onto=None):
     if split is None:
         return None
     c = choose(split, x.device)
+    if (left := manual(c.device)) is not None:
+        if c.host or c.input_on_host:
+            one = sum(w[:1].nbytes for w in c.host)
+            if c.input_on_host:
+                one += x[:1].nbytes
+            staged = one * c.slab * c.streams
+            if staged > left:
+                raise WorkspaceError(
+                    f"slab staging requires {staged} bytes, mr.memory budget "
+                    f"leaves {left} bytes after solver reservations"
+                )
+        if c.whole and c.working > c.budget:
+            _over(c.working, c.budget, "whole kernel")
     if c.whole:
         return None
     device, home = c.device, x.device
@@ -1479,6 +1571,8 @@ def run(op: LinearOperator, x: torch.Tensor, run_whole, into=None, onto=None):
         if split.post:
             x = run_whole(_cached(split, "post", lambda: _product(split.post)), x)
         return x.to(home)
+    if left is not None and c.working > c.budget:
+        _over(c.working, c.budget, "slab")
     two = c.streams == 2
     buffers = 2 if two else 1
     # Staging buffers on the device for what stays on the host.  They are

@@ -873,3 +873,52 @@ def test_the_samples_of_a_series_are_remembered(monkeypatch):
     more = [Image() for _ in range(3)]
     assert [(a.run(), a.run()) for a in more] == first
     assert all(a.touched is None for a in series)
+
+
+@pytest.fixture(scope="module")
+def separable_points(tmp_path_factory):
+    return card_on_host.library(
+        "nufft_points.cuh",
+        tmp_path_factory.mktemp("separable"),
+        f"-I{card_on_host.RUNTIME / 'cuda'}",
+        "-DMRLANG_SEPARABLE_POINTS",
+    )
+
+
+@every_plan
+@every_accuracy
+def test_separable_sampling_pass(lib, separable_points, modes, sigma, tolerance, error):
+    """Match both independent sums and the production callbacks on the CPU."""
+    test_forward_reads_the_exact_sum(separable_points, modes, sigma, tolerance, error)
+    test_adjoint_writes_the_exact_sum(separable_points, modes, sigma, tolerance, error)
+    rng = np.random.default_rng(151186)
+    count = 300
+    plan = Plan(modes, positions(rng, len(modes), count), sigma, tolerance, per=11)
+    row = noise(rng, 10)
+    plan.points.row, plan.points.each = pointer(row), count // len(row)
+    weights = noise(rng, count)
+    samples, grids = noise(rng, 2, count), noise(rng, 2, plan.grid)
+
+    def evaluate(module):
+        result = samples.copy()
+        p = ctypes.byref(plan.points)
+        w = ctypes.c_void_p(pointer(weights))
+        assert module.points_gather(
+            p,
+            w,
+            ctypes.c_void_p(pointer(grids)),
+            ctypes.c_void_p(pointer(result)),
+            1,
+            2,
+        )
+        spread = np.zeros_like(grids)
+        assert module.points_spread(
+            p, w, ctypes.c_void_p(pointer(samples)), ctypes.c_void_p(pointer(spread)), 2
+        )
+        return result, spread
+
+    for got, want in zip(evaluate(separable_points), evaluate(lib), strict=True):
+        if card_on_host.TURNS:
+            np.testing.assert_array_equal(got, want)
+        else:  # Threaded emulation can add contributions in another order.
+            assert off(got, want) < 1e-6
