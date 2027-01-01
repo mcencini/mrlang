@@ -1106,6 +1106,8 @@ PyMethodDef functions[] = {
     python<solver_copy_layout>("solver_copy", "solver_copy(kind, input, output, args, adjoint, "
                                               "threads): packed solver descriptor or None"),
     python<bind_family>("bind_family", "Bind a summed layout and decide when to try frames"),
+    answers<arrange::place_moves>("place_moves", "Checked per-place changes to memref arguments"),
+    answers<arrange::block_offsets>("block_offsets", "Dense block partition offsets"),
     answers<arrange::split_cycles>("split_cycles", "In-place return of ADMM split components"),
     answers<arrange::square_view>("square_view", "Aligned tiled copy layout, or empty"),
     answers<arrange::transform_stages>("transform_stages", "Views for separable line passes"),
