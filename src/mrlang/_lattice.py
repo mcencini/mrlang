@@ -876,32 +876,30 @@ def _on_lines(op: LinearOperator) -> LinearOperator | None:
     factors = op._factors()
     if not any(hasattr(f, "_on_lines") for f in factors):
         return None
-    out, changed = list(factors), False
-    for i, f in enumerate(factors):
-        if not hasattr(f, "_on_lines") or len(f.ishape) < 3:
-            continue
-        used = None
-        for way in (-1, 1):  # what is applied next, and what was before
-            shape = f.oshape if way < 0 else f.ishape
-            k = i + way
-            while 0 <= k < len(factors) and isinstance(factors[k], Reshape):
-                k += way
-            if not 0 <= k < len(factors):
-                continue
-            near = factors[k].ishape if way < 0 else factors[k].oshape
-            if near[-1] != shape[-1] or math.prod(near) != math.prod(shape):
-                continue
-            on = _used(factors[k], way < 0)
-            if on is not None:
-                on = on.reshape(shape[:-1]).any(0)
-                used = on if used is None else used & on
-        if used is not None and not bool(used.all()):
-            out[i], changed = f._on_lines(used), True
-    return _Compose(out) if changed else None
 
+    def describe(f):
+        kind = 0
+        if isinstance(f, Reshape):
+            kind = 1
+        elif hasattr(f, "_on_lines") and len(f.ishape) >= 3:
+            kind = 2
+        a, b = f.ishape, f.oshape
+        return kind, a[-1] if a else 0, b[-1] if b else 0, math.prod(a), math.prod(b)
 
-#: A frame is read by its lines where they are at most this part of the grid.
-_FEW = 3 / 4
+    masks = {}
+    for i, k in extension().readout_edges(tuple(map(describe, factors))):
+        on = _used(factors[k], k < i)
+        if on is not None:
+            shape = factors[i].oshape if k < i else factors[i].ishape
+            used = on.reshape(shape[:-1]).any(0)
+            masks[i] = used if i not in masks else masks[i] & used
+    out = None
+    for i, used in masks.items():
+        if not bool(used.all()):
+            if out is None:
+                out = list(factors)
+            out[i] = factors[i]._on_lines(used)
+    return _Compose(out) if out is not None else None
 
 
 def _convolution(step, weights, axes, shape, device) -> list | None:
@@ -1016,7 +1014,9 @@ def _between_lists(op: LinearOperator, device: torch.device) -> LinearOperator |
             continue
         if hasattr(mask, "on_lines"):  # an echo train with a field map
             A = mask.on_lines() if adjoint_pair(after, mask) else None
-            if A is None or math.prod(A.oshape) > _FEW * math.prod(mask.oshape):
+            if A is None or not extension().sparse_lines(
+                math.prod(A.oshape), math.prod(mask.oshape)
+            ):
                 continue
             out[i - 1 : i + 2] = [A.H, f._on_shape(A.oshape), A]
             return _Compose(out)
@@ -1027,17 +1027,17 @@ def _between_lists(op: LinearOperator, device: torch.device) -> LinearOperator |
             continue
         if not (same(_plainly(after), _plainly(mask)) or adjoint_pair(after, mask)):
             continue
-        lines = range(first, len(shape) - 1)
-        if F.axes != (*lines, len(shape) - 1) or not set(found[1]) <= set(lines):
+        phase = extension().phase_rank(len(shape), tuple(F.axes), found[1])
+        if not phase:
             continue
         w = found[0].reshape([n if a in found[1] else 1 for a, n in enumerate(shape)])
         w = w.expand(shape).select(-1, 0).reshape(-1, *shape[first:-1])[0]
         at = (w != 0).nonzero()
-        if len(lines) > 2 or not 0 < len(at) <= _FEW * w.numel():
+        if not extension().sparse_lines(len(at), w.numel()):
             continue
         some, there = w[tuple(at.T)], as_given(mask).device
         weights = None if bool((some == 1).all()) else some.to(there)
-        S = Sampled(at.to(there), shape, len(lines) + 1, weights)
+        S = Sampled(at.to(there), shape, phase + 1, weights)
         out[i - 1 : i + 2] = [S.H, f._on_shape(S.oshape), S]
         steps.append(i)
     made, ends = [], [-1, *steps, len(out)]
@@ -1074,7 +1074,9 @@ def _from_lines(op, device) -> tuple[LinearOperator, torch.Tensor] | None:
     own = getattr(first, "from_lines", None)  # an echo train with a field map
     if own is not None:
         found = own()
-        if found is None or len(found[1]) > _FEW * math.prod(shape[:-1]):
+        if found is None or not extension().sparse_lines(
+            len(found[1]), math.prod(shape[:-1])
+        ):
             return None
         factors = op._factors()
         rest = factors[: next(i for i, f in enumerate(factors) if f is first)]
@@ -1083,7 +1085,7 @@ def _from_lines(op, device) -> tuple[LinearOperator, torch.Tensor] | None:
     if on is None:
         return None
     on = on.reshape(shape[:-1])
-    if not 0 < int(on.sum()) <= _FEW * on.numel():
+    if not extension().sparse_lines(int(on.sum()), on.numel()):
         return None
     for d in range(1, min(2, on.dim()) + 1):  # the grid's axes that lines are along
         one = on[(0,) * (on.dim() - d)]
