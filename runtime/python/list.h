@@ -342,6 +342,8 @@ PyObject *frame_layout(mrlang::list::Shape shape, mrlang::list::Shape stride, in
 
 /// Apply once, after finish and before repeated, on an otherwise unpublished step.
 PyObject *step_by_places(Step &step, std::vector<int> order, int64_t size) {
+  if (PyErr_Occurred())
+    return nullptr;
   const auto tile = step.by_places(order, size);
   if (tile.image.empty())
     return none();

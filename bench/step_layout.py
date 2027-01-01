@@ -6,9 +6,8 @@ import resource
 import statistics
 import time
 
-import torch
-
 import mrlang as mr
+import torch
 from mrlang import _loops, _native, _solvers
 
 
@@ -117,7 +116,7 @@ def paired(admm):
     os.environ["MRLANG_PLACES"] = "5"
     can_place = _loops._can_place
     normal, b, _, _ = problem(190, (48, 64, 32), 2)
-    for kind in (("admm",) if admm else KINDS):
+    for kind in ("admm",) if admm else KINDS:
         times = {key: [] for key in ("legacy", "native")}
         for i in range(17):
             for name in list(times)[:: (-1) ** i]:

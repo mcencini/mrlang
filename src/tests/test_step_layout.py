@@ -2,12 +2,11 @@
 
 from itertools import permutations
 
+import mrlang as mr
 import pytest
 import torch
-from test_places import _problem
-
-import mrlang as mr
 from mrlang import _call, _loops, _native
+from test_places import _problem
 
 pytestmark = pytest.mark.skipif(
     _call.extension() is None, reason="needs native solver lists"
@@ -332,6 +331,9 @@ def test_native_frame_compression(monkeypatch):
                 )
     assert native((3, 4, 5), (20, 5, 1), 3, 2) is None
     assert native((3, 4, 5), (20, 5, 1), 0, 4) is None
+    for stride in ((0, 5, 1), (19, 5, 1), (20, 4, 1), (21, 5, 1), (-20, 5, 1)):
+        assert native((3, 4, 5), stride, 0, 1) is None
+    assert native((3, 1, 5), (5, 0, 1), 1, 1) is not None
 
 
 @pytest.mark.parametrize("kind", ["tv", "tv+identity", "wavelet", "sparse", "low-rank"])

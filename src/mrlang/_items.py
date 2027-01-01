@@ -608,7 +608,7 @@ class Items:
         self._own: list | None = None
         self.lock = threading.Lock()  # one solve at a time has the vectors
         if flat is None:
-            flat = _lying(found, size, cpu=device.type == "cpu")
+            flat = _lying(found, size)
         self.flat = types.SimpleNamespace(**flat, fill=lambda *_: None)
         # What a budget leaves beside the solver's vectors is for maps that are made.
         budget = _stream.given_budget()
@@ -717,13 +717,13 @@ class Items:
         return out[0] if stack is None else out
 
 
-def _lying(found: Separate, size: int, *, cpu=True) -> dict | None:
+def _lying(found: Separate, size: int) -> dict | None:
     """For the loop in C++ over parts of ``size`` items: the items, then what lies
     beside them in as few axes as it can be written, with the strides of these in the
     whole image (``far``) and in a part (``near``). An operator may have them in another
     order than the image: slices excited together before the coefficients of each. None:
     they are too many."""
-    native = getattr(extension(), "frame_layout", None) if cpu else None
+    native = getattr(extension(), "frame_layout", None)
     if native is not None:
         layout = native(found.shape, tuple(found.stride), found.at, size)
         if layout is None:
@@ -828,7 +828,7 @@ def _planned(
         *(found.count, math.prod(found.inner), found.whole, found.few is not None),
         *((*solve, most, budget), _places._asked()),
     )
-    flat = _lying(found, size, cpu=device.type == "cpu") if size else None
+    flat = _lying(found, size) if size else None
     if flat is None:
         return None
     if size > 1:

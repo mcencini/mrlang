@@ -1733,12 +1733,36 @@ public:
   struct Tile {
     Shape image, shape, stride, near;
   };
+  // A frame view can join several axes. Validate once before building
+  // either the carry descriptors or a specialized list. The caller has
+  // checked that entries(shape) is positive and fits in an int64_t.
+  static bool dense_frames(const Shape &shape, const Shape &stride) {
+    if (stride.size() != shape.size())
+      return false;
+    std::vector<std::size_t> axes;
+    for (std::size_t i = 0; i < shape.size(); ++i) {
+      if (stride[i] < 0)
+        return false;
+      if (shape[i] > 1)
+        axes.push_back(i);
+    }
+    std::sort(axes.begin(), axes.end(), [&](auto a, auto b) { return stride[a] < stride[b]; });
+    int64_t expected = 1;
+    for (const auto i : axes) {
+      if (stride[i] != expected)
+        return false;
+      expected *= shape[i];
+    }
+    return true;
+  }
+
   /// The loop over frames has four indices. Collapse adjacent dimensions
   /// whenever both the image and the frame operator see them as one. In the
   /// result image still has all frames, while near describes just the batch.
   static Tile frames(const Shape &shape, const Shape &stride, int at, int64_t size) {
     if (shape.size() < 2 || shape.size() != stride.size() || at < 0 ||
-        at >= int(shape.size()) || !entries(shape) || size <= 0 || size > shape[0])
+        at >= int(shape.size()) || !entries(shape) || size <= 0 || size > shape[0] ||
+        !dense_frames(shape, stride))
       return {};
     Shape part(shape.begin() + 1, shape.end());
     part.insert(part.begin() + at, size);
@@ -1800,20 +1824,8 @@ public:
     const bool frames = !strides.empty();
     if (size > whole[along] || at < 0 || at >= rank || (frames && rank < 2))
       return {};
-    if (frames) {
-      // The first axis of the view may join several frame axes. Validate
-      // that its strides enumerate the storage once, without holes or overlaps.
-      if (strides.size() != whole.size())
-        return {};
-      std::vector<int> axes = order;
-      std::sort(axes.begin(), axes.end(), [&](int a, int b) { return strides[a] < strides[b]; });
-      int64_t expected = 1;
-      for (int i : axes) {
-        if (strides[i] < 0 || (whole[i] > 1 && strides[i] != expected))
-          return {};
-        expected *= whole[i];
-      }
-    }
+    if (frames && !dense_frames(whole, strides))
+      return {};
     for (const Shape &s : shapes) {
       // Finite differences stack directions in front of the image. Keep
       // that leading axis as the gradient handle has it on the part.
