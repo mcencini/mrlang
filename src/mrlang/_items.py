@@ -120,12 +120,11 @@ def by_passes(
         return None
     view = torch.empty(normal.ishape, device="meta")
     # The more there are along an axis, the less memory a few of them take.
-    for axis in sorted(range(view.dim()), key=lambda a: -view.shape[a]):
-        if view.shape[axis] < 2 or axis in seen:
-            continue
+    for order in extension().item_orders(tuple(view.shape), tuple(seen)):
+        axis = order[0]
         if (one := few(axis, 1)) is None:
             continue
-        found = Separate(view.movedim(axis, 0), None, one.axis, view.dim())
+        found = Separate(view.permute(order), None, one.axis, view.dim())
         found.whole, found.axes, found.summed = True, (axis,), bool(_terms(normal))
         found.few = functools.partial(few, axis)
         return found
@@ -323,7 +322,6 @@ def _of_product(core: list, view: torch.Tensor, rank: int) -> Separate | None:
     some = _cut(core, back, 0, 0)
     if some is None:
         return None
-    order = (axis, *(a for a in range(view.dim()) if a != axis))
     shared: dict = {}
     made: dict[tuple, LinearOperator] = {}
     copies = any(map(_copied, some, core))
@@ -336,7 +334,7 @@ def _of_product(core: list, view: torch.Tensor, rank: int) -> Separate | None:
             made[first, size] = new
         return new
 
-    found = Separate(view.permute(order), one, axis, rank)
+    found = Separate(view.movedim(axis, 0), one, axis, rank)
     found.whole, found.copies = True, copies
     return found
 
@@ -626,14 +624,19 @@ class Items:
             return None
         # Along an axis that every item is alike along: a frame without samples is
         # alike along all, and the first frame's need not be the next one's.
-        for axis in (2, 1, 0):
+        rest = range(1, self.count)
+
+        def common(axis):
             flat = _layout._flat(self.at(0), (axis,))
-            rest = range(1, self.count)
             if flat and all(_layout._flat(self.at(i), (axis,)) for i in rest):
-                break
-        else:
+                return flat
             return None
-        self._axis = axis
+
+        choice = extension().volume_order(3, (), True, common)
+        if choice is None:
+            return None
+        order, flat = choice
+        self._axis = axis = order[0]
         one = _product(self.at(0)._factors())  # not the one that others may use
         flat = one.__dict__["_apart"] = copy.copy(flat)
         flat.between, flat._few = flat.between.clone(), {}

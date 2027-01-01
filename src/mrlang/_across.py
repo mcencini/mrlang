@@ -25,6 +25,7 @@ from concurrent.futures import ThreadPoolExecutor
 import torch
 
 from . import _files, _items, _layout, _places, _stream
+from ._call import extension
 
 #: Of the free memory, what a series takes when no ``memory`` is given.
 SHARE = 4
@@ -267,69 +268,32 @@ class _Sweep:
         if few.phase is not None:
             few.normal = _layout.real_around(few.normal, few.device)
 
-    def blocks(self, i: int) -> list[list[int]]:
-        """The places of every block in iteration ``i``; from ``image[1]`` on, those
-        at the image's beginning once more."""
-        move = 0 if self.along is None else self.shifts[i][self.along]
-        starts = range(0, self.wide, self.width)
-        return [[(s - move + j) % self.wide for j in range(self.width)] for s in starts]
+    def _wave(self):
+        moves = tuple(0 if self.along is None else s[self.along] for s in self.shifts)
+        return self.image[1], self.width, self.wide, moves
 
     def order(self, first: int, last: int):
-        """What to do one after the other for the iterations from ``first`` to before
-        ``last``: ``("bring", places)``, ``("step", i, places)`` and ``("done",
-        places)``."""
-        n, done = self.image[1], [first - 1] * self.wide
-        left = {i: self.blocks(i) for i in range(first, last)}
-        stepped = {i: set() for i in left}  # beginnings that a last block may need
-        for at in range(0, n, self.width):
-            some = list(range(at, min(at + self.width, n)))
-            for p in some:
-                done[p] = first
-            yield "bring", some
-            again = True
-            while again:
-                again = False
-                for i, blocks in left.items():
-                    for places in list(blocks):
-                        real = [p for p in places if p < n]
-                        beyond = {p - n for p in places if p >= n} - set(real)
-                        if any(done[p] != i for p in real) or beyond - stepped[i]:
-                            continue
-                        blocks.remove(places)
-                        again = True
-                        for p in real:
-                            done[p] = i + 1
-                            if p < self.wide - n:
-                                stepped[i].add(p)
-                        yield "step", i, places
-                        if i + 1 == last and real:
-                            yield "done", real
+        """The native schedule, materialized only for inspection."""
+        events = []
+
+        def see(kind, i, places):
+            if kind in (1, 3):
+                events.append(("step" if kind == 1 else "stage", i, list(places)))
+            else:
+                events.append(("done" if kind else "bring", list(places)))
+
+        extension().walk_blocks(*self._wave(), first, last, see)
+        return iter(events)
 
     def held(self, first: int, last: int) -> int:
         """The most places in memory at a time."""
-        most = now = 0
-        for what, *_, places in self.order(first, last):
-            if what != "step":
-                now += len(places) if what == "bring" else -len(places)
-            most = max(most, now)
-        return most
+        return extension().walk_blocks(*self._wave(), first, last, None)[0]
 
     def passes(self, memory: int) -> list[tuple[int, int]]:
-        """The iterations of every pass over the files, as many as fit."""
+        """Group iterations by live arrays, including saved periodic prefixes."""
         one = 8 * self.image[0] * math.prod(self.image[2:])
         room = max(1, memory // one)
-        out, first, count = [], 0, len(self.steps)
-        while first < count:
-            last = first + 1
-            # b, x and z of the places in work, and the step's own arrays.
-            while last < count and 3 * self.held(first, last + 1) + self._own() <= room:
-                last += 1
-            out.append((first, last))
-            first = last
-        return out
-
-    def _own(self) -> int:
-        return 3 * self.width
+        return list(extension().block_passes(*self._wave(), room))
 
     def run(self, b: _Turned, x: _Turned, memory: int, scratch) -> None:
         passes = self.passes(memory)
@@ -342,9 +306,10 @@ class _Sweep:
                 self._pass(b, x, z, first, last)
 
     def _pass(self, b, x, z, first: int, last: int) -> None:
-        held, kept = {}, {}
-        for what, *i, places in self.order(first, last):
-            if what == "bring":
+        held, kept, staged = {}, {}, {}
+
+        def visit(kind, i, places):
+            if kind == 0:
                 at, many = places[0], len(places)
                 got = [b.read(at, many)]
                 for file in (x, z):
@@ -353,8 +318,10 @@ class _Sweep:
                     )
                 for j, p in enumerate(places):
                     held[p] = [a[:, j].clone() for a in got]
-            elif what == "step":
-                self._step(i[0], places, held, kept)
+            elif kind == 3:
+                staged[i, places] = self._prepare(i, places, held, kept)
+            elif kind == 1:
+                self._step(i, places, held, kept, staged.pop((i, places), None))
             else:
                 for start, many in _runs(places):
                     for file, j in (x, 1), (z, 2):
@@ -364,10 +331,12 @@ class _Sweep:
                 for p in places:
                     del held[p]
 
-    def _step(self, i: int, places: list[int], held: dict, kept: dict) -> None:
-        """An iteration of ``_solvers._fista`` on the places of a block."""
+        extension().walk_blocks(*self._wave(), first, last, visit)
+
+    def _prepare(self, i, places, held, kept):
+        """Gradient update before consuming a periodic prefix."""
         n, few = self.image[1], self.few
-        step, count = self.steps[i][0], len(self.steps)
+        step = self.steps[i][0]
         shape = (self.image[0], self.width, *self.image[2:])
         v = torch.zeros(shape, dtype=torch.complex64, device=few.device)
         real = [(j, p) for j, p in enumerate(places) if p < n]
@@ -389,9 +358,16 @@ class _Sweep:
             v[:, j].add_(held[p][0].to(few.device), alpha=step)
             if p < self.wide - n:  # a last block may take it once more
                 kept[i, p] = v[:, j].clone()
+        return v
+
+    def _step(self, i, places, held, kept, staged):
+        n, count = self.image[1], len(self.steps)
+        v = staged if staged is not None else self._prepare(i, places, held, kept)
+        shape = v.shape
+        real = [(j, p) for j, p in enumerate(places) if p < n]
         for j, p in enumerate(places):
             if p >= n:
-                v[:, j].copy_(kept[i, p - n])
+                v[:, j].copy_(kept.pop((i, p - n)))
         block, sizes = list(self.block), [shape[a] for a in self.axes]
         shifts = list(self.shifts[i])
         for k, a in enumerate(self.axes):

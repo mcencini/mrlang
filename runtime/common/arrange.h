@@ -22,6 +22,28 @@ namespace mrlang::arrange {
 
 using cost::Shape;
 
+/// Independent item axes, largest first to minimize the bytes of a
+/// single place. Ties keep their source order. The binding probe checks
+/// legality against the actual operators before any view is used.
+inline std::vector<std::vector<int>> item_orders(Shape image, std::vector<int> seen) {
+  if (image.size() > 32)
+    return {};
+  std::vector<std::vector<int>> orders;
+  for (int axis = 0; axis < int(image.size()); ++axis) {
+    if (image[axis] < 2 || std::find(seen.begin(), seen.end(), axis) != seen.end())
+      continue;
+    auto &order = orders.emplace_back();
+    order.push_back(axis);
+    for (int i = 0; i < int(image.size()); ++i)
+      if (i != axis)
+        order.push_back(i);
+  }
+  std::stable_sort(orders.begin(), orders.end(), [&](const auto &a, const auto &b) {
+    return image[a.front()] > image[b.front()];
+  });
+  return orders;
+}
+
 /// Permutations of a volume into independent planes.  Keep coefficient
 /// axes ahead of the remaining spatial axes. Prefer the fastest axis,
 /// unless a caller requested a specific sequence (including no axes).
