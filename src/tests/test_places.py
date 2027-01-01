@@ -9,7 +9,16 @@ import math
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _choices, _coils, _counts, _lattice, _layout, _linop, _places
+from mrlang import (
+    _choices,
+    _coils,
+    _counts,
+    _items,
+    _lattice,
+    _layout,
+    _linop,
+    _places,
+)
 from mrlang._call import extension
 from test_algebra import cplx, rel
 
@@ -679,7 +688,7 @@ def test_shots_with_a_phase_each_are_solved_a_few_places_at_a_time(
         monkeypatch.setattr(torch, "get_num_threads", lambda: 4)
         monkeypatch.delenv("MRLANG_PLACES")
     got = solve()
-    assert any(type(few.flat) is _layout.Several for few in made if few)
+    assert any(type(few) is _items.Items and few.found.summed for few in made)
     assert rel(got, want) < 2e-4
 
 

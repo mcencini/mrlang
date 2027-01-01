@@ -166,8 +166,10 @@ def plan(
         return None
     device = _stream._device(device)
     inner, real, weight = _layout.about_image(normal)
-    flat = _layout._flat(inner) or _layout.several(inner)
     card, found = device.type == "cuda", None
+    flat = _layout._flat(inner)
+    if flat is None and card:  # a sum goes by the rule of its factors on a processor
+        flat = _layout.several(inner)
     # The general passes of a processor go by places too, by a rule of the factors.
     plain = type(flat) is _layout.Flat and flat.kernels is None
     if items and (flat is None or (plain and not card)):
