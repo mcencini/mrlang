@@ -958,6 +958,38 @@ import MriVerification.SlabExecution
 #guard_msgs in
 #print axioms MriVerification.SlabExecution.coverage
 
+/-- info: 'MriVerification.SlabExecution.Wavefront.lane_identity' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.SlabExecution.Wavefront.lane_identity
+
+/-- info: 'MriVerification.SlabExecution.Wavefront.covered' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.SlabExecution.Wavefront.covered
+
+/-- info: 'MriVerification.SlabExecution.Wavefront.periodic_owner' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.SlabExecution.Wavefront.periodic_owner
+
+/-- info: 'MriVerification.SlabExecution.Wavefront.mutual_padding' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.SlabExecution.Wavefront.mutual_padding
+
+/-- info: 'MriVerification.SlabExecution.Wavefront.staging_bound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.SlabExecution.Wavefront.staging_bound
+
+/-- info: 'MriVerification.SlabExecution.Wavefront.stable_source' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.SlabExecution.Wavefront.stable_source
+
+/-- info: 'MriVerification.SlabExecution.Wavefront.untouched' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms MriVerification.SlabExecution.Wavefront.untouched
+
+/-- info: 'MriVerification.SlabExecution.Wavefront.cycle_example' does not depend on any axioms -/
+#guard_msgs in
+#print axioms MriVerification.SlabExecution.Wavefront.cycle_example
+
 /-- info: 'MriVerification.SolverOrder.initialized' depends on axioms: [propext] -/
 #guard_msgs in
 #print axioms MriVerification.SolverOrder.initialized
