@@ -289,3 +289,47 @@ coordinate bytes. Both no-change and all-miss timings varied substantially
 under contention, so these numbers establish no speed advantage. This
 covers a single existing plan family. General artifact placement, sequence
 checkpoint selection and A40 performance remain separate requirements.
+
+## Materialized rewrite results through a retained normal (#257)
+
+On renewal of an existing product, `_origin.materialize` can donate the
+dense CPU weights of a pure rewrite. The first users are the native
+`GRAM` and `WEIGHED` rules for packed temporal matrices. Changing coil
+maps can leave these matrices unchanged even when both the mask and
+basis were repacked. The old description donates only its tensor while
+the new description is built. No additional payload survives the call.
+This does not cache a solution, compiled plan, or gradient graph.
+
+The key includes the rewrite and its scalar, shape, axis, worker and
+determinism choices, plus the complete dense operands' strides, versions
+and the same shape/dtype/128-bit content digests used by Toeplitz
+functions. As there, correspondence assumes no digest collisions.
+An expired or version-changed result is discarded. Writers must finish
+before renewal. A write through NumPy or `.data` alone still needs a
+fresh operator, since it can bypass the event that starts renewal.
+Private derived arrays must never be edited through untracked aliases.
+Unknown subclasses, trainable or refilled operands, inference tensors,
+active transforms, CPU autocast, noncontiguous inputs and device data
+stay on the existing path. CUDA would need device-local validation and
+ordered lifetime across streams without a synchronous host copy.
+
+`normal._kept["material_updates"]` reports the latest renewal decisions
+and reused payload bytes. Compare fresh processes, with and without
+reuse, including the cost of initial keying and all-miss edits.
+
+```sh
+python -m pytest -q src/tests/test_material_updates.py
+for option in --rebuild ''; do
+  OMP_NUM_THREADS=1 python -m bench.point_updates --temporal --size 96 --repeat 7 $option
+done
+```
+
+One shared CPU worker, two coils, six coefficients and seventeen frames
+at 96 by 112, seven repetitions. Median renewal plus application times in
+ms (rebuild / retain) were 0.80 / 0.77 warm, 53.07 / 52.31 mask,
+32.93 / 15.77 map and 30.47 / 32.08 basis. Map edits reused 1,806,336
+bytes, with renewal alone 18.16 / 2.59 ms. All relative errors against
+cold operators were zero. Peak RSS before cold checks was 293.1 / 291.9
+MiB. Cold startup including the first call was 1008 / 2271 ms in separate
+processes under contention. These timings show the skipped work, with
+no general speedup claim. Misses still pay to read and key the operands.

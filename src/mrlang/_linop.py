@@ -160,6 +160,7 @@ class Emitter:
 _DERIVED = (
     "_whole",
     "_energy",
+    "_materialized",
     "_written",
     "_pair",
     "_make_normal",
@@ -2067,6 +2068,22 @@ def _gram(mask: Multiply, basis: Mix, once: bool = False) -> Mix:
     the last axes of the samples.  With ``once`` ``B^H m B``, ``m`` real.
     """
     m, B = as_given(mask), basis.weights
+
+    def wrap(w):
+        return Mix(w, basis.ishape, axis=basis.axis, packed=True)
+
+    def build():
+        return _gram_weights(m, B, basis, once)
+
+    if type(mask) not in (Multiply, Diagonal, Sampling) or type(basis) is not Mix:
+        return wrap(build())
+    if refilled(mask) or refilled(basis) or live(mask) or live(basis):
+        return wrap(build())
+    key = ("gram", basis.ishape, basis.axis, once)
+    return _origin.materialize(key, (m, B), build, wrap)
+
+
+def _gram_weights(m, B, basis, once):
     # Form the energy in at least FP32 before squaring. A real mask must
     # never discard the phase of a complex basis (or vice versa).
     width = torch.promote_types(torch.float32, m.real.dtype)
@@ -2097,7 +2114,7 @@ def _gram(mask: Multiply, basis: Mix, once: bool = False) -> Mix:
             pair = (B[:, lo].conj() * B[:, hi]).reshape(lift)
             W[lo + hi * (hi + 1) // 2] = (pair * energy).sum(0)
     W = W.expand(W.shape[0], *whole)
-    return Mix(W, basis.ishape, axis=axis, packed=True)
+    return W
 
 
 def form(

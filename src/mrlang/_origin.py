@@ -10,6 +10,8 @@ that is an error and not an image of the old weights.
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import functools
 import weakref
 
@@ -179,6 +181,95 @@ class Noted:
         return self
 
 
+# The old, already materialized leaves of this renewal only. Neither the
+# recipe nor any global table acquires an extra numerical array.
+_DONORS: contextvars.ContextVar = contextvars.ContextVar("mrlang_donors", default=None)
+
+
+@contextlib.contextmanager
+def _donors(op, origin):
+    from ._linop import Mix, _Compose
+
+    entries, events = {}, []
+    if not origin.learned:
+        for part in op.factors if type(op) is _Compose else (op,):
+            if type(part) is not Mix:
+                continue
+            item = vars(part).get("_materialized")
+            if item is not None:
+                key, ref, generation = item
+                t = ref()
+                if (
+                    t is not None
+                    and vars(part).get("weights") is t
+                    and t._version == generation
+                    and not t.requires_grad
+                ):
+                    entries[key] = t
+                else:
+                    events.append((key[0], "changed or expired", 0))
+    token = _DONORS.set((entries, events) if entries else None)
+    try:
+        yield events
+    finally:
+        _DONORS.reset(token)
+        entries.clear()
+
+
+def materialize(key, inputs, build, wrap):
+    """Pure CPU rewrite with one dense result. Compare actual input contents,
+    including copied or repacked weights. The rewrite must list every scalar
+    and layout dependency in key. Never donate an operator, graph or plan."""
+    if (
+        _off()
+        or torch.is_inference_mode_enabled()
+        or torch.autograd.forward_ad._current_level >= 0
+        or torch.is_autocast_enabled("cpu")
+        or any(
+            type(t) not in _KINDS
+            or t.device.type != "cpu"
+            or t.is_inference()
+            or t.requires_grad
+            or not t.is_contiguous()
+            or t.is_conj()
+            or t.is_neg()
+            for t in inputs
+        )
+    ):
+        return wrap(build())
+
+    from ._nufft import _digest
+
+    # As for Toeplitz functions. The old source may have been overwritten
+    # through an alias, or have disappeared entirely by the time we compare.
+    versions = tuple(t._version for t in inputs)
+    key = (
+        *key,
+        torch.get_num_threads(),
+        torch.are_deterministic_algorithms_enabled(),
+        versions,
+        *((_digest(t), t.stride()) for t in inputs),
+    )
+    value = None
+    if (active := _DONORS.get()) is not None:
+        entries, events = active
+        value = entries.get(key)
+        events.append(
+            (
+                key[0],
+                "recomputed" if value is None else "reused",
+                0 if value is None else _bytes(value),
+            )
+        )
+    out = wrap(build() if value is None else value)
+    if versions != tuple(t._version for t in inputs):
+        raise RuntimeError("rewrite inputs changed during materialization")
+    result = vars(out).get("weights")
+    if result is not None and not result.requires_grad:
+        out._materialized = key, TensorWeakRef(result), result._version
+    return out
+
+
 def renew(op) -> None:
     """Make ``op`` again, in place, if something was written into what it is made of:
     all that hold it see the new one.  What it kept (plans, its adjoint, its normal
@@ -187,10 +278,10 @@ def renew(op) -> None:
     origin = given.get("_origin")
     if origin is None:
         return
-    reused = ()
+    events = reused = ()
     if origin.written and not _refilled(op):
         try:
-            with outside_transforms():
+            with outside_transforms(), _donors(op, origin) as events:
                 new = origin.make({})
         except _Lost:
             new = None
@@ -222,6 +313,8 @@ def renew(op) -> None:
         if up is not None:
             kept["up"] = up
     kept["of"] = origin
+    if events:
+        kept["material_updates"] = tuple(events)
     if reused:
         kept["point_updates"] = reused
 
