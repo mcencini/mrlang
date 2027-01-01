@@ -10,6 +10,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <map>
+#include <utility>
 #include <vector>
 
 #include "card.h"
@@ -19,11 +21,16 @@ namespace mrlang::walks {
 
 using Extents = std::vector<int64_t>;
 
+/// Places along the last axis that come from the cache in one piece: 128 bytes of a line,
+/// of 8 bytes each.
+constexpr int64_t LINE = 16;
+
 /// What one stencil reads around a place.
 struct Step {
   Extents below, above;       ///< the furthest reads along each axis
   std::vector<bool> periodic; ///< the other axes end
-  int64_t terms = 0;          ///< numbers read for a place, and
+  int64_t terms = 0;          ///< numbers read for a place,
+  int64_t lines = 0;          ///< pieces of `LINE` places that threads beside each other share, and
   double sited = 0;           ///< bytes of coefficients that are its own
   int64_t inputs = 1, outputs = 1;
 };
@@ -45,6 +52,20 @@ inline bool reads(const Extents &grid, const Extents &offsets, const std::vector
   const size_t rank = grid.size();
   step.below.assign(rank, 0), step.above.assign(rank, 0), step.periodic = periodic;
   step.terms = int64_t(offsets.size() / rank);
+  // Terms beside each other along the last axis are in one line, those at one place are
+  // of several images.
+  std::map<Extents, std::map<int64_t, int64_t>> lines;
+  for (size_t t = 0; t < offsets.size(); t += rank) {
+    Extents row(offsets.begin() + t, offsets.begin() + t + rank);
+    const int64_t d = signed_step(row.back(), grid.back(), periodic.back(), clamp.back());
+    row.back() = (d + (d < 0 ? -LINE / 2 : LINE / 2)) / LINE;
+    ++lines[row][d];
+  }
+  step.lines = 0;
+  for (const auto &[row, at] : lines)
+    step.lines += std::max_element(at.begin(), at.end(), [](const auto &a, const auto &b) {
+                    return a.second < b.second;
+                  })->second;
   for (size_t t = 0; t < offsets.size(); ++t) {
     const size_t a = t % rank;
     int64_t d = signed_step(offsets[t], grid[a], periodic[a], clamp[a]);
@@ -113,6 +134,7 @@ inline const char *halos(const Extents &grid, const Extents &tile, const std::ve
 /// A launch: its tile and block, and what it takes.
 struct Walk {
   double seconds = 0;
+  double behind = 0; ///< of the cache and the arithmetic, which may go on behind the memory
   int64_t threads = 0, shared = 0, evaluated = 0;
   Extents tile;
 };
@@ -143,14 +165,24 @@ inline double moved(double places, const std::vector<Step> &steps, double bytes)
   return all;
 }
 
+/// The memory, the cache and the arithmetic of a card go on meanwhile, and a launch takes as
+/// long as the longest of them.  A card that is not full has less arithmetic, and no less of
+/// the others: a few of its threads keep them busy.  A40, complex volumes of 128^3 to 256^3, 7
+/// terms, 6 steps, 1 to 6 of them a launch: told 0.87 times what they took on average, all
+/// between 0.54 and 1.41 times.  The sum of the three was told before: 2.4 times, up to 5.
+inline double together(double memory, double cache, double products, double full) {
+  return std::max({memory, cache, products / full});
+}
+
 /// One step by itself: a thread for each place.
 inline double alone(const Extents &grid, const Step &step, double bytes, const card::Machine &m) {
   double places = 1;
   for (int64_t n : grid)
     places *= double(n);
-  return m.launch + (moved(places, {step}, bytes) / m.memory +
-                     places * double(step.terms) * (bytes / m.cache + 1 / m.products)) /
-                        busy(places / 256, 256, 0, m);
+  return m.launch + together(moved(places, {step}, bytes) / m.memory,
+                             places * double(step.lines) * bytes / m.cache,
+                             places * double(step.terms) / m.products,
+                             busy(places / 256, 256, 0, m));
 }
 
 /// The time of one launch.  Every step pays for its places, halos and idle threads
@@ -175,14 +207,15 @@ inline double seconds(const Extents &grid, const std::vector<Step> &steps, doubl
     made *= blocks / double((grid[0] - 1) / walk.tile[0] + 1);
     const double turns = double((plane - 1) / walk.threads + 1) * double(walk.threads);
     products += made * turns * double(steps[k].terms);
-    again += made * double(plane) * (k ? 0 : double(steps[k].terms)) * bytes +
+    again += made * double(plane) * (k ? 0 : double(steps[k].lines)) * bytes +
              made * double(plane) * steps[k].sited;
     walk.evaluated += int64_t(made) * plane;
     walk.shared += int64_t(double(halos[k].planes * plane * steps[k].outputs) * bytes);
   }
-  return m.launch + (moved(places, steps, bytes) / m.memory + again / m.cache +
-                     products / m.products) /
-                        busy(blocks, double(walk.threads), double(walk.shared), m);
+  const double full = busy(blocks, double(walk.threads), double(walk.shared), m);
+  const double memory = moved(places, steps, bytes) / m.memory;
+  walk.behind = again / m.cache + products / m.products / full;
+  return m.launch + together(memory, again / m.cache, products / m.products, full);
 }
 
 /// The tile that takes least time, none if no tile lets the steps share a launch.
@@ -220,7 +253,9 @@ inline Walk best(const Extents &grid, const std::vector<Step> &steps, double byt
         for (walk.threads = 32; walk.threads < std::min<int64_t>(y * x, 256);)
           walk.threads *= 2;
         walk.seconds = seconds(grid, steps, bytes, around, m, walk);
-        if (walk.shared <= ROOM && (found.tile.empty() || walk.seconds < found.seconds))
+        // Of those that wait for the memory, the one with least to do meanwhile.
+        const bool less = std::pair(walk.seconds, walk.behind) < std::pair(found.seconds, found.behind);
+        if (walk.shared <= ROOM && (found.tile.empty() || less))
           found = walk;
       }
   return found;
