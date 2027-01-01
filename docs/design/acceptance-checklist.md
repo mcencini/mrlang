@@ -427,6 +427,54 @@ For #1052 verify periodic and clamped halos against the double reference,
 then compare one through six steps, tile resources, peak and synchronized
 times. Keep both drafts staged until the matched measurements are available.
 
+For #308, #331, #339–341 and #351, run the zero-start primal-dual
+training steps below in fresh processes. These pair finite unrolling
+with its own control, and the implicit gradient with its own control
+both with and without a stopping tolerance. They do not compare a
+finite derivative with a stationary one. Each pair uses the same
+synthetic eight-coil input and trainable penalty. Check the recorded
+iteration counts, loss, right-hand side and penalty gradients. The
+script checks elementwise agreement at 2e-4 relative and 2e-5 absolute.
+Investigate differences in stopping counts before comparing costs.
+An iteration cap does not establish convergence. Use the same memory
+trace procedure as above and compare first call, warm median and peak
+against the matching base. Report regressions and keep the baseline
+if the candidate loses. The native option requests compilation and
+can fall back. Verify the actual path in the trace.
+
+```bash
+out=$(mktemp -d)
+for c in unroll-tv unroll-tgv point-tv point-tgv stopped-tv stopped-tgv; do
+  python bench/architecture.py "$c" 32x64x96 --device cpu --recorded --repeat 1 --save "$out/$c.pt"
+  python bench/architecture.py "$c" 32x64x96 --device cuda --recorded --compare "$out/$c.pt"
+  python bench/architecture.py "$c" 32x64x96 --device cuda --compare "$out/$c.pt"
+done
+```
+
+For #1005 compare the slab script against 157a0a61, including the
+single-stream and two-stream cases. For the place rule compare against
+43480d24. For #405, #454, #591 and #598 retain the original pose,
+shot and field-map comparisons. Record the path taken, including
+fallbacks. Run the operator tests and benchmarks separately on
+each revision with its own rebuilt libraries. Reuse the same answer
+directory for the pose comparison. Empty wisdom for each first call
+is essential for #442. The original issue's per-case gates still
+apply, including parity of peak memory and time before retirement.
+
+```bash
+python bench/slabs.py --device cuda
+python bench/places_by_rule.py --device cuda
+python src/tests/bench_motion_generated.py --device cuda
+python src/tests/bench_pose_kernels.py --device cuda --answers "$out/poses"
+python -m pytest -q -rs src/tests/test_{models,epg_profile,composed}.py
+for mode in 0 1; do
+  MRLANG_PLACES=$mode python -m pytest -q -rs src/tests/test_{places,few_places}.py
+  for c in cartesian subspace igrog cine wave shuffling wavesegments stack; do
+    MRLANG_LINES=$mode python src/tests/bench_encodings.py --case "$c" --only 192 --coils 8
+  done
+done
+```
+
 ### Residual phase 1 ownership matrix
 
 The classification below is a **starting audit**, not proof every applicable
