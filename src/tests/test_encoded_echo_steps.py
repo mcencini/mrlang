@@ -1,9 +1,8 @@
 """Finite encoded echo fits against explicit real Jacobians and DFTs."""
 
+import mrlang as mr
 import pytest
 import torch
-
-import mrlang as mr
 
 
 def _dense(y, x0, times, maps, weights, lam):

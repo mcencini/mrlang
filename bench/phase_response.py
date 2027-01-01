@@ -7,9 +7,8 @@ import statistics
 import time
 from unittest.mock import patch
 
-import torch
-
 import mrlang as mr
+import torch
 from mrlang import _cg_steps, _native, _runtime
 
 KINDS = ("cartesian", "noncartesian", "subspace", "off_resonance")

@@ -1,9 +1,8 @@
 """Checked implicit derivatives against scalar variable projection."""
 
+import mrlang as mr
 import pytest
 import torch
-
-import mrlang as mr
 
 
 def _reference(x0, y, t, lam):

@@ -2,10 +2,9 @@
 
 from functools import partial
 
+import mrlang as mr
 import pytest
 import torch
-
-import mrlang as mr
 from mrlang import (
     calibration_response,
     fixed_point_response,

@@ -1,11 +1,10 @@
 """torch.func derivatives of the solution map against dense complex128 systems."""
 
+import mrlang as mr
 import pytest
 import torch
 from test_algebra import cplx
 from test_cg_weights import system
-
-import mrlang as mr
 
 
 @pytest.mark.parametrize("real", [False, True])

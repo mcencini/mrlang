@@ -1,10 +1,9 @@
 """Finite proximal derivatives, including identically zero groups."""
 
+import mrlang as mr
 import pytest
 import torch
 from torch.autograd import forward_ad
-
-import mrlang as mr
 
 
 def shrink(x, t):

@@ -1,10 +1,9 @@
 """Finite CG against an independent Galerkin solve in a dense Krylov basis."""
 
+import mrlang as mr
 import pytest
 import torch
 from test_algebra import cplx
-
-import mrlang as mr
 
 
 def projected(w, b, start, lam, steps):

@@ -1,9 +1,8 @@
 """Finite nonlinear fits against dense real-coordinate Krylov projections."""
 
+import mrlang as mr
 import pytest
 import torch
-
-import mrlang as mr
 
 
 def _model(times, inverted=False):

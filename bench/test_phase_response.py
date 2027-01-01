@@ -2,9 +2,9 @@
 
 import pytest
 import torch
+from mrlang import _runtime
 
 from bench.phase_response import KINDS, SHIFT, Scan, finite_calls, rel, validate
-from mrlang import _runtime
 
 
 def matrix(scan, compact):

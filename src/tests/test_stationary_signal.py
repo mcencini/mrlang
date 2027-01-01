@@ -1,9 +1,8 @@
 """Independent checks for stationary sensitivities of compiled signal fits."""
 
+import mrlang as mr
 import pytest
 import torch
-
-import mrlang as mr
 from mrlang import _formula
 
 
