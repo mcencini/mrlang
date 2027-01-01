@@ -893,7 +893,9 @@ class Few(Composed):
     axes stay as they are; a processor has the places in front, and goes through one
     after the other.  One of them goes without its axis."""
 
-    def __init__(self, whole: Composed, axis: int, size: int, passes) -> None:
+    _made_of_others = True  # its adjoint may be itself
+
+    def __init__(self, whole: Composed, axis: int, size: int, passes, device) -> None:
         rest, some = list(whole.ishape), (size,) if size > 1 else ()
         del rest[axis]
         #: Where the places are in its images.
@@ -902,11 +904,29 @@ class Few(Composed):
         self.op, self.ishape, self.oshape = whole.op, shape, shape
         self._passes, self._lib = _Passes(whole._lib, passes[0]), whole._lib
         self._held, self._size = [whole], size
+        self._along, self._device, self._first = axis, device, 0
+        self._refilled = True  # what is found out about it holds for these places alone
         self.parts, self.passes, self.work, self.launches, self.moved = passes[1:]
 
     def at(self, first: int) -> Few:
         self._lib.mrlang_lines_any_at(self._passes.at, first)
+        self._first = first
+        if (back := self._kept.get("H")) is not None:
+            back.at(first)
         return self
+
+    def _own_adjoint(self) -> bool:
+        return self.op.H is self.op
+
+    def _reversed(self) -> LinearOperator:
+        """That of the same places, and of others when this is told of others."""
+        back = composed(self.op.H, self._device)
+        made = None
+        if isinstance(back, Composed):
+            made = few(back, self._along, self._size, self._device)
+        if made is None:
+            raise NotImplementedError(f"the adjoint of some places of {self.op!r}")
+        return made.at(self._first)
 
     @property
     def called(self):
@@ -923,14 +943,14 @@ class Few(Composed):
         return *self.called, [*[each] * 4, PLACES, 0, 1], None, None
 
 
-def few(passes: Composed, axis: int, size: int) -> Few | None:
+def few(passes: Composed, axis: int, size: int, device) -> Few | None:
     """The rule is runtime/common/cut.h."""
     ask = getattr(passes._lib, "mrlang_lines_any_few", None)
     if ask is None or passes.oshape != passes.ishape:
         return None
     found, why = (ctypes.c_int64 * 5)(), ctypes.c_char_p()
     made = ask(passes._passes.at, axis, size, found, ctypes.byref(why))
-    return Few(passes, axis, size, (made, *found)) if made else None
+    return Few(passes, axis, size, (made, *found), device) if made else None
 
 
 #: As many arrays may move with a place (``MRLANG_ANY_MOVES`` of any.cu).

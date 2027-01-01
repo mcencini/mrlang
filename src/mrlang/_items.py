@@ -123,12 +123,12 @@ def by_passes(normal: LinearOperator, device, seen: set[int]) -> Separate | None
         return None
     view = torch.empty(normal.ishape, device="meta")
     for axis, count in enumerate(normal.ishape):
-        if count < 2 or axis in seen or _composed.few(passes, axis, 1) is None:
+        if count < 2 or axis in seen or _composed.few(passes, axis, 1, device) is None:
             continue
-        at = _composed.few(passes, axis, 1).axis
+        at = _composed.few(passes, axis, 1, device).axis
         found = Separate(view.movedim(axis, 0), None, at, view.dim())
         found.whole, found.axes = True, (axis,)
-        found.few = lambda size, axis=axis: _composed.few(passes, axis, size)
+        found.few = lambda size, axis=axis: _composed.few(passes, axis, size, device)
         return found
     return None
 
