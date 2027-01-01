@@ -245,6 +245,8 @@ class Formula:
             if isinstance(t, tuple | list):  # an array of its own for every contrast
                 apart = task.apart = (_Array * len(t))()
                 for to, one in zip(apart, t, strict=True):
+                    if one.device != device:
+                        raise ValueError("formula images and point must share a device")
                     _single(one)
                     c = one.is_complex()
                     one = torch.view_as_real(one) if c else one
@@ -252,6 +254,8 @@ class Formula:
                     strides = one.stride()[: len(voxels)]
                     to.strides[:] = (0,) * (4 - len(voxels)) + tuple(strides)
                 continue
+            if t.device != device:
+                raise ValueError("formula operands and point must share a device")
             to, c = task.arrays[names.index(name)], t.is_complex()
             t = torch.view_as_real(t) if c else t
             by = 2 if name == "x" and self.double else 1  # floats of a number
@@ -270,6 +274,8 @@ class Formula:
             to.adds = adds and name == "g"
         known = (_Array * max(1, len(self.maps)))()
         for to, (t, offset, strides) in zip(known, self.maps, strict=False):
+            if t.device != device:
+                raise ValueError("formula maps and point must share a device")
             to.data = t.data_ptr() + 4 * offset
             to.strides[:] = (0,) * (4 - len(voxels)) + tuple(strides[: len(voxels)])
         task.known = known

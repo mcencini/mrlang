@@ -162,7 +162,7 @@ def cg(
     These derivatives assume converged solves. Other trainable operators,
     callable normals and unshifted systems support first derivatives only.
 
-    For float32 or complex64 CPU right hand sides, torch.func.grad and
+    For float32 or complex64 CPU or CUDA right hand sides, torch.func.grad and
     torch.func.jvp support the positive-shift systems above with default
     x0 and device, optionally with a fixed linear preconditioner.
     vmap supports independent right hand sides and scalar shifts sharing

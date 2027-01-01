@@ -22,9 +22,9 @@ from ._nufft import NUFFT
 from ._solvers import cg
 
 
-def _check(tensor, shape, dtype):
-    if tensor.device.type != "cpu" or tensor.dtype != dtype:
-        raise TypeError(f"expected a CPU tensor of dtype {dtype}")
+def _check(tensor, shape, dtype, device):
+    if tensor.device != device or tensor.dtype != dtype:
+        raise TypeError(f"expected a tensor on {device} of dtype {dtype}")
     if tensor.shape != shape:
         raise ValueError(f"expected shape {tuple(shape)}")
     if tracked(tensor) or not torch.isfinite(tensor).all():
@@ -41,11 +41,12 @@ def _global_norm(v):
 
 def _apply(op, v):
     if op is not None:
+        device = v.device
         v = op(v)
         # Native signal kernels expect exactly one complex image stack.
-        if v.device.type != "cpu" or v.dtype != torch.complex64 or v.shape != op.oshape:
+        if v.device != device or v.dtype != torch.complex64 or v.shape != op.oshape:
             raise ValueError(
-                "encoding must return its declared shape on CPU in complex64"
+                "expected complex64 encoding output of declared shape on input device"
             )
     return v.resolve_conj().resolve_neg()
 
@@ -61,7 +62,7 @@ class _Acquisition(NamedTuple):
     sample_dtype: torch.dtype | None = torch.float32
 
 
-def _shared_coils(encoding, coils, dmaps):
+def _shared_coils(encoding, coils, dmaps, device):
     if (
         len(encoding.ishape) not in (3, 4)
         or coils._ones != (1,)
@@ -74,16 +75,25 @@ def _shared_coils(encoding, coils, dmaps):
     maps = coils._live_weights() if "_live" in vars(coils) else as_given(coils)
     shape = (coils.oshape[0], *encoding.ishape[1:])
     maps = maps.detach()
-    _check(maps, (shape[0], 1, *shape[1:]), torch.complex64)
+    _check(maps, (shape[0], 1, *shape[1:]), torch.complex64, device)
     if dmaps is not None:
-        _check(dmaps, shape, torch.complex64)
+        _check(dmaps, shape, torch.complex64, device)
     return (
         Coils(maps, encoding.ishape, storage=torch.complex64) if live(coils) else coils
     )
 
 
 def _noncartesian(
-    encoding, transform, coils, dmaps, dtraj, dweights, vary_weights, dbasis, vary_basis
+    encoding,
+    transform,
+    coils,
+    dmaps,
+    dtraj,
+    dweights,
+    vary_weights,
+    dbasis,
+    vary_basis,
+    device,
 ):
     """E = weighted NUFFT @ Coils. Basis rows act on leading sample axes."""
     if (
@@ -93,12 +103,12 @@ def _noncartesian(
         or "_written" in vars(transform)
     ):
         raise ValueError("need a forward spatial NUFFT shared over contrasts")
-    coils = _shared_coils(encoding, coils, dmaps)
+    coils = _shared_coils(encoding, coils, dmaps, device)
     given = vars(transform).get("_live")
     traj = (transform.traj if given is None else given[0]).detach()
-    _check(traj, (*transform.samples, len(transform.spatial)), torch.float32)
+    _check(traj, (*transform.samples, len(transform.spatial)), torch.float32, device)
     if dtraj is not None:
-        _check(dtraj, traj.shape, torch.float32)
+        _check(dtraj, traj.shape, torch.float32, device)
     if given is not None:
         _, weights, basis = given
         if tracked(weights) and not vary_weights:
@@ -123,9 +133,9 @@ def _noncartesian(
         sample_shape, sample_dtype = transform._sample_parameter
         if sample_dtype not in (torch.float32, torch.complex64):
             raise ValueError("need full-precision NUFFT sample weights")
-        _check(transform.weights, transform.samples, torch.complex64)
+        _check(transform.weights, transform.samples, torch.complex64, device)
         if dweights is not None:
-            _check(dweights, sample_shape, sample_dtype)
+            _check(dweights, sample_shape, sample_dtype, device)
         # Reuse the point plan without dividing through zero weights.
         bare = transform._turned()._turned()
         bare.weights = None
@@ -137,9 +147,9 @@ def _noncartesian(
         if transform._basis_dtype not in (torch.float32, torch.complex64):
             raise ValueError("need a full-precision NUFFT basis")
         shape = transform.basis.shape
-        _check(transform.basis, shape, transform._basis_dtype)
+        _check(transform.basis, shape, transform._basis_dtype, device)
         if dbasis is not None:
-            _check(dbasis, shape, transform._basis_dtype)
+            _check(dbasis, shape, transform._basis_dtype, device)
     return _Acquisition(
         encoding,
         transform,
@@ -152,7 +162,7 @@ def _noncartesian(
     )
 
 
-def _cartesian(encoding, dmaps, dmask, vary_mask, dbasis, vary_basis):
+def _cartesian(encoding, dmaps, dmask, vary_mask, dbasis, vary_basis, device):
     """Split E = sampling @ temporal mix @ FFT @ shared coils."""
     parts = encoding._factors()
     sampling = parts.pop(0) if type(parts[0]) is Sampling else None
@@ -179,9 +189,9 @@ def _cartesian(encoding, dmaps, dmask, vary_mask, dbasis, vary_basis):
             if "_live" in vars(sampling)
             else as_given(sampling)
         ).detach()
-        _check(weights, weights.shape, torch.float32)
+        _check(weights, weights.shape, torch.float32, device)
         if dmask is not None:
-            _check(dmask, mask_shape, torch.float32)
+            _check(dmask, mask_shape, torch.float32, device)
         if live(sampling):
             sampling = Sampling(weights, sampling.ishape)
     elif sampling is not None and (live(sampling) or refilled(sampling)):
@@ -203,16 +213,16 @@ def _cartesian(encoding, dmaps, dmask, vary_mask, dbasis, vary_basis):
         ):
             raise ValueError("need a dense full-precision temporal basis")
         basis_dtype = weights.dtype
-        _check(weights, (mix.oshape[1], mix.ishape[1]), basis_dtype)
+        _check(weights, (mix.oshape[1], mix.ishape[1]), basis_dtype, device)
         if dbasis is not None:
-            _check(dbasis, weights.T.shape, basis_dtype)
+            _check(dbasis, weights.T.shape, basis_dtype, device)
         if live(mix):
             if not vary_basis:
                 raise ValueError("request a product for the trainable basis")
             mix = Mix(weights, mix.ishape, axis=1)
     if fft.axes != tuple(range(2, len(fft.ishape))):
         raise ValueError("need a spatial FFT shared over contrasts")
-    coils = _shared_coils(encoding, coils, dmaps)
+    coils = _shared_coils(encoding, coils, dmaps, device)
     # Rebuild from current detached values for all products in this solve.
     prefix = [f for f in (sampling, mix, fft) if f is not None]
     if live(encoding):
@@ -239,6 +249,7 @@ class _Direction(NamedTuple):
 def mixed_response(model, solution, y, x0, first, second, lam, iters, encoding):
     # Validate the union once at the same detached acquisition. Where both
     # directions touch a parameter, also check the second against the first.
+    device = solution.device
     a, b = _Direction(**first), _Direction(**second)
     shared = {}
     for key in _Direction._fields:
@@ -255,7 +266,7 @@ def mixed_response(model, solution, y, x0, first, second, lam, iters, encoding):
                 if t is not None and not isinstance(t, torch.Tensor):
                     raise TypeError(f"{key} must be a tensor")
             if u is not None and v is not None:
-                _check(v, u.shape, u.dtype)
+                _check(v, u.shape, u.dtype, device)
         shared[key] = v if u is None else u
     dy = shared.pop("dy")
     return response(
@@ -427,10 +438,11 @@ def response(
         raise ValueError("expected finite real scalars with positive lam")
     mixed, bound, formula = model._second_order(solution, solution, None)
     x = mixed.x
-    _check(x, x.shape, torch.float32)
-    _check(x0, x.shape, x.dtype)
+    device = x.device
+    _check(x, x.shape, torch.float32, device)
+    _check(x0, x.shape, x.dtype, device)
     if dx0 is not None:
-        _check(dx0, x.shape, x.dtype)
+        _check(dx0, x.shape, x.dtype, device)
     if not isinstance(map_cotangent, bool):
         raise TypeError("map_cotangent must be a bool")
     if dmaps is not None and not isinstance(dmaps, torch.Tensor):
@@ -491,6 +503,7 @@ def response(
                     vary_weights,
                     dbasis,
                     vary_basis,
+                    device,
                 )
             else:
                 if vary_weights:
@@ -501,7 +514,9 @@ def response(
                     raise ValueError(
                         "trajectory sensitivity requires non-Cartesian SENSE"
                     )
-                acq = _cartesian(encoding, dmaps, dmask, vary_mask, dbasis, vary_basis)
+                acq = _cartesian(
+                    encoding, dmaps, dmask, vary_mask, dbasis, vary_basis, device
+                )
             encoding, transform = acq.encoding, acq.transform
             unmasked = acq.unmasked
         elif live(encoding):
@@ -509,9 +524,9 @@ def response(
         shape, back, norm = encoding.oshape, encoding.H, _global_norm
         if back.ishape != shape or back.oshape != mixed.oshape:
             raise ValueError("encoding adjoint shape mismatch")
-    _check(y, shape, torch.complex64)
+    _check(y, shape, torch.complex64, device)
     target = x if adjoint else y
-    _check(direction, target.shape, target.dtype)
+    _check(direction, target.shape, target.dtype, device)
     if vary_encoding or pair is not None:
         signal = formula.signal(x)
         error = _apply(encoding, signal) - y
@@ -521,8 +536,8 @@ def response(
     gradient = formula.adjoint(x, residual) + lam * (x - x0)
 
     def curvature(v):
-        # The map belongs to this solve alone. A synchronous CPU product
-        # consumes it before the next CG callback can change the direction.
+        # This map belongs to this solve. On CUDA the copy and each formula
+        # launch use the same current stream, including the next overwrite.
         bound.copy_(v)
         return mixed.formula.adjoint(x, residual) + lam * bound
 

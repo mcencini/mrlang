@@ -1,8 +1,9 @@
-"""Matrix-free second derivatives of compiled CPU voxel equations."""
+"""Matrix-free second derivatives of compiled voxel equations."""
 
-import mrlang as mr
 import pytest
 import torch
+
+import mrlang as mr
 from mrlang import _formula
 
 
@@ -15,14 +16,14 @@ def native():
 def _signal(x):
     # Complex amplitude, rate and a spatially varying phase.
     a, b, r, phase = (x[..., k : k + 1] for k in range(4))
-    t = torch.tensor([0.1, 0.3, 0.75, 1.25], dtype=x.dtype)
+    t = torch.tensor([0.1, 0.3, 0.75, 1.25], dtype=x.dtype, device=x.device)
     return torch.complex(a, b) * torch.exp(-r * t) * torch.cos(phase * t)
 
 
 def _rule(x, d):
     a, b, r, phase = (x[..., k : k + 1] for k in range(4))
     da, db, dr, dp = (d[..., k : k + 1] for k in range(4))
-    t = torch.tensor([0.1, 0.3, 0.75, 1.25], dtype=x.dtype)
+    t = torch.tensor([0.1, 0.3, 0.75, 1.25], dtype=x.dtype, device=x.device)
     amp = torch.complex(a, b)
     return torch.exp(-r * t) * (
         (torch.complex(da, db) - amp * t * dr) * torch.cos(phase * t)
@@ -31,7 +32,7 @@ def _rule(x, d):
 
 
 @pytest.mark.parametrize("manual", [False, True])
-def test_native_mixed_and_residual_curvature(manual, monkeypatch):
+def test_native_mixed_and_residual_curvature(manual, monkeypatch, derivative_device):
     def no_matrix(*args):
         pytest.fail("unexpected dense Jacobian")
 
@@ -41,6 +42,7 @@ def test_native_mixed_and_residual_curvature(manual, monkeypatch):
     d, v = torch.randn(2, *x.shape, generator=gen)
     y = torch.randn(4, 5, 3, dtype=torch.complex64, generator=gen)
 
+    x, d, v, y = (t.to(derivative_device) for t in (x, d, v, y))
     model = mr.SignalModel(_signal)
     how = {"jvp": _rule} if manual else {}
     second = model.second_order(x, d, **how)
@@ -60,6 +62,8 @@ def test_native_mixed_and_residual_curvature(manual, monkeypatch):
     assert correction.norm() > 0.05 * gn.norm()
 
     # Differentiate the original double expression in reverse twice.
+    x, d, v, y = (t.cpu() for t in (x, d, v, y))
+    gn, correction, mixed = gn.cpu(), correction.cpu(), mixed.cpu()
     p = x.double().requires_grad_()
     pred = _signal(p).movedim(-1, 0)
     objective = (pred - y.cdouble()).abs().square().sum() / 2
@@ -136,3 +140,12 @@ def test_replay_with_a_known_map_and_no_gradient_history():
     gain.requires_grad_()
     with pytest.raises(ValueError, match="detached"):
         model.second_order(x, d)
+
+
+def test_reject_foreign_formula_pointer():
+    x = torch.ones(3, 5, 4)
+    op = mr.SignalModel(_signal).second_order(x, x)
+    with pytest.raises(ValueError, match="share a device"):
+        op.formula.product(x, torch.empty_like(x, device="meta"))
+    with pytest.raises(ValueError, match="share a device"):
+        op.formula.product(x.to("meta"), x.to("meta"))

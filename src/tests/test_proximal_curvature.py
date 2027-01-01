@@ -1,9 +1,10 @@
 """Finite proximal derivatives, including identically zero groups."""
 
-import mrlang as mr
 import pytest
 import torch
 from torch.autograd import forward_ad
+
+import mrlang as mr
 
 
 def shrink(x, t):
@@ -58,16 +59,22 @@ def test_group_tangent_without_reverse_recording(move):
 
 
 @pytest.mark.parametrize("checkpoint", [False, True])
-def test_finite_fista_curvature(checkpoint):
+def test_finite_fista_curvature(checkpoint, derivative_device):
     b = torch.tensor(
         [[0, 2 + 1j, 0.01], [0, 1 - 2j, 0.01]],
         dtype=torch.complex64,
         requires_grad=True,
+        device=derivative_device,
     )
     start = torch.zeros_like(b, requires_grad=True)
-    d = torch.tensor([[1, 0.7, 0.5], [1.2, 1.3, 1]], requires_grad=True)
-    w = torch.nn.Parameter(torch.tensor(0.22))
-    block = mr.FISTABlock(mr.priors.L1(w, joint_axes=0), step=0.2)
+    d = torch.tensor(
+        [[1, 0.7, 0.5], [1.2, 1.3, 1]], requires_grad=True, device=derivative_device
+    )
+    w = torch.nn.Parameter(torch.tensor(0.22, device=derivative_device))
+    block = mr.FISTABlock(
+        mr.priors.L1(w, joint_axes=0),
+        step=torch.tensor(0.2, dtype=torch.float64, device=derivative_device),
+    )
     block.native = False
     tau = block.step.requires_grad_()
     args = b, start, d, w, tau
@@ -77,6 +84,7 @@ def test_finite_fista_curvature(checkpoint):
     # high-precision inputs to avoid sharing any derivative graph.
     ref = tuple(
         v.detach()
+        .cpu()
         .to(torch.complex128 if v.is_complex() else torch.float64)
         .requires_grad_()
         for v in args
@@ -90,7 +98,7 @@ def test_finite_fista_curvature(checkpoint):
         x, prev, length = y + h * (rhs - diag * y), z, next_length
     want = products(shrink(x, weight * h), ref)
     for a, c in zip(products(result, args), want, strict=True):
-        torch.testing.assert_close(a.to(c.dtype), c, rtol=5e-5, atol=3e-6)
+        torch.testing.assert_close(a.to(c), c, rtol=5e-5, atol=3e-6)
 
 
 def test_spatial_weight_derivatives():

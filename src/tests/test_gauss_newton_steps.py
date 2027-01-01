@@ -1,14 +1,19 @@
 """Finite nonlinear fits against dense real-coordinate Krylov projections."""
 
-import mrlang as mr
 import pytest
 import torch
+
+import mrlang as mr
 
 
 def _model(times, inverted=False):
     if inverted:
         return mr.InversionMultiEcho(
-            [0.25, 0.75], times, (2, 2), field=False, scale={"R2": 25.0}
+            times.new_tensor([0.25, 0.75]),
+            times,
+            (2, 2),
+            field=False,
+            scale={"R2": 25.0},
         )
     # Complex projection keeps the matching native comparison in single
     # precision. Without it _approximate can store bfloat16 derivatives.
@@ -16,7 +21,7 @@ def _model(times, inverted=False):
         times,
         (2, 2),
         field=False,
-        basis=torch.eye(3, dtype=torch.complex64),
+        basis=torch.eye(3, dtype=torch.complex64, device=times.device),
         scale={"R2": 25.0},
     )
 
@@ -52,7 +57,8 @@ def _dense(y, x0, lam, times, inverted):
 
 @pytest.mark.parametrize("checkpoint", [None, 1])
 @pytest.mark.parametrize("inverted", [False, True])
-def test_mixed_fit_curvature(checkpoint, inverted):
+def test_mixed_fit_curvature(checkpoint, inverted, derivative_device):
+    device = derivative_device
     gen = torch.Generator().manual_seed(294)
     times = torch.tensor([0.005, 0.014, 0.028])
     model = _model(times, inverted)
@@ -89,6 +95,8 @@ def test_mixed_fit_curvature(checkpoint, inverted):
         lambda *values: _dense(*values, inverted),
         tuple(a.cdouble() if a.is_complex() else a.double() for a in args),
     )
+    args = tuple(a.to(device) for a in args)
+    directions = tuple(d.to(device) for d in directions)
     actual = products(fit, args)
     for got, want in zip(actual, expected, strict=True):
         torch.testing.assert_close(got, want.to(got), rtol=5e-4, atol=3e-5)
@@ -108,7 +116,7 @@ def test_mixed_fit_curvature(checkpoint, inverted):
             )
             product = fw.unpack_dual(loss(*duals)).tangent
             want = sum(
-                (g.conj() * d).real.sum()
+                (g.to(device).conj() * d).real.sum()
                 for g, d in zip(expected[1:5], directions, strict=True)
             )
             torch.testing.assert_close(product, want.float(), rtol=5e-4, atol=3e-5)
@@ -116,7 +124,13 @@ def test_mixed_fit_curvature(checkpoint, inverted):
         torch.testing.assert_close(fit(*args), actual[0])
         if not inverted:
             direct = mr.gauss_newton(
-                model, y, x0, iters=2, cg_iters=2, lam=0.3, damping=0
+                _model(args[-1]),
+                args[0],
+                args[1],
+                iters=2,
+                cg_iters=2,
+                lam=0.3,
+                damping=0,
             )
             torch.testing.assert_close(direct, actual[0], rtol=2e-5, atol=2e-6)
 
@@ -149,3 +163,22 @@ def test_finite_fit_contract():
     for key in ("iters", "cg_iters", "checkpoint_every"):
         with pytest.raises(ValueError, match="positive integer"):
             solve(model, y, x0, **(settings | {key: False}))
+
+
+@pytest.mark.parametrize("mutated", ["times", "penalty", "data", "start"])
+def test_checkpoint_rejects_mutation(derivative_device, mutated):
+    device = derivative_device
+    times = torch.tensor([0.005, 0.014, 0.028], device=device)
+    model = _model(times)
+    start = model.initial(water=1)
+    data = model(start).mul(1.05).requires_grad_()
+    penalty = torch.tensor(0.1, dtype=torch.float64, device=device)
+    result = mr.gauss_newton_steps(
+        model, data, start, iters=2, cg_iters=1, lam=penalty, checkpoint_every=1
+    )
+    with torch.no_grad():
+        {"times": times, "penalty": penalty, "data": data, "start": start}[
+            mutated
+        ].add_(0.1)
+    with pytest.raises(RuntimeError, match="changed after forward"):
+        result.real.sum().backward()
