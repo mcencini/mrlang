@@ -161,3 +161,51 @@ def test_nothing_is_lent_that_somebody_may_look_at(lends):
         lend.maps(maps, order)
         assert lend.image(both[:4], order) is None
     assert torch.equal(both, kept)
+
+
+def test_unaligned_pairs_and_logical_values():
+    def forbidden(*args):
+        pytest.fail("raw copy would read the wrong values")
+
+    x = torch.empty(9 * 33 * 5 + 2, dtype=torch.bfloat16)
+    for offset, pitch in [(1, 4), (0, 5)]:
+        y = x.as_strided((9, 33, 2), (pitch, 9 * pitch, 1), offset)
+        assert _layout.by_squares(forbidden, y, None) is None
+    z = torch.randn(5, 6, dtype=torch.complex64).T
+    for v in (z.conj(), torch._neg_view(z), z[:0]):
+        assert _layout.by_squares(forbidden, v, None) is None
+
+
+def test_split_cycles():
+    from itertools import permutations
+
+    from mrlang._call import extension
+
+    cycles = extension().split_cycles
+    for bad in ((-1,), (1,), (1, 1), (0, 1, 3)):
+        assert not cycles(bad)
+    for sources in permutations(range(7)):
+        result = list(range(7))
+        for cycle in cycles(sources):
+            saved = result[cycle[0]]
+            for dst, src in zip(cycle, cycle[1:], strict=False):
+                result[dst] = result[src]
+            result[cycle[-1]] = saved
+        assert tuple(result) == sources
+
+
+def test_unrepresentable_launch_is_refused(turned):
+    # No allocation or dereference. The launcher must refuse before narrowing.
+    for shape in [(1, 1, 2**37 + 1, 4), (2**32, 2**32, 4, 8)]:
+        assert (
+            turned.fn(
+                None,
+                table([16, 16, 1, 4]),
+                None,
+                table([16, 16, 4, 1]),
+                table(shape),
+                4,
+                None,
+            )
+            == 1
+        )

@@ -83,7 +83,10 @@ bool turned(const T *in, const int64_t *from, U *out, const int64_t *into, const
   const Turned t = {shape[a], shape[b], shape[c], shape[d], into[a], from[b],
                     {from[c], into[c]}, {from[d], into[d]}};
   const int64_t most = 65535; // blocks along y and z
-  if (t.nc * t.nd > most || t.nb > most * SQUARE)
+  // Check before rounding and narrowing the grid to dim3. The CUDA grid
+  // dimensions on supported architectures are at most (2^31-1, 65535, 65535).
+  if (t.nc <= 0 || t.nd <= 0 || t.nc > most / t.nd || t.nb > most * SQUARE ||
+      t.na > int64_t(INT32_MAX) * SQUARE)
     return false;
   const dim3 grid(unsigned((t.na + SQUARE - 1) / SQUARE), unsigned((t.nb + SQUARE - 1) / SQUARE),
                   unsigned(t.nc * t.nd));
