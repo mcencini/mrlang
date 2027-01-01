@@ -11,8 +11,9 @@ from test_one_place import _complex, _product
 CPU = torch.device("cpu")
 
 
-def _swapped(seed: int):
-    """An operator whose places lie along an axis in the middle or at the end."""
+def _swapped(seed: int, kernels: bool = False):
+    """An operator whose places lie along an axis in the middle or at the end, with
+    coil maps or with ``kernels`` that they are made from."""
     g = torch.Generator().manual_seed(seed)
 
     def some(low, high):
@@ -22,6 +23,11 @@ def _swapped(seed: int):
     axis, coils = some(0, 3), some(1, 5)
     full = (coils, *shape)
     C = mr.Coils(_complex(full, g), shape)
+    if kernels:
+        size = [some(1, min(n, 9) + 1) for n in shape]
+        scale = 0.5 + torch.rand(shape, generator=g) if some(0, 2) else None
+        over = float(some(1, 3))
+        C = mr.CoilKernels(_complex((coils, *size), g), shape, over, scale)
     axes = tuple(a - 3 for a in range(3) if a != axis)
     F = FFT(full, axes=axes, centred=bool(some(0, 2)))
     pattern = [1 if a == axis and some(0, 2) else n for a, n in enumerate(shape)]
@@ -40,9 +46,11 @@ def _swapped(seed: int):
 
 
 @pytest.mark.parametrize("seed", range(80))
-def test_a_few_places_alone_are_the_product_there(seed):
-    if seed % 2:
-        op, x, axis, g = _swapped(seed)
+@pytest.mark.parametrize("kernels", [False, True])
+def test_a_few_places_alone_are_the_product_there(seed, kernels, monkeypatch):
+    if seed % 2 or kernels:
+        monkeypatch.setattr(_composed, "WHOLE_MAPS", 0)  # however small they are
+        op, x, axis, g = _swapped(seed, kernels)
     else:
         op, x = _product(seed)
         axis, g = 0, torch.Generator().manual_seed(seed)
@@ -106,20 +114,36 @@ def test_places_of_slices_excited_together(grid):
 
 @pytest.mark.parametrize("seed", range(40))
 @pytest.mark.parametrize("threads", [1, 3])
-def test_the_way_through_a_product_by_places(seed, threads):
+@pytest.mark.parametrize("kernels", [False, True])
+def test_the_way_through_a_product_by_places(seed, threads, kernels, monkeypatch):
     """``places`` of any.cu, into an array and on top of what it holds."""
-    op, x, _, _ = _swapped(seed)
+    monkeypatch.setattr(_composed, "WHOLE_MAPS", 0)
+    op, x, _, _ = _swapped(seed, kernels)
     before = torch.get_num_threads()
     torch.set_num_threads(threads)
     try:
         way = _composed.composed(op, CPU, _by_places(op))
         assert isinstance(way, _composed.Composed), way
-        want, onto = op.H(x), torch.ones_like(x)
+        want = op.H(x)
+        there = want.flip(0)  # as large as the answer, or the sum rounds it away
+        onto = there.clone()
         assert _rel(way._apply_native(x), want) < 1e-5
         way._apply_native(x, onto, add=True)
-        assert _rel(onto - 1, want) < 1e-5
+        assert _rel(onto - there, want) < 1e-5
     finally:
         torch.set_num_threads(before)
+
+
+def test_what_stays_in_a_cache_is_not_counted_as_moved():
+    """Between the passes of a small place nothing goes to memory, so a trial that has
+    time for some ways only comes to this one early."""
+    shape = (16, 24, 20)
+    C = mr.CoilKernels(_complex((3, 4, 4, 4), torch.Generator()), shape)
+    F = FFT(C.oshape, axes=(-3, -2, -1))
+    op = (Diagonal(torch.rand(1, *shape[1:]), F.oshape) @ F @ C).N
+    ways = _composed.ways(op, CPU, lacking=False)
+    strips = _by_places(op).replace("places", "strips")
+    assert ways[_by_places(op)].moved < ways[strips].moved
 
 
 def _by_places(op) -> str:

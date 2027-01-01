@@ -27,6 +27,15 @@ struct Cut {
     /// lengths and the strides of a place where they lie, in entries.
     int64_t entry = 0;
     std::vector<int64_t> shape, far;
+    /// Weights that are made (`Factor::EXPANDED`): the matrix along the places, `many` columns
+    /// `apart` entries of `data` from each other.  `step` goes from row to row of it, and what is
+    /// packed are the numbers of a place, for the matrices along the other axes.
+    const char *by = nullptr;
+    int64_t many = 0, apart = 0;
+    bool alike(const Move &o) const {
+      return data == o.data && step == o.step && entry == o.entry && shape == o.shape &&
+             far == o.far && by == o.by && many == o.many && apart == o.apart;
+    }
     int64_t bytes() const { ///< of a place
       int64_t n = entry;
       for (const int64_t k : shape)
@@ -39,12 +48,17 @@ struct Cut {
     int64_t next() const { return entry && step ? bytes() : step; }
     /// These lines, of so many places from `first` on.
     void pack(int64_t first, int64_t places, char *into, int64_t row, int64_t end) const {
+      std::vector<float> lines;
       for (; row < end; ++row) {
         int64_t at = 0, left = row;
         for (size_t k = shape.size() - 1; k-- > 0; left /= shape[k])
           at += left % shape[k] * far[k];
-        const char *const from = data + first * step + at * entry;
         char *const to = into + row * shape.back() * entry;
+        if (by) {
+          sum(to, data + at * entry, by + first * step, places, &lines);
+          continue;
+        }
+        const char *const from = data + first * step + at * entry;
         if (entry == 8)
           turn<int64_t>(to, from, places);
         else if (entry == 4)
@@ -55,6 +69,36 @@ struct Cut {
     }
 
   private:
+    /// A row of the numbers of so many places, from those of the whole; `lines` to work in.
+    void sum(char *to, const char *from, const char *rows, int64_t places,
+             std::vector<float> *lines) const {
+      const int64_t n = shape.back(), jump = far.back(), all = many;
+      const float *a = reinterpret_cast<const float *>(from);
+      int64_t next = 2 * apart; // from the numbers of a column to those of the next
+      if (jump != 1) {          // one behind the other
+        lines->resize(size_t(2 * n * all));
+        for (int64_t k = 0; k < all; ++k)
+          for (int64_t i = 0; i < n; ++i)
+            std::copy_n(a + 2 * (k * apart + i * jump), 2, lines->data() + 2 * (k * n + i));
+        a = lines->data(), next = 2 * n;
+      }
+      for (int64_t p = 0; p < places; ++p) {
+        float *const b = reinterpret_cast<float *>(to + p * bytes());
+        const float *const w = reinterpret_cast<const float *>(rows + p * step);
+        for (int64_t k = 0; k < all; ++k)
+          add(b, a + k * next, w[2 * k], w[2 * k + 1], n, k > 0);
+      }
+    }
+    static void add(float *__restrict b, const float *__restrict c, float re, float im, int64_t n,
+                    bool on) {
+      if (!on)
+        std::fill_n(b, 2 * n, 0.f);
+      for (int64_t i = 0; i < n; ++i) {
+        const float x = c[2 * i], y = c[2 * i + 1];
+        b[2 * i] += re * x - im * y;
+        b[2 * i + 1] += re * y + im * x;
+      }
+    }
     template <class T> void turn(char *to, const char *from, int64_t places) const {
       const int64_t n = shape.back(), all = bytes() / entry, apart = step / entry, jump = far.back();
       const T *const a = reinterpret_cast<const T *>(from);
@@ -119,9 +163,13 @@ inline void squeeze(Factor &f, int64_t i, int64_t o) {
   const auto drop = [](int64_t *a, int64_t rank, int64_t at) {
     std::copy(a + at + 1, a + rank, a + at);
   };
-  if (f.kind == Factor::WEIGHTS)
+  if (f.kind == Factor::WEIGHTS) {
     drop(f.strides, f.out_rank, o);
-  else if (f.kind == Factor::MATRIX) {
+    if (f.flags & Factor::EXPANDED) // the axes in front of it come one nearer to the last
+      for (int64_t *const a : {f.axes, f.axes + 3})
+        for (int64_t d = 2 - (f.out_rank - 1 - o); d >= 0; --d)
+          a[d] = d > 0 ? a[d - 1] : a == f.axes ? 0 : 1;
+  } else if (f.kind == Factor::MATRIX) {
     if (o > f.axis)
       drop(f.strides, 10, 1 + o - f.axis);
     else
@@ -140,6 +188,13 @@ inline void squeeze(Factor &f, int64_t i, int64_t o) {
   drop(f.out, f.out_rank--, o);
 }
 
+/// Of weights that are made (`Factor::EXPANDED`): which of their matrices is along an axis, or -1.
+inline int64_t matrix_along(const Factor &f, int64_t axis) {
+  const int64_t d = 3 - (f.out_rank - axis);
+  const bool made = f.kind == Factor::WEIGHTS && (f.flags & Factor::EXPANDED);
+  return made && d >= 0 && f.axes[d] ? d : -1;
+}
+
 /// How often there are weights of `f` along each of their axes, and how far apart.
 struct Along {
   int64_t n, *stride;
@@ -156,7 +211,7 @@ inline std::vector<Along> along(Factor &f) {
     axis = f.axis + 1, k = 2;
   }
   for (; axis < f.out_rank; ++axis, ++k)
-    if (f.out[axis] > 1 && f.strides[k] != 0)
+    if (f.out[axis] > 1 && f.strides[k] != 0 && matrix_along(f, axis) < 0)
       all.push_back({f.out[axis], f.strides + k});
   return all;
 }
@@ -206,6 +261,7 @@ inline Cut cut(const std::vector<Factor> &given, int64_t axis, int64_t size = 1,
       return no("the places are taken apart or left out");
     const int64_t i = forward ? at : to, o = forward ? to : at;
     bool only = false;         // a transform along this axis alone
+    int64_t made = -1;         // of weights that are made: the matrix along the places
     int64_t *varies = nullptr; // how far apart the weights of two places are
     switch (f.kind) {
     case Factor::VIEW:
@@ -214,8 +270,11 @@ inline Cut cut(const std::vector<Factor> &given, int64_t axis, int64_t size = 1,
     case Factor::RESIZE:
       break;
     case Factor::WEIGHTS:
-      if (f.flags & Factor::EXPANDED)
-        return no("weights that are made where they are used");
+      if ((f.flags & Factor::EXPANDED) && f.strides[o]) {
+        if (!packed)
+          return no("weights that are made where they are used");
+        made = matrix_along(f, o);
+      }
       varies = &f.strides[o];
       break;
     case Factor::MATRIX:
@@ -258,7 +317,24 @@ inline Cut cut(const std::vector<Factor> &given, int64_t axis, int64_t size = 1,
       continue;
     const bool together = gathered && f.kind == Factor::WEIGHTS && f.data == gathered;
     Cut::Move move;
-    if (varies && !together && packed && !told_as(f.data)) {
+    if (made >= 0 && !told_as(f.data)) { // their numbers for a place are fewer by an axis
+      int64_t *const m = f.axes + 3;
+      move.by = reinterpret_cast<const char *>(f.axes[made]);
+      move.many = m[made], move.apart = 1;
+      for (int64_t d = made + 1; d < 3; ++d)
+        move.apart *= m[d];
+      f.axes[made] = 0, m[made] = 1;
+      for (const Along &a : along(f))
+        move.shape.push_back(a.n), move.far.push_back(*a.stride);
+      int64_t step = 1;
+      for (int64_t d = 3; d-- > 0; step *= d == made ? move.many : m[d])
+        if (d != made)
+          move.shape.push_back(m[d]), move.far.push_back(step);
+      // The last axis is the last one.
+      std::swap(*(move.shape.end() - 1), *(move.shape.end() - 2));
+      std::swap(*(move.far.end() - 1), *(move.far.end() - 2));
+      move.entry = 8;
+    } else if (varies && !together && packed && !told_as(f.data) && !(f.flags & Factor::EXPANDED)) {
       for (const Along &a : along(f))
         move.shape.push_back(a.n), move.far.push_back(*a.stride);
       move.entry = scattered(move) ? bytes_of(unsigned(f.type)) : 0;
@@ -267,19 +343,16 @@ inline Cut cut(const std::vector<Factor> &given, int64_t axis, int64_t size = 1,
       if (told_as(f.data))
         return no("weights that are told already");
       if (!together)
-        move.data = f.data, move.step = *varies * bytes_of(unsigned(f.type));
+        move.data = f.data, move.step = (made >= 0 ? move.many : *varies) * bytes_of(unsigned(f.type));
       size_t alike = 0; // the maps and their adjoint
-      while (alike < c.moves.size() &&
-             !(move.entry && c.moves[alike].data == move.data && c.moves[alike].step == move.step &&
-               c.moves[alike].entry == move.entry && c.moves[alike].shape == move.shape &&
-               c.moves[alike].far == move.far))
+      while (alike < c.moves.size() && !(move.entry && c.moves[alike].alike(move)))
         ++alike;
       const bool pack_it = move.entry != 0;
       if (alike == c.moves.size())
         c.moves.push_back(std::move(move));
       f.data = reinterpret_cast<const char *>(intptr_t(int64_t(alike + 1) << TOLD));
       if (together || pack_it) {
-        int64_t step = 1;
+        int64_t step = made >= 0 ? f.axes[3] * f.axes[4] * f.axes[5] : 1;
         const std::vector<Along> all = along(f); // not what all share
         for (size_t k = all.size(); k-- > 0; step *= all[k].n)
           *all[k].stride = step;

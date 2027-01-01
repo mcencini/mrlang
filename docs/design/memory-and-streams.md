@@ -104,6 +104,9 @@ it goes a few places after others all the same (`_places.alone`; the loop is `ea
 operators share, 16 MiB of maps at most but a place for each thread (`cost::alone_at_once`),
 and the answer is written, or added, where it belongs. A solver whose arrays stay as they
 lie, as with a prior of one's own, takes its products so where there are coefficients.
+One encoding goes this way by the general passes (`places` in [passes.md](passes.md)), which
+need no such arrays: 128 x 256^2 with maps from kernels of 16^3 took 119 ms and works in 2 MiB,
+148 ms and 20 MiB before. The loop here is for sums of several encodings.
 
 Four cores, 8 coils, first the volume as it lies:
 
