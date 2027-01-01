@@ -1935,7 +1935,7 @@ Data compactFilter(OpBuilder &b, Location loc, ArrayRef<Value> order, Data x,
   if (!pairs || pairs.getScale() || back[0] || !back[4] ||
       defs[4] != pairs.getOperation() || !fft ||
       !fft->hasAttr("mri.packed_real") || defs[3] != fft.getOperation() ||
-      back[3] == back[1] || !diag || diag.getEach() || diag.getPairs() ||
+      back[3] == back[1] || !diag ||
       diag.getType().getDomain() != diag.getType().getCodomain())
     return {};
   const int64_t d = x.sizes.size() - 1;
@@ -1952,6 +1952,19 @@ Data compactFilter(OpBuilder &b, Location loc, ArrayRef<Value> order, Data x,
   SmallVector<Value> sizes;
   for (auto size : x.sizes)
     sizes.push_back(getValueOrCreateConstantIndexOp(b, loc, size));
+  const int64_t rank = type.getRank() - int64_t(diag.getPairs());
+  Value serves;
+  if (diag.getEach()) {
+    // The second weight axis groups neighbouring bins in the full,
+    // centered spectrum, including when it is the half-packed axis.
+    const int64_t axis = d + 2 - rank;
+    Value n = sizes[axis];
+    if (axis == d)
+      n = b.create<arith::AddIOp>(loc, n, n);
+    auto groups = getValueOrCreateConstantIndexOp(
+        b, loc, tensor::getMixedSize(b, loc, weights, 1));
+    serves = b.create<arith::DivUIOp>(loc, n, groups);
+  }
   Value init = b.create<tensor::EmptyOp>(loc, x.sizes, elem);
   SmallVector<utils::IteratorType> parallel(d + 1,
                                             utils::IteratorType::parallel);
@@ -1987,8 +2000,8 @@ Data compactFilter(OpBuilder &b, Location loc, ArrayRef<Value> order, Data x,
         };
         auto weight = [&](bool high, bool reflected) {
           SmallVector<Value> indices;
-          for (int j = 0; j < type.getRank(); ++j) {
-            int i = d + 1 - type.getRank() + j;
+          for (int j = 0; j < rank; ++j) {
+            int i = d + 1 - rank + j;
             Value a = at[i], n = sizes[i];
             if (i == d) {
               if (high)
@@ -2003,11 +2016,19 @@ Data compactFilter(OpBuilder &b, Location loc, ArrayRef<Value> order, Data x,
                 a = nb.create<arith::RemUIOp>(l, add(a, half), n);
               }
             }
+            if (serves && j == 1)
+              a = nb.create<arith::DivUIOp>(l, a, serves);
             indices.push_back(type.getDimSize(j) == 1 ? zero : a);
           }
-          Value w = nb.create<tensor::ExtractOp>(l, weights, indices);
-          return emitProduct(nb, l, w, complex(math.cst(0.25), math.cst(0)),
-                             elem, reflected != back[2]);
+          auto part = [&](int k) -> Value {
+            SmallVector<Value> pos(indices);
+            if (diag.getPairs())
+              pos.push_back(nb.create<arith::ConstantIndexOp>(l, k));
+            return nb.create<tensor::ExtractOp>(l, weights, pos);
+          };
+          return emitProduct(nb, l, part(0), complex(math.cst(0.25), math.cst(0)),
+                             elem, reflected != back[2],
+                             diag.getPairs() ? part(1) : Value());
         };
         Value a = sum(weight(false, false), weight(false, true));
         Value z = sum(weight(true, false), weight(true, true));
