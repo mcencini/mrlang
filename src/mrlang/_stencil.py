@@ -7,6 +7,7 @@ import contextlib
 import ctypes
 import functools
 import itertools
+import math
 import operator
 from collections.abc import Callable, Sequence
 from contextvars import ContextVar
@@ -70,6 +71,14 @@ def on_one(*tensors) -> bool:
     return device.type in _KINDS and all(
         t.device == device and t.layout == torch.strided for t in tensors
     )
+
+
+def _for_card(spec):
+    """Refuse what a card's kernel of this form could not do."""
+    shapes = spec.shape, spec.weight_shape, *spec.factor_shapes
+    if max(map(math.prod, shapes)) >= _ON_CARD:
+        raise ValueError("a card's stencil takes fewer than 2**32 numbers")
+    _written_out(spec.response)
 
 
 def _written_out(response):
@@ -232,10 +241,6 @@ def stencil(
             raise ValueError("give one spatial factor offset per term")
         fields.append(z)
         blocks.append(extra)
-    if kind == "cuda":
-        if max(t.numel() for t in (field, weights, *fields)) >= _ON_CARD:
-            raise ValueError("a card's stencil takes fewer than 2**32 numbers")
-        _written_out(response)
     spec = _Spec(
         shape,
         field.dtype,
@@ -253,6 +258,8 @@ def stencil(
         tuple(channels_by_factor),
         kind=kind,
     )
+    if kind == "cuda":
+        _for_card(spec)
     slots = (None, weights, field) if adjoint else (field, weights, None)
     slots = (*slots, *fields)
     if fw._current_level >= 0:
