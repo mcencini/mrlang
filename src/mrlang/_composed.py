@@ -1755,12 +1755,40 @@ def told(op: LinearOperator, device: torch.device, *, observe=None) -> dict:
     }
 
 
-def alone(f: LinearOperator, device: torch.device, dtype) -> Composed | None:
+def alone(f: LinearOperator, device: torch.device, dtype) -> LinearOperator | None:
     """A factor that has no kernel of its own, as a pass: a matrix across any images."""
     if dtype != torch.complex64 or os.environ.get("MRLANG_COMPOSED") == "0":
         return None
     found = composed(f, device)
-    return found if isinstance(found, Composed) else None
+    if isinstance(found, Composed):
+        return found
+
+    # A transform that cannot fit a single grid. Each native step sees
+    # contiguous storage through its own view. In particular construct any
+    # centering phases on that view, never on a flattened transform axis.
+    from ._linop import _simplest
+    from ._shape import Reshape
+
+    inverse = isinstance(f, _Adjoint)
+    fft = f.op if inverse else f
+    if (
+        type(fft) is not FFT
+        or len(fft.ishape) - fft.axes[0] <= 3
+        or min(fft.ishape) <= 0
+    ):
+        return None
+    inverse ^= fft._forward is not None
+    stages = _call.extension().transform_stages(fft.ishape, fft.axes)
+    parts = []
+    for shape, axes in reversed(stages) if inverse else stages:
+        transform = FFT(shape, axes, centered=fft.centered, inverse=inverse)
+        view = Reshape(shape, fft.ishape)
+        original = _simplest([view.H, transform, view], simple=True)
+        part = _bound(original, _told_of(transform, device), None)
+        if isinstance(part, str):
+            return None
+        parts.append(part)
+    return _simplest(parts[::-1], simple=True)
 
 
 def missing(f: LinearOperator, why: str) -> Exception:
@@ -1816,7 +1844,11 @@ def composed(
 ) -> Composed | str:
     """``op`` as passes on ``device``, or why there are none.  ``way``: one of ``ways``,
     or why not; nothing takes its place."""
-    told = _told_of(op, device)
+    return _bound(op, _told_of(op, device), way)
+
+
+def _bound(op: LinearOperator, told, way: str | None) -> Composed | str:
+    """Bind the flat pass descriptors to the operator with its public shapes."""
     if isinstance(told, str):
         return told
     lib, given, count, held = told
