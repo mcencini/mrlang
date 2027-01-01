@@ -1,0 +1,9 @@
+test_stencil.py on d1aaec6e, MRLANG_JIT=1, on the card:
+................                                                         [100%]
+=============================== warnings summary ===============================
+src/tests/test_stencil.py::test_stencil[dtype0-weights0-True]
+  venv/lib/python3.10/site-packages/torch/jit/_script.py:1491: FutureWarning: `torch.jit.script` is deprecated. Please switch to `torch.compile` or `torch.export`.
+    warnings.warn(
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+16 passed, 1 warning in 10.48s
