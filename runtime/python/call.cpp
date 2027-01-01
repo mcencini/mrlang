@@ -1091,6 +1091,9 @@ PyMethodDef functions[] = {
                                        "planes that go through a network together"),
     python<patches_judged>("judged", "judged(left, now, best, known, rate, load): the same four "
                                     "after a way of running patches was timed"),
+    python<training_graphs>("training_graphs", "training_graphs(bytes, iterations, solves, "
+                            "denoiser, card, frames, budget, preview, count, width): "
+                            "held bytes, keep, whole, per-part allowance"),
     python<patches_resumed>("resumed", "resumed(best, known, tried, load): the same four when a "
                                        "call begins after that has ended"),
     answers<mrlang::slabs::fold_volumes>("fold_volumes", "fold_volumes(planes, innermost, "

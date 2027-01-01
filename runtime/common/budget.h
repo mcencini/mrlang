@@ -75,6 +75,45 @@ inline int64_t waiting(double vectors, const std::vector<double> &parts, int64_t
   return count;
 }
 
+/// Graphs of all parts may wait for backward, or each part must run again.
+/// A negative allowance leaves the denoiser's setting unchanged.
+struct Graphs {
+  int64_t held;
+  bool keep, whole;
+  int64_t allowance;
+};
+
+/// Rule out a whole-image gradient before asking a device for free memory.
+/// A solve saves its work arrays in parts, unless a denoiser's records
+/// dominate. Independent frames save products even when all graphs fit.
+inline bool consider_whole(bool solves, bool denoiser, bool card, bool frames) {
+  return card && !frames && (!solves || denoiser);
+}
+
+/// A learned iteration keeps seven images with a linear solve, four
+/// otherwise. With an automatic budget, leave seven eighths for the
+/// operator and its workspaces. This is the existing training estimate,
+/// not an upper bound on the activations of an arbitrary network.
+inline Graphs training(int64_t bytes, int64_t iterations, bool solves, bool denoiser,
+                       bool card, bool frames, int64_t room, bool automatic,
+                       int64_t count, int64_t width) {
+  if (bytes < 0 || iterations <= 0 || count <= 0 || width <= 0 || width > count)
+    throw std::invalid_argument("invalid learned iteration or slab size");
+  const int64_t images = solves ? 7 : 4;
+  if (bytes > INT64_MAX / iterations / images)
+    throw std::overflow_error("learned iteration byte count");
+  const int64_t step = bytes * iterations, held = step * images;
+  const bool keep = held <= (automatic ? room / 8 : room);
+  const bool whole = consider_whole(solves, denoiser, card, frames) && keep;
+  const int64_t parts = 1 + (count - 1) / width;
+  int64_t allowance = -1;
+  if (keep && !automatic)
+    allowance = (room - held) / parts;
+  else if (!keep && automatic)
+    allowance = step;
+  return {held, keep, whole, allowance};
+}
+
 /// How many of the `patches` of a network's call stay recorded for its gradient, the
 /// `later` ones of the calls to come first: the backward pass begins with those and gives
 /// their memory back, so that what has to run again later finds it free.  All cost the

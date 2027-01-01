@@ -16,7 +16,7 @@ import torch
 from torch import nn
 from torch.utils.checkpoint import checkpoint
 
-from . import _items, _parts, _stream, _turns
+from . import _call, _items, _parts, _stream, _turns
 from ._autograd import apart
 from ._batch import Batch, together
 from ._blocks import ADMMBlock, ProximalBlock, _silent, read_once
@@ -254,31 +254,43 @@ class Unrolled(nn.Module):
 
     _solves = False  # so many steps, of the size they were trained with
 
-    #: Images an iteration keeps for its gradient, with a linear solve or without, and
-    #: the part of the budget they may take where nobody says how much.
-    _HELD, _MODEST = {True: 7, False: 4}, 8
-
     def _keeps(self, parts, few: Unrolled) -> bool:
         """Whether the graphs of all ``parts`` wait for the gradient, and are not made
         by a second run, which costs up to a half more time.  ``few`` is this network
         for one part."""
-        held, keeps = self._waiting(parts)
-        # What a network may keep inside, of which there is one part at a time or all.
-        if keeps and self.memory is not None:
-            few.memory = (self.memory - held) // len(parts.starts())
-        elif not keeps and self.memory is None:
-            few.memory = self.iterations * parts.b.numel() * parts.b.element_size()
-        return keeps
+        # Recheck available memory after moving the network to its device.
+        _, keep, _, allowance = self._waiting(parts)
+        if allowance >= 0:
+            few.memory = allowance
+        return keep
 
-    def _waiting(self, parts) -> tuple[int, bool]:
-        """Bytes that the graphs of all ``parts`` hold, and whether they may."""
-        room = self.memory
-        if room is None:
-            room = _stream.budget(parts.like.device) // self._MODEST
+    def _waiting(self, parts, *, preview=False) -> tuple[int, bool, bool, int] | None:
+        """Bytes retained, keep graphs, prefer whole, allowance per part.
+        Preview returns None if the split always wins, without a device query."""
+        plan = getattr(_call.extension(), "training_graphs", None)
+        if plan is None:
+            raise RuntimeError(
+                "rebuild the call extension for learned iteration planning"
+            )
+        device = parts.like.device
         solves = any(isinstance(block, ADMMBlock) for block in self.blocks)
-        image = parts.b.numel() * parts.b.element_size()
-        held = self._HELD[solves] * self.iterations * image
-        return held, held <= room
+        denoiser = any(
+            hasattr(p, "denoiser")
+            for block in self.blocks
+            for p in getattr(block, "priors", ())
+        )
+        return plan(
+            parts.b.nbytes,
+            self.iterations,
+            solves,
+            denoiser,
+            device.type == "cuda",
+            type(parts) is _items.Items,
+            (lambda: _stream.budget(device)) if self.memory is None else self.memory,
+            preview,
+            1 if preview else parts.count,
+            1 if preview else parts.size,
+        )
 
     def _rather_whole(self, parts) -> bool:
         """Whether a gradient is better taken of the whole image: on a card, where there
@@ -288,12 +300,8 @@ class Unrolled(nn.Module):
         whose graphs wait 142 and 3755, parts run twice 177 and 874. ADMM with total
         variation: 336 and 2499, 331 and 2145, 480 and 816. ADMM with a network over
         planes: 472 and 1578, 540 and 5276, 733 and 1145."""
-        priors = [p for block in self.blocks for p in getattr(block, "priors", ())]
-        solves = any(isinstance(block, ADMMBlock) for block in self.blocks)
-        solves = solves and not any(hasattr(p, "denoiser") for p in priors)
-        card = parts.like.device.type == "cuda"
-        frames = type(parts) is _items.Items  # whose products need more for all
-        return card and not solves and not frames and self._waiting(parts)[1]
+        plan = self._waiting(parts, preview=True)
+        return plan is not None and plan[2]
 
     def _seen(self, few: Unrolled) -> None:
         """``few`` has run."""
