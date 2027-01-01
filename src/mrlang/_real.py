@@ -73,6 +73,8 @@ def halved(
                 made = _layout._in_steps(
                     R.H, _lattice.stand_in(inner, device), R, device=device
                 )
+                if scale is None:
+                    made._inside = inner  # for `_solvers._dropping`
         kept[device, filters] = made
     return kept[device, filters]
 
