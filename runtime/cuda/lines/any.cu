@@ -2716,7 +2716,7 @@ struct Any {
 	}
 #endif
 
-	bool run(size_t which, const compose::Group& given, const cplx* src, cplx* dst, bool adds, cplx* work, const compose::Strip& strip = {}, const Last& last = {}, int64_t alongside = 1, const Few& few = {}) const
+	bool run(size_t which, const compose::Group& given, const cplx* src, cplx* dst, bool adds, cplx* work, const compose::Strip& strip = {}, const Completion& last = {}, int64_t alongside = 1, const Few& few = {}) const
 	{
 		/* Or, of one part, so many passes from this one on (`compose::alongside`). */
 		bool inside = alongside > 1;
@@ -2724,7 +2724,7 @@ struct Any {
 		if (!inside && (given.times > 1) && !compose::detail::doubled(plan, given, which)) {
 
 			for (int64_t t = 0; t < given.times; t++)
-				if (!run(which, { given.first + t * given.items, given.items }, src, dst, adds, work + t * given.items * plan.work, strip, (t + 1 == given.times) ? last : Last{}))
+				if (!run(which, { given.first + t * given.items, given.items }, src, dst, adds, work + t * given.items * plan.work, strip, (t + 1 == given.times) ? last : Completion{}))
 					return false;
 
 			return true;
@@ -2757,7 +2757,7 @@ struct Any {
 
 						const int64_t n = compose::alongside(plan, plan.parts[(size_t)one.first], k, (int64_t)(end - k));
 
-						if (!run(k, one, src, dst, adds, work + i * plan.work, strip, ((i + 1 == given.items) && (k + (size_t)n == end)) ? last : Last{}, n))
+						if (!run(k, one, src, dst, adds, work + i * plan.work, strip, ((i + 1 == given.items) && (k + (size_t)n == end)) ? last : Completion{}, n))
 							return false;
 
 						k += (size_t)n;
@@ -3272,7 +3272,7 @@ struct Any {
 	}
 
 	/* Passes `from` to `to` of a group. */
-	bool run(size_t from, size_t to, const compose::Group& group, const cplx* src, cplx* dst, bool adds, cplx* work, const compose::Strip& strip, const Last& last, bool own = false) const
+	bool run(size_t from, size_t to, const compose::Group& group, const cplx* src, cplx* dst, bool adds, cplx* work, const compose::Strip& strip, const Completion& last, bool own = false) const
 	{
 #ifdef MRLANG_LINES_LIBRARY
 		Expanding::mine().begin();
@@ -3300,7 +3300,7 @@ struct Any {
 			if (!lay_halves(which, (size_t)n, group, work))
 				return false;
 #endif
-			if (!run(which, group, src, dst, adds, work, strip, (which + (size_t)n == plan.parts[(size_t)group.first].passes.size()) ? last : Last{}, n))
+			if (!run(which, group, src, dst, adds, work, strip, (which + (size_t)n == plan.parts[(size_t)group.first].passes.size()) ? last : Completion{}, n))
 				return false;
 
 			which += (size_t)n - 1;
@@ -3310,7 +3310,7 @@ struct Any {
 	}
 
 	/* `own`: this thread's alone. */
-	bool run(const compose::Group& group, const cplx* src, cplx* dst, bool adds, cplx* work, const compose::Strip& strip = {}, const Last& last = {}, bool own = false) const
+	bool run(const compose::Group& group, const cplx* src, cplx* dst, bool adds, cplx* work, const compose::Strip& strip = {}, const Completion& last = {}, bool own = false) const
 	{
 		return run(0, plan.parts[(size_t)group.first].passes.size(), group, src, dst, adds, work, strip, last, own);
 	}
@@ -3579,7 +3579,7 @@ struct Any {
 	/* The planes of an item, a slab after the other: brought together, through the card's cache in
 	 * one launch, and back.  Read where they lie, 32 bytes at a time, they cost an A40 twice the
 	 * time (256^3, 8 coils: 18.4 ms, and 9.8 where they lie together). */
-	bool in_slabs_of(const compose::Planes& planes, int64_t item, mrlang::planes::Slices slices, const Planes& p, Length l0, Length l1, const cplx* src, cplx* dst, bool keep, const Last& last) const
+	bool in_slabs_of(const compose::Planes& planes, int64_t item, mrlang::planes::Slices slices, const Planes& p, Length l0, Length l1, const cplx* src, cplx* dst, bool keep, const Completion& last) const
 	{
 		const auto way = by_lengths(l0, l1, [&](auto l) { return any_planes_laid<decltype(l), 1>(slices); });
 		Slab slab;
@@ -3655,7 +3655,7 @@ struct Any {
 			op.out.plane = (size_t)(slab.out[0] * slab.out[1]);
 			op.out.row = 1;
 
-			if (!planes_go(p, slices, l0, l1, op, op, Beside{ 1, (unsigned)planes.coils }, Answer{ Last{}, answer }) || !end(&out, answer, slab.out))
+			if (!planes_go(p, slices, l0, l1, op, op, Beside{ 1, (unsigned)planes.coils }, Answer{ Completion{}, answer }) || !end(&out, answer, slab.out))
 				return false;
 		}
 
@@ -3732,7 +3732,7 @@ struct Any {
 	/* The three passes of planes in one launch, where they fit a card's cache.  Nothing of the
 	 * plan's own working memory is taken then.  1: done, 0: not this way, -1: a launch after the
 	 * first failed. */
-	int in_planes(const cplx* src, cplx* dst, bool keep, const Last& last) const
+	int in_planes(const cplx* src, cplx* dst, bool keep, const Completion& last) const
 	{
 		Length l0, l1;
 		const auto laid = flat(&l0, &l1);
@@ -3747,7 +3747,7 @@ struct Any {
 		return 1;
 	}
 
-	bool in_planes(const compose::Planes& planes, const mrlang::planes::Slices& laid, Length l0, Length l1, const cplx* src, cplx* dst, bool keep, const Last& last) const
+	bool in_planes(const compose::Planes& planes, const mrlang::planes::Slices& laid, Length l0, Length l1, const cplx* src, cplx* dst, bool keep, const Completion& last) const
 	{
 		const auto part = [&](int64_t item, int64_t coil) -> const compose::Part& {
 
@@ -3794,6 +3794,33 @@ struct Any {
 
 		return (1 == plan.outputs) && !plan.clears && (0 == plan.writes) && (p.out == plan.output) && (0 == p.store.table.many) && (0 == p.load.table.many) && (0 == p.store.row.many)
 			&& (compose::Place::OUTPUT == p.store.array) && (line || ((compose::Pass::SIDE == p.kind) && !p.forward));
+	}
+
+	/* Replacing the input in the last store is stricter than summing there.
+	 * One full image on either side, with the original input still intact.
+	 * The last launch must read its data entirely from intermediate arrays.
+	 * Earlier launches, including earlier groups, precede it on this stream.
+	 * Plane fusion and pass interleaving may re-read the input in that launch. */
+	bool descends(void) const
+	{
+		if (spends || (1 != plan.inputs) || (plan.input != plan.output) || (0 != plan.reads)
+				|| !from.empty() || !onto.empty() || !hold.empty() || (IMAGES == way))
+			return false;
+
+		const compose::Group& group = groups.back();
+
+		if (1 != group.times)
+			return false;
+
+		for (int64_t i = 0; i < group.items; i++) {
+
+			const auto& passes = plan.parts[(size_t)(group.first + i)].passes;
+
+			if ((passes.size() < 2) || (passes.back().load.array < 0))
+				return false;
+		}
+
+		return true;
 	}
 #else
 	/* Transforms of one image along several axes, one after the other with nothing between them:
@@ -5338,10 +5365,13 @@ struct Any {
 			return ran(ok);
 		}
 
-		const Last last;
+		const Completion last;
 #else
-		Ends* const ends = (!keep && sums()) ? ends_for(written()) : nullptr;
-		const Last last = last_of(ends, true, 0);
+		const bool whole = !keep && sums();
+		const bool trial = whole && (nullptr != asked()) && (nullptr != asked()->b) && mrlang_point::trial_on_card();
+		Ends* const step = trial ? descent_for(src, written()) : nullptr;
+		Ends* ends = whole ? ends_for(written()) : nullptr;
+		Completion last = { last_of(ends, true, 0), {} };
 
 		asked() = nullptr;	/* what was not taken is not for the next kernel either */
 #endif
@@ -5359,6 +5389,13 @@ struct Any {
 
 		if (flatly())	/* asked for by its name: nothing takes its place */
 			return ran(false);
+
+		/* Only now is it known that the planes did not run as one launch. */
+		if ((nullptr != step) && (src != dst) && (step->b != dst) && descends()) {
+
+			ends = step;
+			last.down = descent_of(step);
+		}
 #endif
 		cplx* const work = (cplx*)scratch(0, sizeof(cplx) * (size_t)std::max(held(keep), (int64_t)1));
 
@@ -5375,7 +5412,7 @@ struct Any {
 		}
 #endif
 		for (const compose::Group& group : groups)
-			ok = ok && run(group, src, dst, keep, work, {}, (&group == &groups.back()) ? last : Last{});
+			ok = ok && run(group, src, dst, keep, work, {}, (&group == &groups.back()) ? last : Completion{});
 
 #ifndef MRLANG_LINES_LIBRARY
 		if (ok && (nullptr != ends))

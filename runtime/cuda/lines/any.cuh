@@ -351,25 +351,45 @@ struct Nothing {
 
 	MRLANG_DEVICE bool full(cplx&) const { return true; }
 	MRLANG_DEVICE unsigned adds(unsigned own) const { return own; }
-	MRLANG_DEVICE double operator()(const cplx*, cplx&) const { return 0.; }
+	MRLANG_DEVICE double store(cplx* to, cplx v) const { *to = v; return 0.; }
 	MRLANG_DEVICE void total(double, double*, size_t, unsigned, unsigned) const {}
 };
 
-/* The store that makes an answer whole: a solver's sums in it (`Ends`, lines.cuh).  `q`: where
- * the answer begins. */
+/* What the complete output of a pass becomes. The two requests are exclusive.
+ * Keep Unasked kernels independent of both, including their argument sizes. */
+struct Completion {
+
+	Last sums = {};
+	Descent down = {};
+};
+
 struct Ending {
 
-	const Last& last;
+	const Completion& last;
 	cplx* q;
 	bool now;
 
 	MRLANG_DEVICE bool full(cplx&) const { return true; }
 	MRLANG_DEVICE unsigned adds(unsigned own) const { return own; }
-	MRLANG_DEVICE double operator()(const cplx* to, cplx& v) const { return now ? last((size_t)(to - q), v) : 0.; }
+	MRLANG_DEVICE double store(cplx* to, cplx v) const
+	{
+		if (now && (nullptr != last.down.z)) {
+
+			const size_t g = (size_t)(to - q);
+
+			last.down(g, last.down.z[g], v);
+			return 0.;
+		}
+
+		const double sum = now ? last.sums((size_t)(to - q), v) : 0.;
+
+		*to = v;
+		return sum;
+	}
 	MRLANG_DEVICE void total(double sum, double* room, size_t block, unsigned tid, unsigned nthreads) const
 	{
-		if (now)
-			last.total(sum, room, block, tid, nthreads);
+		if (now && (nullptr == last.down.z))
+			last.sums.total(sum, room, block, tid, nthreads);
 	}
 };
 
@@ -409,7 +429,7 @@ struct Keeper {
 		return whole;
 	}
 	MRLANG_DEVICE unsigned adds(unsigned) const { return whole ? before : 0; }
-	MRLANG_DEVICE double operator()(const cplx* to, cplx& v) const { return end(to, v); }
+	MRLANG_DEVICE double store(cplx* to, cplx v) const { return end.store(to, v); }
 	MRLANG_DEVICE void total(double sum, double* room, size_t block, unsigned tid, unsigned nthreads) const { end.total(sum, room, block, tid, nthreads); }
 };
 
@@ -514,10 +534,7 @@ struct AnyLine {
 
 		v = end.adds(out.adds) ? cadd(*to, v) : v;
 
-		const double sum = end(to, v);
-
-		*to = v;
-		return sum;
+		return end.store(to, v);
 	}
 
 	static MRLANG_DEVICE cplx any(const List& w, cplx v, unsigned item, unsigned a, unsigned b, unsigned c) { return w(v, item, a, b, c); }
@@ -1978,10 +1995,11 @@ struct Unasked {
 
 struct Answer {
 
-	Last last;
+	Completion last;
 	cplx* q = nullptr;	/* where the answer begins */
 
-	MRLANG_DEVICE Ending end(unsigned coil, unsigned coils) const { return { last, q, (nullptr != last.p) && (coil + 1 == coils) }; }
+	MRLANG_BOTH bool active() const { return (nullptr != last.sums.p) || (nullptr != last.down.z); }
+	MRLANG_DEVICE Ending end(unsigned coil, unsigned coils) const { return { last, q, active() && (coil + 1 == coils) }; }
 	template <class Op>
 	MRLANG_DEVICE Finishing<Op> in(const Op& op, unsigned coil, unsigned coils) const { return { op, end(coil, coils) }; }
 };
@@ -1998,10 +2016,7 @@ struct Returned {
 	{
 		v = (0 != adds) ? cadd(*to, v) : v;
 
-		const double sum = answer.end(0, 1)(to, v);
-
-		*to = v;
-		return sum;
+		return answer.end(0, 1).store(to, v);
 	}
 	MRLANG_DEVICE void total(double sum, double* room, size_t block, unsigned tid, unsigned nthreads) const { answer.end(0, 1).total(sum, room, block, tid, nthreads); }
 };
@@ -2046,7 +2061,7 @@ struct answers<AnyShear<AX>> : std::true_type {};
 template <class Op, class Go>
 bool by_answer(const Answer& answer, const Go& go)
 {
-	if (nullptr == answer.last.p)
+	if (!answer.active())
 		return go(Unasked{});
 
 	if constexpr (answers<Op>::value)
@@ -2573,8 +2588,7 @@ __global__ __launch_bounds__(MRLANG_PLANE_THREADS, 2) void any_planes_kernel(Pla
 			cplx v = cmul(op.out.all(sum[w.row * T0 + w.col], 0, j, of(s, x), in_row(x)), op.scale);
 
 			v = (0 != op.adds) ? cadd(*to, v) : v;
-			total += end(to, v);
-			*to = v;
+			total += end.store(to, v);
 		}
 
 		MRLANG_SYNC();
@@ -3075,7 +3089,7 @@ bool launch_any_side(const Cube& m, const Many<AnySide>& ops, cudaStream_t strea
 	if constexpr (!FORWARD && (24 == W))
 		return go(answer);
 	else if constexpr (!FORWARD)
-		if (nullptr != answer.last.p)
+		if (answer.active())
 			return go(answer);
 
 	return go(Unasked{});

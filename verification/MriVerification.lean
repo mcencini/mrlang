@@ -14,6 +14,7 @@ import MriVerification.Passes
 import MriVerification.LocalEdges
 import MriVerification.PlanOwnership
 import MriVerification.CacheRelease
+import MriVerification.Incremental
 import MriVerification.StreamLifetime
 import MriVerification.ViewBounds
 import MriVerification.ParallelProducts
@@ -277,6 +278,18 @@ import MriVerification.Slabs
 /-- info: 'MriVerification.CacheRelease.released' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms MriVerification.CacheRelease.released
+
+/-- info: 'MriVerification.Incremental.one' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms MriVerification.Incremental.one
+
+/-- info: 'MriVerification.Incremental.program' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.Incremental.program
+
+/-- info: 'MriVerification.Incremental.geometry' does not depend on any axioms -/
+#guard_msgs in
+#print axioms MriVerification.Incremental.geometry
 
 /-- info: 'MriVerification.StreamLifetime.initialized' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in

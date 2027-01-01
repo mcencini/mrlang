@@ -203,3 +203,89 @@ stream wait/publication/eviction and scoped release (including the existing
 collector-off release tests). Integrate into existing list/planner rather
 than replacing it; compare real cold and incremental CPU and A40 results/
 gradients at different budgets, cold/warm and eviction-thrashing workloads.
+
+## Renewal of a native NUFFT plan (#257)
+
+When a tracked edit rebuilds a NUFFT or its containing product,
+`_origin.renew` first completes the new recipe. Only the numerical
+geometry of a library NUFFT is eligible to survive. No result, tape,
+solver state, changed map, basis, weight, random value or callback is
+replayed from a cache. Candidate lookup stays within the operator being
+renewed and requires the same trajectory object, held throughout the
+comparison. There is no global entry, extra retained plan or data on disk.
+
+* FINUFFT compares the actual immutable float32 coordinates in radians
+  byte for byte under both handles' locks. Shape of the spatial grid,
+  count, tolerance, oversampling, worker count and loaded module must
+  agree. Different views can share a write counter. An edit of just the
+  weights in interleaved storage can therefore trigger renewal yet leave
+  the plan valid. No version or address alone certifies equality.
+* cuFINUFFT also checks the device, batch limit, axis scales and tuning.
+  Only where preparation already makes a private contiguous float32
+  copy are the coordinates compared, as integer bits on the same stream.
+  Borrowed coordinates, a different stream, capture, a changed copy,
+  a transferred plan, or a backend missing the comparison fall back to
+  reconstruction. Device equality can synchronize. Measure that cost.
+* No comparison bypasses a recipe or operates on a learned graph. As for
+  ordinary operators, a write only via NumPy or `.data` need not trigger
+  renewal. Reconstruct the operator after untracked writes. Writers must
+  finish before readers begin. The locks protect native handles, not
+  concurrent edits of user tensors or a Python operator.
+
+The old plan keeps its original owner while being compared. On a hit the
+new description takes a strong reference and drops its unplanned handle.
+On a miss no plan moves. Unrelated owners and in-flight calls retain their
+references. No extra long-lived storage competes with the planner. Renewal
+still prepares a second copy of the coordinates transiently. The internal
+`op._kept["point_updates"]` reports the last comparison reasons and
+coordinate payload bytes, **not** the size of backend-private work arrays.
+There is no speculative admission or eviction policy for previously unused
+plans here.
+
+[Incremental.lean](../../verification/MriVerification/Incremental.lean)
+proves replacement of a pure node and of any topologically ordered list of
+such nodes, with arbitrary repeated reads of prior state. It assumes
+complete keys, a valid previous entry and a deterministic computation for
+each key. Its geometry lemma allows an arbitrary new downstream context.
+The theorem does not prove that the actual comparison supplies a complete
+key, or that a native pointer remains live. The implementation checks
+below exercise those assumptions separately.
+
+```sh
+export PYTHONPATH=$PWD:$PWD/src:$PWD/src/tests MRLANG_JIT=0 MRLANG_WISDOM=0
+python -m pytest -q -rs src/tests/test_point_updates.py
+lean verification/MriVerification/Incremental.lean
+# Use device=cuda on an A40 with rebuilt CUDA modules. Repeat with
+# --contiguous on each command for the borrowed-coordinate control.
+device=cpu
+for budget in '' '--budget 8MiB'; do
+  for policy in '--rebuild' ''; do
+    OMP_NUM_THREADS=1 python -m bench.point_updates --device "$device" --repeat 31 $budget $policy
+  done
+done
+```
+
+The benchmark uses two coils, 128 by 144 and 65,536 samples. It reports
+synchronized wall time including renewal and independent forward checks
+(relative L2 below 3e-5), process high-water RSS through each phase, and
+on CUDA the allocator and sampled device peak above the resident baseline.
+Run on a quiet machine. Check that the private-copy run reuses after weight
+and map edits and misses on trajectory edits. The CUDA tests additionally
+check stream changes and borrowed inputs. Inspect skips to verify the
+updated module was loaded. The tests compare held adjoints, normal calls,
+three CG steps and learned gradients against fresh evaluations on CPU.
+The explicit memory budget controls scratch, not the process RSS.
+
+One shared CPU worker, medians in ms (rebuild / retain). Cold is a single
+first call including startup. RSS is MiB, before independent checks.
+
+| budget | cold | warm | weight | map | trajectory | peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| default | 718 / 580 | 4.86 / 2.99 | 8.99 / 7.50 | 9.01 / 8.84 | 12.10 / 8.17 | 289.0 / 288.7 |
+| 8 MiB | 593 / 751 | 4.33 / 2.80 | 10.19 / 5.71 | 10.10 / 5.82 | 9.01 / 6.33 | 289.2 / 289.4 |
+
+All cold-reference errors were zero. Published comparisons covered 524,288
+coordinate bytes. Both no-change and all-miss timings varied substantially
+under contention, so these numbers establish no speed advantage. This
+covers a single existing plan family. General artifact placement, sequence
+checkpoint selection and A40 performance remain separate requirements.

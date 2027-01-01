@@ -14,6 +14,7 @@
 // `max_batch` bounds how many transforms share one FFT, which is what sets
 // the size of the fine grid.
 
+#include <algorithm>
 #include <cstdint>
 #include <mutex>
 #include <string>
@@ -37,8 +38,18 @@ struct Handle {
   MrlangPlaces places;
   cufinufftf_plan plan = nullptr;
   bool sorted = false;
+  int tuning[MRLANG_NUFFT_TUNES] = {};
   std::mutex lock;
 };
+
+bool same_setup(const Handle *to, const Handle *from) {
+  bool same = to->dim == from->dim && to->count == from->count &&
+              to->tolerance == from->tolerance && to->upsampling == from->upsampling &&
+              to->device == from->device && to->max_batch == from->max_batch;
+  for (int i = 0; i < 3; ++i)
+    same = same && to->modes[i] == from->modes[i];
+  return same;
+}
 
 thread_local std::string last_error;
 
@@ -105,6 +116,20 @@ void mrlang_cuda_nufft_release(void *handle) {
   drop(h);
 }
 
+// Setup part of the renewal check. The owner must also establish that
+// the private device copies of the coordinates agree on their stream.
+__attribute__((visibility("default")))
+int mrlang_cuda_nufft_matches(void *to_handle, void *from_handle) {
+  auto *to = static_cast<Handle *>(to_handle);
+  auto *from = static_cast<Handle *>(from_handle);
+  if (!to || !from || to == from)
+    return 0;
+  std::scoped_lock guard(to->lock, from->lock);
+  return !to->plan && from->sorted && same_setup(to, from) &&
+         std::equal(from->places.turn, from->places.turn + 3, to->places.turn) &&
+         std::equal(from->tuning, from->tuning + MRLANG_NUFFT_TUNES, mrlang_nufft_tuned);
+}
+
 // The plan of `from`, pointed at the samples of `to` and handed to it, so
 // that items taking turns on the card keep one plan instead of freeing and
 // making one at every turn.  As bartorch's side_retarget
@@ -118,12 +143,7 @@ int mrlang_cuda_nufft_take(void *to_handle, void *from_handle, float *room, void
   if (!to || !from || to == from)
     return 0;
   std::scoped_lock guard(to->lock, from->lock);
-  bool same = to->dim == from->dim && to->count == from->count &&
-              to->tolerance == from->tolerance && to->upsampling == from->upsampling &&
-              to->device == from->device && to->max_batch == from->max_batch;
-  for (int i = 0; i < 3; ++i)
-    same = same && to->modes[i] == from->modes[i];
-  if (!same || to->sorted || !from->sorted)
+  if (!same_setup(to, from) || to->sorted || !from->sorted)
     return 0;
   drop(to);
   cufinufftf_plan plan = from->plan;
@@ -133,6 +153,7 @@ int mrlang_cuda_nufft_take(void *to_handle, void *from_handle, float *room, void
     cufinufftf_destroy(plan);
     return 0;
   }
+  std::copy_n(from->tuning, MRLANG_NUFFT_TUNES, to->tuning);
   to->plan = plan;
   to->sorted = true;
   return 1;
@@ -177,6 +198,7 @@ static int make(Handle *h) {
     last_error = "cuFINUFFT could not make a plan (error " + std::to_string(ret) + ")";
     return ret;
   }
+  std::copy_n(mrlang_nufft_tuned, MRLANG_NUFFT_TUNES, h->tuning);
   h->plan = plan;
   return 0;
 }

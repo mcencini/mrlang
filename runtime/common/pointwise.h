@@ -9,6 +9,7 @@
 #define MRLANG_COMMON_POINTWISE_H
 
 #include <cstdint>
+#include <cstdlib>
 #ifndef __CUDACC__
 #include <cmath>
 #endif
@@ -20,6 +21,13 @@
 #endif
 
 namespace mrlang_point {
+
+/// Only the new composed stores and optimized momentum need an explicit
+/// request until their timing on a physical card is known.
+inline bool trial_on_card() {
+  const char *value = std::getenv("MRLANG_STEP_INSIDE");
+  return value && value[0] == '1' && value[1] == '\0';
+}
 
 enum Kind : int32_t {
   NONE = 0,

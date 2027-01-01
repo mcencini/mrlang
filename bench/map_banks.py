@@ -16,9 +16,8 @@ import time
 from contextlib import ExitStack, contextmanager
 from unittest.mock import patch
 
-import torch
-
 import mrlang as mr
+import torch
 from mrlang import _apply, _composed, _gridded, _runtime
 
 _TESTS = str(pathlib.Path(__file__).parents[1] / "src" / "tests")

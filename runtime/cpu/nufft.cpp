@@ -26,6 +26,7 @@
 #include <algorithm>
 #include <complex>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -60,6 +61,20 @@ struct Handle {
   finufftf_plan plan = nullptr; // of both directions and any number of transforms
   std::mutex lock;
 };
+
+bool same_setup(const Handle *to, const Handle *from) {
+  bool same = to->dim == from->dim && to->count == from->count &&
+              to->tolerance == from->tolerance && to->upsampling == from->upsampling &&
+              to->threads == from->threads;
+  for (int i = 0; i < 3; ++i)
+    same = same && to->modes[i] == from->modes[i];
+  return same;
+}
+
+bool same_points(const std::vector<float> &a, const std::vector<float> &b) {
+  return a.size() == b.size() &&
+         (a.empty() || !std::memcmp(a.data(), b.data(), a.size() * sizeof(float)));
+}
 
 thread_local std::string last_error;
 
@@ -459,6 +474,21 @@ int mrlang_cpu_nufft_samples(void *handle, MrlangSamples *to, float *lines) {
 
 // The plan of `from`, pointed at the samples of `to` and handed to it.
 //
+// A renewal can keep the earlier plan only if its actual inputs are
+// unchanged. Compare the immutable native copies, including through writes
+// to the same storage. Unlike take(), this never changes either handle.
+MRLANG_EXPORT
+int mrlang_cpu_nufft_matches(void *to_handle, void *from_handle) {
+  auto *to = static_cast<Handle *>(to_handle);
+  auto *from = static_cast<Handle *>(from_handle);
+  if (!to || !from || to == from)
+    return 0;
+  std::scoped_lock guard(to->lock, from->lock);
+  return !to->plan && from->plan && same_setup(to, from) &&
+         same_points(to->x, from->x) && same_points(to->y, from->y) &&
+         same_points(to->z, from->z);
+}
+
 // As bartorch's side_retarget (src/csrc/substitute/nufft_finufft.c): making a
 // plan is the large allocation, and another trajectory with the same number
 // of samples on the same grid is what a plan is made for, so the points are
@@ -472,12 +502,7 @@ int mrlang_cpu_nufft_take(void *to_handle, void *from_handle) {
   if (!to || !from || to == from)
     return 0;
   std::scoped_lock guard(to->lock, from->lock);
-  bool same = to->dim == from->dim && to->count == from->count &&
-              to->tolerance == from->tolerance && to->upsampling == from->upsampling &&
-              to->threads == from->threads;
-  for (int i = 0; i < 3; ++i)
-    same = same && to->modes[i] == from->modes[i];
-  if (!same || to->plan || !from->plan)
+  if (!same_setup(to, from) || to->plan || !from->plan)
     return 0;
   std::swap(to->plan, from->plan);
   if (point(to->plan, *to) > 1) {
