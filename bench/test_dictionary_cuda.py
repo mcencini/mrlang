@@ -1,11 +1,11 @@
 """Portable replay of tile math plus the identical native checks on a CUDA build."""
 
+import mrlang as mr
 import pytest
 import torch
-
-import mrlang as mr
-from bench.dictionary_cuda import CAP, FORMATS, Screen, arithmetic, contract, padded
 from mrlang import _equation
+
+from bench.dictionary_cuda import CAP, FORMATS, Screen, arithmetic, contract, padded
 
 DEVICES = ["cpu"] + ["cuda"] * torch.cuda.is_available()
 

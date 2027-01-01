@@ -73,9 +73,8 @@ def inspect(dist, temporary):
 
 
 def exercise(device):
-    import torch
-
     import mrlang as mr
+    import torch
 
     g = torch.Generator().manual_seed(151254)
     atoms = torch.randn(513, 32, generator=g, dtype=torch.complex64)
@@ -107,9 +106,8 @@ def exercise(device):
 
 
 def live(dist, artifacts):
-    import torch
-
     import mrlang
+    import torch
     from mrlang import _runtime
 
     cpu = distribution("mrlang")
