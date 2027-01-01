@@ -145,3 +145,24 @@ asymmetric shapes, swapped equal extents, overlapping strides and
 ineligible dependencies. The integrated CPU run passed 834 tests
 with 54 physical-device skips. Use the same command with the CUDA
 libraries and compare complete solves under the criteria above.
+
+## Split execution and derivatives
+
+The native planner now tries legal layouts in order until the prior binds
+or the model selects the whole image. The list supplies the visit order to
+the solve, fit, adjoint and tangent callbacks. The outside loop can be over
+right-hand sides or over slabs if the map binding is shared. Python binds
+tensor views and prior objects and still runs arbitrary user callbacks.
+Use the matching call library. An older extension cannot provide this order.
+
+When the last slab has to start early, only the prefix preceding that
+start belongs to the previous slab. The runtime exposes this count to the
+solve and its derivatives. This prevents a write into a lent initial image
+from changing the last slab's seed. Reverse mode discards duplicate output
+cotangents. Forward mode now saves the primal tensors for JVP separately.
+
+Run `python -m pytest -q src/tests/test_slab_tolerance.py` with the layout
+suite above. All 11 host tests passed, including every width through 31,
+both loop orders, prior rejection, exceptions and both derivatives against
+an unsplit complex polynomial. Check actual device ownership and peak
+memory for overlapping tails on a CUDA build.

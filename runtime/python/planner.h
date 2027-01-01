@@ -86,6 +86,37 @@ PyObject *arrange_places(std::vector<arrange::Product> products, std::vector<arr
     return nullptr;
   return object(arrange::places(products, priors, {terms.begin(), terms.end()}, solve, asked, order));
 }
+PyObject *bind_places(std::vector<arrange::Product> products, std::vector<arrange::Prior> priors,
+                      std::vector<int64_t> terms, arrange::Solve solve, int64_t asked,
+                      int order, PyObject *bind) {
+  if (PyErr_Occurred())
+    return nullptr;
+  for (const auto &p : products) {
+    if (p.order.empty() || p.order.size() > 32 || p.image.size() < 2 ||
+        !mrlang::list::entries(p.image))
+      return none();
+    uint32_t seen = 0;
+    for (int axis : p.order) {
+      if (axis < 0 || size_t(axis) >= p.order.size() || (seen & (1u << axis)))
+        return none();
+      seen |= 1u << axis;
+    }
+  }
+  Ref moved;
+  auto choice = arrange::select_places(
+      products, priors, {terms.begin(), terms.end()}, solve, asked, order,
+      [&](std::size_t k) {
+        Ref axes(object(products[k].order));
+        moved = Ref(axes ? PyObject_CallFunctionObjArgs(bind, axes.get(), nullptr) : nullptr);
+        return moved.get() != Py_None; // null also stops selection, propagating the exception
+      });
+  if (PyErr_Occurred())
+    return nullptr;
+  if (!choice.second)
+    return none();
+  return tuple(choice.first, choice.second, std::move(moved)).release();
+}
+
 PyObject *arrange_fits(arrange::Product product, arrange::Solve solve, int64_t asked, int order) {
   if (PyErr_Occurred())
     return nullptr;

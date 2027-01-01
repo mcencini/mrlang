@@ -62,9 +62,12 @@ def largest(parts, iters: int, noise: Callable, most: float = 0.0) -> float | No
     items = isinstance(parts, _items.Items)
     if items and parts.places is not None:
         found = []
-        for first in parts.starts():
+
+        def step(first, owned, index):
             parts.turn(first)
             found.append(largest(parts.places, iters, noise, most))
+
+        _items.visit(parts, step)
         return max(found)
     if len(parts.flat.image) > 4 or not _fits(parts, "fista"):
         return None
