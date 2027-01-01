@@ -363,7 +363,10 @@ any.cu makes what one of them needs or says why the plan has none:
   coil for each thread, a sum of its own), `passes` (all threads in one pass after the other) and
   `places` (along the last axis that no factor looks along, such as a readout whose pattern is alike
   all along it, a thread brings eight places of image and weights together and takes them through all
-  coils one after the other; the rule is runtime/common/cut.h);
+  coils one after the other; the rule is runtime/common/cut.h). Coil maps from k-space kernels are
+  made there for these places alone: the kernels are first transformed along that axis for the eight
+  places, and each coil's map is made from what is left when its turn comes. Where the arrays of a
+  place fit in the cache of a core, what its passes hand on is not counted as moved;
 - on a card `planes 16` (three passes in one launch, 16 columns of a plane to a block; also 8, 6
   and 4) and `launches 4` (a pass after the other, up to 4 parts at once; also 1, 2 and so on up
   to all of them). Without a number it is the one by the rules of planes.h. By name only what

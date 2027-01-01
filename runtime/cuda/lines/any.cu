@@ -5125,9 +5125,20 @@ struct Any {
 		return false;
 	}
 
-	/* How many a thread takes at once: a line of the cache holds eight entries, and every thread
-	 * gets some. */
-	int64_t at_a_time(void) const { return std::min((int64_t)8, (around[1] + threads_of() - 1) / threads_of()); }
+	/* How many a thread takes at once: a line of the cache holds eight entries, so as many where
+	 * those of neighbours share one, and every thread gets some. */
+	int64_t at_a_time(void) const
+	{
+		const auto close = [](const compose::Cut::Move& m) { return (0 != m.entry) && (nullptr == m.by) && (0 != m.step) && (m.step < 64); };
+
+		if ((around[2] >= 8) && std::none_of(one->moves.begin(), one->moves.end(), close))
+			return 1;
+
+		return std::min((int64_t)8, (around[1] + threads_of() - 1) / threads_of());
+	}
+
+	/* Whether the image of a place is in one piece, and read and written where it lies. */
+	bool in_one(void) const { return 1 == around[0]; }
 
 	/* Entries of an image of one place, up to the border of a line. */
 	int64_t place(void) const { return (around[0] * around[2] + 7) / 8 * 8; }
@@ -5136,7 +5147,7 @@ struct Any {
 	 * lie between those of others. */
 	int64_t room_of_places(void) const
 	{
-		int64_t all = 2 * at_a_time() * place();
+		int64_t all = in_one() ? 0 : 2 * at_a_time() * place();
 
 		for (const compose::Cut::Move& m : one->moves)
 			if (0 != m.entry)
@@ -5166,8 +5177,9 @@ struct Any {
 		over_threads((size_t)((count + some - 1) / some), [&](size_t begin, size_t end) {
 
 			const Lent room((size_t)room_of_places());
-			cplx *const x = room.p, *const y = x + some * size;
-			char* at = (char*)(y + some * size);
+			const bool apart = !in_one();
+			cplx *const x = room.p, *const y = x + (apart ? some * size : 0);
+			char* at = (char*)(y + (apart ? some * size : 0));
 			std::vector<char*> packs;
 			std::vector<const char*> here(one->moves.size());
 			const std::vector<const char*>* const outer = arrays_here();
@@ -5195,7 +5207,7 @@ struct Any {
 					if (const compose::Cut::Move& m = one->moves[k]; (0 != m.entry) && (0 != m.step))
 						m.pack(first, now, packs[k], 0, m.rows());
 
-				for (int64_t b = 0; b < before; b++)
+				for (int64_t b = 0; apart && (b < before); b++)
 					for (int64_t p = 0; p < now; p++)
 						std::copy_n(src + (b * count + first + p) * behind, behind, x + p * size + b * behind);
 
@@ -5211,11 +5223,13 @@ struct Any {
 					Expanding::alone() = ++Expanding::runs();
 					Expanding::within() = outer_run;
 
-					if (0 != one->run(x + p * size, y + p * size, false))
+					const int64_t there = (first + p) * behind;
+
+					if (0 != (apart ? one->run(x + p * size, y + p * size, false) : one->run(src + there, dst + there, keep)))
 						ok = false;
 				}
 
-				for (int64_t b = 0; b < before; b++)
+				for (int64_t b = 0; apart && (b < before); b++)
 					for (int64_t p = 0; p < now; p++)
 						put(dst + (b * count + first + p) * behind, y + p * size + b * behind, behind, keep);
 			}
@@ -5665,7 +5679,10 @@ static void said(const Any& any, int64_t* found)
 	if (any.one) {
 
 		found[1] = (int64_t)compose::detail::passes_of(any.one->plan);
-		found[4] = any.around[1] * compose::moved(any.one->plan);
+		/* What lies between the passes of a place stays in the cache of a core that has room for it. */
+		const int64_t beside = 8 * (any.room_of_places() + any.one->held());
+
+		found[4] = any.around[1] * compose::moved(any.one->plan, beside <= mrlang::core_cache());
 	}
 #else
 	if (Any::PLANES == any.taken()) {	/* all that lies between the passes stays in the cache */

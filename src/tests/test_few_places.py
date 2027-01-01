@@ -94,20 +94,36 @@ def test_places_of_slices_excited_together(grid):
 
 @pytest.mark.parametrize("seed", range(40))
 @pytest.mark.parametrize("threads", [1, 3])
-def test_the_way_through_a_product_by_places(seed, threads):
+@pytest.mark.parametrize("kernels", [False, True])
+def test_the_way_through_a_product_by_places(seed, threads, kernels, monkeypatch):
     """``places`` of any.cu, into an array and on top of what it holds."""
-    op, x, _, _ = _swapped(seed)
+    monkeypatch.setattr(_composed, "WHOLE_MAPS", 0)
+    op, x, _, _ = _swapped(seed, kernels)
     before = torch.get_num_threads()
     torch.set_num_threads(threads)
     try:
         way = _composed.composed(op, CPU, _by_places(op))
         assert isinstance(way, _composed.Composed), way
-        want, onto = op.H(x), torch.ones_like(x)
+        want = op.H(x)
+        there = want.flip(0)  # as large as the answer, or the sum rounds it away
+        onto = there.clone()
         assert _rel(way._apply_native(x), want) < 1e-5
         way._apply_native(x, onto, add=True)
-        assert _rel(onto - 1, want) < 1e-5
+        assert _rel(onto - there, want) < 1e-5
     finally:
         torch.set_num_threads(before)
+
+
+def test_what_stays_in_a_cache_is_not_counted_as_moved():
+    """Between the passes of a small place nothing goes to memory, so a trial that has
+    time for some ways only comes to this one early."""
+    shape = (16, 24, 20)
+    C = mr.CoilKernels(_complex((3, 4, 4, 4), torch.Generator()), shape)
+    F = FFT(C.oshape, axes=(-3, -2, -1))
+    op = (Diagonal(torch.rand(1, *shape[1:]), F.oshape) @ F @ C).N
+    ways = _composed.ways(op, CPU, lacking=False)
+    strips = _by_places(op).replace("places", "strips")
+    assert ways[_by_places(op)].moved < ways[strips].moved
 
 
 def _by_places(op) -> str:
