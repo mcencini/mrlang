@@ -184,3 +184,53 @@ def test_cartesian_basis_below_minimum_rechecks_retained_launch(
                 selected = op._kept.get(("composed", x.device))
                 assert selected is not None and 8 * selected.work <= left
     run()
+
+
+@pytest.mark.parametrize("planned,count", [(True, 13), (False, 13), (False, 80)])
+def test_gridded_sort_then_one_coil_workspace(monkeypatch, planned, count):
+    """Charge max(sort, grid + samples), never just the larger live view."""
+    from mrlang import _nufft, _runtime
+
+    monkeypatch.setattr(
+        torch.cuda, "current_stream", lambda: SimpleNamespace(cuda_stream=42)
+    )
+    sorted_at, submitted = [], []
+
+    def sort(_, ptr, stream):
+        if ptr:
+            sorted_at.append(ptr)
+        return 0
+
+    plan = SimpleNamespace(
+        device=CPU,
+        handle=None,
+        grid=lambda: ((2, 3, 5), ()),
+        count=count,
+        version=0,
+        places=torch.empty(count, 3),
+        _look=lambda _: (None, False),
+        lib=SimpleNamespace(
+            mrlang_cuda_nufft_planned=lambda _: planned,
+            mrlang_cuda_nufft_plan=sort,
+            mrlang_cuda_nufft_samples=lambda *args: submitted.append(args[-1]) or 1,
+        ),
+    )
+    plan._sorted = lambda *args: _nufft._Points._sorted(plan, *args)
+    for both in (True, False):
+        sorted_at.clear()
+        submitted.clear()
+        need = max(0 if planned else 12 * count, 240 + 8 * count * both)
+        with _runtime.measuring_room(CPU) as peak:
+            with (
+                mr.memory(budget=need - 1),
+                pytest.raises(MemoryError, match=f"{need} bytes"),
+            ):
+                _nufft._Points.between(plan, both)
+            assert not sorted_at and not submitted and peak() == 0
+            with mr.memory(budget=need):
+                told, held = _nufft._Points.between(plan, both)
+            assert peak() == need and submitted == [42]
+            assert len(held) == 1 and held[0].numel() == need
+            assert told.grid == held[0].data_ptr()
+            assert sorted_at == ([] if planned else [told.grid])
+            assert told.between == (told.grid + 240 if both else None)

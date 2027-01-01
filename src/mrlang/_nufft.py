@@ -326,7 +326,10 @@ class _Points:
         fine grid, and the arrays that must live until it is launched.  ``both``: there
         and back, with the samples of one image between."""
         stream = torch.cuda.current_stream().cuda_stream
-        size = 8 * math.prod(self.grid()[0])
+        # Sort, then reuse the same allocation. Both live regions of a round
+        # trip must fit the budget together, including on an already sorted plan.
+        grid = 8 * math.prod(self.grid()[0])
+        size = grid + (8 * self.count if both else 0)
         room = self._sorted(stream, lambda: size)
         if room is None or room.numel() < size:
             room = _runtime.room(size, self.device)
@@ -338,10 +341,7 @@ class _Points:
             return None
         told.grid = room.data_ptr()
         if both:
-            held.append(
-                torch.empty(8 * self.count, dtype=torch.uint8, device=self.device)
-            )
-            told.between = held[-1].data_ptr()
+            told.between = told.grid + grid
         return told, held
 
     def _size(self, how: _Transform) -> int:
