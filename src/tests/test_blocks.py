@@ -1593,13 +1593,23 @@ def test_a_fixed_point_is_found_a_few_places_at_a_time(kind, anderson, monkeypat
     monkeypatch.setattr(
         _parts.InParts, "apply", lambda *how: taken.append(1) or make(*how)
     )
-    found = []
+    found, primal = [], []
     for whole in (False, True):
         model = mr.FixedPoint(block(), 300, 3e-5, anderson=anderson)
         if whole:
             monkeypatch.setattr(_parts, "solved", lambda *_: None)
         given = b.clone().requires_grad_()
         x = model(A.N, given)
+        primal.append(x.detach())
+        if kind == "wavelet":
+            # The derivative is that of the converged point. A small
+            # change in state can still change which coefficients survive
+            # soft thresholding. Refine the state before differentiating,
+            # retaining the original backward tolerance and primal check.
+            del x
+            model.tol = 3e-6
+            x = model(A.N, given)
+            assert rel(primal[-1], x.detach()) < 3e-2
         value = (x * x.conj().roll(3, 1)).real.sum()
         # The point does not depend on how far a step goes.
         idle = "block.step", "block.rho", "block.alpha", "block.sigma", "block.tau"
@@ -1608,7 +1618,8 @@ def test_a_fixed_point_is_found_a_few_places_at_a_time(kind, anderson, monkeypat
         grads = torch.autograd.grad(value, wanted)
         assert model.iterations > 1 and model.backward_iterations
         found.append([x.detach(), *grads])
-    assert len(taken) == 1
+    assert len(taken) == 1 + (kind == "wavelet")
+    assert rel(*primal) < 3e-2
     assert len(found[0]) > 2
     assert max(rel(g, w) for g, w in zip(*found, strict=True)) < 3e-2
 
