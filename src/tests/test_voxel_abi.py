@@ -1,6 +1,7 @@
 """Native single-precision series and checkpoint storage contracts."""
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -86,6 +87,33 @@ def test_program_records_borrowed_arrays_on_its_launch_stream(monkeypatch):
     monkeypatch.setattr(torch.cuda, "current_stream", lambda device: object())
     with pytest.raises(RuntimeError, match="stream"):
         _native.Program.call(program, None, [0] * 4, 2, -1, -2, keep=Borrower())
+
+
+def test_native_steps_record_retained_and_per_run_weights(monkeypatch):
+    stream = object()
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: stream)
+    cached, ephemeral, compiled = (
+        Mock(spec=torch.Tensor, is_cuda=True) for _ in range(3)
+    )
+
+    def words(device, held):
+        held.append(ephemeral)
+        return [0] * (_native.MAX_ARGS + 1), 2
+
+    step = SimpleNamespace(weights=[], made=[cached, 17], words=words, op=None, fn=None)
+    program = SimpleNamespace(
+        device=torch.device("cuda"),
+        steps=[],
+        _kept=[],
+        pool=SimpleNamespace(_kernel_stream=None),
+        _through=lambda *a: None,
+    )
+    _native.Program._kernel(program, step, -1, -2)
+    op = object.__new__(_native._composed.Composed)
+    op._held = [compiled]
+    _native.Program.call(program, None, [0] * 4, 2, -1, -2, keep=(op, None))
+    for weight in (cached, ephemeral, compiled):
+        weight.record_stream.assert_called_once_with(stream)
 
 
 def test_packed_history_layout_and_conjugate():

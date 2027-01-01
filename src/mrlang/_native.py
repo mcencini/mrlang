@@ -693,11 +693,19 @@ class Program:
         if lines is not None and step.fleeting:
             self._through(op, x, y, "has a weight written out for each run")
             return
+        first = len(self._kept)
         scattered = _scattered(step, self._kept)
         moves = scattered and _moves(step, *scattered)
         if moves is None:  # not a place at a time: a scattered weight is copied
             scattered = None
         words, slot = scattered or step.words(self.device, self._kept)
+        if self.device.type == "cuda":
+            # Cached memrefs retain their arrays in step.made, scattered and
+            # ephemeral ones in this program. Neither belongs to the pool.
+            stream = torch.cuda.current_stream(self.device)
+            for weight in itertools.chain(step.made or (), self._kept[first:]):
+                if isinstance(weight, torch.Tensor) and weight.is_cuda:
+                    weight.record_stream(stream)
         if len(words) > MAX_ARGS:
             self._through(op, x, y, "takes too many arrays")
             return
@@ -760,6 +768,10 @@ class Program:
             for owner in keep if isinstance(keep, tuple) else (keep,):
                 if hasattr(type(owner), "_record_stream"):
                     owner._record_stream(stream)
+                elif isinstance(owner, _composed.Composed):
+                    for weight in owner._held:
+                        if isinstance(weight, torch.Tensor) and weight.is_cuda:
+                            weight.record_stream(stream)
         packed = (ctypes.c_int64 * len(words))(*words)
         self._kept += [packed, fn, keep]
         self.steps.append(
