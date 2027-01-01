@@ -158,9 +158,9 @@ with the largest error 3.6e-7:
 
 They hold two fields (256 MiB at 256³), six steps in one launch only one. The
 formula tells 0.87 times these on average, all between 0.54 and 1.41 times. It
-takes three steps, which is 24 % behind four at 256³: the two are 1 % apart
-by the formula, and nothing times them yet. For 192³ it now prefers tiles of
-96 × 16 × 32 to the measured 96 × 16 × 16. **No card has run those.**
+takes three steps, in tiles of 96 × 16 × 32 at 192³ where 96 × 16 × 16 were
+measured. **No card has run those.** In the measured tiles three steps are
+24 % behind four at 256³.
 `bench/stencil_walk.py` compares images, times and memory on one.
 
 Run `python -m pytest compiler/test/test_stencil_walk.py` for random chains
