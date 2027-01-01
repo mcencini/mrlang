@@ -1329,17 +1329,23 @@ struct Cpu : Passes<Cpu> {
     for (int k = 0; k < 4; ++k)
       n[k] = shape[order[k]], a[k] = from[order[k]], b[k] = into[order[k]];
     cx *const to = static_cast<cx *>(out);
-    const int64_t blocks = (n[3] + LINE - 1) / LINE;
-#pragma omp parallel for num_threads(threads) schedule(static) if (n[0] * n[1] * n[2] * n[3] > PART)
-    for (int64_t i = 0; i < n[0] * n[1]; ++i) {
+    // Where the last two axes are all there is, every thread takes some of the last.
+    const int64_t rows = n[0] * n[1], blocks = (n[3] + LINE - 1) / LINE;
+    const int64_t most = std::max<int64_t>(blocks, 1);
+    const int64_t pieces = rows < threads ? std::min<int64_t>(threads, most) : 1;
+#pragma omp parallel for num_threads(threads) schedule(static) if (rows * n[2] * n[3] > PART)
+    for (int64_t part = 0; part < rows * pieces; ++part) {
+      const int64_t i = part / pieces, piece = part % pieces;
+      const int64_t begin = blocks * piece / pieces, end = blocks * (piece + 1) / pieces;
       const cx *x = in + i / n[1] * a[0] + i % n[1] * a[1];
       cx *y = to + i / n[1] * b[0] + i % n[1] * b[1];
       if (a[3] == 1 && b[3] == 1) {
+        const int64_t lo = begin * LINE, hi = std::min(end * LINE, n[3]);
         for (int64_t j = 0; j < n[2]; ++j)
-          std::memcpy(y + j * b[2], x + j * a[2], n[3] * sizeof(cx));
+          std::memcpy(y + j * b[2] + lo, x + j * a[2] + lo, (hi - lo) * sizeof(cx));
         continue;
       }
-      for (int64_t k = 0; k < blocks; ++k) {
+      for (int64_t k = begin; k < end; ++k) {
         const int64_t lo = k * LINE, hi = std::min(lo + LINE, n[3]);
         for (int64_t j = 0; j < n[2]; ++j)
           for (int64_t l = lo; l < hi; ++l)

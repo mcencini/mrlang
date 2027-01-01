@@ -640,6 +640,12 @@ def test_passes_run_a_place_at_a_time_in_a_solve(storage, kind, monkeypatch):
             priors = P.Wavelet((-2, -1), 0.05)
             return made, mr.fista(made, turned, priors, iters=5, step=0.1)
 
+    def undone():
+        """No trial: on many cores it finds the kernels of the parts faster."""
+        monkeypatch.undo()
+        monkeypatch.setattr(_composed, "_taken", lambda op, passes, device: passes)
+
+    undone()
     monkeypatch.setattr(_runtime, "compiled", lambda op, device: False)
     made, one = solved()
     passes = _composed.chosen(made, CPU, torch.complex64)
@@ -649,7 +655,7 @@ def test_passes_run_a_place_at_a_time_in_a_solve(storage, kind, monkeypatch):
     monkeypatch.setattr(_composed, "_by_places", lambda passes: None)
     limit = 1e-5 if storage is None else 2e-2
     _close(one, solved()[1], limit)
-    monkeypatch.undo()
+    undone()
     _close(one, solved()[1], limit)
 
 

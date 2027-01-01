@@ -167,11 +167,16 @@ def plan(
     device = _stream._device(device)
     inner, real, weight = _layout.about_image(normal)
     flat = _layout._flat(inner) or _layout.several(inner)
-    if flat is None and items:
-        return _items.plan(normal, priors, b, device, applications, vectors, terms)
+    card, found = device.type == "cuda", None
+    # The general passes of a processor go by places too, by a rule of the factors.
+    plain = type(flat) is _layout.Flat and flat.kernels is None
+    if items and (flat is None or (plain and not card)):
+        how = device, applications, vectors, terms, plain
+        few = _items.plan(normal, priors, b, *how)
+        if few is not None or flat is None:
+            return few
     if flat is None:
         return None
-    card, found = device.type == "cuda", None
     here = card and b.device == device
     folds = here and flat.kernels is None and flat.maps.device == device
     folds = folds and _layout.folded(normal, device)
