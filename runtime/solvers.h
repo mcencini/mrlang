@@ -119,7 +119,7 @@ struct Program {
   int64_t count;
   Ends *ends; // null where its last kernel cannot
   // The image is known to be real, and only the real part of a product counts, which
-  // nothing has taken yet: `cg` does.
+  // nothing has taken yet: `cg` does, and `layer` behind a product of its own.
   int32_t is_real;
 };
 

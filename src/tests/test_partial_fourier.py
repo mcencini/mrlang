@@ -632,8 +632,10 @@ def test_admm_solves_for_a_real_image_in_half_the_memory(kind, known, monkeypatc
     maps = torch.randn(3, *shape, dtype=torch.complex64, generator=g)
     mask = (torch.arange(10) % 4 < 2)[None, :, None].float().expand(4, 10, 1)
     turns = torch.polar(torch.ones(shape), torch.rand(shape, generator=g))
-    phase = turns if known else torch.ones(shape) + 0j
-    A = mr.Sense(maps, mask=mask, phase=phase)
+    if known:
+        A = mr.Sense(maps, mask=mask, phase=turns)
+    else:
+        A = mr.Sense(maps, mask=mask) @ mr.RealImage(None, shape)
     N = A.N
     if _real.halved(N, device) is None:
         pytest.skip("the kernels of pairs are not installed")
@@ -648,9 +650,10 @@ def test_admm_solves_for_a_real_image_in_half_the_memory(kind, known, monkeypatc
     if kind == "schedule":
         how["rho"] = [0.5, 0.7, 1.0, 1.4]
     monkeypatch.setenv("MRLANG_PLACES", "0")
-    used, here = [], _solvers._in_pairs
+    used, of, here = [], [], _solvers._in_pairs
 
     def seen(*a):
+        of.append(a[0])
         used.append(here(*a))
         return used[-1]
 
@@ -668,6 +671,8 @@ def test_admm_solves_for_a_real_image_in_half_the_memory(kind, known, monkeypatc
                 m.setattr(_solvers, "_in_pairs", seen)
                 m.setattr(_solvers, "_whole_or_pairs", lambda *_, w=whole: w)
                 got = mr.admm(N, b, priors, x0=x0, **how)
+            # On a card a phase stays apart from the maps, and the image in pairs.
+            whole &= "_inside" in _real.halved(of[-1], device).__dict__
             assert used[-1] is not None
             assert math.prod(used[-1][0].ishape) == (560 if whole else 280)
             assert not got.imag.any()
@@ -684,7 +689,7 @@ def test_priors_that_take_no_pairs_solve_for_a_real_image_whole(kind, monkeypatc
     shape = (16, 16, 16)
     maps = torch.randn(3, *shape, dtype=torch.complex64, generator=g)
     mask = (torch.arange(16) % 4 < 2)[None, :, None].float().expand(16, 16, 1)
-    N = mr.Sense(maps, mask=mask, phase=torch.ones(shape) + 0j).N
+    N = (mr.Sense(maps, mask=mask) @ mr.RealImage(None, shape)).N
     if _real.halved(N, device) is None:
         pytest.skip("the kernels of pairs are not installed")
     b = N(torch.randn(shape, generator=g) + 0j)
@@ -711,6 +716,57 @@ def test_priors_that_take_no_pairs_solve_for_a_real_image_whole(kind, monkeypatc
     assert len(used) == 1 and used[0] is not None
     assert not got.imag.any()
     close(got, want, 1e-3)
+
+
+@pytest.mark.parametrize("step", ["sum", "start", "leap", "tolerance"])
+@pytest.mark.parametrize("kind", ["soft", "positive", "above", "scaled", "variation"])
+def test_fista_drops_the_imaginary_part_in_its_own_step(kind, step, monkeypatch):
+    """As on a card: no pass around the product, nor a mark on the encoding's own."""
+    from mrlang import _real, _solvers
+    from mrlang import priors as P
+
+    device = torch.get_default_device()
+    g = torch.Generator(device).manual_seed(6)
+    shape = (8, 10, 12)
+    maps = torch.randn(3, *shape, dtype=torch.complex64, generator=g)
+    mask = (torch.arange(10) % 4 < 2)[None, :, None].float().expand(8, 10, 1)
+    E = mr.Sense(maps, mask=mask)
+    N = (E @ mr.RealImage(None, shape)).N
+    if _real.halved(N, device) is None:
+        pytest.skip("the kernels of pairs are not installed")
+    b, x0 = (N(torch.randn(shape, generator=g) + 0j) for _ in range(2))
+    other = torch.randn(shape, dtype=torch.complex64, generator=g)
+    before = E.N(other)
+    prior = {
+        "soft": P.L1(0.3),
+        "positive": P.NonNegative(),
+        "above": P.RealAbove(0.1),
+        "scaled": P.L2(0.2),
+        "variation": P.Wavelet((-3, -2, -1), 0.2, randshift=False),
+    }[kind]
+    how = {
+        "sum": {},
+        "start": {"x0": x0},
+        "leap": {"pqr": "optimized"},
+        "tolerance": {"tol": 1e-9, "check": 2},
+    }[step]
+    used, here = [], _solvers._dropping
+
+    def seen(*a):
+        used.append(here(*a))
+        return used[-1]
+
+    monkeypatch.setattr(_solvers, "_dropping", seen)
+    with torch.no_grad():
+        monkeypatch.setattr(_solvers, "PAIRED", ())
+        want = mr.fista(N, b, prior, step=0.05, iters=7, **how)
+        assert not used
+        monkeypatch.setattr(_solvers, "PAIRED", (device.type,))
+        got = mr.fista(N, b, prior, step=0.05, iters=7, **how)
+    assert len(used) == 1 and used[0] is not None
+    assert not got.imag.any()
+    close(got, want, 1e-5)
+    close(E.N(other), before, 1e-6)
 
 
 def test_arrays_go_where_the_data_are_whatever_the_default_device(monkeypatch):
