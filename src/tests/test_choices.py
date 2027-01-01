@@ -1627,3 +1627,21 @@ def test_the_core_of_a_model_s_normal_goes_whole_under_a_budget(monkeypatch):
         got = N(x)
     torch.testing.assert_close(got, want, rtol=1e-4, atol=1e-3)
     assert not any("stage" in k for k in split.cache if isinstance(k, tuple))
+
+
+def test_workspace_is_local_to_a_trial():
+    from concurrent.futures import ThreadPoolExecutor
+
+    with _runtime.measuring_room(HOST) as peak:
+        _runtime.room(17, HOST)
+        with ThreadPoolExecutor(1) as pool:
+            pool.submit(_runtime.room, 180, HOST).result()
+        _runtime.room(230, torch.device("meta"))
+        with pytest.raises(RuntimeError, match="stop"):
+            with _runtime.measuring_room(HOST) as nested:
+                _runtime.room(200, HOST)
+                assert nested() == 200
+                raise RuntimeError("stop")
+        assert peak() == 17
+    with _runtime.measuring_room(HOST) as peak:
+        assert peak() == 0

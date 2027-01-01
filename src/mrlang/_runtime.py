@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import ctypes
 import functools
 import hashlib
@@ -1336,23 +1337,29 @@ def release_scratch(device=None) -> int:
     return freed
 
 
-#: The most bytes that one kernel took from PyTorch to work in, since ``most_room``.
-_ROOM = [0]
+# Trial allocations are local to the current execution context. Other
+# devices, nested trials and unsuccessful calls cannot reset this peak.
+_ROOM = contextvars.ContextVar("kernel_room", default=None)
+
+
+@contextlib.contextmanager
+def measuring_room(device):
+    token = _ROOM.set((device, 0))
+    try:
+        yield lambda: _ROOM.get()[1]
+    finally:
+        _ROOM.reset(token)
 
 
 def room(size: int, device):
-    """Bytes for a kernel to work in, of PyTorch's memory, so that they serve other
-    steps between two launches and are in its counts."""
+    """Allocate temporary storage and charge the active trial after success."""
     import torch
 
-    _ROOM[0] = max(_ROOM[0], size)
-    return torch.empty(size, dtype=torch.uint8, device=device)
-
-
-def most_room() -> int:
-    """The most that one kernel took by ``room`` since this was last asked."""
-    most, _ROOM[0] = _ROOM[0], 0
-    return most
+    out = torch.empty(size, dtype=torch.uint8, device=device)
+    trial = _ROOM.get()
+    if trial is not None and out.device == trial[0] and size > trial[1]:
+        _ROOM.set((out.device, size))
+    return out
 
 
 def line_length(need: int) -> int:

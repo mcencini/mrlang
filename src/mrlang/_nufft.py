@@ -236,6 +236,7 @@ class _Points:
             room = self._sorted(how.stream, lambda: self._size(how))
             size = self._size(how)  # more, now that the samples are counted
             if room is None or room.numel() < size:
+                del room  # release the sort buffer before a larger allocation
                 room = _runtime.room(size, self.device)
             how.room = room.data_ptr()
             if self._apply(self.handle, ctypes.byref(how)):
@@ -373,7 +374,7 @@ class _Points:
         # the peak (12 bytes a sample).
         self.radians = None
         room = max(size(), 4 * self.places.numel())
-        room = torch.empty(room, dtype=torch.uint8, device=self.device)
+        room = _runtime.room(room, self.device)
         plan(room.data_ptr())
         return room
 

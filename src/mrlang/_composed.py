@@ -1117,9 +1117,9 @@ def _own_of(parts: tuple, op: LinearOperator, device: torch.device) -> int:
         return 0
     _apply._run(parts[0], x)  # which may try ways through a part
     _choices._give_back(device)
-    _runtime.most_room()
-    _apply._run(parts[0], x)
-    return _choices._give_back(device) + _runtime.most_room()
+    with _runtime.measuring_room(x.device) as peak:
+        _apply._run(parts[0], x)
+        return _choices._give_back(device) + peak()
 
 
 def case_of(op: LinearOperator) -> tuple:
