@@ -76,7 +76,7 @@ scope is complete.
   review other in-scope trackers independently of #151. A justified negative
   result may close a conditional investigation, not erase a required feature.
   No premature closure, no new roadmap expansion, no redundant experiments.
-- [ ] Prepare executable GPU workloads and exact commands for the four
+- [x] Prepare executable GPU workloads and exact commands for the four
   remaining phase 2 cross-target rows (294.04, 173.04, 173.05, 412.07),
   including reference, tolerance, cold/warm timing, device peaks, provenance
   and failures. Reuse shared CPU checks; leave final #412 cases untouched.
@@ -128,7 +128,7 @@ Physical checks transfer to Claude once the relevant build is available.
 | #290 | [A40 baseline](https://github.com/mcencini/mrlang/issues/290#issuecomment-8258484879) needs the constrained replay with corrected counts (#961), true residuals, state and total peaks. Keep explicit solver locks. |
 | #151, #173, #254, #287, #294, #412 | Implementation and device gates in the matrix and parent decisions below. #590 separately needs AMD and Apple query, build and execution evidence on each backend. |
 | #257 | #993 fixes one invalidation and ownership path. Whole-program dependency tracking, targeted reuse and measured benefit after edits remain open. |
-| #230 | Whole-program sensitivity reuse, nonlinear replica agreement and statistical contracts across composed solves remain open. #881 needs volume variance peaks. |
+| #230 | Reusable sensitivity and full nonlinear fallback passed host controls (#1075). Statistical contracts across composed solves and device validation remain open. #881 needs volume variance peaks. |
 | #258 | Legal partitioning, communication and placement costs, equivalence and scaling on multiple devices. |
 | #283 | End-to-end training graph, memory scheduling and matched loss, gradient and optimizer-state evidence under budgets. |
 | #256, #291 | Selectable recurrence scans and general state integration respectively, with derivatives, event semantics and comparison against direct evolution. |
@@ -228,6 +228,59 @@ Physical checks transfer to Claude once the relevant build is available.
   the pre-proximal carry and six-step FISTA parity at 2e-5. Compare time,
   scratch and registers before enabling the new CUDA stores by default.
 
+- [x] #1071. Coordinate-specific reuse, including mutation and device
+  invalidation. 33 host tests and three device skips. Compare
+  `python -m bench.point_updates --device cuda` with the same command
+  plus `--rebuild` in fresh processes. Require correct changed images,
+  reuse only for identical dependencies and report misses as well as hits.
+- [x] #1072. Native frame grouping, stride checks and local remapping.
+  [834 host tests and 54 skips](step-layout.md). Test the same shapes
+  and peak limits on a card with the matching call library.
+- [x] #1073. Guarded grid submission, owner and budget, masks and
+  signed sizes. Four symbolic and PTX controls, five linked SM80 forms.
+  Run `python -m pytest -q -rs src/tests/test_gridded.py::test_cuda_standalone_sample_pass`
+  with LLVM 18, mrlang-opt, nvcc, g++ and CUDA PyTorch. Require all
+  20 results across two streams within 3e-4 relative of complex128,
+  and exact touch masks. Host checks cannot exercise device races.
+- [x] #1074 and #1076. [Portable outline and AMD commands](schedule-audit.md).
+  The same complex diagonal compiled to gfx90a and gfx1100 and through
+  validated SPIR-V to Metal 2.1. Eight paired backend tests passed.
+  Follow [the Metal build and execution commands](../../bench/metal_image.py)
+  on Apple hardware. Require relative L2 at most 2e-6 and intact tails.
+  Neither offline translation nor LLVM emulation verifies target execution,
+  thread occupancy or the full operator inventory.
+- [x] #1075, #1080 and #1081. [Sensitivity and bounded covariance](uncertainty.md)
+  and [descriptor checks](uncertainty-correspondence.md). 459 host
+  sensitivity tests, four hardware skips. 60 ABI checks, 138 Lean witnesses,
+  506,846 arithmetic comparisons, SM86 compilation and 66 focused planner
+  checks. Eight region means under a 2 MiB advisory target gave identical
+  36 signed covariance entries with two live gradients instead of eight.
+  Added RSS fell from 19 to 9 MiB, time rose from 0.66 to 2.36 s. This
+  target excludes opaque solver storage. Confirm peak and retirement
+  across actual CUDA streams, including the negative controls.
+- [x] #1077. A diagonal between two [half-size transforms](real-filters.md)
+  passed 96 cases on CPU and 96 under CUDA host emulation. Compare the
+  full and compact routes on device before changing production dispatch.
+- [x] #1078–79. The compiler-free catalogue check passed with 30 CPU
+  and eight CUDA libraries installed from split wheels. 24 checkout
+  and 14 isolated installation tests passed. Run
+  `python -I tools/check_precision_cuda.py --distribution` on complete
+  release wheels, then add `--device`. Missing full FFT and NUFFT
+  artifacts invalidate distribution evidence. The subset is insufficient.
+
+For **173.04 and 173.05**, run the numerical replay below as well as the
+device probe and pytest cases. The new runner passed both CPU controls
+cold and warm, using [the original bounds](cpu-numerical-audit.md).
+It reruns the dense transform, trajectory gradient, ridge, source,
+moment, calibration and fixed-point references and fails on skips.
+Keep each JSON line including SHA, library hash, comparisons and peaks.
+Time includes the reference and transfers. Cold means the first suite
+after loading the library. There is no speed threshold for these audits.
+Use the separate allocation trace below for memory outside PyTorch.
+For **294.04** use the [phase response sweep](phase-response.md).
+For **412.07** the development command below remains conditional on
+independent review. No fresh final command is authorized.
+
 Use matching library builds, an otherwise idle A40, and fresh processes.
 The following are fixed development workloads. Do not mix their timings
 with independent acceptance. Record the SHA, package and driver versions,
@@ -236,6 +289,8 @@ target identity, compiler flags and raw JSON per run.
 ```bash
 export PYTHONPATH=$PWD:$PWD/src:$PWD/src/tests
 python -c 'import torch; assert torch.cuda.is_available()'
+python -m bench.numerical_replay transforms --device cuda > transforms.jsonl
+python -m bench.numerical_replay sources --device cuda > sources.jsonl
 python verification/diagnostics/check_turned.py --nvcc nvcc
 python -m verification.diagnostics.check_device_numerics --nvcc nvcc --device
 python -m pytest -q src/tests/test_{async_retirement,cpu_transform_envelope,cpu_moment_reference,keeping}.py
