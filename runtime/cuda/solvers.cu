@@ -25,6 +25,7 @@
 #include "../smooth.h"
 #include "../varpro.h"
 #include "lines/turned.cuh"
+#include "solver_order.cuh"
 #include "swept.cuh"
 
 using namespace mrlang_solvers;
@@ -407,7 +408,9 @@ struct Cuda : Passes<Cuda> {
   }
   static constexpr bool joins(const Program &, int32_t, int32_t) { return false; }
   int spread(const Step &, const void *, void *) { return 1; } // the CPU's
-  void *queue() const { return stream; }
+  template <class F> int ordered(const Step &s, F run) const {
+    return mrlang_order::submit(stream, s.how & DEFAULT_STREAM, run);
+  }
   template <class P, class M> bool through(const Program &, int32_t, P, M, int64_t) {
     return false;
   }
@@ -440,7 +443,9 @@ struct Cuda : Passes<Cuda> {
     s.args[0] = s.args[1] = reinterpret_cast<int64_t>(A.buffers[x]);
     s.args[s.output_slot] = s.args[s.output_slot + 1] = reinterpret_cast<int64_t>(made);
     const auto &lines = *static_cast<const mrlang_lines_call::Lines *>(s.fn);
-    failed |= mrlang_lines_call::run(lines, s.args, s.count, stream, &ends) != 0;
+    failed |= ordered(s, [&](void *on) {
+      return mrlang_lines_call::run(lines, s.args, s.count, on, &ends);
+    }) != 0;
     return ends.done || failed ? STEPPED : PRODUCT;
   }
 
@@ -897,6 +902,7 @@ EXPORT int64_t mrlang_cuda_small(const mrlang_small::Small *s, void *room, int w
 
 #endif
 
+EXPORT int64_t mrlang_cuda_solver_orders_driver(void) { return 1; }
 EXPORT int64_t mrlang_cuda_solver_scalars(void) { return SLOTS * PARTS + NUMBERS; }
 
 EXPORT int64_t mrlang_cuda_solver_reads(void) { return reads; }

@@ -86,7 +86,7 @@ struct Step {
   };
   int64_t size;  // SCALE, ADD: complex entries
   int32_t kind, count, output_slot, in, out;
-  int32_t how; // KERNEL: SPENDS, KEEPS
+  int32_t how; // KERNEL: SPENDS, KEEPS. KERNEL or LINES: DEFAULT_STREAM
   void *plain; // KERNEL: null, or fn is a line kernel, which answers 1 or
                // 4 to what it does not take, and this one runs instead
   // KERNEL: null, or every place along the first axis of the image, `shape`,
@@ -102,7 +102,7 @@ struct Step {
 
 /// The input may be written over, and may be the output; the answer is added to what
 /// the output holds.
-enum How : int32_t { SPENDS = 1, KEEPS = 2 };
+enum How : int32_t { SPENDS = 1, KEEPS = 2, DEFAULT_STREAM = 4 };
 
 constexpr int64_t PLACES = -1;
 
@@ -181,14 +181,15 @@ template <class V> int apply(V &v, const Program &A, int32_t x, int32_t y) {
       s.args[0] = s.args[1] = reinterpret_cast<int64_t>(from);
       int64_t *o = s.args + s.output_slot;
       o[0] = o[1] = reinterpret_cast<int64_t>(to);
-      if (s.kind == LINES) {
-        const auto &lines = *static_cast<const mrlang_lines_call::Lines *>(s.fn);
-        Ends *const ends = A.ends && A.ends->parts ? A.ends : nullptr;
-        if (int bad = mrlang_lines_call::run(lines, s.args, s.count, v.queue(), ends))
-          return bad;
-        break;
-      }
-      if (int bad = s.gather ? v.spread(s, from, to) : launch(s, s.args))
+      int bad = v.ordered(s, [&](void *stream) {
+        if (s.kind == LINES) {
+          const auto &lines = *static_cast<const mrlang_lines_call::Lines *>(s.fn);
+          Ends *const ends = A.ends && A.ends->parts ? A.ends : nullptr;
+          return mrlang_lines_call::run(lines, s.args, s.count, stream, ends);
+        }
+        return s.gather ? v.spread(s, from, to) : launch(s, s.args);
+      });
+      if (bad)
         return bad;
       break;
     }

@@ -123,3 +123,120 @@ def test_side_stream_replay_after_releasing_input_and_weights(monkeypatch, compo
         del scratch
     caller.synchronize()
     torch.testing.assert_close(answer.cpu(), 2 * x * weights + 1, rtol=2e-6, atol=2e-6)
+
+
+def test_solver_marks_only_steps_requiring_the_default_stream(monkeypatch):
+    from mrlang import _native
+
+    queue = SimpleNamespace(cuda_stream=7)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: queue)
+    monkeypatch.setattr(torch.cuda, "device", lambda device: contextlib.nullcontext())
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    library = SimpleNamespace()
+    monkeypatch.setattr(_native, "solver_library", lambda *a: library)
+    pool = SimpleNamespace(dtype=torch.complex64, _kernel_stream=None)
+    plan = SimpleNamespace(pool=pool, device=torch.device("cuda:0"), _kept=[], steps=[])
+
+    def submit(driver):
+        _native.Program.call(plan, None, [0] * 4, 2, -1, -2, driver=driver)
+        return plan.steps[-1].how
+
+    assert submit(False) == 0
+    with pytest.raises(RuntimeError, match="rebuild"):
+        submit(True)
+    library.mrlang_cuda_solver_orders_driver = lambda: 1
+    assert submit(True) == _native.DEFAULT_STREAM
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    with pytest.raises(RuntimeError, match="capture"):
+        submit(True)
+    queue.cuda_stream = 0
+    assert submit(True) == 0
+
+
+def test_native_solver_event_protocol(tmp_path):
+    """Trace device API calls, including errors after a partially submitted kernel."""
+    import pathlib
+    import shutil
+    import subprocess
+
+    cxx = shutil.which("c++") or shutil.which("g++")
+    if cxx is None:
+        pytest.skip("needs a C++ compiler")
+    (tmp_path / "cuda_runtime.h").write_text(
+        """
+#include <cassert>
+#include <string>
+using cudaStream_t = void *;
+using cudaEvent_t = int;
+constexpr int cudaSuccess = 0, cudaEventDisableTiming = 2;
+std::string logbook;
+char fail;
+int action(char c) { logbook += c; return c == fail; }
+int cudaEventCreateWithFlags(int *event, int flags) {
+  assert(flags == cudaEventDisableTiming);
+  *event = 7;
+  return action('C');
+}
+int cudaEventRecord(int event, void *s) {
+  assert(event == 7);
+  return action(s ? 'P' : 'D');
+}
+int cudaStreamWaitEvent(void *s, int event, int flags) {
+  assert(event == 7 && flags == 0);
+  return action(s ? 'F' : 'W');
+}
+int cudaStreamSynchronize(void *s) { assert(!s); return action('S'); }
+int cudaEventDestroy(int event) { assert(event == 7); return action('X'); }
+"""
+    )
+    source = tmp_path / "trace.cpp"
+    source.write_text(
+        """
+#include "solver_order.cuh"
+int main() {
+  using mrlang_order::submit;
+  void *side = &fail;
+  auto launch = [](void *s) { action(s ? 'B' : 'K'); return 3; };
+  assert(submit(nullptr, true, launch) == 3 && logbook == "K");
+  logbook.clear();
+  assert(submit(side, false, launch) == 3 && logbook == "B");
+  logbook.clear();
+  assert(submit(side, true, launch) == 3 && logbook == "CPWKDFX");
+  for (auto c : std::string("CPWDFX")) {
+    fail = c;
+    logbook.clear();
+    assert(submit(side, true, launch) == -2);
+    if (c == 'C' || c == 'P' || c == 'W')
+      assert(logbook.find('K') == std::string::npos);
+    if (c == 'D' || c == 'F') assert(logbook.find("SX") != std::string::npos);
+    if (c != 'C') assert(logbook.back() == 'X');
+  }
+}
+"""
+    )
+    includes = pathlib.Path(__file__).resolve().parents[2] / "runtime" / "cuda"
+    binary = tmp_path / "trace"
+    subprocess.run(
+        [cxx, "-std=c++17", f"-I{tmp_path}", f"-I{includes}", source, "-o", binary],
+        check=True,
+    )
+    subprocess.run([binary], check=True)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a CUDA device")
+def test_side_stream_native_cg(monkeypatch):
+    monkeypatch.setenv("MRLANG_COMPOSED", "0")
+    shape = (23, 37)
+    w = torch.rand(shape, dtype=torch.float32) + 1
+    b = torch.randn(shape, dtype=torch.complex64)
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        normal = mr.Diagonal(w.cuda(), shape)
+        rhs = b.cuda()
+        torch.cuda._sleep(10000000)
+        rhs.mul_(2)
+        result = mr.cg(normal, rhs, lam=0.25, iters=24, tol=1.0e-6)
+    stream.synchronize()
+    torch.testing.assert_close(
+        result.cpu(), 2 * b / (w + 0.25), atol=2.0e-5, rtol=2.0e-5
+    )

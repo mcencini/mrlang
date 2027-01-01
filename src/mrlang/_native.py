@@ -50,7 +50,7 @@ from ._runtime import (
 )
 
 KERNEL, HOST, SCALE, ADD, LINES = range(5)
-SPENDS, KEEPS = 1, 2  # how a kernel runs: `How` in runtime/solvers.h
+SPENDS, KEEPS, DEFAULT_STREAM = 1, 2, 4  # how a kernel runs: `How` in runtime/solvers.h
 APART = 2  # a start in host memory, as in runtime/solvers.h
 INPUT, OUTPUT = -1, -2
 CG_P = 2
@@ -722,7 +722,15 @@ class Program:
         alone = (x, y) == (INPUT, OUTPUT) and self.pool.dtype == torch.complex64
         if lines is not None and not scattered:
             # A generated kernel of a card: the loop starts it as Python does.
-            self.call(ctypes.addressof(lines), words, slot, x, y, keep=step)
+            self.call(
+                ctypes.addressof(lines),
+                words,
+                slot,
+                x,
+                y,
+                keep=step,
+                driver=_call._uses_driver(step.fn),
+            )
             self.steps[-1].kind = LINES
             if alone:
                 self.ends = Ends()
@@ -733,7 +741,15 @@ class Program:
             if alone and getattr(step.fn, "fused", False):
                 self.ends = Ends()
             return
-        self.call(ctypes.cast(step.fn, ctypes.c_void_p), words, slot, x, y, keep=step)
+        self.call(
+            ctypes.cast(step.fn, ctypes.c_void_p),
+            words,
+            slot,
+            x,
+            y,
+            keep=step,
+            driver=True,
+        )
         if scattered:  # read as if it lay in order: brought into it a place at a time
             self._apart(step, moves, True)
 
@@ -752,15 +768,39 @@ class Program:
             last.gather = ctypes.pointer(gather)
 
     def call(
-        self, fn, words: list[int], slot: int, x: int, y: int, keep=None, plain=None
+        self,
+        fn,
+        words: list[int],
+        slot: int,
+        x: int,
+        y: int,
+        keep=None,
+        plain=None,
+        *,
+        driver=False,
     ) -> None:
         """A function called as compiled kernels are: ``words``, of which the
         first two and the two at ``slot`` are filled in with ``x`` and ``y``.
         ``plain`` runs where ``fn`` answers that it does not take the product."""
+        how = 0
         if self.device.type == "cuda":
             # The argument words can embed the stream and raw pointers into
             # arrays owned by an operator rather than the solver's pool.
             stream = torch.cuda.current_stream(self.device)
+            if driver and stream.cuda_stream:
+                with torch.cuda.device(self.device):
+                    if torch.cuda.is_current_stream_capturing():
+                        raise RuntimeError(
+                            "generated driver steps cannot bridge CUDA graph capture"
+                        )
+                if not hasattr(
+                    solver_library("cuda", self.pool.dtype == torch.complex128),
+                    "mrlang_cuda_solver_orders_driver",
+                ):
+                    raise RuntimeError(
+                        "rebuild CUDA solvers for generated steps on side streams"
+                    )
+                how = DEFAULT_STREAM
             if self.pool._kernel_stream is None:
                 self.pool._kernel_stream = stream
             elif self.pool._kernel_stream != stream:
@@ -775,7 +815,7 @@ class Program:
         packed = (ctypes.c_int64 * len(words))(*words)
         self._kept += [packed, fn, keep]
         self.steps.append(
-            Step(fn, packed, (0.0,), 0, KERNEL, len(words), slot, x, y, 0, plain)
+            Step(fn, packed, (0.0,), 0, KERNEL, len(words), slot, x, y, how, plain)
         )
 
     def clear(self, x: int, y: int, shape) -> None:

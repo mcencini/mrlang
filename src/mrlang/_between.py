@@ -643,7 +643,7 @@ class Between:
         """The same as steps of a solver, between its arrays ``x`` and ``u``."""
         for fn, words, slot in self.calls(t, count, gather, factor, apart):
             fn, ends = ctypes.cast(fn, ctypes.c_void_p), (u, x) if gather else (x, u)
-            program.call(fn, words, slot, *ends, keep=self)
+            program.call(fn, words, slot, *ends, keep=self, driver=True)
 
 
 def bits(factor: float) -> int:
