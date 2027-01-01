@@ -580,3 +580,87 @@ def test_gradient_by_what_a_fit_is_made_of_with_a_misfit_left(fit, learned):
     (found,) = torch.autograd.grad(solved(step), step)
     want = (solved(2e-3) - solved(-2e-3)) / 4e-3
     assert float(found) == pytest.approx(float(want), rel=5e-3)
+
+
+def test_opaque_step_ownership_and_terminal():
+    import weakref
+
+    native = _model.extension()
+    if native is None:
+        pytest.skip("needs native call module")
+    seen = []
+
+    def advance(x):
+        if len(seen) > 1:
+            assert seen[-2]() is None
+        y = x + 2
+        seen.append(weakref.ref(y))
+        return y
+
+    x = torch.tensor(1.0)
+    assert native.recurrence(0, x, advance, advance) is x
+    assert native.recurrence(4, x, advance, lambda z: z.square()) == 49
+    assert all(ref() is None for ref in seen)
+    with pytest.raises(ValueError, match="stopped"):
+        native.recurrence(
+            3, x, lambda _: (_ for _ in ()).throw(ValueError("stopped")), advance
+        )
+    assert len(seen) == 3
+
+
+@pytest.mark.parametrize("recorded", [True, False])
+def test_fit_series_direct_output_and_gradient(recorded):
+    import weakref
+
+    x = torch.arange(30.0).reshape(2, 3, 5).transpose(0, 1).requires_grad_()
+    seed = torch.randn(5, generator=torch.Generator().manual_seed(151)).expand_as(x)
+    seen = []
+
+    def solve(y, start, xref):
+        assert xref is None
+        if not recorded and seen:
+            assert seen[-1]() is None
+        value = y.square() + 2 * start
+        seen.append(weakref.ref(value))
+        return value
+
+    with torch.set_grad_enabled(recorded):
+        y = _model._each_fit(solve, (3, 2), x, seed, None)
+    torch.testing.assert_close(y, x.square() + 2 * seed)
+    if recorded:
+        torch.testing.assert_close(torch.autograd.grad(y.sum(), x)[0], 2 * x)
+    else:
+        assert not y.requires_grad
+        assert all(ref() is None for ref in seen)
+
+
+def test_opaque_recurrence_preserves_recorded_last_step():
+    from dataclasses import replace
+
+    # A user-supplied linear solve remains a framework callback. Only
+    # the final transition may retain the graph of its right hand side.
+    shape = (5, 7)
+    a = torch.linspace(0.7, 1.4, 35).view(shape)
+    op = mr.Diagonal(a)
+    x = torch.zeros(shape, dtype=torch.complex64)
+    rhs = torch.randn(
+        shape, dtype=x.dtype, generator=torch.Generator().manual_seed(151)
+    ).requires_grad_()
+    seen = []
+
+    def step(normal, b):
+        seen.append(torch.is_grad_enabled())
+        return 0.125 * b
+
+    result = mr.irgnm(op, rhs, x, iters=4, first=2, inner=step, relax=(4, 0.3))
+    assert seen == [False, False, False, True]
+    block = mr.IRGNMBlock(inner=step, relax=(4, 0.3))
+    state = replace(block.start(_model.as_nonlinear(op), rhs, x, None), k=2)
+    with torch.no_grad():
+        for _ in range(3):
+            state = block(state)
+    ref = block(state).x
+    torch.testing.assert_close(result, ref)
+    for value in (result, ref):
+        (g,) = torch.autograd.grad(value.real.sum(), rhs)
+        torch.testing.assert_close(g, 0.125 * a.to(x.dtype))

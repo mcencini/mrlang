@@ -60,6 +60,7 @@ import MriVerification.StencilShift
 import MriVerification.StencilProducts
 import MriVerification.StencilAccessProducts
 import MriVerification.Slabs
+import MriVerification.SlabExecution
 
 -- Review trusted axioms explicitly in CI. The guarded commands also reject
 -- a changed assumption set (e.g. sorryAx); do not just grep for "sorry".
@@ -943,3 +944,11 @@ import MriVerification.Slabs
 /-- info: 'MriVerification.Slabs.mixes_is_not_restricted' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in
 #print axioms MriVerification.Slabs.mixes_is_not_restricted
+
+/-- info: 'MriVerification.SlabExecution.advance' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.SlabExecution.advance
+
+/-- info: 'MriVerification.SlabExecution.coverage' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.SlabExecution.coverage

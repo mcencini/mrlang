@@ -330,6 +330,15 @@ PyObject *step_forward(Step &step, PyObject *needs, Flags lent, Flags reads) {
   return holder(compiled_type, step.forward(saved, lent, reads)).release();
 }
 
+PyObject *recurrence(int64_t steps, PyObject *initial, PyObject *step, PyObject *last) {
+  if (PyErr_Occurred())
+    return nullptr;
+  auto result = Step::recurrence(steps, Ref::borrowed(initial), [&](const Ref &carry, bool end) {
+    return Ref(PyObject_CallFunctionObjArgs(end ? last : step, carry.get(), nullptr));
+  });
+  return result.release();
+}
+
 PyObject *visit_parts(int64_t count, int64_t width, int64_t copies, bool reuse, PyObject *run) {
   if (PyErr_Occurred())
     return nullptr;
