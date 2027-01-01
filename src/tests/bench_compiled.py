@@ -2,6 +2,7 @@
 ``torch.compile``: milliseconds forward, and forward with the gradient.
 
     python src/tests/bench_compiled.py [cpu|cuda] [patch=32] [profile=1]
+    python src/tests/bench_compiled.py cuda reductions=1 patch=16
 
 ``profile=1`` prints which operations take a card's time instead.  ``torch.compile``
 needs a C++ compiler on the CPU.
@@ -45,7 +46,77 @@ def seen(name: str, run) -> None:
     print(profile.key_averages().table(sort_by=order, row_limit=22, max_name_column_width=70))  # fmt: skip # noqa: E501
 
 
+def reductions(dtype):
+    """Same normalization, local attention and pullback with and without capture."""
+    from mrlang._runtime import network_library
+
+    if network_library(DEVICE) is None:
+        raise RuntimeError("comparison requires the native network library")
+    torch.manual_seed(151)
+    shape = (PATCH, PATCH + 1, PATCH + 2)
+
+    def arg(*size):
+        return torch.randn(*size, device=DEVICE, dtype=dtype, requires_grad=True)
+
+    def block(x, k, v, bias):
+        h = mr.nets.group_norm_silu(x, 4)
+        q = h.movedim(1, -1).unflatten(-1, (2, 8)).movedim(-2, 1)
+        return mr.nets.neighborhood_attention3d(q, k, v, 3, bias)
+
+    args = (
+        arg(1, *shape, 16).movedim(-1, 1),
+        arg(1, 2, *shape, 8),
+        arg(1, 2, *shape, 8),
+        arg(2, 27),
+    )
+    cot = torch.randn_like(args[1])
+    for name, run in (
+        ("eager", block),
+        ("compiled", torch.compile(block, fullgraph=True)),
+    ):
+
+        def step(run=run):
+            out = run(*args)
+            return (out.detach(), *torch.autograd.grad(out, args, cot))
+
+        if DEVICE == "cuda":
+            torch.cuda.synchronize()
+        start = time.perf_counter()
+        values = tuple(t.float().cpu() for t in step())
+        cold = time.perf_counter() - start
+        if name == "eager":
+            reference = values
+        errors = [
+            float((t - r).norm() / r.norm().clamp_min(1e-20))
+            for t, r in zip(values, reference, strict=True)
+        ]
+        if not all(e < (0.03 if dtype == torch.bfloat16 else 1e-4) for e in errors):
+            raise RuntimeError(f"mismatched output or gradient: {errors}")
+        if DEVICE == "cuda":
+            torch.cuda.reset_peak_memory_stats()
+        ms = clock(step, 7)
+        peak = torch.cuda.max_memory_allocated() if DEVICE == "cuda" else None
+        print(
+            name,
+            dtype,
+            shape,
+            "cold_s",
+            cold,
+            "warm_ms",
+            ms,
+            "peak_allocated_bytes",
+            peak,
+            "relative_errors",
+            errors,
+            flush=True,
+        )
+
+
 def main() -> None:
+    if "reductions" in GIVEN:
+        for dtype in (torch.float32, torch.bfloat16):
+            reductions(dtype)
+        return
     warnings.simplefilter("ignore")
     layout = torch.channels_last_3d
     x = torch.randn(1, 2, PATCH, PATCH, PATCH, device=DEVICE).to(memory_format=layout)

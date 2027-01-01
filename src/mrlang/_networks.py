@@ -497,6 +497,10 @@ def group_norm_silu(
         raise ValueError(f"{x.shape[1]} channels do not split into {groups} groups")
     x = x.resolve_neg()
     given = (x, weight, bias, scale, shift, offset)
+    # Expose normalization, affine terms and activation as one graph before
+    # looking up any library or extracting a storage address.
+    if torch.compiler.is_compiling():
+        return _in_torch(*_order(given, groups), eps, silu)
     lib = _library(x)
     forward_mode = fwAD._current_level >= 0 and any(
         t is not None and fwAD.unpack_dual(t).tangent is not None for t in given
@@ -1084,10 +1088,17 @@ def _neighbours(extent, window: int, device) -> torch.Tensor:
 def _attend_in_torch(q, k, v, extent, window, bias, heads):
     index = _neighbours(extent, window, q.device)
     scale = q.shape[-1] ** -0.5
-    logits = torch.einsum("gvc,gvmc->gvm", q.float() * scale, k[:, index].float())
+    if torch.compiler.is_compiling():
+        # Leave indexed reads next to their reductions. A batched GEMM
+        # forces a packed (groups, voxels, window**3, channels) operand.
+        logits = ((q.float() * scale).unsqueeze(-2) * k[:, index].float()).sum(-1)
+    else:
+        logits = torch.einsum("gvc,gvmc->gvm", q.float() * scale, k[:, index].float())
     if bias is not None:
         logits = logits + bias.float().repeat(q.shape[0] // heads, 1)[:, None, :]
     weights = logits.softmax(-1)
+    if torch.compiler.is_compiling():
+        return (weights.unsqueeze(-1) * v[:, index].float()).sum(-2).to(q.dtype)
     return torch.einsum("gvm,gvmc->gvc", weights, v[:, index].float()).to(q.dtype)
 
 
@@ -1166,7 +1177,8 @@ def neighborhood_attention3d(q, k, v, window: int = 5, bias=None) -> torch.Tenso
         raise ValueError(f"bias is (heads, window^3) = ({heads}, {window**3})")
     flat = [t.reshape(n * heads, nz * ny * nx, channels) for t in (q, k, v)]
     compiled = (
-        q.is_cuda
+        not torch.compiler.is_compiling()
+        and q.is_cuda
         and channels in _CHANNELS
         and q.dtype in _ELEMENTS
         and network_library("cuda") is not None

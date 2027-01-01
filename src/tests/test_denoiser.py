@@ -1561,3 +1561,72 @@ def test_potential_does_not_read_half_filters_as_floats():
     assert net._compiled(net.beta)
     net.filters[-1].half()
     assert not net._compiled(net.beta)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_network_reductions_in_one_graph(device, dtype):
+    """Shifted windows, affine terms, channels-last views and their gradients."""
+    if (
+        dtype == torch.bfloat16
+        and device == "cuda"
+        and not torch.cuda.is_bf16_supported()
+    ):
+        pytest.skip("needs BF16")
+
+    def block(x, w, b, scale, shift, offset, k, v, bias):
+        h = mr.nets.group_norm_silu(x, 4, w, b, scale, shift, offset)
+        q = h.movedim(1, -1).unflatten(-1, (2, 8)).movedim(-2, 1)
+        return mr.nets.neighborhood_attention3d(q, k, v, 3, bias)
+
+    gen = torch.Generator().manual_seed(151)
+
+    def arg(*shape, kind=torch.float32):
+        return torch.randn(*shape, generator=gen).to(device, kind).requires_grad_()
+
+    x = arg(2, 3, 5, 4, 16, kind=dtype).movedim(-1, 1)
+    args = (
+        x,
+        arg(16),
+        arg(16),
+        arg(2, 16),
+        arg(1, 16),
+        arg(16),
+        arg(2, 2, 3, 5, 4, 8, kind=dtype),
+        arg(2, 2, 3, 5, 4, 8, kind=dtype),
+        arg(2, 27),
+    )
+    backend = os.getenv("MRLANG_TEST_GRAPH_BACKEND", "aot_eager")
+    graph = torch.compile(block, fullgraph=True, backend=backend)
+    got = graph(*args)
+    assert got.dtype == dtype
+    refs = tuple(a.detach().float().requires_grad_() for a in args)
+    h, w, b, scale, shift, offset, k, v, bias = refs
+    h = F.group_norm(h + offset[:, None, None, None], 4, w, b)
+    h = F.silu(h * (1 + scale[..., None, None, None]) + shift[..., None, None, None])
+    q = h.movedim(1, -1).reshape(2, 3, 5, 4, 2, 8).movedim(-2, 1)
+
+    # Independent sliding windows via unfold, with clamped centre indices.
+    def patches(t):
+        for axis in (2, 3, 4):
+            t = t.unfold(axis, 3, 1)
+            t = t.index_select(
+                axis,
+                (torch.arange(t.size(axis) + 2, device=device) - 1).clamp(
+                    0, t.size(axis) - 1
+                ),
+            )
+        return t.flatten(-3)
+
+    logits = (q.unsqueeze(-1) * patches(k)).sum(-2) / math.sqrt(8)
+    probs = (logits + bias[:, None, None, None, :]).softmax(-1)
+    ref = (patches(v) * probs.unsqueeze(-2)).sum(-1)
+    cot = arg(*ref.shape).detach()
+    error = 0.03 if dtype == torch.bfloat16 else 1e-4
+    assert rel(got.detach().float(), ref.detach()) < error
+    for actual, expected in zip(
+        torch.autograd.grad(got, args, cot.to(dtype)),
+        torch.autograd.grad(ref, refs, cot),
+        strict=True,
+    ):
+        assert rel(actual.float(), expected) < error
