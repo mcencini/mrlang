@@ -1,4 +1,4 @@
-"""Echo reconstruction under fixed coil storage, in a fresh CPU process."""
+"""Echo reconstruction under fixed coil storage, in a fresh CPU or CUDA process."""
 
 import argparse
 import json
@@ -7,8 +7,9 @@ import statistics
 import time
 from unittest.mock import patch
 
-import mrlang as mr
 import torch
+
+import mrlang as mr
 from mrlang import _native, _runtime
 
 KINDS = ("cartesian", "noncartesian", "subspace", "off_resonance")
@@ -16,7 +17,7 @@ SHIFT = 0.06
 
 
 class Scan:
-    def __init__(self, n, kind, snr, seed=294254):
+    def __init__(self, n, kind, snr, seed=294254, *, device="cpu"):
         self.n, self.kind = n, kind
         g = torch.Generator().manual_seed(seed)
         y, x = torch.meshgrid(
@@ -51,9 +52,14 @@ class Scan:
         self.weights = 0.65 + 0.35 * torch.rand(f, n, n, generator=g)
         noise = torch.randn(4, f, n, n, dtype=torch.complex64, generator=g)
         self.noise = noise / noise.norm() / snr
+        # Identical seeded inputs on both backends, including acquisition
+        # noise. Do not initialize a device RNG or change the CPU fixtures.
+        for key, value in vars(self).items():
+            if isinstance(value, torch.Tensor):
+                setattr(self, key, value.to(device))
 
     def calibrate(self, acquire):
-        self.noise = self.noise * acquire(self.signal(torch.zeros(2))).norm()
+        self.noise = self.noise * acquire(self.signal(self.rate.new_zeros(2))).norm()
 
     def signal(self, z):
         rate = self.rate + 4 * z[0]
@@ -97,18 +103,22 @@ class Scan:
         field = torch.angle(x[-1] * x[0].conj()) / (2 * torch.pi * (t[-1] - t[0]))
         return rate, field, ((rate / 25) ** 2 + (field / 8) ** 2).mean()
 
-    def solve(self, z, acquire, op, mode):
+    def solve(self, z, acquire, op, mode, checkpoint_every=None):
         y = acquire(self.signal(z)) + self.noise
         b = op.H(y)
         if mode == "implicit":
+            if checkpoint_every is not None:
+                raise ValueError("only finite solves have checkpoint segments")
             x = mr.cg(op.N, b, lam=SHIFT, iters=80, tol=1e-7, check=1)
         else:
-            x = mr.cg_steps(op.N, b, lam=SHIFT, iters=mode)
+            x = mr.cg_steps(
+                op.N, b, lam=SHIFT, iters=mode, checkpoint_every=checkpoint_every
+            )
         return x, b, self.outputs(x)
 
-    def products(self, acquire, op, mode):
-        z = torch.zeros(2, requires_grad=True)
-        x, b, (r, h, loss) = self.solve(z, acquire, op, mode)
+    def products(self, acquire, op, mode, checkpoint_every=None):
+        z = self.rate.new_zeros(2, requires_grad=True)
+        x, b, (r, h, loss) = self.solve(z, acquire, op, mode, checkpoint_every)
         (grad,) = torch.autograd.grad(loss, z, create_graph=True)
         hess = torch.stack(
             [
@@ -181,7 +191,7 @@ def iterations(scan, acquire, op, result):
     return steps
 
 
-def measure(n, kind, snr, compact, rounds, budget):
+def measure(n, kind, snr, compact, rounds, budget, device="cpu"):
     import resource
 
     if n < 3 or snr <= 0 or rounds < 1:
@@ -191,13 +201,27 @@ def measure(n, kind, snr, compact, rounds, budget):
     def peak():
         return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
 
+    cuda = torch.device(device).type == "cuda"
+    extra = {}
+    if cuda:
+        extra.update(
+            device=torch.cuda.get_device_name(device),
+            capability=torch.cuda.get_device_capability(device),
+            torch=torch.__version__,
+            cuda=torch.version.cuda,
+        )
+        torch.cuda.synchronize(device)
+        torch.cuda.reset_peak_memory_stats(device)
+
     def elapsed(start):
+        if cuda:
+            torch.cuda.synchronize(device)
         return (time.perf_counter_ns() - start) / 1e6
 
     pre = peak()
     with mr.memory(budget):
         start = time.perf_counter_ns()
-        scan = Scan(n, kind, snr)
+        scan = Scan(n, kind, snr, device=device)
         acquire = scan.op(False)
         op = scan.op(compact)
         scan.calibrate(acquire)
@@ -209,13 +233,19 @@ def measure(n, kind, snr, compact, rounds, budget):
             times.append(elapsed(start))
         measured = peak()
         jit = _runtime.jit_compile_count()
-        counts = iterations(scan, acquire, op, result)
+        if cuda:
+            extra.update(
+                peak_allocated=torch.cuda.max_memory_allocated(device),
+                peak_reserved=torch.cuda.max_memory_reserved(device),
+            )
+        # CPU callback replay counts do not measure native CUDA launches.
+        counts = None if cuda else iterations(scan, acquire, op, result)
         x, b, r, h, loss, g, H = result
         residual = rel(op.N(x) + SHIFT * x, b)
         if not residual < 3e-6 or not rel(H, H.T) < 1e-4:
             raise ArithmeticError("residual or Hessian symmetry")
         with torch.no_grad():
-            truth = scan.signal(torch.zeros(2))
+            truth = scan.signal(scan.rate.new_zeros(2))
             y = acquire(truth) + scan.noise
             original = rel(acquire.N(x) + SHIFT * x, acquire.H(y))
         full = scan.products(acquire, acquire, "implicit")
@@ -223,6 +253,28 @@ def measure(n, kind, snr, compact, rounds, budget):
         early = scan.products(acquire, op, 2)
         late = scan.products(acquire, op, 14)
         late_drift = validate(late, result)
+        if cuda:
+            # Measure the same finite solve with and without recomputation.
+            # Report incremental PyTorch allocations, excluding live outputs.
+            for label, interval in (("finite", None), ("checkpoint", 4)):
+                samples, peaks = [], []
+                for _ in range(rounds + 1):
+                    torch.cuda.synchronize(device)
+                    torch.cuda.reset_peak_memory_stats(device)
+                    base = torch.cuda.memory_allocated(device)
+                    start = time.perf_counter_ns()
+                    replay = scan.products(acquire, op, 14, interval)
+                    samples.append(elapsed(start))
+                    peaks.append(torch.cuda.max_memory_allocated(device) - base)
+                    for got, want in zip(replay, late, strict=True):
+                        torch.testing.assert_close(got, want, atol=3e-5, rtol=3e-4)
+                    del got, replay
+                extra[label] = dict(
+                    warm_ms=samples[1:],
+                    peak_bytes=max(peaks[1:]),
+                    median_ms=statistics.median(samples[1:]),
+                )
+            extra["total_jit"] = _runtime.jit_compile_count()
     return dict(
         size=n,
         kind=kind,
@@ -251,11 +303,13 @@ def measure(n, kind, snr, compact, rounds, budget):
         drift=drift,
         early=differences(early, result),
         late=late_drift,
+        **extra,
     )
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
     parser.add_argument("--size", type=int, required=True)
     parser.add_argument("--kind", choices=KINDS, required=True)
     parser.add_argument("--snr", type=int, required=True)
@@ -266,7 +320,13 @@ if __name__ == "__main__":
     print(
         json.dumps(
             measure(
-                opts.size, opts.kind, opts.snr, opts.compact, opts.rounds, opts.budget
+                opts.size,
+                opts.kind,
+                opts.snr,
+                opts.compact,
+                opts.rounds,
+                opts.budget,
+                opts.device,
             ),
             allow_nan=False,
         )

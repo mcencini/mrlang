@@ -2,9 +2,9 @@
 
 import pytest
 import torch
-from mrlang import _runtime
 
 from bench.phase_response import KINDS, SHIFT, Scan, rel, validate
+from mrlang import _runtime
 
 
 def matrix(scan, compact):
@@ -63,13 +63,13 @@ def reference(scan, compact, finite):
     return forward
 
 
-def check_reference(scan, compact, acquire, op, mode):
+def check_reference(scan, compact, acquire, op, mode, candidate):
     forward = reference(scan, compact, mode == 2)
     point = torch.zeros(2, dtype=torch.double)
     expected, _ = forward(point)
     grad = torch.autograd.functional.jacobian(lambda z: forward(z)[1], point)
     H = torch.autograd.functional.hessian(lambda z: forward(z)[1], point)
-    result = scan.products(acquire, op, mode)
+    result = [v.cpu() for v in candidate.products(acquire, op, mode)]
     assert rel(result[0].flatten().cdouble(), expected.flatten()) < 2e-5
     assert rel(result[-2].double(), grad) < 2e-4
     assert rel(result[-1].double(), H) < 3e-4
@@ -92,25 +92,41 @@ def check_reference(scan, compact, acquire, op, mode):
 
 @pytest.mark.parametrize("kind", KINDS)
 @pytest.mark.parametrize("compact", [False, True])
-def test_phase_response(kind, compact):
-    if _runtime.cpu_lines() is None or _runtime.solver_library("cpu") is None:
+@pytest.mark.parametrize(
+    "device", ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]
+)
+def test_phase_response(kind, compact, device):
+    if device == "cpu" and (
+        _runtime.cpu_lines() is None or _runtime.solver_library("cpu") is None
+    ):
         pytest.skip("needs CPU lines and solver libraries")
     scan = Scan(5, kind, 30, seed=173294)
-    acquire, op = scan.op(False), scan.op(compact)
-    scan.calibrate(acquire)
+    candidate = Scan(5, kind, 30, seed=173294, device=device)
+    acquire, op = candidate.op(False), candidate.op(compact)
+    candidate.calibrate(acquire)
+    scan.noise = candidate.noise.detach().cpu()
     a = matrix(scan, compact)
     # An independent random complex cotangent probes the actual adjoint.
     rng = torch.Generator().manual_seed(173295)
     x = torch.randn(op.ishape, dtype=torch.complex64, generator=rng)
     y = torch.randn(op.oshape, dtype=torch.complex64, generator=rng)
-    assert rel(op(x).flatten().cdouble(), a @ x.flatten().cdouble()) < 6e-6
-    assert rel(op.H(y).flatten().cdouble(), a.H @ y.flatten().cdouble()) < 6e-6
-    check_reference(scan, compact, acquire, op, 2)
-    result = check_reference(scan, compact, acquire, op, "implicit")
-    certify_solution(scan, acquire, op, a, result[0], x)
-    finite = scan.products(acquire, op, 14)
+    assert (
+        rel(op(x.to(device)).cpu().flatten().cdouble(), a @ x.flatten().cdouble())
+        < 6e-6
+    )
+    assert (
+        rel(op.H(y.to(device)).cpu().flatten().cdouble(), a.H @ y.flatten().cdouble())
+        < 6e-6
+    )
+    check_reference(scan, compact, acquire, op, 2, candidate)
+    result = check_reference(scan, compact, acquire, op, "implicit", candidate)
+    certify_solution(scan, acquire, op, a, result[0], x, candidate)
+    finite = [v.cpu() for v in candidate.products(acquire, op, 14)]
+    replay = candidate.products(acquire, op, 14, checkpoint_every=4)
+    for got, want in zip(replay, finite, strict=True):
+        torch.testing.assert_close(got.cpu(), want, atol=3e-5, rtol=3e-4)
     assert validate(finite, result)["hessian_rel"] < 1e-4
-    assert rel(result[1], op.N(result[0]) + SHIFT * result[0]) < 2e-6
+    assert rel(result[1], op.N(result[0].to(device)).cpu() + SHIFT * result[0]) < 2e-6
 
 
 def test_refuse_branch_and_magnitude():
@@ -122,7 +138,7 @@ def test_refuse_branch_and_magnitude():
             scan.outputs(echo)
 
 
-def certify_solution(scan, acquire, op, B, x, probe):
+def certify_solution(scan, acquire, op, B, x, probe, candidate):
     """Check the real-pairing solve identities in Sensitivities.lean."""
     A = matrix(scan, False)
     K = B.H @ B + SHIFT * torch.eye(B.shape[1], dtype=B.dtype)
@@ -134,7 +150,7 @@ def certify_solution(scan, acquire, op, B, x, probe):
     d = torch.stack((-4 * t * s, 2j * torch.pi * t * s)).flatten(1).T
     drhs = B.H @ (A @ d)
     # Positive shift bounds the inverse norm. Check the actual reference
-    # matrix and evaluate the residual on CPU output in that same matrix.
+    # matrix and evaluate the residual on the computed output in that same matrix.
     assert torch.linalg.eigvalsh(K).min() > SHIFT
     delta = torch.linalg.solve(K, rhs) - x.flatten().cdouble()
     residual = rhs - K @ x.flatten().cdouble()
@@ -144,10 +160,10 @@ def certify_solution(scan, acquire, op, B, x, probe):
     direct = (torch.linalg.solve(K, drhs).H @ v).real
     pullback = (drhs.H @ torch.linalg.solve(K.H, v)).real
     torch.testing.assert_close(direct, pullback, atol=1e-12, rtol=1e-12)
-    z = torch.zeros(2, requires_grad=True)
-    predicted = scan.solve(z, acquire, op, "implicit")[0]
-    (actual,) = torch.autograd.grad(predicted, z, probe)
-    torch.testing.assert_close(actual.double(), pullback, atol=6e-6, rtol=1e-4)
+    z = candidate.rate.new_zeros(2, requires_grad=True)
+    predicted = candidate.solve(z, acquire, op, "implicit")[0]
+    (actual,) = torch.autograd.grad(predicted, z, probe.to(z.device))
+    torch.testing.assert_close(actual.cpu().double(), pullback, atol=6e-6, rtol=1e-4)
 
 
 def test_sweep_evidence():

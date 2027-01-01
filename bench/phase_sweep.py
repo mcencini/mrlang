@@ -1,9 +1,12 @@
-"""One Linux child per CPU timing and peak. Fork before native kernels load."""
+"""One fresh process per timing and peak. Never fork a CUDA context."""
 
+import argparse
 import itertools
 import json
 import os
 import random
+import subprocess
+import sys
 
 from .phase_response import KINDS, measure
 
@@ -17,7 +20,30 @@ def cases():
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
+    args = parser.parse_args()
     for n, kind, snr, compact, budget in cases():
+        if args.device == "cuda":
+            command = [
+                sys.executable,
+                "-m",
+                "bench.phase_response",
+                "--device",
+                "cuda",
+                "--size",
+                str(n),
+                "--kind",
+                kind,
+                "--snr",
+                str(snr),
+            ]
+            if compact:
+                command.append("--compact")
+            if budget is not None:
+                command.extend(["--budget", str(budget)])
+            subprocess.run(command, check=True)
+            continue
         pid = os.fork()
         if pid == 0:
             row = measure(n, kind, snr, compact, 5, budget)
