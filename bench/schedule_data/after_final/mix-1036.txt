@@ -1,0 +1,41 @@
+Mixed small systems (`mix` of paper/mrm/solvers.py): PR 1036 (30b0ac24) against main 477755b4, A40, one process a run, the two versions in turn, alone on the card. ms a solve, one number a run.
+
+direct ('main10', [9.37, 9.37, 9.36], 'peak MiB', 12.4, 'worst', '9.9e-05') ('pr1036', [2.71, 2.71, 2.72], 'peak MiB', 9.0, 'worst', '9.9e-05')
+auto ('main10', [9.37, 9.37, 9.38], 'peak MiB', 12.4, 'worst', '9.9e-05') ('pr1036', [2.73, 2.73, 2.72], 'peak MiB', 9.0, 'worst', '9.9e-05')
+cg ('main10', [5.11, 5.09, 5.1], 'peak MiB', 9.0, 'worst', '9.9e-05') ('pr1036', [5.06, 5.05, 5.05], 'peak MiB', 9.0, 'worst', '9.9e-05')
+lsqr ('main10', [4.2, 4.19, 4.2], 'peak MiB', 18.0, 'worst', '9.9e-05') ('pr1036', [4.2, 4.19, 4.2], 'peak MiB', 18.0, 'worst', '9.9e-05')
+lsmr ('main10', [3.65, 3.65, 3.64], 'peak MiB', 20.0, 'worst', '9.9e-05') ('pr1036', [3.66, 3.65, 3.65], 'peak MiB', 20.0, 'worst', '9.9e-05')
+tuned ('main10', [3.68, 3.67, 3.68], 'peak MiB', 20.0, 'worst', '9.9e-05') ('pr1036', [2.77, 2.74, 2.75], 'peak MiB', 9.0, 'worst', '9.9e-05')
+
+All lines of the run:
+
+main10 477755b4136cba004ce62fba5bdbe04902ca920a
+pr1036 30b0ac2417e6caccdde6105d44ef82203a8d4625
+01:54:39
+inactive
+active
+ 01:54:39 up 2 days, 17:46,  2 users,  load average: 1.85, 1.68, 4.39
+== main10 run 1
+mix direct lsmr 143 {'lsqr': 4.2, 'lsmr': 3.6, 'cg': 5.1, 'direct': 9.4, 'auto': 9.4, 'tuned': 3.7} 9.904868784360588e-05
+== pr1036 run 1
+mix direct direct 103 {'lsqr': 4.2, 'lsmr': 3.7, 'cg': 5.1, 'direct': 2.7, 'auto': 2.7, 'tuned': 2.8} 9.904868784360588e-05
+== pr1036 run 2
+mix direct direct 102 {'lsqr': 4.2, 'lsmr': 3.7, 'cg': 5.0, 'direct': 2.7, 'auto': 2.7, 'tuned': 2.7} 9.904868784360588e-05
+== main10 run 2
+mix direct lsmr 143 {'lsqr': 4.2, 'lsmr': 3.7, 'cg': 5.1, 'direct': 9.4, 'auto': 9.4, 'tuned': 3.7} 9.904868784360588e-05
+== main10 run 3
+mix direct lsmr 143 {'lsqr': 4.2, 'lsmr': 3.6, 'cg': 5.1, 'direct': 9.4, 'auto': 9.4, 'tuned': 3.7} 9.904868784360588e-05
+== pr1036 run 3
+mix direct direct 103 {'lsqr': 4.2, 'lsmr': 3.7, 'cg': 5.1, 'direct': 2.7, 'auto': 2.7, 'tuned': 2.8} 9.904868784360588e-05
+direct ('main10', [9.37, 9.37, 9.36], 'peak MiB', 12.4, 'worst', '9.9e-05') ('pr1036', [2.71, 2.71, 2.72], 'peak MiB', 9.0, 'worst', '9.9e-05')
+auto ('main10', [9.37, 9.37, 9.38], 'peak MiB', 12.4, 'worst', '9.9e-05') ('pr1036', [2.73, 2.73, 2.72], 'peak MiB', 9.0, 'worst', '9.9e-05')
+cg ('main10', [5.11, 5.09, 5.1], 'peak MiB', 9.0, 'worst', '9.9e-05') ('pr1036', [5.06, 5.05, 5.05], 'peak MiB', 9.0, 'worst', '9.9e-05')
+lsqr ('main10', [4.2, 4.19, 4.2], 'peak MiB', 18.0, 'worst', '9.9e-05') ('pr1036', [4.2, 4.19, 4.2], 'peak MiB', 18.0, 'worst', '9.9e-05')
+lsmr ('main10', [3.65, 3.65, 3.64], 'peak MiB', 20.0, 'worst', '9.9e-05') ('pr1036', [3.66, 3.65, 3.65], 'peak MiB', 20.0, 'worst', '9.9e-05')
+tuned ('main10', [3.68, 3.67, 3.68], 'peak MiB', 20.0, 'worst', '9.9e-05') ('pr1036', [2.77, 2.74, 2.75], 'peak MiB', 9.0, 'worst', '9.9e-05')
+01:55:08
+== mix_solve: src/tests/test_mix_solve.py | exit 0, 4 s
+============================== 52 passed in 3.50s ==============================
+== least_squares: src/tests/test_least_squares.py | exit 0, 5 s
+============================== 19 passed in 4.23s ==============================
+01:55:17
