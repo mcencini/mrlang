@@ -24,6 +24,68 @@ namespace mrlang::arrange {
 
 using cost::Shape;
 
+/// Cycles of the in-place return of ADMM split components. Validate the
+/// complete permutation before any of the caller's storage is overwritten.
+inline std::vector<Shape> split_cycles(const Shape &source) {
+  std::vector<bool> used(source.size());
+  for (auto k : source) {
+    if (k < 0 || size_t(k) >= source.size() || used[k])
+      return {};
+    used[k] = true;
+  }
+  std::vector<Shape> cycles;
+  for (size_t first = 0; first < source.size(); ++first) {
+    if (!used[first])
+      continue;
+    cycles.emplace_back();
+    for (size_t k = first; used[k]; k = source[k]) {
+      cycles.back().push_back(k);
+      used[k] = false;
+    }
+  }
+  return cycles;
+}
+
+/// Describe the two views for the tiled copy in units of *whole* entries.
+/// Pairing must preserve all byte offsets, including those of padded rows.
+inline std::vector<Shape> square_view(const Shape &shape, const Shape &stride,
+                                      int64_t bytes, int64_t address) {
+  if (shape.size() != stride.size() || (bytes != 2 && bytes != 4 && bytes != 8) ||
+      address <= 0 || address % bytes)
+    return {};
+  Shape axes;
+  bool even = address % (2 * bytes) == 0;
+  for (size_t k = 0; k < shape.size(); ++k) {
+    if (shape[k] <= 0 || stride[k] < 0)
+      return {};
+    if (shape[k] > 1)
+      axes.push_back(k);
+  }
+  if (axes.empty())
+    return {};
+  for (size_t k = 0; k + 1 < axes.size(); ++k)
+    even &= stride[axes[k]] % 2 == 0;
+  bool pair = bytes < 8 && even && shape[axes.back()] == 2 && stride[axes.back()] == 1;
+  if (pair)
+    axes.pop_back();
+  auto width = pair ? 2 * bytes : bytes;
+  if (axes.empty() || axes.size() > 4 || width < 4)
+    return {};
+  Shape size(4, 1), from(4), to(4);
+  int64_t step = 1;
+  for (size_t j = 0; j < axes.size(); ++j) {
+    auto a = axes[axes.size() - 1 - j];
+    size[3 - j] = shape[a];
+    from[3 - j] = stride[a] / (pair ? 2 : 1);
+    to[3 - j] = step;
+    if (shape[a] > std::numeric_limits<int64_t>::max() / width / step)
+      return {};
+    step *= shape[a];
+  }
+  return {size, from, to, {width}};
+}
+
+
 /// Keep the active Fourier shifts of an ordered sequence of affine ramps.
 /// A row has one coefficient per *other* axis (in coordinate order),
 /// then a constant. Half the axis lengths bound the centered coordinates.

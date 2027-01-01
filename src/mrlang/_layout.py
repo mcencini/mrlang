@@ -90,17 +90,15 @@ class Order:
         # In the memory of ``v``, which nobody else reads: an image at a time.
         v = v.contiguous()
         out = v.view(len(at), *(v.shape[1:][a] for a in self._back))
-        left = set(range(len(at)))
-        while left:
-            first = to = min(left)
-            held = self._turn(v[to], self._back, copy=True)
-            while True:
-                left.remove(to)
-                if at[to] == first:
-                    out[to] = held
-                    break
-                out[to] = self._turn(v[at[to]], self._back)
-                to = at[to]
+        cycles = extension().split_cycles(tuple(at))
+        if at and not cycles:
+            raise ValueError("invalid split component permutation")
+        for cycle in cycles:
+            held = self._turn(v[cycle[0]], self._back, copy=True)
+            for to, source in zip(cycle, cycle[1:], strict=False):
+                out[to] = self._turn(v[source], self._back)
+            out[cycle[-1]] = held
+            del held
         return out
 
     def watch(self, monitor: Callable | None) -> Callable | None:
@@ -131,23 +129,23 @@ def contiguous(x: torch.Tensor) -> torch.Tensor:
 
 def by_squares(turned: Callable, x: torch.Tensor, stream) -> torch.Tensor | None:
     """``x`` in one piece by a card's function, or None where it is not for this."""
-    axes = [a for a in range(x.dim()) if x.shape[a] > 1]
-    size = one = x.element_size()
-    if axes and x.shape[axes[-1]] == 2 and x.stride(axes[-1]) == 1 and size < 8:
-        axes, size = axes[:-1], 2 * size  # both parts of a number
-    if not axes or len(axes) > 4 or size not in (4, 8):
+    if x.is_conj() or x.is_neg():
+        return None  # logical values differ from storage
+    view = extension().square_view(x.shape, x.stride(), x.element_size(), x.data_ptr())
+    if not view:
         return None
-    out, table = (
-        torch.empty(x.shape, dtype=x.dtype, device=x.device),
-        ctypes.c_int64 * 4,
+    shape, there, here, (size,) = view
+    out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
+    table = ctypes.c_int64 * 4
+    given = (
+        x.data_ptr(),
+        table(*there),
+        out.data_ptr(),
+        table(*here),
+        table(*shape),
+        size,
+        stream,
     )
-    none = 4 - len(axes)
-    there, here = (
-        table(*([0] * none), *(t.stride(a) * one // size for a in axes))
-        for t in (x, out)
-    )
-    shape = table(*([1] * none), *(x.shape[a] for a in axes))
-    given = x.data_ptr(), there, out.data_ptr(), here, shape, size, stream
     return out if turned(*given) == 0 else None
 
 
