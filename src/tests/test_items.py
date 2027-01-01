@@ -285,6 +285,7 @@ def test_frames_that_share_their_maps_go_as_the_budget_says(prior, monkeypatch):
     N = mr.Sense(cplx(4, 24, 32), mask=mask, basis=(None,)).N
     b = cplx(16, 24, 32)
     sizes = []
+    monkeypatch.delenv("MRLANG_PLACES", raising=False)  # by the rule
     # Without a card: what is asked for, and not the arrays of it.
     monkeypatch.setattr(_stream, "_device", lambda d: torch.device("cuda"))
     monkeypatch.setattr(_items, "Items", lambda *a: sizes.append(a[4]))
@@ -310,6 +311,7 @@ def test_slices_go_a_few_at_a_time_where_a_card_lacks_the_memory(seen, monkeypat
     N = mr.Sense(cplx(4, *s), mask=(torch.rand(24, 1) < 0.5).float()).N
     b = cplx(*s)
     one, made = 8 * b.numel(), []
+    monkeypatch.delenv("MRLANG_PLACES", raising=False)  # by the rule
 
     class Places:  # without a card: what is asked for, and not the arrays of it
         def __init__(self, flat, priors, b, device, size, *_):
