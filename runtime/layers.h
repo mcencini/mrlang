@@ -82,7 +82,7 @@ template <class W, class F> struct StepOf {
   MRLANG_HD cx operator()(int64_t i) const { return then(w(i)); }
 };
 
-inline Leap leaping(const Op &o, void *const *buffers) {
+template <class F> Leap<F> leaping(const Op &o, void *const *buffers, F then) {
   auto in = [&](int k) { return static_cast<const cx *>(buffers[o.in[k]]); };
   return {in(0),
           in(1),
@@ -94,14 +94,17 @@ inline Leap leaping(const Op &o, void *const *buffers) {
           real(o.t),
           real(o.c[0]),
           real(o.c[3]),
-          real(o.c[1])};
+          real(o.c[1]),
+          then};
 }
 
 /// Whether `next` is a proximal step that takes each entry of what the sum `o` made by
 /// itself, in place; and which.
 inline bool stepped(const Op &o, const Op &next, mrlang_point::Any<real> &one) {
-  return next.kind == STEP && o.kind == SUM && o.dual < 0 && next.out == o.out &&
-         next.size == o.size && next.prox->kind != PROX_HOST &&
+  const bool image = (o.kind == SUM && o.dual < 0) ||
+                     (o.kind == LEAP && o.dual >= 0 && o.dual != o.out);
+  return image && next.kind == STEP && next.out == o.out && next.size == o.size &&
+         next.prox->kind != PROX_HOST &&
          pointwise(*next.prox, next.t, o.size, one);
 }
 
@@ -130,9 +133,11 @@ bool fused(V &v, const Op &o, const Op &next, void **buffers,
   if (o.size != next.size)
     return false;
   if (next.kind == LEAP) {
-    Leap s = leaping(next, buffers);
-    s.g = nullptr;
-    return v.through(*o.program, o.in[0], s, &Leap::g, next.size);
+    return v.with(then, [&](auto one) {
+      auto s = leaping(next, buffers, one);
+      s.g = nullptr;
+      return v.through(*o.program, o.in[0], s, &decltype(s)::g, next.size);
+    });
   }
   switch (next.terms) {
   case 2:
@@ -827,7 +832,9 @@ template <class V> int64_t layer(V &v, Layer &f, Rooms &rooms, bool ahead = fals
       summed(Counted(o), buffers, [&](auto s) { v.norm_of(s, slot(o.result), o.size); });
       break;
     case LEAP:
-      v.leap(leaping(o, buffers), o.size);
+      if (steps(i) && rooms.meets(f.ops[++i], buffers))
+        v.flush();
+      v.with(then, [&](auto one) { v.leap(leaping(o, buffers, one), o.size); });
       break;
     case NORM:
       summed(Counted(o), buffers, [&](auto s) { v.norm_of(s, SIZE, o.size); });

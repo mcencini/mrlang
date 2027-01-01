@@ -266,15 +266,17 @@ struct Descend {
 };
 
 /// w = x - step (g - b), then x = of_w w + u + of_x x and u = keep_w w + keep_x x
-struct Leap {
+template <class F> struct Leap {
   static constexpr int In = 0, Out = 0;
   const cx *x, *u, *g, *b;
   cx *made_x, *made_u;
   real step, of_w, of_x, keep_w, keep_x;
+  F then;
   template <class S> MRLANG_HD void operator()(int64_t i, S *) const {
     const cx old = x[i], w = old - step * (g[i] - b[i]);
     const cx made = of_w * w + u[i] + of_x * old;
-    made_x[i] = made;
+    // The momentum keeps the extrapolated value before the proximal step.
+    made_x[i] = then(made);
     made_u[i] = keep_w * w + keep_x * made;
   }
 };
@@ -621,7 +623,7 @@ public:
   void descend(void *z, void *g, void *b, double step, int64_t n) {
     run(Descend{c(z), c(g), c(b), real(step)}, n);
   }
-  void leap(const Leap &l, int64_t n) { run(l, n); }
+  template <class F> void leap(const Leap<F> &l, int64_t n) { run(l, n); }
   void mix(void *x, void *y, double a, double b, int64_t n) {
     run(Mix{c(x), c(y), real(a), real(b)}, n);
   }
