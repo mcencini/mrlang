@@ -32,9 +32,16 @@ struct Cut {
     /// packed are the numbers of a place, for the matrices along the other axes.
     const char *by = nullptr;
     int64_t many = 0, apart = 0;
+    /// Made in full when they are packed: by `rest` from those numbers, `n` of them an image.
+    Kernel rest;
+    Triple n{};
+    bool whole() const { return n[0] > 0; }
+    int64_t image() const { return whole() ? 8 * n[0] * n[1] * n[2] : bytes(); }
+    int64_t images() const { return whole() ? bytes() / (8 * rest.m[0] * rest.m[1] * rest.m[2]) : 1; }
     bool alike(const Move &o) const {
       return data == o.data && step == o.step && entry == o.entry && shape == o.shape &&
-             far == o.far && by == o.by && many == o.many && apart == o.apart;
+             far == o.far && by == o.by && many == o.many && apart == o.apart &&
+             rest == o.rest && n == o.n;
     }
     int64_t bytes() const { ///< of a place
       int64_t n = entry;
@@ -45,7 +52,7 @@ struct Cut {
     /// Lines along the last axis, which are packed each by itself.
     int64_t rows() const { return bytes() / (entry * shape.back()); }
     /// Bytes from the weights of one place to those of the next, where a run reads them.
-    int64_t next() const { return entry && step ? bytes() : step; }
+    int64_t next() const { return entry && step ? images() * image() : step; }
     /// These lines, of so many places from `first` on.
     void pack(int64_t first, int64_t places, char *into, int64_t row, int64_t end) const {
       std::vector<float> lines;
@@ -226,10 +233,11 @@ inline bool scattered(const Cut::Move &m) {
 /// `gathered` are brought together for each place, one entry behind the other, and those at
 /// `dropped` are in them by then: of one place alone.  So is what is `packed`, weights whose
 /// places lie between those of others, for all runs on the places at hand; the place goes
-/// without its axis then.
+/// without its axis then.  `full`: weights that are made are packed in full, for those who run
+/// more than once, and not as the numbers that a run makes them from.
 inline Cut cut(const std::vector<Factor> &given, int64_t axis, int64_t size = 1,
                const char *gathered = nullptr, const char *dropped = nullptr,
-               bool packed = false) {
+               bool packed = false, bool full = false) {
   Cut c;
   auto no = [&](const char *why) {
     c.factors.clear(), c.moves.clear();
@@ -334,6 +342,12 @@ inline Cut cut(const std::vector<Factor> &given, int64_t axis, int64_t size = 1,
       std::swap(*(move.shape.end() - 1), *(move.shape.end() - 2));
       std::swap(*(move.far.end() - 1), *(move.far.end() - 2));
       move.entry = 8;
+      if (full) {
+        for (size_t d = 0; d < 3; ++d) {
+          move.rest.by[d] = reinterpret_cast<const char *>(f.axes[d]), move.rest.m[d] = m[d];
+          move.n[d] = move.rest.of[d] = f.axes[d] ? f.out[f.out_rank - 3 + int64_t(d)] : 1;
+        }
+      }
     } else if (varies && !together && packed && !told_as(f.data) && !(f.flags & Factor::EXPANDED)) {
       for (const Along &a : along(f))
         move.shape.push_back(a.n), move.far.push_back(*a.stride);
@@ -354,6 +368,15 @@ inline Cut cut(const std::vector<Factor> &given, int64_t axis, int64_t size = 1,
       if (together || pack_it) {
         int64_t step = made >= 0 ? f.axes[3] * f.axes[4] * f.axes[5] : 1;
         const std::vector<Along> all = along(f); // not what all share
+        if (made >= 0 && full) { // weights like any others from now on
+          step = 1;
+          for (int64_t d = 3; d-- > 0; f.axes[d] = f.axes[3 + d] = 0)
+            if (f.axes[d]) {
+              const int64_t a = f.out_rank - 3 + d;
+              f.strides[a] = step, step *= f.out[a];
+            }
+          f.flags &= ~int64_t(Factor::EXPANDED);
+        }
         for (size_t k = all.size(); k-- > 0; step *= all[k].n)
           *all[k].stride = step;
       }
