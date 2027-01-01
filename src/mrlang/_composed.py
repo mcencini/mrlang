@@ -12,6 +12,7 @@ import functools
 import itertools
 import math
 import os
+import threading
 import types
 import weakref
 from collections.abc import Sequence
@@ -699,11 +700,20 @@ def _entries(lib):
     return lib
 
 
+def _retain(tensors):
+    """Record the consuming stream before submitting borrowed addresses."""
+    for tensor in tensors:
+        if isinstance(tensor, torch.Tensor) and tensor.is_cuda:
+            tensor.record_stream(torch.cuda.current_stream(tensor.device))
+
+
 class _Passes:
     """The passes in the library, let go with the last handle on their operator."""
 
     def __init__(self, lib, at: int) -> None:
         self.lib, self.at = lib, at
+        # The native plan stores split addresses between bind and launch.
+        self.binding = threading.RLock()
         weakref.finalize(self, lib.mrlang_lines_any_drop, at)
 
 
@@ -727,7 +737,10 @@ class Composed(LinearOperator):
         """For the runs from now on, without new passes: the ``(ramps, 3)`` numbers of
         the ramps and the arrays that were on ``meta``, in the order they are applied.
         ``spends``: the runs may write over their input."""
-        numbers = numbers.to("cpu", torch.float64).contiguous()
+        if numbers.ndim != 2 or numbers.shape[1] != 3:
+            raise ValueError("each ramp requires three coefficients")
+        numbers = numbers.to("cpu", torch.float64).resolve_neg().contiguous()
+        _retain(weights)
         at = (ctypes.c_void_p * len(weights))(*(w.data_ptr() for w in weights))
         given = numbers.data_ptr(), len(numbers), at, len(weights), int(spends)
         self._lib.mrlang_lines_any_given(self._passes.at, *given)
@@ -746,6 +759,17 @@ class Composed(LinearOperator):
             at = [None if v is None else v.data_ptr() for v in images]
             return (ctypes.c_void_p * len(at))(*at)
 
+        if load is not None or add is not None:
+            # Even a plan that disallows ordinary runs_apart reports its
+            # counts here. Native code copies exactly these many pointers.
+            many = (ctypes.c_int64 * 2)()
+            self._lib.mrlang_lines_any_apart(self._passes.at, many)
+            for images, count in zip((load, add), many, strict=True):
+                if images is not None and len(images) < count:
+                    raise ValueError("short image address table")
+                if images is not None:
+                    _retain(images)
+        _retain((*work, found))
         sums = None if found is None else found.data_ptr()
         given = listed(load), listed(add), listed(work), len(work), sums
         return bool(self._lib.mrlang_lines_any_images(self._passes.at, *given))
@@ -756,12 +780,14 @@ class Composed(LinearOperator):
         False, and nothing done, where these passes want them together."""
         if (ends := self._ends_apart(x, out)) is None:
             return False
-        self.between(*ends, ())
-        try:
-            self._apply_native(ends[0][0], ends[1][0])
-        finally:
-            self.between(None, None, ())
-        return True
+        with self._passes.binding:
+            try:
+                if not self.between(*ends, ()):
+                    return False
+                self._apply_native(ends[0][0], ends[1][0])
+            finally:
+                self.between(None, None, ())
+            return True
 
     def _ends_apart(self, x: torch.Tensor, out: torch.Tensor) -> list | None:
         """The images of ``x`` and of ``out`` for ``runs_apart``, or None."""
@@ -867,9 +893,24 @@ class Composed(LinearOperator):
     def _apply_native(
         self, x: torch.Tensor, out: torch.Tensor | None = None, add: bool = False
     ) -> torch.Tensor:
+        with self._passes.binding:
+            return self._submit(x, out, add)
+
+    def _record_stream(self, stream):
+        # A Few borrows the arrays of its whole plan.
+        for weight in self._held:
+            if isinstance(weight, Composed):
+                weight._record_stream(stream)
+            elif isinstance(weight, torch.Tensor) and weight.is_cuda:
+                weight.record_stream(stream)
+
+    def _submit(self, x, out, add):
         x = x.contiguous()
         if out is None:
             out = torch.empty(self.oshape, dtype=x.dtype, device=x.device)
+        if x.is_cuda:
+            _retain((x, out))
+            self._record_stream(torch.cuda.current_stream(x.device))
         given = self._passes.at, x.data_ptr(), out.data_ptr(), int(add)
         if x.is_cuda:
             stream = torch.cuda.current_stream(x.device).cuda_stream

@@ -110,7 +110,9 @@ def test_native_steps_record_retained_and_per_run_weights(monkeypatch):
     )
     _native.Program._kernel(program, step, -1, -2)
     op = object.__new__(_native._composed.Composed)
-    op._held = [compiled]
+    whole = object.__new__(_native._composed.Composed)
+    whole._held = [compiled]
+    op._held = [whole]
     _native.Program.call(program, None, [0] * 4, 2, -1, -2, keep=(op, None))
     for weight in (cached, ephemeral, compiled):
         weight.record_stream.assert_called_once_with(stream)
