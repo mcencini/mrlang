@@ -153,3 +153,21 @@ def test_budgeted_axis_probes_and_queued_launch_cost():
 
     with pytest.raises(ValueError, match="probe 2"):
         ext.place_candidates(0, None, 1, False, 100, (True, 1, 8, 2.0, 1), fail)
+
+
+def test_unit_axes_preserve_each_transform_and_coil_offsets():
+    native = extension()
+    for rank in range(1, 6):
+        for shape in itertools.product((1, 7), repeat=rank):
+            for second in range(1, rank + 1):
+                axes = (tuple(range(1, rank + 1)), (second,))
+                for end in (shape, (*shape[:-1], 3)):
+                    edges = (shape, (5, *shape), (5, *end))
+                    expected = tuple(
+                        rank - i for i in range(rank) if shape[i] == end[i] == 1
+                    )
+                    if any(set(a) <= set(expected) for a in axes):
+                        expected = ()
+                    assert native.unit_axes(edges, axes) == expected
+    assert native.unit_axes(((1, 1, 9),), ()) == ()
+    assert native.unit_axes((), ((1,),)) == ()
