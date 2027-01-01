@@ -25,9 +25,14 @@
 
 #include <cuda_runtime.h>
 
+#ifdef MRLANG_SEPARABLE_POINTS
+#include "sample_window.cuh"
+#endif
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <type_traits>
 
 #if __has_include("cufinufft/contrib/ker_horner_allw_loop.inc")
@@ -219,6 +224,13 @@ __global__ void k_spread(Points p, const cx *weights, const cx *samples,
     int start[3];
     around<dim, w>(p, j, ker, start);
     const cx v = sample(j);
+#ifdef MRLANG_SEPARABLE_POINTS
+    mrlang_sampling::Window<dim, w>{ker, start}.spread(
+        wide, corner, v, to, [&](int cell, float re, float im) {
+          atomicAdd(block + 2 * cell, rounded(re));
+          atomicAdd(block + 2 * cell + 1, rounded(im));
+        });
+#else
     const int base = ((dim > 2 ? start[2] - corner[2] : 0) * wide[1] +
                       (dim > 1 ? start[1] - corner[1] : 0)) * wide[0] + start[0] - corner[0];
     for (int z = 0; z < (dim > 2 ? w : 1); ++z)
@@ -231,6 +243,7 @@ __global__ void k_spread(Points p, const cx *weights, const cx *samples,
           atomicAdd(line + 2 * x + 1, rounded(im * ker[0][x]));
         }
       }
+#endif
   }
   __syncthreads();
 
@@ -270,8 +283,13 @@ __global__ void k_gather(Points p, const cx *weights, const cx *grid,
   samples += t * p.count;
   const int j = read(p.order + i);
   float ker[3][w];
-  int start[3], xs[w];
+  int start[3];
   around<dim, w>(p, j, ker, start);
+#ifdef MRLANG_SEPARABLE_POINTS
+  cx sum = mrlang_sampling::Window<dim, w>{ker, start}.template gather<cx>(
+      p.fine, [&](int cell) { return read(grid + cell); });
+#else
+  int xs[w];
   for (int d = 0; d < dim; ++d)
     start[d] += start[d] < 0 ? p.fine[d] : 0;
   for (int x = 0; x < w; ++x)
@@ -295,6 +313,7 @@ __global__ void k_gather(Points p, const cx *weights, const cx *grid,
     const float k = dim > 2 ? ker[2][z] : 1.f;
     sum.x += plane.x * k, sum.y += plane.y * k;
   }
+#endif
 
   if (weighted(p, weights))
     sum = times(sum, weight(p, weights, j));

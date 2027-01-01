@@ -522,3 +522,83 @@ def test_grid_bank_dispatch_without_new_forms(forms, monkeypatch):
                     steps = _gridded.joined(parts[::-1], cuda)
                     assert len(steps) == 1
                     assert isinstance(steps[0], _gridded.Gridded)
+
+
+def test_standalone_sample_pass(tmp_path):
+    """No FFT or padding required. Include different bases on the two sides."""
+    from test_nufft_on_host import kernel_at
+
+    source = card_on_host.RUNTIME / "cuda"
+    lib = card_on_host.library(
+        "nufft_points.cuh", tmp_path, f"-I{source}", "-DMRLANG_SEPARABLE_POINTS"
+    )
+    scan = Scan(lib, (7, 8, 9), count=60, seed=151186)
+    plan, count, coils = scan.plan, scan.count, 2
+    # Dense periodic interpolation by independent one-dimensional kernels.
+    p = plan.points
+    matrix = np.ones((count, 1))
+    for k, n in zip(plan.k, plan.fine, strict=True):
+        at = n * (k / (2 * np.pi) + 0.5)
+        delta = (np.arange(n) - at[:, None] + n / 2) % n - n / 2
+        taps = kernel_at(2 * delta / p.width, p.width, p.sigma, p.beta)
+        matrix = (taps[:, :, None] * matrix[:, None, :]).reshape(count, -1)
+    matrix = torch.from_numpy(matrix).cdouble()
+
+    def side(rank, parts):
+        shape = (coils, rank, *scan.fine) if rank else (coils, *scan.fine)
+        rows = scan.noise(rank, parts) if rank else None
+        weights = (
+            scan.noise(count)
+            if rank
+            else torch.ones(1, dtype=torch.cfloat).expand(count)
+        )
+        op = _gridded.Grid(shape, count, weights, rows)
+        w = weights.cdouble()
+        if rows is not None:
+            w = rows.cdouble().repeat_interleave(count // parts, 1) * w
+        return op, (w.reshape(-1, count, 1) * matrix).transpose(0, 1).reshape(count, -1)
+
+    A, left = side(2, 5)
+    B, right = side(3, 6)
+    C, unit = side(0, 1)
+    product = _gridded.product([B.H, A])
+    for i, (op, actions) in enumerate(
+        [
+            (A, [left]),
+            (B.H, [right.H]),
+            (product, [left, right.H]),
+            (C, [unit]),
+            (C.H, [unit.H]),
+        ]
+    ):
+        folder = tmp_path / str(i)
+        folder.mkdir()
+        unit_file, weights = card_on_host.emitted(op, folder)
+        lines = source / "lines"
+        compiled = card_on_host.lines(
+            folder, lines / "support.cu", lines / "grid.cu", unit_file, shared=False
+        )
+
+        def built(_, compiled=compiled, weights=weights):
+            return compiled, weights
+
+        x = scan.noise(*op.ishape)
+        ref = x.cdouble().reshape(coils, -1)
+        for action in actions:
+            ref = ref @ action.T
+        for add in (None, scan.noise(*op.oshape)):
+            got, calls = scan.run(built, op, x, add=add)
+            expected = ref.reshape(op.oshape)
+            if add is not None:
+                expected = expected + add
+            assert off(got, expected) < 3e-4
+            if op is product:
+                assert calls == (["gather"] * 2 + ["spread"] * 3) * coils
+
+        if op is product:
+
+            def bad_rows(_, compiled=compiled, weights=weights):
+                return compiled, [a[:, :4] if a is B.rows else a for a in weights]
+
+            _, calls = scan.run(bad_rows, op, x, refused=True)
+            assert not calls
