@@ -1,0 +1,55 @@
+import Std.Tactic
+
+/-!
+The joint-covariance panels of mrlang::budget::propagation (#230).
+There are n outputs and s slots for source gradients, including the
+current column. Each pullback is assumed to denote the same deterministic
+function of its seed on the recorded primal. No claim about allocator
+overhead, autograd's graph or workspace inside a pullback.
+-/
+
+set_option warningAsError true
+
+namespace MriVerification.Propagation
+
+def stop (n s a : Nat) : Nat := if n - a ≤ s then n else a + s - 1
+
+/-- All rows of the last panel fit. Earlier panels reserve one slot
+for a column beyond their last row. -/
+theorem live (n s a : Nat) (room : 2 ≤ s) (active : a < n) :
+    a < stop n s a ∧ stop n s a ≤ n ∧
+    stop n s a - a + (if stop n s a < n then 1 else 0) ≤ s := by
+  unfold stop
+  split <;> split <;> omega
+
+/-- The panel [a,b) visits column j from a to n-1, multiplying it
+by the gradients of rows it holds so far. -/
+def visit (n a b i j : Nat) : Nat :=
+  if a ≤ j ∧ j < n ∧ a ≤ i ∧ i < b ∧ i ≤ j then 1 else 0
+
+def visits (n s i j : Nat) : Nat → Nat → Nat
+  | 0, _ => 0
+  | fuel + 1, a =>
+    if a < n then
+      visit n a (stop n s a) i j + visits n s i j fuel (stop n s a)
+    else 0
+
+/-- Each upper-triangular covariance is produced exactly once. No
+diagonal can contribute twice, including to a diagnostic direction. -/
+theorem cover (n s i j fuel a : Nat) (room : 2 ≤ s) (enough : n - a ≤ fuel) :
+    visits n s i j fuel a = if a ≤ i ∧ i ≤ j ∧ j < n then 1 else 0 := by
+  induction fuel generalizing a with
+  | zero =>
+    simp only [visits]
+    split <;> omega
+  | succ k ih =>
+    rw [visits]
+    split
+    · rename_i h
+      have b := live n s a room h
+      rw [ih _ (by omega)]
+      unfold visit
+      split <;> split <;> split <;> omega
+    · split <;> omega
+
+end MriVerification.Propagation

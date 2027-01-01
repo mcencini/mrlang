@@ -91,6 +91,16 @@ PyObject *arrange_fits(arrange::Product product, arrange::Solve solve, int64_t a
     return nullptr;
   return object(arrange::fits(product, solve, asked, order));
 }
+PyObject *uncertainty_plan(int method, int64_t outputs, int64_t voxels, bool joint,
+                           int64_t draws, int64_t checks, int64_t source, int64_t largest,
+                           bool diagnostic, int64_t room) {
+  if (PyErr_Occurred())
+    return nullptr;
+  const auto p = mrlang::budget::propagation(method, outputs, voxels, joint, draws, checks,
+                                             source, largest, diagnostic, room);
+  return tuple(p.method, p.checks, p.pulls, p.live, p.moments, p.working, p.panels).release();
+}
+
 PyObject *plan_frames(std::vector<int64_t> image, std::vector<int64_t> axes,
                       std::vector<int64_t> shape, std::vector<int64_t> stride, int at,
                       bool coupled, std::vector<int64_t> reads, bool whole, bool brought,

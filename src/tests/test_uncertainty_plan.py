@@ -1,0 +1,164 @@
+"""Numerical, storage and semantic checks for the native uncertainty plan."""
+
+import weakref
+
+import pytest
+import torch
+
+import mrlang as mr
+from mrlang import uncertainty as u
+from mrlang._call import extension
+
+pytestmark = pytest.mark.skipif(
+    not hasattr(extension(), "uncertainty_plan"),
+    reason="requires updated native planner",
+)
+
+
+def test_native_panels_cover_the_upper_triangle_once():
+    plan = extension().uncertainty_plan
+    for n in range(2, 33):
+        pairs = n * (n + 1) // 2
+        fixed = 4 * (n + pairs) + 2 * 1000
+        for slots in range(0, n + 2):
+            budget = fixed + slots * 1000
+            kind, checks, pulls, live, sums, working, panels = plan(
+                1, n, 1, True, 1, 0, 1000, 1000, False, budget
+            )
+            assert kind == 1 and not checks and sums == 4 * pairs
+            assert live == min(n, max(2, slots))
+            assert working == fixed + live * 1000
+            visits = []
+            expected = 0
+            for first, end in panels:
+                assert end - first + int(end < n) <= live
+                expected += n - first
+                for j in range(first, n):
+                    visits.extend((i, j) for i in range(first, min(j + 1, end)))
+            assert sorted(visits) == [(i, j) for i in range(n) for j in range(i, n)]
+            assert pulls == expected
+            for draws, want in [(expected, 1), (expected - 1, 2)]:
+                assert (
+                    plan(0, n, 1, True, draws, 0, 1000, 1000, False, budget)[0] == want
+                )
+
+
+def test_native_guards_locks_and_scaling():
+    plan = extension().uncertainty_plan
+    for mode in (2, 3):
+        a, b = [
+            plan(mode, 5, 21, True, m, 0, 96, 60, False, 8192) for m in (2, 1 << 44)
+        ]
+        assert a == b
+        kind, checks, pulls, live, sums, _, panels = a
+        assert kind == mode and not checks and not panels and live == 0
+        assert pulls == int(mode == 2)
+        assert sums == 4 * 21 * (15 + 5 * int(mode == 3))
+    with pytest.raises(RuntimeError, match="byte count"):
+        plan(1, 32, 1 << 60, True, 3, 0, 256, 256, False, 4000)
+    with pytest.raises(RuntimeError, match="invalid"):
+        plan(3, 2, 1, True, 1, 0, 256, 256, False, 4000)
+    with pytest.raises(RuntimeError, match="invalid"):
+        plan(1, 33, 1, True, 2, 0, 256, 256, False, 4000)
+    choose = extension().draw_parts
+    assert choose((800, 496, 256), (1, 1, 0), 4096, 1024) == (1, 0, 0)
+    assert choose((800, 496, 256), (0, 1, 1), 4096, 1024) == (0, 1, 1)
+    assert choose((800, 496, 256), (1, 1, 1), 65536, 800) == (1, 0, 0)
+    with pytest.raises(RuntimeError, match="invalid"):
+        choose((800,), (), 4096, 1024)
+
+
+def test_held_joint_pullbacks_follow_the_budget(monkeypatch):
+    g = torch.Generator().manual_seed(151230)
+    a = torch.randn(7, 55, generator=g)
+    source = u.Noisy(torch.randn(5, 11, generator=g), 0.125)
+
+    def program(x):
+        return a @ x.flatten()
+
+    seen, peak = [], []
+    back = u._Sensitivity.back
+
+    def observed(self, weights):
+        grads = back(self, weights)
+        seen.append(weakref.ref(grads[0]))
+        peak.append(sum(ref() is not None for ref in seen))
+        return grads
+
+    monkeypatch.setattr(u._Sensitivity, "back", observed)
+    with mr.memory(budget=1024):
+        got = u.covariance(
+            program,
+            source,
+            space=0,
+            method="gradients",
+            joint=True,
+            probes=1,
+            check=False,
+        )
+    assert max(peak) == 2 and len(peak) == 27
+    assert not any(ref() is not None for ref in seen)
+    assert got.method == "gradients" and got.draws == 0
+    gram = a.double() @ a.double().T * 0.125**2
+    for i, j in got.pairs:
+        torch.testing.assert_close(got.between((0, i), (0, j)), gram[i, j].float())
+
+
+def test_automatic_choice_counts_locality_and_recomputation():
+    g = torch.Generator().manual_seed(230)
+    x = torch.randn(3, 11, 13, generator=g)
+    source = u.Noisy(x, 0.07)
+    a = torch.randn(6, 3, generator=g)
+
+    def program(z):
+        return (a @ z.flatten(1)).reshape(6, 11, 13)
+
+    how = dict(joint=True, space=2, seed=29, probes=20)
+    full = u.covariance(program, source, **how)
+    assert full.method == "gradients"
+    with mr.memory(budget=24000):
+        exact = u.covariance(program, source, method="gradients", **how)
+        auto = u.covariance(program, source, **how)
+        probes = u.covariance(program, source, method="probes", **how)
+    assert auto.method == probes.method == "probes"
+    assert auto.draws == 20 and exact.draws == 0
+    torch.testing.assert_close(full.maps, exact.maps, rtol=0, atol=0)
+    assert full.linearity == exact.linearity
+    torch.testing.assert_close(auto.maps, probes.maps, rtol=0, atol=0)
+    assert auto.linearity == probes.linearity
+
+
+def test_replica_first_run_is_not_a_shape_probe():
+    g = torch.Generator().manual_seed(230)
+    a = torch.randn(4, 8, generator=g, dtype=torch.cfloat)
+    b = torch.randn(4, 8, generator=g, dtype=torch.cfloat)
+    sources = u.Noisy(a, 0.1), u.Noisy(b, 0.2)
+    calls = []
+
+    def nonlinear(x, y):
+        calls.append((type(x), type(y)))
+        return (x + y).abs().square()
+
+    with mr.memory(budget=2048):
+        got = u.replicas(nonlinear, *sources, count=13, seed=82)
+    assert len(calls) == 13
+    assert calls[0] == (torch.Tensor, torch.Tensor)
+    assert calls[1:] == [(torch.Tensor, u.Drawn)] * 12
+    expected = u.replicas(nonlinear, *sources, count=13, seed=82)
+    assert got.method == "replicas" and got.draws == 13
+    torch.testing.assert_close(got.maps, expected.maps)
+    torch.testing.assert_close(got.value, expected.value)
+
+
+def test_legacy_call_has_a_rebuild_diagnostic(monkeypatch):
+    x = torch.linspace(0, 1, 16)
+    noise = u.Noisy(x, 0.1)
+
+    def program(a):
+        return a.sum(), a.square().sum()
+
+    expected = u.covariance(program, noise, joint=True, method="gradients", check=False)
+    monkeypatch.setattr(u, "extension", lambda: object())
+    with pytest.warns(RuntimeWarning, match="build_modules.py --only call"):
+        got = u.covariance(program, noise, joint=True, method="gradients", check=False)
+    torch.testing.assert_close(got.maps, expected.maps)

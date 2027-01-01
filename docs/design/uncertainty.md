@@ -62,9 +62,61 @@ are. Of `replicas` it is a reference only: a threshold that one draw in a hundre
 noise at all in 37 % of runs of 100, and the standard deviation is off by 0.63 of itself, not 0.07
 (exact reference by GPT, bd8b3560). No number of draws tells of what they did not meet.
 
-`"auto"` takes gradients where they are exact and no more than the probes. Whether a voxel
-depends on its own data only is not asked but found out: then `J^T (s w) = s J^T w` for signs
-`s` that differ from voxel to voxel. It takes two gradients, with random signs and weights.
+The native estimate in `runtime/common/budget.h` (#230) compares the
+number of pullbacks with the requested probe count. For a scalar, a
+single pullback gives the derivative. For maps the planner first checks
+source geometry and charges one preliminary test plus every set of the
+separating family in `_apart`. A failed locality test rules out local
+gradients. The test uses random weights and is not a symbolic proof of
+locality. A locked gradient request on a nonlocal map raises an error.
+Only `auto` can choose between first-order paths. Replica moments use
+the nonlinear program every time and are never substituted for either.
+
+The memory planner reserves space for the requested covariance entries,
+the pullback seed, a requested diagnostic and factor application. It
+keeps as many source gradients as the remaining budget allows. A diagonal
+only needs one. A joint covariance needs at least two. To compute rows
+`[a,b)` of the upper triangle, keep their gradients and stream one later
+column at a time. The next panel can recompute that column from the same
+primal graph. Its cost counts in the automatic decision. A diagnostic
+direction is accumulated only when its row is retained. As for the
+ordinary derivative, this requires a deterministic pullback on that graph.
+[`Propagation.lean`](../../verification/MriVerification/Propagation.lean)
+proves progress, the live slot bound and exactly one visit per requested
+pair for this schedule. [The implementation tests](../../src/tests/test_uncertainty_plan.py)
+enumerate every joint output count and capacity through 32 and compare
+actual VJP lifetimes, values, automatic choices and diagnostics.
+
+One draw is in flight regardless of the total draw count. A single
+recorded pullback serves all tangent probes. For replicas the first
+run determines the output sizes and already contributes to the estimate.
+One quarter of the available bytes is shared across whole draw buffers.
+Fixed sources, including custom laws, take precedence. Indexed Gaussian
+draws can give up their buffers, largest first, as memory tightens.
+An opaque reader can still materialize the whole input. Graph storage,
+workspace inside the program, allocator overhead, widening temporaries
+and the minimum number of gradients can all exceed the requested budget.
+This bounds the gradient slots and does not guarantee a process-wide peak.
+
+With matching modules, one CPU worker, 128 by 128 variable projection,
+eight strip means and all 36 signed covariance entries, the full run
+used eight gradients and eight pullbacks (0.66 s, 19 MiB additional
+sampled RSS). A 2 MiB advisory target gave two gradients and 35 pullbacks
+(2.36 s, 9 MiB). The largest change in a covariance was zero. These
+single runs show the storage and recomputation tradeoff. Repeat on the
+target card with `--device cuda` added to both commands and compare pairs
+at relative tolerance 3e-5 and absolute tolerance 1e-12.
+
+```sh
+export PYTHONPATH=$PWD:$PWD/src:$PWD/src/tests MRLANG_JIT=0 OMP_NUM_THREADS=1
+python -m pytest -q -rs src/tests/test_uncertainty_plan.py src/tests/test_uncertainty.py
+python bench/uncertainty.py varpro region --regions 8 --size 128 --save /tmp/full
+python bench/uncertainty.py varpro region --regions 8 --size 128 --budget 2MiB --against /tmp/full
+```
+
+Check for an older call module warning. Such a module uses the previous
+selection rule and lacks the native budget plan. Install matching
+modules or rebuild with `python tools/build_modules.py --only call`.
 
 **Numbers.** `var(w . x) = |L^T J^T w|^2`: one gradient.
 
