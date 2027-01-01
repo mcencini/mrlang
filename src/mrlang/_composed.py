@@ -1563,6 +1563,8 @@ def force(op: LinearOperator, device: torch.device, way: str) -> None:
     kernels of its parts.  An error where it cannot; wisdom neither asked nor told."""
     from . import _lattice
 
+    if device.type == "cuda" and device.index is None:  # as an array on it says
+        device = torch.device("cuda", torch.cuda.current_device())
     op._kept.clear()  # what would call the way taken before
     op = _lattice.stand_in(op, device)
     found = None

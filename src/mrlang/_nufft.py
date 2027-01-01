@@ -415,7 +415,12 @@ class _Centred:
     def __init__(self, points: _Points) -> None:
         spatial, self.told = points.given[1], SamplesOfGrid()
         if points.kind == "cuda":  # told how before each run (``_Points.ready``)
-            self.fine, self.kernel = points._framed()
+            self.fine, lines = points._framed()
+            # cuFINUFFT's have signs in them that take k = 0 to the middle of the grid,
+            # where a centred transform has it already.
+            steps = [torch.arange(len(line), device=line.device) for line in lines]
+            pairs = zip(lines, steps, strict=True)
+            self.kernel = [line * (1 - 2 * (i % 2)) for line, i in pairs]
             return
         sizes = [n // 2 + 1 for n in spatial]
         lines, told = torch.empty(sum(sizes)), ctypes.byref(self.told)

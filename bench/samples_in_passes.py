@@ -77,7 +77,7 @@ def main():
     parse.add_argument("--repeats", type=int, default=10)
     parse.add_argument("--device", default="cuda")
     given = parse.parse_args()
-    device = torch.device(given.device)
+    device = torch.empty(0, device=given.device).device  # with its number
     for axes, n, rank in (
         (a, n, r) for a in given.axes for n in given.sizes for r in given.rank
     ):
@@ -106,8 +106,9 @@ def main():
                 else:
                     error = float((got - want).norm() / want.norm())
                     said = {"seconds": seconds, "memory": memory, "error": error}
-                if way is None:
-                    said["took"] = _composed.told(op, device)["selected"]
+                    took = said["took"] = _composed.told(op, x.device)["selected"]
+                    if way not in (None, took):
+                        raise SystemExit(f"{took!r} ran and not {way!r}")
                 row = {**case, "op": name, "way": way or "by itself", **said}
                 print(json.dumps(row), flush=True)
                 if device.type == "cuda":

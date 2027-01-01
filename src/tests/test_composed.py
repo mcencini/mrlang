@@ -2892,3 +2892,17 @@ def test_a_trial_of_the_kernels_starts_no_other(monkeypatch):
 
 def _rel_of(got, want) -> float:
     return float((got - want).norm() / want.norm())
+
+
+def test_a_way_forced_on_a_card_without_its_number_is_the_one_that_runs(monkeypatch):
+    """An array says cuda:0.  Under ``cuda`` the choice was kept where no call looks, and
+    a comparison of ways timed the same one in each of its rows."""
+    from mrlang import _lattice
+
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(_lattice, "stand_in", lambda op, device: op)
+    monkeypatch.setattr(_composed, "_apart_from", lambda op, device: (op, 0))
+    op = FFT((4, 6), (-1,)) @ Multiply(torch.ones(4, 6), (4, 6))
+    _composed.force(op, torch.device("cuda"), _composed.PARTS)
+    assert ("composed", torch.device("cuda:0")) in op._kept
+    assert ("composed", torch.device("cuda")) not in op._kept
