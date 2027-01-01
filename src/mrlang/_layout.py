@@ -548,7 +548,8 @@ def folded(normal, device) -> bool:
 def _constrained(normal: LinearOperator):
     """What is inside a constraint to real images (``mr.RealImage``), and its
     ``RealPart``; ``normal`` itself and None where there is none."""
-    if (known := normal.__dict__.get("_around")) is not None:
+    known = normal.__dict__.get("_around") or normal._kept.get("constrained")
+    if known is not None:
         return known
     factors = normal._factors()
     ends = 0, len(factors)
@@ -571,7 +572,9 @@ def _constrained(normal: LinearOperator):
     alone = len(inner) < 2 and not known
     if alone or inner[-1].ishape != normal.ishape:
         return normal, None
-    return _product(inner), real
+    # Kept, with what every solve would find out about it again.
+    made = normal._kept["constrained"] = _product(inner), real
+    return made
 
 
 def weighted(normal: LinearOperator):
@@ -633,6 +636,9 @@ def _in_steps(*parts, device) -> LinearOperator:
     whole = parts[0]
     for part in parts[1:]:
         whole = whole @ part
+    # These are its steps: no trial of others, which a solve that makes its operator
+    # anew would do each time.
+    whole._no_passes = True
     steps = [_apply._plan(op, device).steps for op in parts[::-1]]
     plans = whole._kept.setdefault("plans", {}).setdefault(torch.complex64, {})
     plans[device] = _apply.Plan(
