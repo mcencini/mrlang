@@ -639,6 +639,58 @@ for mode in 0 1; do
 done
 ```
 
+For #416 compare the same source with only the former single-pool
+register calculation restored in a disposable control. Build from the
+repository root with matching mrlang-opt, nvcc and the installed CUDA
+package. Use the same toolkit, machine and flags for both. The control
+is local to this measurement. Do not put its binaries in the package.
+
+```bash
+set -e
+out=$(mktemp -d)
+export PYTHONPATH=$PWD:$PWD/src:$PWD/src/tests MRLANG_JIT=0 MRLANG_WISDOM=0
+export MRLANG_OPT=$PWD/build/compiler/mrlang-opt
+git archive HEAD runtime tools src/mrlang pyproject.toml | tar -x -C "$out"
+sed -i 's@return MRLANG_FILE_PARTS \* (l.file / MRLANG_FILE_PARTS / warp);@return l.file / warp;@' "$out/runtime/cuda/fitted.h"
+diff -u runtime/cuda/fitted.h "$out/runtime/cuda/fitted.h" || test $? = 1
+grep -q 'return l.file / warp;' "$out/runtime/cuda/fitted.h"
+python tools/build_lines.py --emit "$out/units"
+for arm in before after; do
+  root=$PWD
+  if [[ $arm == before ]]; then root=$out; fi
+  mkdir -p "$out/$arm/objects"
+  (cd "$root" && MRLANG_OBJECTS="$out/$arm/objects" python tools/build_lines.py --units "$out/units" "$out/$arm")
+  export MRLANG_LINES_LIBRARY="$out/$arm/lines_cuda.so"
+  sha256sum "$MRLANG_LINES_LIBRARY"
+  for n in 128 192 256; do
+    target="$out/$arm-$n"
+    cmd=(python bench/groups.py --device cuda --size "$n" --coils 8)
+    "${cmd[@]}" --json "$target.jsonl"
+    nsys profile --sample=none --cpuctxsw=none --trace=cuda -o "$target" "${cmd[@]}" --repeat 2
+    nsys export --type sqlite --output "$target.sqlite" "$target.nsys-rep"
+  done
+done
+unset MRLANG_LINES_LIBRARY
+for n in 128 192 256; do
+  python -m bench.register_blocks "$out/before-$n.sqlite" "$out/after-$n.sqlite" --symbol 'mrlang_lines' > "$out/blocks-$n.json"
+done
+```
+
+Record missing register classes across all three reports. Only count
+a changed block for the same symbol, register count and number of
+launches. Check the grid and shared bytes against the chosen plan.
+The report groups actual register counts by their allocation in eights.
+A register class that never ran is unverified. Confirm the tested
+library provided the symbol. Additional generated modules need the
+same control if the symbol comes from outside the line library. Require
+no dropped events and one CUDA context. No profile time substitutes
+for the unprofiled medians. A missing comparison, a row with `why`,
+a nonfinite result, relative error above 1e-4 or a time or memory
+regression prevents parity credit for that call. Preserve tighter
+individual gates. In particular retain the [separate, public and fused
+bank comparisons](fused-line-transforms.md#samples-off-the-grid-as-one-kernel-and-coil-maps-that-are-never-written)
+for #186 and #1010 at their original accuracy and memory settings.
+
 For #1111 use a fresh directory, a Linux host with scratch space and
 the same number of CPU workers for each process. The script keeps
 frame preparation on the CPU and measures complete file-to-file
