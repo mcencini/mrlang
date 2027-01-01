@@ -136,8 +136,49 @@ def _borrow(device, owners, driver, x, out):
     return finish
 
 
+def _bound(bindings, before):
+    # Split calls temporarily replace the address table. The packed fast
+    # path must wait for the same lock as Composed._apply_native. Hold the
+    # native handles here, not the operators that cache this launch.
+    handles = sorted(set(bindings), key=id)
+    if len(handles) == 1 and before is None:
+        handle = handles[0]
+
+        def release(_):
+            handle.binding.release()
+
+        def acquire(x, out):
+            handle.binding.acquire()
+            return release
+
+        return acquire
+
+    def enter(x, out):
+        with contextlib.ExitStack() as stack:
+            for handle in handles:
+                stack.enter_context(handle.binding)
+            finish = None if before is None else before(x, out)
+            locks = stack.pop_all()
+
+        def leave(result):
+            with locks:
+                if finish is not None:
+                    finish(result)
+
+        return leave
+
+    return enter
+
+
 def launch(
-    steps, ishape, dtype: torch.dtype, device: torch.device, passes=None, *, owners=()
+    steps,
+    ishape,
+    dtype: torch.dtype,
+    device: torch.device,
+    passes=None,
+    *,
+    owners=(),
+    bindings=(),
 ):
     """Kernels applied one after the other to an array of ``ishape`` on
     ``device``.  Each of ``steps`` is a function, its arguments with zeros for
@@ -157,6 +198,8 @@ def launch(
         driver = passes is None and any(_uses_driver(fn) for fn, *_ in steps)
         tensors = tuple(v for v in owners if isinstance(v, torch.Tensor) and v.is_cuda)
         before = functools.partial(_borrow, device, tensors, driver)
+    if bindings:
+        before = _bound(bindings, before)
     cards = [_card_lines(fn, words, device) for fn, words, *_ in steps]
     if fast is None or any(
         card is None and not isinstance(fn, ctypes._CFuncPtr) or len(words) > MAX_ARGS
@@ -234,7 +277,15 @@ def passes_launch(lib, passes, ishape, oshape, device: torch.device, owners=()):
         )
     # The function here is never called: the step says the shapes.
     step = lib.mrlang_lines_any_run, [0, 0, 0, 0], 2, tuple(oshape)
-    return launch([step], ishape, torch.complex64, device, given, owners=owners)
+    return launch(
+        [step],
+        ishape,
+        torch.complex64,
+        device,
+        given,
+        owners=owners,
+        bindings=(passes,),
+    )
 
 
 def ready(made, counts, whole, settings, solve):
@@ -368,7 +419,9 @@ class Launch:
             self.over[i] = same and ask(*args)
         return self.over[i]
 
-    def attempt(self, x: torch.Tensor) -> None:
+    def attempt(self, x: torch.Tensor) -> torch.Tensor | None:
+        if self.legacy is not None and self.legacy.takes(x):
+            return self.run(x, None)
         return None
 
     def _added(self, fn, args, out: torch.Tensor) -> bool:

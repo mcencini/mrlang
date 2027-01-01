@@ -881,12 +881,14 @@ class Composed(LinearOperator):
             return None
         if "launch" not in self._kept and self.called is None:  # a card's
             given = self._lib, self._passes, self.ishape, self.oshape, device
-            self._kept["launch"] = _call.passes_launch(*given, owners=self._held)
+            self._kept["launch"] = _call.passes_launch(*given, owners=self._owners())
         if "launch" not in self._kept:
             fn, words, slot = self.called
             kernel = types.SimpleNamespace(line=fn, plain=None)
             steps = [(kernel, words, slot, self.oshape)]
-            made = _call.launch(steps, self.ishape, torch.complex64, device)
+            made = _call.launch(
+                steps, self.ishape, torch.complex64, device, bindings=(self._passes,)
+            )
             self._kept["launch"] = made
         return self._kept["launch"]
 
@@ -896,13 +898,18 @@ class Composed(LinearOperator):
         with self._passes.binding:
             return self._submit(x, out, add)
 
-    def _record_stream(self, stream):
-        # A Few borrows the arrays of its whole plan.
+    def _owners(self):
+        # A Few borrows the arrays of its whole plan. Store only tensors in
+        # cached launch callbacks, never a cycle back to the operator.
         for weight in self._held:
             if isinstance(weight, Composed):
-                weight._record_stream(stream)
+                yield from weight._owners()
             elif isinstance(weight, torch.Tensor) and weight.is_cuda:
-                weight.record_stream(stream)
+                yield weight
+
+    def _record_stream(self, stream):
+        for weight in self._owners():
+            weight.record_stream(stream)
 
     def _submit(self, x, out, add):
         x = x.contiguous()
@@ -950,6 +957,7 @@ class Few(Composed):
         self.op, self.ishape, self.oshape = whole.op, shape, shape
         self._passes, self._lib = passes[0], whole._lib
         self._held, self._size = [whole], size
+        self._sorts = whole._sorts
         self._along, self._device, self._first = axis, device, 0
         self._most = most
         self._refilled = True  # what is found out about it holds for these places alone

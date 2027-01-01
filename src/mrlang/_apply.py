@@ -951,7 +951,12 @@ def _launch(
     if device.type == "cuda":
         owners = [*held, *(w for step in plan.steps for w in step.made or ())]
         return _call.launch(steps, into, dtype, device, owners=owners)
-    return _call.launch(steps, into, dtype, device)
+    bindings = [
+        s.op._passes
+        for s in plan.steps
+        if s.fn is None and isinstance(s.op, _composed.Composed)
+    ]
+    return _call.launch(steps, into, dtype, device, bindings=bindings)
 
 
 class _Apply(torch.autograd.Function):

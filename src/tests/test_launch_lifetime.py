@@ -240,3 +240,68 @@ def test_side_stream_native_cg(monkeypatch):
     torch.testing.assert_close(
         result.cpu(), 2 * b / (w + 0.25), atol=2.0e-5, rtol=2.0e-5
     )
+
+
+def test_packed_few_keeps_nested_arrays(monkeypatch):
+    from mrlang import _composed
+
+    weight = Mock(spec=torch.Tensor, is_cuda=True)
+    whole = object.__new__(_composed.Composed)
+    whole._held = [weight, None]
+    plan = object.__new__(_composed.Few)
+    plan.ishape = plan.oshape = (4, 7)
+    plan._held = [whole]
+    plan._sorts = []
+    plan._lib = SimpleNamespace()
+    plan._passes = SimpleNamespace(at=42)
+    plan._size = 1
+    monkeypatch.setattr(_call, "extension", lambda: object())
+    monkeypatch.setattr(_call, "passes_launch", lambda *a, owners: tuple(owners))
+    assert plan.launch_of(torch.device("cuda:1")) == (weight,)
+
+
+def test_native_ready_excludes_temporary_bindings():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event, RLock
+
+    from mrlang import _composed
+
+    module = _call.extension()
+    if module is None or not hasattr(module.Launch, "borrow"):
+        pytest.skip("rebuild the call extension for the launch hook")
+    x = torch.ones(5, dtype=torch.complex64)
+    locked, encountered = RLock(), Event()
+
+    class Binding:
+        def acquire(self):
+            encountered.set()
+            return locked.acquire()
+
+        def release(self):
+            locked.release()
+
+    plan = object.__new__(_composed.Composed)
+    plan.ishape = plan.oshape = x.shape
+    plan._sorts = []
+    seen = []
+
+    @ctypes.CFUNCTYPE(ctypes.c_int, *([ctypes.c_int64] * 5))
+    def run(start, _, handle, end, _out):
+        if start and end:  # skip the planning query with null operands
+            seen.append((handle, locked._is_owned()))
+        return 0
+
+    plan._lib = SimpleNamespace(
+        mrlang_lines_any_call=run, mrlang_lines_any_drop=lambda *_: None
+    )
+    plan._passes = _composed._Passes(plan._lib, 42)
+    plan._passes.binding = Binding()
+    launch = plan.launch_of(x.device)
+    ready = _call.ready(launch, [], None, _stream._SETTINGS, _stream._SOLVE)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with locked:
+            job = pool.submit(ready, x)
+            assert encountered.wait(5)
+            assert not seen
+        assert job.result().shape == x.shape
+    assert seen == [(42, True)]
