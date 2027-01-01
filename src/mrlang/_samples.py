@@ -308,10 +308,23 @@ class FewSamplesNormal(LinearOperator):
         words |= {"coils": self.coils, "frames": self.count}
         return _Problem(there=there, back=back, **words)
 
+    def _record_stream(self, stream):
+        for v in self.few.tables.values():
+            v.record_stream(stream)
+        if self.maps is not None:
+            self.maps.record_stream(stream)
+        if self.between is not None:
+            self.between._record_stream(stream)
+
     def run(self, x: torch.Tensor, y: torch.Tensor, *ways: bool) -> torch.Tensor:
         """From images to samples, or from either to images, which may be the same.
         ``ways``: there, back, and whether the way back is of the samples times their
         energy."""
+        if x.is_cuda:
+            stream = torch.cuda.current_stream(x.device)
+            self._record_stream(stream)
+            x.record_stream(stream)
+            y.record_stream(stream)
         problem = self._problem(*ways)
         at = (x.data_ptr(), None, y.data_ptr(), None, ctypes.byref(problem))
         if self.entry(*at, *self.few.stream()):
