@@ -1197,6 +1197,9 @@ PyMethodDef functions[] = {
     answers<host::coils_at_once>("coils_at_once", "coils_at_once(each, coils, threads, whole, "
                                                   "target)"),
     answers<host::groups>("groups", "groups(coils, some): how many calls take how many"),
+    answers<mrlang::indexed::sparse_enough>("sparse_lines", "Check the acquired line density"),
+    answers<mrlang::indexed::phase_rank>("phase_rank", "Select trailing phase axes for a list"),
+    answers<mrlang::indexed::readout_edges>("readout_edges", "Find neighbours through row views"),
     answers<mrlang::indexed::admit>("indexed_lines_admit", "indexed_lines_admit: whether the "
                                                                      "acquired-line schedule saves memory"),
     python<indexed_lines_pays>("indexed_lines_pays", "indexed_lines_pays(phase encodes, sampling, "

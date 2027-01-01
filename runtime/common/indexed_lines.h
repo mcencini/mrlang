@@ -14,6 +14,58 @@
 
 namespace mrlang::indexed {
 
+/// A line list is worthwhile through three quarters of its dense grid.
+/// Keep the exact integer boundary even for a batched logical image.
+inline bool sparse_enough(int64_t used, int64_t total) {
+  return used > 0 && total > 0 && used <= total - total / 4 - (total % 4 != 0);
+}
+
+/// An axis-local step may consume a list if every varying weight axis
+/// is in the phase prefix of a trailing FFT. Return its phase rank.
+/// Sampled supports one or two such axes.
+inline int phase_rank(int rank, std::vector<int> fft, std::vector<int> varying) {
+  if (fft.size() < 2 || fft.size() > 3 || rank < int(fft.size()) || varying.empty())
+    return 0;
+  const int first = rank - int(fft.size());
+  for (int i = 0; i < int(fft.size()); ++i)
+    if (fft[i] != first + i)
+      return 0;
+  for (int axis : varying)
+    if (axis < first || axis >= rank - 1)
+      return 0;
+  return int(fft.size()) - 1;
+}
+
+/// Walk through views on either side of every readout-local factor.
+/// A reshape can change which axes batch the rows, never their linear
+/// order. Both the row length and the element count must survive the
+/// complete chain. Rows describe (kind, input width, output width,
+/// input elements, output elements), in product order.
+inline std::vector<std::vector<int>> readout_edges(
+    const std::vector<std::vector<int64_t>> &rows) {
+  constexpr int view = 1, local = 2;
+  for (const auto &row : rows)
+    if (row.size() != 5)
+      return {};
+  std::vector<std::vector<int>> result;
+  for (int i = 0; i < int(rows.size()); ++i) {
+    if (rows[i][0] != local)
+      continue;
+    for (int way : {-1, 1}) {
+      int k = i + way;
+      while (k >= 0 && k < int(rows.size()) && rows[k][0] == view)
+        k += way;
+      if (k < 0 || k >= int(rows.size()))
+        continue;
+      const int near = way < 0 ? 1 : 2, own = 3 - near;
+      if (rows[i][own] > 0 && rows[i][own] == rows[k][near] &&
+          rows[i][own + 2] == rows[k][near + 2])
+        result.push_back({i, k});
+    }
+  }
+  return result;
+}
+
 // A sampled prefix of the phase dimensions leaves 'tail' consecutive phase
 // rows at each index. A two-dimensional image has nz=1. Use 32-bit locations
 // only where the existing acquired-line kernels can represent the complete grid.

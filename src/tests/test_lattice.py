@@ -732,3 +732,28 @@ def test_lines_of_a_flat_image_given_as_a_list():
     want = F(maps * x)[:, y[:, 0]]
     assert _lattice.stand_in(A, torch.device("cpu")) is not A
     assert (A(x) - want).norm() < 1e-6 * want.norm()
+
+
+def test_native_readout_dependency_through_views():
+    ext = _lattice.extension()
+    left, right = (0, 7, 7, 210, 210), (0, 11, 11, 330, 330)
+    reshape = (1, 7, 7, 210, 210)
+    local = (2, 11, 7, 330, 210)
+    # A rectangular resampling must compare the correct side at each end.
+    assert ext.readout_edges((left, reshape, reshape, local, right)) == ((3, 0), (3, 4))
+    assert ext.readout_edges((right, local, left)) == ()
+    assert ext.readout_edges(((0, 7, 7, 105, 105), local, right)) == ((1, 2),)
+    assert ext.readout_edges((local, reshape)) == ()
+    for n in (1, 4, 17, 1031, 2**63 - 1):
+        for k in (0, 1, n * 3 // 4, n * 3 // 4 + 1, n):
+            assert ext.sparse_lines(k, n) == (0 < 4 * k <= 3 * n)
+    assert ext.phase_rank(5, (2, 3, 4), (2, 3)) == 2
+    assert ext.phase_rank(5, (3, 4), (3,)) == 1
+    for axes, pattern in (
+        ((2, 3), (2,)),
+        ((1, 2, 3, 4), (2,)),
+        ((2, 3, 4), (4,)),
+        ((2, 3, 4), (1,)),
+        ((3, 2, 4), (3,)),
+    ):
+        assert ext.phase_rank(5, axes, pattern) == 0
