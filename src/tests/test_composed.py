@@ -3022,3 +3022,83 @@ def test_a_way_forced_on_a_card_without_its_number_is_the_one_that_runs(monkeypa
     _composed.force(op, torch.device("cuda"), _composed.PARTS)
     assert ("composed", torch.device("cuda:0")) in op._kept
     assert ("composed", torch.device("cuda")) not in op._kept
+
+
+def test_split_bindings_reject_short_tables_and_release_on_failure():
+    from types import SimpleNamespace
+
+    plan = object.__new__(_composed.Composed)
+    calls = []
+
+    def counts(at, sizes):
+        sizes[:] = (2, 2)
+        return True
+
+    def images(at, start, end, keep, count, sums):
+        calls.append(start is not None)
+        return len(calls) != 1
+
+    lib = SimpleNamespace(
+        mrlang_lines_any_apart=counts,
+        mrlang_lines_any_images=images,
+        mrlang_lines_any_drop=lambda *_: None,
+    )
+    plan._lib = lib
+    plan._passes = _composed._Passes(lib, 1)
+    x = torch.zeros(2, 7, dtype=torch.complex64)
+    with pytest.raises(ValueError, match="short image"):
+        plan.between([x], [x, x], ())
+    with pytest.raises(ValueError, match="three coefficients"):
+        plan.given(torch.zeros(3, 2))
+    assert not calls
+    assert not plan.runs_apart(x, x.clone())
+    assert calls == [True, False]
+
+    def fail(*args):
+        raise RuntimeError("submission failed")
+
+    plan._submit = fail
+    with pytest.raises(RuntimeError, match="submission failed"):
+        plan.runs_apart(x, x.clone())
+    assert calls == [True, False, True, False]
+
+
+def test_split_bindings_exclude_a_simultaneous_plain_submission():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from types import SimpleNamespace
+
+    plan = object.__new__(_composed.Composed)
+    bound, started, observed = Event(), Event(), []
+
+    def counts(at, sizes):
+        sizes[:] = (1, 1)
+        return True
+
+    def images(at, start, *args):
+        if start is None:
+            bound.clear()
+        else:
+            bound.set()
+            assert started.wait(5)
+        return True
+
+    lib = SimpleNamespace(
+        mrlang_lines_any_apart=counts,
+        mrlang_lines_any_images=images,
+        mrlang_lines_any_drop=lambda *_: None,
+    )
+    plan._lib = lib
+    plan._passes = _composed._Passes(lib, 1)
+    plan._submit = lambda x, out, add: observed.append((x.numel(), bound.is_set()))
+
+    def plain():
+        assert bound.wait(5)
+        started.set()
+        plan._apply_native(torch.zeros(13))
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(plain)
+        assert plan.runs_apart(torch.zeros(7), torch.zeros(7))
+        future.result()
+    assert observed == [(7, True), (13, False)]

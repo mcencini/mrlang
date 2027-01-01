@@ -768,10 +768,6 @@ class Program:
             for owner in keep if isinstance(keep, tuple) else (keep,):
                 if hasattr(type(owner), "_record_stream"):
                     owner._record_stream(stream)
-                elif isinstance(owner, _composed.Composed):
-                    for weight in owner._held:
-                        if isinstance(weight, torch.Tensor) and weight.is_cuda:
-                            weight.record_stream(stream)
         packed = (ctypes.c_int64 * len(words))(*words)
         self._kept += [packed, fn, keep]
         self.steps.append(
