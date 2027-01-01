@@ -669,6 +669,25 @@ PyObject *patches_judged(std::vector<patches::Change> left, patches::Way now, pa
   return searched(patches::judged({std::move(left), now, best, known}, rate, load));
 }
 
+PyObject *training_graphs(int64_t bytes, int64_t iterations, bool solves, bool denoiser,
+                          bool card, bool frames, PyObject *budget, bool preview,
+                          int64_t count, int64_t width) {
+  if (PyErr_Occurred())
+    return nullptr;
+  if (preview && !mrlang::budget::consider_whole(solves, denoiser, card, frames))
+    return none();
+  const bool automatic = !PyLong_Check(budget);
+  Ref available = automatic ? Ref(PyObject_CallNoArgs(budget)) : Ref::borrowed(budget);
+  if (!available)
+    return nullptr;
+  const auto room = From<int64_t>::get(available.get());
+  if (PyErr_Occurred())
+    return nullptr;
+  const auto p = mrlang::budget::training(bytes, iterations, solves, denoiser, card, frames,
+                                          room, automatic, count, width);
+  return tuple(p.held, p.keep, p.whole, p.allowance).release();
+}
+
 PyObject *patches_resumed(patches::Way best, double known, int64_t tried, patches::Load load) {
   if (PyErr_Occurred())
     return nullptr;
