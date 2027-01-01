@@ -785,26 +785,6 @@ template <class V> int64_t each(V &v, Each &f) {
     }
     return 0;
   }
-  if (f.kind == EACH_PRODUCT) {
-    const auto &product = *static_cast<const Program *>(f.run);
-    cx *const x = static_cast<cx *>(product.buffers[0]);
-    cx *const y = static_cast<cx *>(product.buffers[1]);
-    for (int64_t at = 0; at < parts.count; at += parts.size) {
-      Cut<V> cut(v, parts, at);
-      if (cut.open())
-        return -1;
-      cut.bring(static_cast<const cx *>(f.b), x);
-      if (apply(v, product, 0, 1) || v.failed)
-        return -1;
-      if (f.started) { // added to what is there
-        cut.bring(static_cast<const cx *>(f.x), x);
-        v.combine(true, 1.0, x, y, cut.few());
-      }
-      v.flush();
-      cut.back(y, static_cast<cx *>(f.x));
-    }
-    return 0;
-  }
   std::vector<double> all(f.images, 0.0);
   for (int64_t k = 0; f.tol > 0 && k < f.images; ++k) {
     v.clear(0, SLOTS);

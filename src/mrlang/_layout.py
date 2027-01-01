@@ -1594,7 +1594,6 @@ class Several(_Again):
         # The maps of the next places are asked for here, whatever they are.
         self.kernels = self
         self.corner, self._few = first.corner, {}
-        self._once: _Shared | None = None
 
     def said(self, _phased: bool = False, folds: bool = False) -> tuple:
         return self.order, self.image, self.coils, self.count, 0, 0, True, True, folds
@@ -1609,15 +1608,6 @@ class Several(_Again):
                 weight = weight * phase
             terms.append((a, f.lies(phase if weight is None else weight)))
         return _Block(terms)
-
-    def way(self) -> Several:
-        """Itself; or, where the terms share their maps, with one copy of these and the
-        weights around the products."""
-        maps = [f.maps for _, f, _ in self.terms]
-        if self._once is None and maps[0].dtype == torch.complex64:
-            if all(_seen(m) == _seen(maps[0]) for m in maps):
-                self._once = _Shared(self.terms)
-        return self._once or self
 
     def room(self, places: int, device) -> torch.Tensor:
         one = self.terms[0][1].room(places, "meta")
@@ -1642,51 +1632,6 @@ class Several(_Again):
 
         each = zip(self.terms, maps.chunk(len(self.terms)), between, strict=True)
         return _Block([(a, f.around(m, w)) for (a, f, _), m, w in each])
-
-
-class _Shared(Several):
-    """The same terms with one copy of their maps, and a weight of the image each."""
-
-    def room(self, places: int, device) -> torch.Tensor:
-        volume = places * math.prod(self.image[self.lead + 1 :])
-        coils = self.terms[0][1].coils
-        count = (coils + len(self.terms)) * volume
-        return torch.empty(count, dtype=torch.complex64, device=device)
-
-    def _apart(self, room: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """The maps, and a volume of weights for each term."""
-        one = self.terms[0][1]
-        volume = room.numel() // (one.coils + len(self.terms))
-        places = volume // math.prod(self.image[self.lead + 1 :])
-        maps, weights = room.split([one.coils * volume, len(self.terms) * volume])
-        plane = self.image[self.lead + 1 :]
-        maps = maps.view(one.coils, places, *(1,) * self.lead, *plane)
-        return maps, weights.view(len(self.terms), places, *(1,) * self.lead, *plane)
-
-    def fill(self, room: torch.Tensor, first: int, phase=None) -> None:
-        maps, weights = self._apart(room)
-        one = self.terms[0][1]
-        one.fill(maps, first)
-        for (_, f, weight), into in zip(self.terms, weights, strict=True):
-            given = [f._turned(w) for w in (weight, phase) if w is not None]
-            some = [w.narrow(0, first, len(into)) for w in given]
-            into.fill_(1)
-            for w in some:
-                into.mul_(w.reshape(into.shape))
-
-    def around(self, room: torch.Tensor, between: torch.Tensor) -> LinearOperator:
-        from ._algebra import _Block
-
-        (maps, weights), terms = self._apart(room), []
-        for (a, f, _), weight, w in zip(self.terms, weights, between, strict=True):
-            N = f.around(maps, w)
-            D = Diagonal(weight, N.ishape)
-            terms.append((a, D.H @ N @ D))
-        return _Block(terms)
-
-
-def _seen(maps: torch.Tensor) -> tuple:
-    return maps.data_ptr(), maps.shape, maps.stride(), maps.dtype
 
 
 def _bring(maps: torch.Tensor, into: torch.Tensor) -> None:

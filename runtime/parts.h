@@ -136,7 +136,6 @@ enum EachKind : int32_t {
   EACH_LIST = 1, // a list that is a solver (layers.h)
   EACH_PARTS = 2,
   EACH_LARGEST = 3, // the largest eigenvalue of all parts, by `lanczos`
-  EACH_PRODUCT = 4, // a Program from buffer 0 to buffer 1, once
 };
 
 struct Each {
