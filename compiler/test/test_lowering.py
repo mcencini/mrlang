@@ -539,7 +539,9 @@ def runtime(level: str) -> str:
     return str(_compile.leveled(out, level))
 
 
-def differences(cases, level: str, meant: str | None = None, build=None) -> dict:
+def differences(
+    cases, level: str, meant: str | None = None, build=None, *, rtol32=2e-3
+) -> dict:
     """What is wrong with the loops of the products, by seed or as the run ended.
     ``meant``: products to compare them with, if not themselves; ``build``: what makes
     a library of them, if not ``compiled``."""
@@ -583,7 +585,7 @@ def differences(cases, level: str, meant: str | None = None, build=None) -> dict
         want = w.meant(said[n])
         size = max(np.abs(want).max(initial=0), 1e-2)
         off = np.abs(y - want).max(initial=0) / size
-        if not off < (1e-11 if w.double else 2e-3):
+        if not off < (1e-11 if w.double else rtol32):
             wrong[n] = float(off)
         if not same:
             wrong[n] = "an input was written over"
