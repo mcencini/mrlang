@@ -139,7 +139,54 @@ def solver(case, shape, device, pattern, report):
 METHODS = ("auto", "cg", "lsmr", "lsqr", "timed", "direct")
 
 
-def workload(case, shape, device, pattern=None, report=None):
+TRAINING = tuple(
+    f"{mode}-{prior}"
+    for mode in ("unroll", "point", "stopped")
+    for prior in ("tv", "tgv")
+)
+
+
+def training(case, normal, b, axes, report, native):
+    """The same loss from zero, across both storage implementations."""
+    mode, kind = case.split("-")
+    penalty = (
+        mr.priors.TotalGeneralizedVariation
+        if kind == "tgv"
+        else mr.priors.TotalVariation
+    )
+    weight = torch.tensor(
+        0.05, dtype=torch.float32, device=b.device, requires_grad=True
+    )
+    block = mr.PRIDUBlock(penalty(axes, weight))
+    block.native = native
+    tolerance = 0.05 if mode == "stopped" else 0.0
+    model = (
+        mr.Unrolled(block, 6)
+        if mode == "unroll"
+        else mr.FixedPoint(block, 24, tolerance)
+    )
+    if report is not None:
+        report.update(native_requested=native, tolerance=tolerance, iterations=[])
+
+    def run():
+        rhs = b.detach().requires_grad_()
+        image = model(normal, rhs)
+        loss = image.abs().square().sum()
+        gradient, level = torch.autograd.grad(loss, (rhs, weight))
+        if report is not None:
+            counts = (
+                (6, 6)
+                if mode == "unroll"
+                else (model.iterations, model.backward_iterations)
+            )
+            report["iterations"].append(counts)
+        # Pack for comparison on the host after measuring the step.
+        return gradient, loss.detach(), level
+
+    return run, lambda _: None
+
+
+def workload(case, shape, device, pattern=None, report=None, *, native=True):
     if case in METHODS:
         return solver(
             case,
@@ -193,6 +240,8 @@ def workload(case, shape, device, pattern=None, report=None):
         b = b.real + 0j
         case = case.removeprefix("real-")
     axes = tuple(range(-len(shape), 0))
+    if case in TRAINING:
+        return training(case, op.N, b, axes, report, native)
     prior = (
         mr.priors.TotalGeneralizedVariation
         if "tgv" in case
@@ -223,6 +272,7 @@ def main():
         "case",
         choices=[
             *METHODS,
+            *TRAINING,
             "variance",
             "echo",
             "real-l1",
@@ -243,6 +293,11 @@ def main():
     parser.add_argument("--device", choices=["cpu", "cuda"], required=True)
     parser.add_argument("--budget")
     parser.add_argument(
+        "--recorded",
+        action="store_true",
+        help="training control with native block disabled",
+    )
+    parser.add_argument(
         "--pattern", choices=["random", "every", "both", "mix", "volume", "volume-both"]
     )
     parser.add_argument("--repeat", type=int, default=5)
@@ -253,6 +308,8 @@ def main():
     shape = tuple(map(int, args.shape.split("x")))
     if len(shape) not in (2, 3) or min(shape) < 1 or args.repeat < 1:
         parser.error("use a positive plane or volume and at least one warm repeat")
+    if args.recorded and args.case not in TRAINING:
+        parser.error("--recorded is only for the training controls")
     card = args.device == "cuda"
     timings, peaks, reserved = [], [], []
     if args.pattern and (
@@ -269,7 +326,14 @@ def main():
         torch.cuda.reset_peak_memory_stats()
     with mr.memory(budget=args.budget):
         begin = time.perf_counter()
-        run, check = workload(args.case, shape, args.device, args.pattern, report)
+        run, check = workload(
+            args.case,
+            shape,
+            args.device,
+            args.pattern,
+            report,
+            native=not args.recorded,
+        )
         if card:
             torch.cuda.synchronize()
             report.update(
@@ -301,10 +365,17 @@ def main():
 
             report.update(
                 driver_used_after_bytes=live,
-                retained_scratch_bytes=_runtime.release_scratch(out.device),
+                retained_scratch_bytes=_runtime.release_scratch(
+                    (out[0] if args.case in TRAINING else out).device
+                ),
             )
         check(out)
-    out = out.detach().cpu()
+    if args.case in TRAINING:
+        grad, loss, level = out
+        report.update(loss=loss.item(), weight_gradient=level.item())
+        out = torch.cat((grad.cpu().flatten(), torch.stack((loss.cpu(), level.cpu()))))
+    else:
+        out = out.detach().cpu()
     if not torch.isfinite(out).all():
         raise ValueError("nonfinite result")
     if args.case.startswith("real-") and out.is_complex() and out.imag.count_nonzero():
