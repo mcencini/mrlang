@@ -293,6 +293,7 @@ def test_native_moment_owners_follow_the_consumer_stream(monkeypatch):
     source = u.Noisy(x, x, torch.eye(3))
     outputs = u._Outputs([x], 2, True)
     left, right = (u._Moments(outputs, x.device, True) for _ in range(2))
+    grouped = u._Moments(outputs, x.device, False)
     stream = SimpleNamespace(cuda_stream=42)
     launch = u._launch
     seen, queued = set(), []
@@ -319,10 +320,24 @@ def test_native_moment_owners_follow_the_consumer_stream(monkeypatch):
         queued.append("draw")
         return 0
 
+    def group(given, lanes, queue):
+        d = ctypes.cast(given, ctypes.POINTER(u._Group)).contents
+        assert queue == 42 and lanes == d.sums.more == 3
+        assert d.stride[0] == x.numel()
+        assert seen == {d.sums.v[0], d.sums.sum, d.sums.pairs}
+        seen.clear()
+        queued.append("group")
+        return 0
+
     def on_card(entry, _device, problem, way):
         launch(entry, torch.device("cuda", 0), problem, way)
 
-    lib = SimpleNamespace(mrlang_cuda_draws=draw, mrlang_cuda_moments=raw)
+    lib = SimpleNamespace(
+        mrlang_cuda_draws=draw,
+        mrlang_cuda_moments=raw,
+        mrlang_cpu_probe_group=group,
+        mrlang_cuda_probe_group=group,
+    )
     monkeypatch.setattr(u, "moments_library", lambda _: lib)
     monkeypatch.setattr(u, "_launch", on_card)
     monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda _: True))
@@ -333,7 +348,8 @@ def test_native_moment_owners_follow_the_consumer_stream(monkeypatch):
     left.add([x])
     right.add([x])
     left.merge(right)
-    assert queued == ["draw", u.CENTRED, u.CENTRED, u.MERGE]
+    grouped.add_group([x.repeat(3, 1, 1)])
+    assert queued == ["draw", u.CENTRED, u.CENTRED, u.MERGE, "group"]
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs physical CUDA streams")
@@ -351,6 +367,7 @@ def test_moment_consumers_keep_other_streams_allocations():
         outputs = u._Outputs([a], 2, True)
         other = u._Moments(outputs, a.device, True)
         other.add([a])
+        batch = a.repeat(3, 1, 1)
     consumer.wait_stream(producer)
     with torch.cuda.stream(consumer):
         sampled = source.draw(11, 0, 3)
@@ -358,11 +375,16 @@ def test_moment_consumers_keep_other_streams_allocations():
         here.add([torch.zeros_like(a)])
         here.merge(other)
         result = here.maps()
-    del source, scale, a, other
+        probes = u._Moments(outputs, a.device, False)
+        probes.add_group([batch])
+        product = probes.maps()
+    del source, scale, a, other, batch
     with torch.cuda.stream(producer):
         scratch = [torch.full(shape, -7.0, device="cuda") for _ in range(8)]
+        scratch.extend(torch.full((3, *shape), -7.0, device="cuda") for _ in range(2))
     consumer.synchronize()
     producer.synchronize()
     assert torch.equal(expected, sampled)
     assert result.eq(2).all()
+    assert product.eq(4).all()
     del scratch

@@ -686,6 +686,9 @@ def moments_library(kind: str) -> ctypes.CDLL | None:
     if lib is not None:
         sums, draws = (getattr(lib, f"mrlang_{kind}_{n}") for n in ("moments", "draws"))
         sums.argtypes, sums.restype = draws.argtypes, draws.restype
+        group = getattr(lib, f"mrlang_{kind}_probe_group", None)
+        if group is not None:
+            group.argtypes, group.restype = draws.argtypes, draws.restype
     return lib
 
 

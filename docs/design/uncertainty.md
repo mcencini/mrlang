@@ -104,8 +104,9 @@ one direction must fit the estimated per-core cache, as must the group's
 inputs and outputs together. Solver transposes, custom or indexed draws,
 unknown graph nodes and missing planner support stay serial. Full groups
 use PyTorch's batched gradient edges. The remainder and independent
-diagnostic are scalar. The native moment store consumes one direction at a
-time in counter order. `Propagation.probes` proves that this ordering
+diagnostic are scalar. The native moment store consumes one group per
+submission for up to 32 real output channels, in counter order. Older
+moments libraries receive one submission per direction. `Propagation.probes` proves that this ordering
 preserves any accumulator, assuming each lane computes the same value.
 Run `python -m pytest -q src/tests/test_uncertainty_plan.py` with matching
 modules on each target. Require exact agreement for every signed covariance

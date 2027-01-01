@@ -96,6 +96,12 @@ class _Sums(ctypes.Structure):
     ]
 
 
+class _Group(ctypes.Structure):
+    """Mirrors Group in runtime/moments.h. Strides are in real elements."""
+
+    _fields_ = [("sums", _Sums), ("stride", ctypes.c_int64 * OUTPUTS)]
+
+
 def _launch(entry: str, device: torch.device, problem, how: int) -> None:
     lib = moments_library(device.type)
     if lib is None:
@@ -499,7 +505,7 @@ class _Moments:
             pairs = torch.tensor(pairs, dtype=torch.int32, device=device)
             self.groups.append((first, last, inside[0], pairs))
 
-    def _run(self, way: int, views, more: int, other=None) -> None:
+    def _run(self, way: int, views, more: int, other=None, strides=None) -> None:
         voxels = self.outputs.voxels
         for first, last, pair, pairs in self.groups:
             s = _Sums(voxels=voxels, before=self.count, more=more, count=len(pairs))
@@ -511,15 +517,20 @@ class _Moments:
             if other is not None:
                 s.other = other.sum[pair].data_ptr()
             s.sum, s.pairs = self.sum[pair].data_ptr(), pairs.data_ptr()
+            problem, entry, how = s, "moments", way
+            if strides is not None:
+                problem, entry, how = _Group(sums=s), "probe_group", more
+                for i, stride in enumerate(strides[first:last]):
+                    problem.stride[i] = stride
             if self.sum.is_cuda:
-                s.owners = (
+                problem.owners = (
                     *views[first:last],
                     self.sum,
                     self.mean,
                     pairs,
                     other.sum if other is not None else None,
                 )
-            _launch("moments", self.sum.device, s, way)
+            _launch(entry, self.sum.device, problem, how)
         self.count += more
 
     def add(self, made: Sequence[torch.Tensor]) -> None:
@@ -531,6 +542,33 @@ class _Moments:
         made = [t.resolve_conj().resolve_neg().contiguous() for t in made]
         views = [self.outputs.view(made, i) for i in range(len(self.outputs.names))]
         self._run(PRODUCTS if self.mean is None else CENTRED, views, 1)
+
+    def add_group(self, made):
+        """One ordered product update per lane with one native submission."""
+        if self.mean is not None or not made or any(t.ndim == 0 for t in made):
+            raise ValueError("expected grouped tangent probes")
+        width = len(made[0])
+        if not 2 <= width <= 8 or any(
+            t.device != self.sum.device or len(t) != width for t in made
+        ):
+            raise ValueError("inconsistent probe groups")
+        kind = self.sum.device.type
+        if not hasattr(moments_library(kind), f"mrlang_{kind}_probe_group"):
+            # Earlier AOT packages know only the original Sums ABI.
+            for lane in range(width):
+                self.add([t[lane] for t in made])
+            return
+        self.outputs.alike([t[0] for t in made])
+        # Normalize the entire group before taking first-lane views. A
+        # reshape of an individual lane could copy just that one lane.
+        packed = [t.contiguous().resolve_conj().resolve_neg() for t in made]
+        first = [t[0] for t in packed]
+        views = [self.outputs.view(first, i) for i in range(len(self.outputs.names))]
+        strides = [
+            packed[k].stride(0) * (1 + packed[k].is_complex())
+            for k, _, _ in self.outputs.places
+        ]
+        self._run(PRODUCTS, views, width, strides=strides)
 
     def merge(self, other: _Moments) -> None:
         """The sums of draws made elsewhere, as if they had been made here."""
@@ -1067,8 +1105,7 @@ def _batched(J, sources, probes, seed, sums, width):
             for i, s in enumerate(sources):
                 s.draw(seed, i, start + lane, buffers[i][lane])
         made = J.batch(buffers)
-        for lane in range(width):
-            sums.add([t[lane] for t in made])
+        sums.add_group(made)
         del made
     return end
 

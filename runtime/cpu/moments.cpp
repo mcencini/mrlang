@@ -18,11 +18,12 @@ namespace {
 constexpr int64_t BLOCK = 1024; // voxels of an output that stay in the first cache
 
 /// add_voxel for a block, an output or a pair after the other.
-void add_block(const Sums &s, int32_t way, int64_t first, float *held) {
+void add_block(const Sums &s, int32_t way, int64_t first, float *held,
+               const int64_t *stride, int32_t lane) {
   const int64_t n = std::min(BLOCK, s.voxels - first);
   const float part = float(s.more / (s.before + s.more));
   for (int i = 0; i < s.outputs; ++i) {
-    const float *const v = s.v[i] + first * s.step[i];
+    const float *const v = s.v[i] + first * s.step[i] + (stride ? lane * stride[i] : 0);
     float *const d = held + i * BLOCK;
     const int64_t step = s.step[i];
     for (int64_t x = 0; x < n; ++x)
@@ -63,11 +64,8 @@ extern "C" MRLANG_EXPORT int64_t mrlang_cpu_draws(const Draw *given, int32_t bac
   return 0;
 }
 
-extern "C" MRLANG_EXPORT int64_t mrlang_cpu_moments(const Sums *given, int32_t way,
-                                                    int32_t threads) {
-  if (!given || threads < 1 || !valid(*given, way))
-    return 1;
-  const Sums s = *given;
+static int64_t update(const Sums &s, int32_t way, int32_t threads,
+                      const int64_t *stride, int32_t lanes) {
   for (int i = 0; i < 2 * s.count; ++i)
     if (s.pairs[i] < 0 || s.pairs[i] >= s.outputs)
       return 1;
@@ -76,7 +74,22 @@ extern "C" MRLANG_EXPORT int64_t mrlang_cpu_moments(const Sums *given, int32_t w
     alignas(64) float held[OUTPUTS * BLOCK];
 #pragma omp for schedule(static)
     for (int64_t x = 0; x < s.voxels; x += BLOCK)
-      add_block(s, way, x, held);
+      for (int32_t lane = 0; lane < lanes; ++lane)
+        add_block(s, way, x, held, stride, lane);
   }
   return 0;
+}
+
+extern "C" MRLANG_EXPORT int64_t mrlang_cpu_moments(const Sums *given, int32_t way,
+                                                    int32_t threads) {
+  if (!given || threads < 1 || !valid(*given, way))
+    return 1;
+  return update(*given, way, threads, nullptr, 1);
+}
+
+extern "C" MRLANG_EXPORT int64_t mrlang_cpu_probe_group(const Group *given, int32_t lanes,
+                                                        int32_t threads) {
+  if (!given || threads < 1 || !valid(*given, lanes))
+    return 1;
+  return update(given->sums, PRODUCTS, threads, given->stride, lanes);
 }
