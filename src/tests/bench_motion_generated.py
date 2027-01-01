@@ -109,8 +109,10 @@ def main():
                 again = [sys.executable, __file__, "--case", case, "--way", way]
                 again += ["--device", args.device, "--coils", str(args.coils)]
                 again += ["--repeats", str(args.repeats)]
-                ran = subprocess.run(again, env=env, capture_output=True, text=True)
-                said = (ran.stdout if ran.returncode == 0 else ran.stderr).strip()
+                ran = subprocess.run(
+                    again, env=env, stdout=subprocess.PIPE, text=True, check=True
+                )
+                said = ran.stdout.strip()
                 print(f"{case} | {way} | {said.splitlines()[-1]}", flush=True)
 
 

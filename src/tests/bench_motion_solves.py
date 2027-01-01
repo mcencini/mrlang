@@ -127,7 +127,7 @@ def main():
         ways = ("still", "posed", "learned")
         for way in ways if case.startswith("unrolled") else ways[:2]:
             more = ["--only", case, "--way", way]
-            subprocess.run([sys.executable, *sys.argv, *more], check=False)
+            subprocess.run([sys.executable, *sys.argv, *more], check=True)
 
 
 if __name__ == "__main__":

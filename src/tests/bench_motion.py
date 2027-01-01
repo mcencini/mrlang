@@ -11,6 +11,7 @@ all at the end, transforms' work areas included.
 """
 
 import argparse
+import errno
 import json
 import math
 import statistics
@@ -72,6 +73,19 @@ def memory(key):
         return next(int(r.split()[1]) for r in f if r.startswith(key)) / 1024
 
 
+def start_cpu_peak():
+    """A read-only procfs has no resettable peak. Return no measurement
+    instead of attributing the lifetime high-water mark to this case."""
+    try:
+        with open("/proc/self/clear_refs", "w") as clear:
+            clear.write("5")
+    except OSError as error:
+        if error.errno in (errno.EROFS, errno.EPERM, errno.EACCES):
+            return None
+        raise
+    return memory("VmRSS")
+
+
 def measured(f, device, repeats):
     f()
     if device == "cuda":
@@ -79,9 +93,7 @@ def measured(f, device, repeats):
         base = torch.cuda.memory_allocated() / 2**20
         torch.cuda.reset_peak_memory_stats()
     else:
-        with open("/proc/self/clear_refs", "w") as clear:
-            clear.write("5")
-        base = memory("VmRSS")
+        base = start_cpu_peak()
     out = f()
     if device == "cuda":
         torch.cuda.synchronize()
@@ -98,7 +110,7 @@ def measured(f, device, repeats):
         times.append(time.perf_counter() - start)
     return {
         "ms": round(1e3 * statistics.median(times), 1),
-        "added MiB": round(peak - base),
+        "added MiB": None if base is None else round(peak - base),
     }
 
 
