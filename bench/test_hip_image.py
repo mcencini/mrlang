@@ -30,9 +30,14 @@ def test_partial_note():
 
 
 @pytest.mark.parametrize(
-    "chip,n,threads", [("gfx90a", 527, 256), ("gfx1100", 1025, 128)]
+    "chip,n,threads,normal",
+    [
+        ("gfx90a", 527, 256, False),
+        ("gfx1100", 1025, 128, False),
+        ("gfx90a", 527, 128, True),
+    ],
 )
-def test_device_object(tmp_path, chip, n, threads):
+def test_device_object(tmp_path, chip, n, threads, normal):
     tools = ("llc-18", "ld.lld-18", "clang-18", "mlir-translate-18", "llvm-readobj-18")
     if (
         not all(map(shutil.which, tools))
@@ -40,7 +45,7 @@ def test_device_object(tmp_path, chip, n, threads):
     ):
         pytest.skip("needs LLVM 18 including AMDGPU, LLD and mrlang-opt")
     directory = tmp_path / chip
-    report = build(directory, chip, n, threads)
+    report = build(directory, chip, n, threads, normal=normal)
     portable = tmp_path / "device"
     portable.mkdir()
     for artifact in ("image.json", "point.hsaco"):
@@ -127,6 +132,8 @@ hip.main()
         "complex64"
     )
     want = x.astype("complex128") * w.astype("complex128")
+    if normal:
+        want = x.astype("complex128") * np.abs(w.astype("complex128")) ** 2
     total = ((n + threads - 1) // threads) * threads
     out = np.full(total + 2, complex(7, -3), dtype="complex64")
     args = []
@@ -153,7 +160,8 @@ def test_no_shared_evidence_without_a_device():
     assert key != calibration(dict(row, id="other"))
 
 
-def test_replay_with_mock_hip_runtime(monkeypatch):
+@pytest.mark.parametrize("normal", [False, True])
+def test_replay_with_mock_hip_runtime(monkeypatch, normal):
     """Check binary transfer, launch ABI and cleanup without a physical GPU."""
     from types import SimpleNamespace
 
@@ -168,6 +176,7 @@ def test_replay_with_mock_hip_runtime(monkeypatch):
     )
     row = dict(
         chip="gfx90a",
+        normal=normal,
         n=n,
         threads=threads,
         sha256="fake",
@@ -188,14 +197,16 @@ def test_replay_with_mock_hip_runtime(monkeypatch):
         assert stream.value == 9
         arrays = []
         for i in range(0, 15, 5):
-            p, q, offset, length, stride = [
+            p, q, offset, length, stride = (
                 ct.c_int64.from_address(args[j]).value for j in range(i, i + 5)
-            ]
+            )
             assert p == q and (offset, length, stride) == (0, n, 1)
             raw = (ct.c_float * (2 * n)).from_address(p)
             arrays.append(np.ctypeslib.as_array(raw).view(np.complex64))
         a, b, out = arrays
         out[:] = a * b
+        if normal:
+            out[:] *= b.conj()
         calls.append("launch")
         return 0
 

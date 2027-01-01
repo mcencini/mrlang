@@ -11,7 +11,8 @@ the checkout is needed there. Run on a quiet machine:
 
     python -m bench.metal_image run /tmp/diagonal --repeat 31 > metal-report.json
 
-Repeat for --n 1048589 and different --threads values in separate directories.
+Repeat with --normal for the composed adjoint check,
+then for --n 1048589 and different --threads values in separate directories.
 Require a completed command, unchanged inputs, intact tail and relative L2 <= 2e-6 vs
 complex128. Compare warmed medians and ranges on the same Mac. GPU times
 are whole command buffers. Effective payload rate is not memory bandwidth.
@@ -50,12 +51,13 @@ def _module(text, kind):
     return text[first : text.index("\n  }", first) + 4]
 
 
-def build(folder, n, threads):
-    from bench.portable_image import opt, outline
+def build(folder, n, threads, *, normal=False):
     from mrlang import _compile
 
+    from bench.portable_image import opt, outline
+
     gpu = opt(
-        outline(n, threads),
+        outline(n, threads, normal=normal),
         "--lower-affine",
         "--canonicalize",
         "--convert-complex-to-spirv",
@@ -129,6 +131,8 @@ def build(folder, n, threads):
         spirv=_digest(spv.read_bytes()),
         msl=_digest(shader),
     )
+    if normal:
+        image["normal"] = True
     image["id"] = _digest(json.dumps(image, sort_keys=True).encode())
     (folder / "image.json").write_text(json.dumps(image, indent=2))
     return image
@@ -143,6 +147,7 @@ def load(folder):
     image["id"] = identity
     if (
         image["schema"] != SCHEMA
+        or not isinstance(image.get("normal", False), bool)
         or image["msl"] != _digest(shader)
         or image["flags"] != FLAGS
     ):
@@ -269,7 +274,11 @@ def run(folder, repeat, report):
     x[:] = rng.standard_normal(count) + 1j * rng.standard_normal(count)
     w[:] = rng.standard_normal(count) + 1j * rng.standard_normal(count)
     out[:] = complex(19, 31)
-    expected = x[:n].astype(np.complex128) * w[:n]
+    weight = w[:n].astype(np.complex128)
+    if image.get("normal"):
+        weight = np.abs(weight) ** 2
+    expected = x[:n].astype(np.complex128) * weight
+    del weight
     inputs = _digest(x), _digest(w)
     elapsed, gpu = [], []
     for i in range(repeat + 1):
@@ -333,12 +342,17 @@ if __name__ == "__main__":
     create.add_argument("folder", type=Path)
     create.add_argument("--n", type=int, default=527)
     create.add_argument("--threads", type=int, default=128)
+    create.add_argument("--normal", action="store_true")
     actual = commands.add_parser("run")
     actual.add_argument("folder", type=Path)
     actual.add_argument("--repeat", type=int, default=31)
     args = p.parse_args()
     if args.action == "build":
-        print(json.dumps(build(args.folder, args.n, args.threads), indent=2))
+        print(
+            json.dumps(
+                build(args.folder, args.n, args.threads, normal=args.normal), indent=2
+            )
+        )
     else:
         report = {"schema": SCHEMA}
         try:

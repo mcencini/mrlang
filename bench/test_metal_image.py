@@ -58,8 +58,10 @@ def test_versioned_metal_feedback_keeps_warnings_and_failures():
     )
 
 
-@pytest.mark.parametrize(("n", "threads"), [(527, 128), (1049, 64)])
-def test_generated_metal_on_host(tmp_path, n, threads):
+@pytest.mark.parametrize(
+    ("n", "threads", "normal"), [(527, 128, False), (1049, 64, False), (527, 128, True)]
+)
+def test_generated_metal_on_host(tmp_path, n, threads, normal):
     tools = [
         os.getenv("MRLANG_OPT", "build/compiler/mrlang-opt"),
         os.getenv(
@@ -71,7 +73,7 @@ def test_generated_metal_on_host(tmp_path, n, threads):
     ]
     if any(not shutil.which(tool) for tool in tools):
         pytest.skip("needs mrlang-opt, LLVM 18, SPIRV-Tools, SPIRV-Cross and C++20")
-    image = metal.build(tmp_path, n, threads)
+    image = metal.build(tmp_path, n, threads, normal=normal)
     assert metal.load(tmp_path)[0] == image
     # Compile the actual emitted pointwise expression as host C++ with
     # Metal's two aggregate types and explicit synthetic grid coordinates.
@@ -106,6 +108,7 @@ template<class B> int exercise(void (*run)(B&, B&, B&, uint3, uint3)) {
   double diff=0,base=0;
   for(int i=0;i<N;i++) {
     auto want=z(a._m0[i])*z(b._m0[i]);
+    if (NORMAL) want=z(a._m0[i])*std::norm(z(b._m0[i]));
     diff+=std::norm(want-z(c._m0[i]));
     base+=std::norm(want);
   }
@@ -122,6 +125,7 @@ int main() {return exercise(point_kernel);}
             "-I.",
             f"-DN={n}",
             f"-DT={threads}",
+            f"-DNORMAL={int(normal)}",
             "main.cpp",
             "-o",
             "check",
@@ -150,7 +154,7 @@ def test_host_dispatch_and_calibration_record(tmp_path, monkeypatch, n):
     import numpy as np
 
     threads = 8
-    image = dict(n=n, threads=threads, id="fixture")
+    image = dict(n=n, threads=threads, normal=n == 24, id="fixture")
     monkeypatch.setattr(metal, "load", lambda _: (image, "generated"))
     monkeypatch.setattr(metal.subprocess, "check_output", lambda *a, **kw: "fixture OS")
     monkeypatch.setattr(metal.platform, "version", lambda: "fixture runtime")
@@ -162,6 +166,8 @@ def test_host_dispatch_and_calibration_record(tmp_path, monkeypatch, n):
         assert groups == (3, 1, 1) and local == (threads, 1, 1)
         x, w, y = (np.frombuffer(bound[i].data, np.complex64) for i in range(3))
         y[:n] = x[:n] * w[:n]
+        if image["normal"]:
+            y[:n] *= w[:n].conj()
         if corrupt:
             x[-1] = 0
 
