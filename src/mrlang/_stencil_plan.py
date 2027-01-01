@@ -12,7 +12,7 @@ import torch
 from . import _call, _runtime, _stencil_walk, _stream
 from ._autograd import tracked
 from ._distributed import Part
-from ._stencil import _Apply, _bundle, _kernel, _Spec, stencil
+from ._stencil import _Apply, _bundle, _for_card, _kernel, _Spec, stencil
 from ._stencil_steps import _description, _integer, _window
 
 
@@ -186,24 +186,17 @@ class StencilPlan:
         return _energy(y) if self.reduction == "energy" else y
 
     def _launched(self, x):
-        """All steps in one call, where no derivative is asked for; None: the long way.
-        That works out the name of each kernel and records each step: 0.36 ms a step,
-        of 0.01 that a card takes for a small launch."""
+        """``launched`` of all steps."""
         ways = self._separated or ((self.weights, self.offsets),)
-        if any(tracked(w) or torch._C._overlaps(x, w) for w, _ in ways):
-            return None
-        bundle, at = _bundle.get(), [w.data_ptr() for w, _ in ways]
-        kept = _LAUNCHES.get(self)
-        if kept is None or kept[0] is not bundle or kept[1] != at:
+
+        def steps():
             if self.chosen.representation == "walk":
-                steps = self._specs(), (self.weights,) * self.steps
-            else:
-                grid = self.shape, self.boundary, self.dtype
-                specs = [_spec(grid[0], w, d, *grid[1:]) for w, d in ways]
-                steps = specs * self.steps, [w for w, _ in ways] * self.steps
-            kept = bundle, at, *_launch(*steps, self.chosen, x.device)
-            _LAUNCHES[self] = kept
-        return None if kept[2] is None else kept[2].attempt(x)
+                return self._specs(), (self.weights,) * self.steps
+            grid = self.shape, self.boundary, self.dtype
+            specs = [_spec(grid[0], w, d, *grid[1:]) for w, d in ways]
+            return specs * self.steps, [w for w, _ in ways] * self.steps
+
+        return launched(self, x, [w for w, _ in ways], steps)
 
     def _specs(self):
         w = self.weights
@@ -255,33 +248,57 @@ def _spec(shape, w, offsets, boundary, dtype):
     )
 
 
-#: Of a plan: the bundle its kernels are from, where its weights lie, its kernels as
-#: one call (``_call.launch``) and the arrays they read.
+#: Of a plan: the bundle its kernels are from, where its weights lie, and its kernels
+#: as one call (``_call.launch``).
 _LAUNCHES = weakref.WeakKeyDictionary()
 
 
+def launched(plan, x, weights, steps):
+    """All steps of a plan in one call, where no derivative is asked for; None: the long
+    way.  That works out the name of each kernel and records each step: 0.36 ms a step,
+    of 0.01 that a card takes for a small launch.  ``steps()``: their forms and weights.
+    """
+    # The call keeps addresses: a copy in order would not see what is written later.
+    if any(
+        tracked(w)
+        or w.is_conj()
+        or w.is_neg()
+        or not w.is_contiguous()
+        or torch._C._overlaps(x, w)
+        for w in weights
+    ):
+        return None
+    bundle, at = _bundle.get(), [w.data_ptr() for w in weights]
+    kept = _LAUNCHES.get(plan)
+    if kept is None or kept[0] is not bundle or kept[1] != at:
+        kept = bundle, at, _launch(*steps(), plan.chosen, x.device)
+        _LAUNCHES[plan] = kept
+    return None if kept[2] is None else kept[2].attempt(x)
+
+
 def _launch(specs, weights, chosen, device):
-    """The launches of ``_walks``, or of one step after the other, as one call, and the
-    arrays it has the addresses of.  None where a step is several kernels."""
-    at, steps, held = 0, [], []
+    """The launches of ``_walks``, or of one step after the other, as one call.  None
+    where a step is several kernels."""
+    at, steps = 0, []
     for depth in _groups(len(specs), chosen.block if chosen.tile else 1):
         some, given = specs[at : at + depth], weights[at : at + depth]
         at += depth
         if depth == 1:
+            if device.type == "cuda":
+                _for_card(some[0])
             fn = _kernel(some[0], 2)
         else:
             turns = [(s, False) for s in some]
             walk = _stencil_walk.best(turns, device, chosen.tile).walk
             fn = _kernel(walk, None)
         if isinstance(fn, tuple):
-            return None, held
+            return None
         words = _call.blank(some[0].shape)
         for w in given:
-            held.append(w.resolve_conj().resolve_neg().contiguous())
-            words += _call.memref(held[-1])
+            words += _call.memref(w)
         out = some[-1].output_shape
         steps.append((fn, words + _call.blank(out), len(words), out))
-    return _call.launch(steps, specs[0].shape, specs[0].dtype, device), held
+    return _call.launch(steps, specs[0].shape, specs[0].dtype, device)
 
 
 def _walks(x, specs, weights, chosen):
