@@ -4593,7 +4593,6 @@ def test_slabs_of_coils_of_a_nufft_add_into_the_answer(
     from mrlang import _apply
     from mrlang._nufft import _Points
 
-    monkeypatch.setenv("MRLANG_COMPOSED", "0")  # passes take the samples themselves
     torch.manual_seed(0)
     traj = torch.rand(5, 60, 3) * 8 - 4
     maps = torch.randn(coils, 8, 8, 8, dtype=torch.complex64)

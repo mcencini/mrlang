@@ -25,7 +25,6 @@ from mrlang import (
     _lattice,
     _loops,
     _native,
-    _nufft,
     _rigid,
     _runtime,
 )
@@ -70,8 +69,6 @@ def applied(f, x):
                 y = applied(one, y)
             _part(out, f.oaxis, f.onew, o).add_(y, alpha=a)
         return out
-    if isinstance(f, mr.NUFFT):
-        return _off_grid(f, x, adjoint != f.adjoint)
     if isinstance(f, Blend):
         f, adjoint = (f.H, not adjoint) if f.adjoint else (f, adjoint)
         return _by_places(f, x, adjoint)
@@ -220,52 +217,6 @@ def _sampled(f, x, adjoint):
             y[:, e] = (rows[None, :, None] * x[:, :, at]).sum(1)
     shape = (*f.batch, *([] if f.basis is None else [len(basis)]), *f.spatial)
     return y.reshape(shape if adjoint else (*f.batch, *f._entries, *f.rest))
-
-
-def _off_grid(f, x, adjoint):
-    """Samples off the grid: the sum over all places for each of them."""
-    x, turns = x.to(torch.complex128), torch.ones(f._points.count, 1)
-    for k, n in zip(
-        f.traj.reshape(f._points.count, -1).T, f.spatial[::-1], strict=True
-    ):
-        away = (torch.arange(n) - n // 2) / n
-        along = torch.exp(-2j * math.pi * k.double()[:, None] * away)
-        # The first of the trajectory's axes is the last one of the image.
-        turns = (along[:, :, None] * turns[:, None]).flatten(1)
-    w = torch.full((f._points.count,), f._scale or 1.0, dtype=torch.complex128)
-    if f.weights is not None:
-        w = w * f.weights.reshape(-1)
-    b = torch.ones(1, 1) if f.basis is None else f.basis.reshape(len(f.basis), -1)
-    b = b.to(torch.complex128).repeat_interleave(len(w) // b.shape[1], 1) * w
-    if adjoint:
-        x = x.reshape(math.prod(f.batch), 1, -1) * b.conj()
-        return (x @ turns.conj()).reshape(f.oshape if f.adjoint else f.ishape)
-    x = x.reshape(math.prod(f.batch), len(b), -1) @ turns.T
-    return (x * b).sum(1).reshape(f.ishape if f.adjoint else f.oshape)
-
-
-def _some_samples(lead, grid, weights, r, g):
-    """Samples off a grid, or what is left of it when they are spread again."""
-    back = r.random() < 0.4
-    d = r.randint(1, 3) if back else len(grid)
-    spatial = [r.randint(3, 13) for _ in range(d)] if back else grid
-    samples = grid if back else [r.randint(1, 6) for _ in range(r.randint(1, 4))]
-    size = torch.tensor(spatial[::-1], dtype=torch.float32)
-    traj = (torch.rand(*samples, d, generator=g) - 0.5) * size
-    basis, batch = None, lead
-    if lead and r.random() < 0.4:
-        rank, batch = lead[-1], lead[:-1]
-        if back:  # one image more than there is
-            rank, batch = r.randint(1, 3), lead
-        along = samples[: r.randint(1, len(samples))]
-        basis = weights(rank, *along).expand(rank, *along).contiguous()
-    w = weights(*samples).expand(samples) if r.random() < 0.5 else None
-    rank = [] if basis is None else [len(basis)]
-    given = {"weights": w, "basis": basis, "tolerance": 1e-6, "upsampling": 2.0}
-    f = mr.NUFFT(traj, (*batch, *rank, *spatial), **given)
-    if back:
-        return f.H, [*batch, *rank], list(spatial)
-    return f, list(batch), list(samples)
 
 
 def _others(f, g):
@@ -428,9 +379,9 @@ def _some_fold(lead, grid, lengths, r, g):
     return (f.H if turned else f), to
 
 
-def drawn(seed: int, longest: int, odd: bool = False, off: bool = False):
+def drawn(seed: int, longest: int, odd: bool = False):
     """A product of random factors, in the order of application.  ``odd``: on grids of
-    odd lengths too.  ``off``: with samples off the grid."""
+    odd lengths too."""
     r, g = random.Random(seed), torch.Generator().manual_seed(seed)
     d = r.choice([1, 2, 2, 3, 3])
     lengths = [v for v in (2, 4, 6, 8, 10, 12, 16, 20, 24) if v <= longest]
@@ -455,7 +406,7 @@ def drawn(seed: int, longest: int, odd: bool = False, off: bool = False):
         shape = (*lead, *grid)
         kind = r.choice(
             "weigh weigh spread sum mix mix fft fft fft pad crop real view order "
-            "scale roll merged gather gather fold fold".split() + 4 * off * ["off grid"]
+            "scale roll merged gather gather fold fold".split()
         )
         images = math.prod(lead)
         if kind == "weigh":
@@ -553,14 +504,6 @@ def drawn(seed: int, longest: int, odd: bool = False, off: bool = False):
         elif kind == "gather":
             f, lead, grid = _picked(lead, grid, lengths, weights, r, g)
             d = len(grid)
-        elif kind == "off grid" and math.prod(grid) <= 4000 and len(grid) <= 3:
-            f, lead, grid = _some_samples(lead, grid, weights, r, g)
-            d = len(grid)
-            if d > 3:
-                out.append(f)
-                flat = [grid[0], math.prod(grid[1:])]
-                f, grid, d = Reshape((*lead, *flat), f.oshape), flat, 2
-                shape = f.ishape
         elif kind == "fold":
             f, grid = _some_fold(lead, grid, lengths, r, g)
         elif kind == "scale":
@@ -596,9 +539,7 @@ def _card_is(lib, processors: int) -> None:
     lib.mrlang_lines_blocks_forget()
 
 
-def _checked(
-    seed, lib, monkeypatch, longest=24, factors=None, place=None, way=None, off=1.0
-):
+def _checked(seed, lib, monkeypatch, longest=24, factors=None, place=None, way=None):
     """None, or why the product has no passes.  ``place``: where its input lies.
     ``way``: one of its ways (``_composed.ways``) in place of that by the rules."""
     factors = factors or drawn(seed, longest)
@@ -619,10 +560,10 @@ def _checked(
     rounding = float((single - want).abs().max())
     least = max(1e6 * rounding, 0.1 * float(x.abs().max()))
     most = max(float(want.abs().max()), least)
-    assert (got - want).abs().max() / most < 2e-5 * off, (seed, op)
+    assert (got - want).abs().max() / most < 2e-5, (seed, op)
     before = torch.randn(op.oshape, dtype=torch.complex64, generator=g) * most
     got = made._apply_native(x, before.clone(), add=True)
-    assert (got - before - want).abs().max() / most < 3e-5 * off, (seed, op)
+    assert (got - before - want).abs().max() / most < 3e-5, (seed, op)
     return None
 
 
@@ -1270,85 +1211,6 @@ def test_concurrent_first_use_of_joined_passes(library, monkeypatch, one_thread)
                 ]
                 for job in calls:
                     job.result()
-
-
-def _as_on_a_card(told):
-    """What reads and spreads samples as a card's kernels do (samples.h), from a
-    processor's, which only write: with weights, and adding to what is there."""
-    place, whole = ctypes.c_void_p, ctypes.c_int64
-    Gather = ctypes.CFUNCTYPE(
-        *(ctypes.c_int, place, place, place, whole, place, place, ctypes.c_int, place)
-    )
-    Spread = ctypes.CFUNCTYPE(
-        *(ctypes.c_int, place, place, place, whole, place, place, place)
-    )
-    reads, spreads = Gather(told.gather), Spread(told.spread)
-    size = math.prod(told.size)
-
-    def there(at, n):
-        given = (ctypes.c_float * (2 * n)).from_address(at)
-        return torch.view_as_complex(torch.frombuffer(given, dtype=torch.float32).view(n, 2))  # fmt: skip # noqa: E501
-
-    def weights(w, row, each):
-        out = torch.ones(told.count, dtype=torch.complex64)
-        if w:
-            out *= there(w, told.count)
-        if row:
-            out *= there(row, -(-told.count // each)).repeat_interleave(each)[: told.count]  # fmt: skip # noqa: E501
-        return out
-
-    def gather(_, w, row, each, grid, samples, add, stream):
-        found = torch.empty(told.count, dtype=torch.complex64)
-        bad = reads(told.self, None, None, 1, grid, found.data_ptr(), 0, None)
-        to = there(samples, told.count)
-        to.copy_(found * weights(w, row, each) + (to if add else 0))
-        return bad
-
-    def spread(_, w, row, each, samples, grid, stream):
-        given = there(samples, told.count) * weights(w, row, each).conj()
-        found = torch.empty(size, dtype=torch.complex64)
-        bad = spreads(told.self, None, None, 1, given.data_ptr(), found.data_ptr(), None)  # fmt: skip # noqa: E501
-        there(grid, size).add_(found)
-        return bad
-
-    told.kept = Gather(gather), Spread(spread)
-    told.gather, told.spread = (ctypes.cast(f, place).value for f in told.kept)
-
-
-@pytest.fixture
-def off_grid(library, monkeypatch):
-    """The samples of products off the grid, read and spread as the library asks."""
-    if library[2] != 10:
-        return
-    made = _nufft._Centred.__init__
-
-    def init(self, points):
-        made(self, points)
-        _as_on_a_card(self.told)
-
-    monkeypatch.setattr(_nufft._Centred, "__init__", init)
-
-
-@pytest.mark.parametrize("some", range(4))
-def test_random_products_with_samples_off_the_grid(
-    some, library, off_grid, monkeypatch
-):
-    lib, _, longest = library
-    why, names, many = [], set(), 60 if longest > 10 else 15
-    for seed in range(7000 + many * some, 7000 + many * (some + 1)):
-        factors = drawn(seed, min(longest, 12), off=True)
-        if not any(type(_plain(f)[0]) is mr.NUFFT for f in factors):
-            continue
-        why.append(_checked(seed, lib, monkeypatch, factors=factors, off=5.0))
-        if why[-1] is None:
-            op = _Compose(list(reversed(factors)), simple=True)
-            for way in _composed.ways(op, torch.device("cpu"), lacking=False):
-                names.add(way.rpartition(" / ")[2].split(" ")[0])
-                given = {"factors": factors, "way": way, "off": 5.0}
-                assert _checked(seed, lib, monkeypatch, **given) is None
-    # The others have grids of one axis and of more, which are several kernels.
-    assert why.count(None) >= len(why) // 3, why
-    assert longest == 10 or len(names) > 1, names
 
 
 @pytest.mark.parametrize("some", range(4))
