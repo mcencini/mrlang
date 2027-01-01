@@ -209,7 +209,7 @@ def plan(
         and type(flat) in (_layout.Flat, _layout.Several)
         and device.type == "cpu"
     ):
-        placed = iteration(flat, size)
+        placed = iteration(flat, size, priors)
     few = Places(flat, priors, b, device, size, real, weight, placed=placed)
     few.held = vectors
     few.terms = [Gradient(few.like.shape, g.axes, g.scales) for g in terms]

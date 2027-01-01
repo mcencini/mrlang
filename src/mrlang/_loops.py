@@ -193,7 +193,7 @@ def _linear(shape, started, iters, coupled=None):
     return step
 
 
-def place_linear(started, iters, flat, size):
+def place_linear(started, iters, flat, size, bound=None):
     """The existing independent CG runs, each with its own reductions."""
     if not _can_place(flat):
         return None
@@ -269,11 +269,11 @@ def _gradient(shape, room, check, started, pqr, restart, dependencies=None):
     return step
 
 
-def place_gradient(prior, started, pqr, flat, size):
+def place_gradient(prior, started, pqr, flat, size, bound=None):
     """Apply the product's permutation to an iteration before binding any buffers."""
     from . import _layout, priors
 
-    if type(prior) not in (priors.L1, priors.L2, priors.NonNegative):
+    if not _simple(prior):
         return None
     rank = len(flat.shape)
     # For frames and nested parts, without()/moved() has checked all priors
@@ -285,8 +285,19 @@ def place_gradient(prior, started, pqr, flat, size):
     )
     if whole or not _can_place(flat):
         return None
-    step = _gradient(tuple(flat.shape), (), 0, started, pqr, 0, (axes, _coupled(flat)))
-    return _place(step, flat, size)
+    room = ()
+    if type(prior) not in (priors.L1, priors.L2, priors.NonNegative):
+        if not hasattr(_call.extension().Step, "by_parts"):
+            return None
+        if not isinstance(flat, Domain):
+            image = (size, *flat.image[1:])
+            flat = Domain(tuple(flat.shape), tuple(flat.order), size, image)
+        local = bound[0] if bound is not None else prior
+        room = _native.coefficients(local, flat.image) or ()
+    step = _gradient(
+        tuple(flat.shape), room, 0, started, pqr, 0, (axes, _coupled(flat))
+    )
+    return flat.apply(step, local=True) if room else _place(step, flat, size)
 
 
 def _can_place(flat):
@@ -331,13 +342,26 @@ class Domain(NamedTuple):
             step.mixes(i, _coupled(self))
 
 
-def ordered(order, b, priors):
-    """The original domain when the solver only changes the axis order."""
+def _simple(prior):
+    """These handles have no arrays besides their local image and scratch."""
     from . import priors as p
 
+    return type(prior) in (
+        p.L1,
+        p.L2,
+        p.NonNegative,
+        p.TotalVariation,
+        p.Wavelet,
+        p.LocallyLowRank,
+        p.LocallySparse,
+    )
+
+
+def ordered(order, b, priors):
+    """The original domain when the solver only changes the axis order."""
     if b.device.type != "cpu" or not hasattr(_call.extension().Step, "by_parts"):
         return None
-    if any(type(q) not in (p.L1, p.L2, p.NonNegative) for q in priors):
+    if not all(map(_simple, priors)):
         return None
     axes = tuple(order.order)
     image = tuple(b.shape[a] for a in axes)
@@ -347,15 +371,13 @@ def ordered(order, b, priors):
 
 def partition(parts):
     """The innermost partition that will run this list, after _each selected it."""
-    from . import _items, _layout, priors
+    from . import _items, _layout
 
     if parts.device.type != "cpu" or not hasattr(_call.extension().Step, "by_parts"):
         return None, None
     if isinstance(parts, _items.Items):
         parts = parts.places or parts
-    if any(
-        type(p) not in (priors.L1, priors.L2, priors.NonNegative) for p in parts.priors
-    ):
+    if not all(map(_simple, parts.priors)):
         return None, None
     image = tuple(parts.like.shape)
     if isinstance(parts, _items.Items):
@@ -378,7 +400,7 @@ def on_parts(parts, iteration):
     if iteration is not None:
         selected, domain = partition(parts)
         if domain is not None:
-            selected.placed = iteration(domain, domain.size)
+            selected.placed = iteration(domain, domain.size, selected.priors)
             return selected.placed
     return None
 

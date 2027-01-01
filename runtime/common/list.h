@@ -1814,16 +1814,20 @@ public:
         expected *= whole[i];
       }
     }
-    for (const Shape &s : shapes)
-      if (s != whole)
+    for (const Shape &s : shapes) {
+      // Finite differences stack directions in front of the image. Keep
+      // that leading axis as the gradient handle has it on the part.
+      if (s != whole && !(local_solve && s.size() == whole.size() + 1 && s.front() > 0 &&
+                          std::equal(whole.begin(), whole.end(), s.begin() + 1)))
         return {};
+    }
     for (const Node &n : nodes) {
       // A solve inside an iteration is legal only with explicitly local residuals
       // and reductions (the ADMM runner selected independent solves before tracing).
       const bool single = nodes.size() == 1 && n.known == Known::Nothing;
       if (n.kind != RUN && n.kind != SUM && n.kind != LEAP && n.kind != STEP &&
           !(n.kind == SOLVE && (single || local_solve)) &&
-          !(local_solve && (n.kind == SHRINK || n.kind == CLAMP)))
+          !(local_solve && (n.kind == SHRINK || n.kind == CLAMP || n.kind == LIFT)))
         return {};
       if (n.kind != SUM && n.kind != LEAP) {
         if (n.what < 0 || n.what >= int(whats.size()) || whats[n.what].across != n.across)
@@ -1832,11 +1836,16 @@ public:
       if ((n.across & ~seen) || (size != whole[along] && ((n.across >> along) & 1)))
         return {};
     }
-    for (const What &w : whats)
-      if (!w.room.empty() || !w.behind.empty() || !w.image.empty() || !w.result.empty() ||
-          w.apart || !w.terms.empty() || w.real != NONE || w.second || w.point || w.beyond ||
-          (w.first && !local_solve))
+    for (const What &w : whats) {
+      if (w.apart || w.real != NONE || w.second || w.point || w.beyond)
         return {};
+      if (!local_solve && (w.first || !w.room.empty() || !w.behind.empty() ||
+                           !w.image.empty() || !w.result.empty() || !w.terms.empty()))
+        return {};
+      for (int k : w.terms)
+        if (k < 0 || k >= int(whats.size()))
+          return {};
+    }
 
     // Both products fit because array() checked the full shape and the tile is smaller.
     Tile t{Shape(rank), Shape(4, 1), Shape(4), Shape(4)};
@@ -1869,6 +1878,14 @@ public:
       t.near[i ? i + 4 - rank : 0] = local[batched(i)];
     if (drop)
       t.image.erase(t.image.begin() + at);
+    for (const What &w : whats) {
+      if (w.image.empty() && w.result.empty())
+        continue;
+      if (!w.plain || !w.grid || w.image != t.image || w.axes <= 0 ||
+          w.result.size() != t.image.size() + 1 || w.result.front() != w.axes ||
+          !std::equal(t.image.begin(), t.image.end(), w.result.begin() + 1))
+        return {};
+    }
     auto moved = [&](uint32_t mask) {
       uint32_t result = 0;
       for (int i = int(drop); i < rank; ++i)
@@ -1881,8 +1898,11 @@ public:
     for (What &w : whats)
       if (w.across != EVERY)
         w.across = moved(w.across);
-    for (Shape &s : shapes)
-      s = t.image;
+    for (Shape &s : shapes) {
+      // The batched or squeezed frame axis may have changed the rank.
+      s.resize(s.size() - rank);
+      s.insert(s.end(), t.image.begin(), t.image.end());
+    }
     return t;
   }
 

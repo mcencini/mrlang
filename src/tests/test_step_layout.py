@@ -332,3 +332,85 @@ def test_native_frame_compression(monkeypatch):
                 )
     assert native((3, 4, 5), (20, 5, 1), 3, 2) is None
     assert native((3, 4, 5), (20, 5, 1), 0, 4) is None
+
+
+@pytest.mark.parametrize("kind", ["tv", "tv+identity", "wavelet", "sparse", "low-rank"])
+@pytest.mark.parametrize("axis", [0, 2])
+@pytest.mark.parametrize("precision", [0, 1])
+def test_local_fields_and_scratch(monkeypatch, kind, axis, precision):
+    monkeypatch.setenv("MRLANG_HALVES", str(precision))
+    monkeypatch.setenv("MRLANG_PLACES", "3")
+    e, b, axes, _ = _problem(2, axis, (7, 8, 11))
+    seen = []
+    pack = _native.parts_of
+
+    def observe(places, *args):
+        seen.append(places.placed is not None)
+        return pack(places, *args)
+
+    monkeypatch.setattr(_native, "parts_of", observe)
+
+    def run():
+        if kind.startswith("tv"):
+            p = [mr.priors.TotalVariation(axes, 0.02, scales=[0.5, 1.0])]
+            if kind == "tv+identity":
+                p.append(mr.priors.L1(0.01, joint_axes=(0,)))
+            return mr.admm(
+                e.N, b, p, rho=0.3, iters=4, cg_iters=7, x0=0.1 * b, precond=None
+            )
+        if kind == "wavelet":
+            p = mr.priors.Wavelet(axes, 0.01, seed=5)
+        elif kind == "sparse":
+            p = mr.priors.LocallySparse(axes, 0.01, (0,), block=4, seed=5)
+        else:
+            p = mr.priors.LocallyLowRank(axes, 0.01, (0,), block=4, seed=5)
+        return mr.fista(e.N, b, p, step=0.02, iters=6)
+
+    x = run()
+    assert seen == [True]
+    monkeypatch.setattr(_loops, "_can_place", lambda _: False)
+    y = run()
+    assert seen == [True, False]
+    torch.testing.assert_close(x, y, atol=0, rtol=0)
+
+
+def test_refused_admm_restores_local_list(monkeypatch):
+    """Retry a rejected trace before any solve, including the initial relaxed turn."""
+    monkeypatch.setenv("MRLANG_HALVES", "0")
+    monkeypatch.setenv("MRLANG_PLACES", "3")
+    e, b, *_ = _problem(0, 2, (7, 8, 11))
+
+    def run():
+        return mr.admm(
+            e.N,
+            b,
+            mr.priors.L1(0.03),
+            rho=[0.5, 0.4, 0.3],
+            iters=4,
+            cg_iters=7,
+            x0=0.1 * b,
+            alpha=1.6,
+            precond=None,
+        )
+
+    called = []
+
+    def refuse(domain, step, local=False):
+        called.append(local)
+        return None
+
+    monkeypatch.setattr(_loops.Domain, "apply", refuse)
+    x = run()
+    assert called == [True]
+    monkeypatch.setattr(_loops, "_can_place", lambda _: False)
+    torch.testing.assert_close(x, run(), rtol=0, atol=0)
+
+
+def test_wrong_shape_cannot_be_a_field():
+    step = _call.extension().Step()
+    b = step.array((7, 8, 11))
+    x = step.add(_loops.SUM, ((1.0, -1, b),), -1, (1.0, -1), 0, (2, 7, 9, 11), False)
+    step.finish((x,), (), -1, False)
+    before = step.key()
+    assert step.by_parts((2, 0, 1), 3, (), 0, True) is None
+    assert step.key() == before

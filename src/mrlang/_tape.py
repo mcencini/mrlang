@@ -455,9 +455,13 @@ class Native:
         """Operators are bound to a part, but the list still describes the image."""
         if self.domain is None:
             return tuple(shape)
-        if tuple(shape) != self.domain.image:
-            raise OtherLayout
-        return self.domain.shape
+        local = self.domain.image
+        if tuple(shape) == local:
+            return self.domain.shape
+        # The leading index of a gradient enumerates directions.
+        if len(shape) == len(local) + 1 and tuple(shape[1:]) == local:
+            return (shape[0], *self.domain.shape)
+        raise OtherLayout
 
     def __init__(self, normal, like: torch.Tensor, plans: dict) -> None:
         self._normal, self.like, self.plans = normal, like, plans

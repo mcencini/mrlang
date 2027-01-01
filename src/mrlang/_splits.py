@@ -13,6 +13,7 @@ import torch
 from . import _loops, _native, _tape
 from ._blocks import ADMMBlock
 from ._field import Strained
+from ._linop import Gradient
 from ._loops import launched
 from ._turns import Arrays
 from .priors import TotalGeneralizedVariation, TotalVariation
@@ -87,8 +88,10 @@ class _Iteration:
         before = arrays.put(before, t.state)
         self.rho, given = new, self.alpha
         self.alpha = alpha
-        made = (self._measured if self.measured else self.iterate)(t, before)
-        self.alpha = given
+        try:
+            made = (self._measured if self.measured else self.iterate)(t, before)
+        finally:
+            self.alpha = given
         plan, values = t.described(arrays.of(dataclasses.replace(before, **made)))
         return plan, values, t.inputs, t.priors
 
@@ -261,7 +264,7 @@ def admm(
     step = _Iteration(priors, G, linear, alpha, balance.wanted)
     step.pairs = paired
     selected = None
-    if not balance.wanted and all(g is None for g in G):
+    if not balance.wanted and all(g is None or type(g) is Gradient for g in G):
         if partition is not None:
             selected, step.domain = _loops.partition(partition)
         elif ordered is not None and tuple(b.shape) == ordered.image:
