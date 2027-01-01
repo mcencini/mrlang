@@ -741,6 +741,8 @@ class Multiply(_Weighted):
         self.ishape = tuple(ishape) if ishape is not None else wshape
         try:
             self.oshape = tuple(torch.broadcast_shapes(wshape, self.ishape))
+        except RecursionError:
+            raise
         except RuntimeError:
             raise ValueError(
                 f"weights of shape {wshape} do not broadcast with an input of shape {self.ishape}"  # noqa: E501
