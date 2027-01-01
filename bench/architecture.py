@@ -7,13 +7,147 @@ import statistics
 import time
 from pathlib import Path
 
-import torch
-
 import mrlang as mr
+import torch
 from mrlang.uncertainty import Noisy, covariance
 
 
-def workload(case, shape, device):
+# Reproduce the six #854 development controls from solvers_card.py at
+# dfeab853, with one method and budget per fresh process.
+def maps(coils, shape):
+    axes = [torch.linspace(-1, 1, n) for n in shape]
+    x = torch.meshgrid(*axes, indexing="ij")
+    out = []
+    for k in range(coils):
+        a = torch.tensor(2 * torch.pi * k / coils)
+        r = (x[-1] - a.cos()) ** 2 + (x[-2] - a.sin()) ** 2
+        out.append(torch.exp(-r / 2 + 1j * (x[-1] * a.cos() + x[-2] * a.sin() + a)))
+    m = torch.stack(out)
+    return (m / m.abs().square().sum(0).sqrt()).to(torch.complex64)
+
+
+def problems(flat=(256, 256), volume=(128, 192, 192)):
+    g = torch.Generator().manual_seed(4)
+    # Whole readouts along the last axis are missing or there.
+    lines = (torch.rand(flat[0], 1, generator=g) < 0.35).float().expand(flat).clone()
+    lines[flat[0] * 15 // 32 : flat[0] * 17 // 32] = 1
+    every = torch.zeros(flat)
+    every[:, ::2] = 1
+    both = torch.zeros(flat)
+    both[::2, ::2] = 1
+    some = (
+        (torch.rand(*volume[:-1], 1, generator=g) < 0.3).float().expand(volume).clone()
+    )
+    twice = torch.zeros(volume)
+    twice[::2, ::2] = 1
+    dense = torch.randn(12, 4, *flat, dtype=torch.complex64, generator=g)
+    return {
+        "random": (flat, lines),
+        "every": (flat, every),
+        "both": (flat, both),
+        "mix": (None, dense),
+        "volume": (volume, some),
+        "volume-both": (volume, twice),
+    }
+
+
+def operator(shape, given, to):
+    if shape is None:
+        return mr.Mix(to(given), (given.shape[1], *given.shape[2:]))
+    axes = tuple(range(1, len(shape) + 1))
+    E = mr.FFT((8, *shape), axes) @ mr.Coils(to(maps(8, shape)), shape)
+    return mr.Diagonal(to(given), (8, *shape)) @ E
+
+
+def solver(case, shape, device, pattern, report):
+    flat, volume = (256, 256) if len(shape) == 3 else shape, (
+        shape if len(shape) == 3 else (1, *shape)
+    )
+    dims, given = problems(flat, volume)[pattern]
+    op = operator(dims, given, lambda x: x.to(device))
+    g = torch.Generator().manual_seed(5)
+    x = torch.randn(op.ishape, dtype=torch.complex64, generator=g).to(device)
+    data = op(x)
+    noise = torch.randn(data.shape, dtype=data.dtype, generator=g).to(device)
+    data += 0.02 * data.abs().square().mean().sqrt() * noise
+    options = dict(damp=0.1, tol=1e-4, iters=400)
+    plan = None
+    if case == "timed":
+        plan = mr.tune_least_squares(op, data, allow_normal=True, **options)
+        report.update(
+            tuning_ms=plan.tuning_ns / 1e6,
+            trials=[
+                dict(
+                    method=t.method,
+                    check=t.check,
+                    median_ns=t.median_ns,
+                    refused=t.rejection,
+                )
+                for t in plan.trials
+            ],
+        )
+
+    def solve():
+        result = (
+            plan.solve(data)
+            if plan is not None
+            else mr.least_squares(
+                op, data, method=case, allow_normal=case == "auto", **options
+            )
+        )
+        if (
+            not result.converged
+            or case not in ("timed", "auto")
+            and case != result.method
+        ):
+            raise RuntimeError(result.reason)
+        report.update(
+            {
+                k: getattr(result, k)
+                for k in (
+                    "method",
+                    "iterations",
+                    "forward_calls",
+                    "adjoint_calls",
+                    "state_bytes",
+                    "converged",
+                )
+            }
+        )
+        return result.x
+
+    def check(y):
+        error = op.H(op(y) - data) + options["damp"] ** 2 * y
+        ratio = error.norm() / op.H(data).norm()
+        report.update(true_normal_relative=float(ratio))
+        if not ratio <= options["tol"]:
+            raise RuntimeError(f"normal residual exceeds tolerance {ratio}")
+        if len(shape) == 2:
+            host = operator(dims, given, lambda t: t)
+            truth = mr.least_squares(
+                host, data.cpu(), method="lsmr", damp=0.1, iters=4000, tol=3e-6
+            )
+            if not truth.converged:
+                raise RuntimeError("CPU reference did not converge")
+            report.update(
+                image_relative=float((y.cpu() - truth.x).norm() / truth.x.norm())
+            )
+
+    return solve, check
+
+
+METHODS = ("auto", "cg", "lsmr", "lsqr", "timed", "direct")
+
+
+def workload(case, shape, device, pattern=None, report=None):
+    if case in METHODS:
+        return solver(
+            case,
+            shape,
+            device,
+            pattern or ("volume" if len(shape) == 3 else "random"),
+            {} if report is None else report,
+        )
     g = torch.Generator().manual_seed(151)
 
     def sample(*size):
@@ -35,30 +169,29 @@ def workload(case, shape, device):
             y, torch.full_like(y, 1 / 64)
         )
 
-    maps = sample(4, *shape)
+    maps = sample(8, *shape)
     maps /= maps.abs().square().sum(0).sqrt()
     mask = (torch.rand(*shape[:-1], 1, generator=g) < 0.4).expand(shape)
     op = mr.Sense(maps, mask=mask.float().to(device))
-    data = sample(*op.oshape)
-    if case in ("cg", "lsmr", "lsqr", "auto"):
+    if case == "echo":
+        model = mr.MultiEcho(torch.linspace(0.002, 0.02, 12, device=device), shape)
+        mask = (torch.rand(12, *shape[:-1], 1, generator=g) < 0.4).float().to(device)
+        encoding = mr.Sense(maps, mask=mask, image_shape=model.oshape)
+        jac = model.linearize(model.initial(R2=20.0, water=0.9).to(device))
+        x = sample(*jac.ishape)
+        normal = jac.H @ encoding.N @ jac
 
-        def solve():
-            result = mr.least_squares(
-                op, data, method=case, damp=0.5, iters=100, check=1, tol=1e-5
-            )
-            if not result.converged:
-                raise RuntimeError(result.reason)
-            return result.x
+        def verify(y):
+            z = jac(x)
+            expected = jac.H(encoding.H(encoding(z)))
+            torch.testing.assert_close(y, expected, rtol=2e-4, atol=2e-5)
 
-        def check(y):
-            # External residual using only forward and adjoint actions.
-            error = op.H(op(y) - data) + 0.25 * y
-            if not error.norm() <= 2e-5 * op.H(data).norm():
-                raise RuntimeError("normal residual exceeds tolerance")
-
-        return solve, check
-
+        return lambda: normal(x), verify
     b = sample(*shape)
+    if case.startswith("real-"):
+        op = op @ mr.RealImage(None, shape)
+        b = b.real + 0j
+        case = case.removeprefix("real-")
     axes = tuple(range(-len(shape), 0))
     prior = (
         mr.priors.TotalGeneralizedVariation
@@ -70,9 +203,13 @@ def workload(case, shape, device):
         if case.startswith("admm"):
             return mr.admm(op.N, b, prior, iters=5, cg_iters=4, cg_tol=0.0)
         x = b.detach().requires_grad_(case.startswith("grad"))
-        if case == "fista":
-            return mr.fista(op.N, x, mr.priors.Box(-0.2, 0.4), step=0.9, iters=8)
-        out = mr.pridu(op.N, x, prior, step=0.9, iters=8)
+        if case == "grad-cg":
+            out = mr.cg(op.N, x, lam=0.5, iters=24, tol=1e-6)
+        elif case in ("fista", "grad-fista", "l1"):
+            prox = mr.priors.L1(0.01) if case == "l1" else mr.priors.Box(-0.2, 0.4)
+            out = mr.fista(op.N, x, prox, step=0.9, iters=8)
+        else:
+            out = mr.pridu(op.N, x, prior, step=0.9, iters=8)
         if x.requires_grad:
             return torch.autograd.grad(out.abs().square().sum(), x)[0]
         return out
@@ -85,11 +222,14 @@ def main():
     parser.add_argument(
         "case",
         choices=[
-            "cg",
-            "lsmr",
-            "lsqr",
-            "auto",
+            *METHODS,
             "variance",
+            "echo",
+            "real-l1",
+            "real-admm-tv",
+            "real-admm-tgv",
+            "grad-cg",
+            "grad-fista",
             "fista",
             "admm-tv",
             "admm-tgv",
@@ -102,6 +242,9 @@ def main():
     parser.add_argument("shape", help="e.g. 64x96x128")
     parser.add_argument("--device", choices=["cpu", "cuda"], required=True)
     parser.add_argument("--budget")
+    parser.add_argument(
+        "--pattern", choices=["random", "every", "both", "mix", "volume", "volume-both"]
+    )
     parser.add_argument("--repeat", type=int, default=5)
     files = parser.add_mutually_exclusive_group()
     files.add_argument("--save", type=Path)
@@ -112,8 +255,28 @@ def main():
         parser.error("use a positive plane or volume and at least one warm repeat")
     card = args.device == "cuda"
     timings, peaks, reserved = [], [], []
+    if args.pattern and (
+        args.case not in METHODS
+        or args.pattern.startswith("volume") != (len(shape) == 3)
+    ):
+        parser.error("solver pattern does not match the workload dimensions")
+    if args.case in METHODS and args.pattern is None:
+        args.pattern = "volume" if len(shape) == 3 else "random"
+    report = {}
+    allocated, live = [], []
+    if card:
+        torch.cuda.synchronize()
+        torch.cuda.reset_peak_memory_stats()
     with mr.memory(budget=args.budget):
-        run, check = workload(args.case, shape, args.device)
+        begin = time.perf_counter()
+        run, check = workload(args.case, shape, args.device, args.pattern, report)
+        if card:
+            torch.cuda.synchronize()
+            report.update(
+                setup_peak_bytes=torch.cuda.max_memory_allocated(),
+                device_name=torch.cuda.get_device_name(),
+            )
+        report.update(setup_ms=1000 * (time.perf_counter() - begin))
         for i in range(args.repeat + 1):
             if card:
                 torch.cuda.synchronize()
@@ -125,15 +288,27 @@ def main():
                 torch.cuda.synchronize()
             timings.append(1000 * (time.perf_counter() - start))
             if card:
+                allocated.append(torch.cuda.max_memory_allocated())
                 peaks.append(torch.cuda.max_memory_allocated() - before)
                 reserved.append(torch.cuda.max_memory_reserved())
+                free, total = torch.cuda.mem_get_info()
+                live.append(total - free)
             if i < args.repeat:
                 del out
         rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        if card:
+            from mrlang import _runtime
+
+            report.update(
+                driver_used_after_bytes=live,
+                retained_scratch_bytes=_runtime.release_scratch(out.device),
+            )
         check(out)
     out = out.detach().cpu()
     if not torch.isfinite(out).all():
         raise ValueError("nonfinite result")
+    if args.case.startswith("real-") and out.is_complex() and out.imag.count_nonzero():
+        raise ValueError("real constraint lost")
     if args.save:
         with args.save.open("xb") as target:
             torch.save(out, target)
@@ -143,7 +318,12 @@ def main():
     print(
         json.dumps(
             dict(
+                **report,
                 case=args.case,
+                pattern=args.pattern,
+                torch=torch.__version__,
+                cuda=torch.version.cuda,
+                allocated_peak_bytes=allocated,
                 shape=shape,
                 device=args.device,
                 budget=args.budget,

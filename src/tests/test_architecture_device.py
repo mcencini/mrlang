@@ -1,9 +1,8 @@
 """Fixed development regressions for installed CPU and CUDA modules (#151)."""
 
+import mrlang as mr
 import pytest
 import torch
-
-import mrlang as mr
 from mrlang import _composed
 from mrlang._linop import _Compose
 from mrlang._sampled import Sampled

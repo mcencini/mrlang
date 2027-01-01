@@ -136,6 +136,119 @@ Physical checks transfer to Claude once the relevant build is available.
 | #288, #289, #295 | Composable sparse representation selection with duplicate semantics, shared conservative property inference, and safe transparent and opaque extension contracts. Each requires validation in consuming passes. |
 | #297 → #232 | Cross-feature integration precedes a locked manuscript protocol and independent end-to-end experiments. Neither is satisfied by unit tests. |
 
+### Offline evidence and physical replay
+
+- [x] #1050 and #1058. Fourteen matching-library map packing checks and
+  an old ABI refusal. Rebuild the lines library together with Python.
+  #1051 passed all 126 item tests on the integrated host library.
+- [x] #1056. Native copies, sampling, tensor boxes and eligible smooth
+  map programs. 37 host tests passed, eight device skips. CUDA 13.2
+  compiled sampled and solver objects for sm_86. Unsupported transforms
+  still use the host step. Run the four test files below on the card.
+- [x] #1057. 137 host checks, 42 hardware skips. Use the
+  [derivative commands and limits](phase-response.md#cuda-handoff-for-294-m2-and-m4)
+  for 294.02 and 294.04. A skip does not demonstrate backend support.
+- [x] #1055. Four-format experimental screen and installed-artifact checks.
+  The isolated two-module CUDA wheel passed hash, capacity and symbol
+  checks with plain sampled and compressed formula artifacts built by
+  CUDA 13.2 for sm_80. The full distribution still needs installation
+  and execution on a card. 23 CPU tests passed. Clustered INT8 missed 55 of 64 before correction. Use
+  [the wheel and matching commands](dictionary-arithmetic.md#cuda-comparison-and-package-check-25405-07-08-14).
+  Exact mode still exhausts because GEMM rounding order is uncertified.
+  Reject any missed winner or unbounded score storage. Verify executed
+  Tensor Core instructions, wide accumulation and end-to-end benefit on
+  device before selecting lower precision.
+- [x] #1059. Offline launch records, build stamps, queried limits and
+  invalidation tests. 43 checks and 37 subtests, one device skip. Follow
+  [the attribution commands](schedule-audit.md#cuda-launch-attribution-and-calibration-412-s1-s2-s6).
+  Only a hardware trace can establish which image and kernel ran.
+- [x] #1060. Copy event publication, storage alias and retirement checks,
+  plus 1,024 transpose edge extents and five negative PTX controls.
+  SM80 compilation of packed-map and FP64 reduction probes succeeded.
+  The host reference covers 16,490 input pairs and three partition counts.
+  The barrier audit is scoped to the emitted transpose reduction with
+  valid buffers. Concurrent execution, packed words, reduction accuracy,
+  transform error and moment identities must also pass on the card.
+- [x] #610 audit. The operator probe already matches main byte for byte.
+  The other probes remain individually runnable. Leave the historical
+  execution branch unmerged as requested by its author.
+
+Use matching library builds, an otherwise idle A40, and fresh processes.
+The following are fixed development workloads. Do not mix their timings
+with independent acceptance. Record the SHA, package and driver versions,
+target identity, compiler flags and raw JSON per run.
+
+```bash
+export PYTHONPATH=$PWD:$PWD/src:$PWD/src/tests
+python -c 'import torch; assert torch.cuda.is_available()'
+python verification/diagnostics/check_turned.py --nvcc nvcc
+python -m verification.diagnostics.check_device_numerics --nvcc nvcc --device
+python -m pytest -q src/tests/test_{async_retirement,cpu_transform_envelope,cpu_moment_reference,keeping}.py
+python -m pytest -q src/tests/test_architecture_device.py src/tests/test_solver_{copies,joint_maps,sampled,tensor_bounds}.py
+python -m pytest -q src/tests/test_{partial_fourier,few_places,places,items,epg_profile,models}.py
+python bench/places_by_rule.py --device cuda
+python src/tests/bench_stream.py 16 256
+python src/tests/bench_fits.py cuda 128
+python src/tests/bench_motion_generated.py --device cuda
+python src/tests/bench_motion_solves.py --device cuda
+python src/tests/bench_real_filter.py cuda 192,192,192
+python src/tests/bench_training.py unrolled unet 300 1e-3 cuda 0
+MRLANG_JIT=1 python bench/stencil_walk.py --sizes 64 128 192 256 --steps 6
+```
+
+For #259 and #290 reproduce the six #854 controls with corrected counts
+from #961. First use the unrestricted comparison, then repeat under the
+specified working-memory limit. These limits stress the working set, not
+the resident data. Direct intentionally excludes irregular sampling.
+
+```bash
+for p in random every both mix volume volume-both; do
+  shape=256x256
+  cap=8MiB
+  if [[ $p == volume* ]]; then shape=128x192x192; cap=512MiB; fi
+  for method in auto timed cg lsqr lsmr direct; do
+    if [[ $method == direct && ( $p == random || $p == volume ) ]]; then continue; fi
+    cmd=(python bench/architecture.py "$method" "$shape" --pattern "$p" --device cuda --repeat 9)
+    "${cmd[@]}"
+    "${cmd[@]}" --budget "$cap"
+  done
+done
+```
+
+Require convergence, unchanged explicit methods, and independently
+recomputed relative normal residual at most 1e-4 at damping 0.1. Compare
+the image with CPU LSMR at 3e-6 for planes. Record refusals separately.
+Compare setup including tuning, first call, warm median, spread, operator
+counts, state, host RSS, device allocation and reservation. The driver
+snapshots and retained scratch are **not** transient peaks. Use an isolated
+CUDA allocation trace for non-PyTorch allocations and overlap before
+accepting a budget. A refusal or unexplained excess is not a successful run.
+
+For #643, #685, #735, #881, #1018, #1041 and gradients #410/#421/#453,
+compare complete calls. Run #1049 on its branch and its base separately.
+Use separate output directories for different builds.
+
+```bash
+out=$(mktemp -d)
+for c in real-l1 real-admm-tv real-admm-tgv fista admm-tv admm-tgv pridu-tv pridu-tgv grad-cg grad-fista grad-tv grad-tgv variance echo; do
+  shape=192x192x192
+  if [[ $c == echo ]]; then shape=64x96x128; fi
+  python bench/architecture.py "$c" "$shape" --device cpu --repeat 1 --save "$out/$c.pt"
+  python bench/architecture.py "$c" "$shape" --device cuda --compare "$out/$c.pt"
+  python bench/architecture.py "$c" "$shape" --device cuda --budget 256MiB --compare "$out/$c.pt"
+done
+python bench/architecture.py grad-tgv 256x256x256 --device cuda
+```
+
+Require finite outputs, real constraints, elementwise agreement within
+2e-4 relative and 2e-5 absolute for these controls, and variance 1/64.
+Retain tighter original test tolerances. Compare time per iteration and
+peak against the same case on the baseline. For #1049 retain pairs if
+TV loses (historical 39.98 ms per iteration on its original setup).
+For #1052 verify periodic and clamped halos against the double reference,
+then compare one through six steps, tile resources, peak and synchronized
+times. Keep both drafts staged until the matched measurements are available.
+
 ### Residual phase 1 ownership matrix
 
 The classification below is a **starting audit**, not proof every applicable
