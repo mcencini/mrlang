@@ -51,8 +51,9 @@ def _module(text, kind):
 
 
 def build(folder, n, threads):
-    from bench.portable_image import opt, outline
     from mrlang import _compile
+
+    from bench.portable_image import opt, outline
 
     gpu = opt(
         outline(n, threads),
@@ -148,7 +149,9 @@ def load(folder):
     ):
         raise ValueError("not a matching Metal image")
     if any(
-        type(image[k]) is not int or not 0 < image[k] <= cap
+        not isinstance(image[k], int)
+        or isinstance(image[k], bool)
+        or not 0 < image[k] <= cap
         for k, cap in (("n", 2**30), ("threads", 1024))
     ):
         raise ValueError("invalid shape or thread count")
@@ -260,9 +263,9 @@ def run(folder, repeat, report):
     ]
     if queue is None or any(b is None for b in buffers):
         raise MemoryError("queue or buffer unavailable")
-    x, w, out = [
+    x, w, out = (
         np.frombuffer(b.contents().as_buffer(size), dtype=np.complex64) for b in buffers
-    ]
+    )
     rng = np.random.default_rng(590)
     x[:] = rng.standard_normal(count) + 1j * rng.standard_normal(count)
     w[:] = rng.standard_normal(count) + 1j * rng.standard_normal(count)

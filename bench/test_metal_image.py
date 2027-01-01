@@ -76,7 +76,8 @@ def test_generated_metal_on_host(tmp_path, n, threads):
     # Compile the actual emitted pointwise expression as host C++ with
     # Metal's two aggregate types and explicit synthetic grid coordinates.
     # This cannot validate the Apple compiler, API, ABI or scheduling.
-    (tmp_path / "metal_stdlib").write_text("""
+    (tmp_path / "metal_stdlib").write_text(
+        """
 #define kernel
 #define device
 namespace metal {
@@ -84,10 +85,12 @@ using uint=unsigned;
 struct float2 { float x,y; };
 struct uint3 { uint x,y,z; };
 }
-""")
+"""
+    )
     (tmp_path / "simd").mkdir()
     (tmp_path / "simd" / "simd.h").write_text("")
-    (tmp_path / "main.cpp").write_text("""
+    (tmp_path / "main.cpp").write_text(
+        """
 #include <complex>
 #include "point.metal"
 template<class B> int exercise(void (*run)(B&, B&, B&, uint3, uint3)) {
@@ -109,7 +112,8 @@ template<class B> int exercise(void (*run)(B&, B&, B&, uint3, uint3)) {
   return !(diff<=4e-12*base);
 }
 int main() {return exercise(point_kernel);}
-""")
+"""
+    )
     subprocess.run(
         [
             "c++",
