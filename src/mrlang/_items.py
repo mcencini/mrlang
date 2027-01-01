@@ -799,13 +799,15 @@ def _planned(
         return None
     if any(a in found.axes for g in terms for a in g.axes):
         return None
-    solve = device.type == "cuda", torch.get_num_threads(), applications
+    card = device.type == "cuda"
+    solve = card, torch.get_num_threads(), applications
+    budget = _stream.budget(device) if card else 0
     # A sum however small: 96^3, 6 coils, 3 shots with a phase each, 4 threads, ten
     # steps: 184 ms for 330 of the whole.
     most = math.inf if found.summed else float(vectors)
     size = extension().items(
         *(found.count, math.prod(found.inner), found.whole, found.few is not None),
-        *((*solve, most, 0), _places._asked()),
+        *((*solve, most, budget), _places._asked()),
     )
     if not size or _lying(found, size) is None:
         return None
