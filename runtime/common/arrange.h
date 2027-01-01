@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <limits>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -256,6 +257,31 @@ inline int64_t items(int64_t count, int64_t each, bool whole, bool brought, cons
 /// that some of them would wait in host memory and cross in every iteration.
 inline bool crowded(int64_t points, const Solve &s) {
   return s.card && s.budget > 0 && s.vectors * cost::COMPLEX * double(points) > double(s.budget);
+}
+
+/// Prefer a legal straight readout over moving the maps. A sum has
+/// already established a common order. For a single volume that would
+/// spill, admit every other independent axis in the usual priority.
+template <class Add, class Probe>
+void place_candidates(int axis, bool several, int64_t points, const Solve &solve,
+                      Add add, Probe probe) {
+  if (axis < 0 || axis >= 3 || points <= 0)
+    throw std::invalid_argument("invalid volume for place selection");
+  if (solve.card)
+    add(true);
+  add(false);
+  if (!several && crowded(points, solve))
+    for (const auto &order : volume_orders(3, {}, true))
+      if (order.front() != axis && !probe(order.front()))
+        break;
+}
+
+/// Price the first slab with launch costs. Subsequent slabs overlap
+/// submission, including the final full-width slab that starts early.
+inline double queued_product(int64_t places, int64_t width, double first, double queued) {
+  if (width <= 0 || places <= 0 || width > places)
+    throw std::invalid_argument("invalid queued slab width");
+  return first + ((places - 1) / width) * queued;
 }
 
 /// A solve on a card, one way or the other: seconds of its products, all places of the

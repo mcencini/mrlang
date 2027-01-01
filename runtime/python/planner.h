@@ -101,6 +101,30 @@ PyObject *volume_order(int rank, std::vector<int> axes, bool automatic, PyObject
   return tuple(order, std::move(match)).release();
 }
 
+PyObject *place_candidates(PyObject *base, PyObject *straight, int axis, bool several,
+                           int64_t points, arrange::Solve solve, PyObject *probe) {
+  if (PyErr_Occurred())
+    return nullptr;
+  std::vector<Ref> layouts;
+  arrange::place_candidates(axis, several, points, solve,
+      [&](bool prefer) {
+        PyObject *layout = prefer ? straight : base;
+        if (layout != Py_None)
+          layouts.push_back(Ref::borrowed(layout));
+      },
+      [&](int other) {
+        Ref found(PyObject_CallFunction(probe, "i", other));
+        if (!found)
+          return false;
+        if (found.get() != Py_None)
+          layouts.push_back(std::move(found));
+        return true;
+      });
+  if (PyErr_Occurred())
+    return nullptr;
+  return mapped(layouts, [](const Ref &item) { return Ref::borrowed(item.get()); }).release();
+}
+
 PyObject *bind_places(std::vector<arrange::Product> products, std::vector<arrange::Prior> priors,
                       std::vector<int64_t> terms, arrange::Solve solve, int64_t asked,
                       int order, PyObject *bind) {

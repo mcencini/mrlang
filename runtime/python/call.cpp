@@ -1098,6 +1098,8 @@ PyMethodDef functions[] = {
     python<bind_family>("bind_family", "Bind a summed layout and decide when to try frames"),
     python<bind_frames>("bind_frames", "Select and bind an independent axis or original frames"),
     python<direct_parts>("direct_parts", "Whether a solver should run directly over the parts"),
+    python<place_candidates>("place_candidates", "Order legal layouts under the solve budget"),
+    answers<mrlang::arrange::queued_product>("queued_product", "Seconds for all staggered slabs"),
     python<bind_places>("bind_places", "bind_places(products, priors, terms, solve, asked, order, "
                                        "bind): select the first legal bindable layout"),
     python<arrange_places>("places", "places(products, priors, terms, solve, asked, order): which of "

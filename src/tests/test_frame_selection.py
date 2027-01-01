@@ -114,3 +114,42 @@ def test_frame_exceptions_stop_fallback(index):
     callbacks[index] = fail
     with pytest.raises(RuntimeError, match="operator binding failed"):
         extension().bind_frames((2, 9), (), (0,), 2, False, -1, False, 2.0, *callbacks)
+
+
+def test_budgeted_axis_probes_and_queued_launch_cost():
+    ext = extension()
+    for primary, card, several, room in itertools.product(
+        range(3), (False, True), (False, True), (0, 1599, 1600)
+    ):
+        observed = []
+
+        def axis(a, observed=observed):
+            observed.append(a)
+            return None if a == 1 else a
+
+        solve = card, 2, 8, 2.0, room
+        layouts = ext.place_candidates(
+            "base", "straight", primary, several, 100, solve, axis
+        )
+        extra = card and not several and room == 1599
+        expected = [a for a in (2, 1, 0) if a != primary and extra]
+        assert observed == expected
+        assert layouts == (
+            *(["straight"] if card else []),
+            "base",
+            *(a for a in expected if a != 1),
+        )
+
+    for size in range(1, 32):
+        assert (
+            ext.queued_product(31, size, 2.0, 0.5)
+            == 2.0 + (math.ceil(31 / size) - 1) * 0.5
+        )
+    with pytest.raises(RuntimeError, match="width"):
+        ext.queued_product(3, 0, 1.0, 2.0)
+
+    def fail(axis):
+        raise ValueError(f"probe {axis}")
+
+    with pytest.raises(ValueError, match="probe 2"):
+        ext.place_candidates(0, None, 1, False, 100, (True, 1, 8, 2.0, 1), fail)
