@@ -3,10 +3,9 @@ Use the same bounds on both backends."""
 
 import math
 
+import mrlang as mr
 import pytest
 import torch
-
-import mrlang as mr
 from mrlang import uncertainty as u
 
 WHERE = ["cpu"] + ["cuda"] * torch.cuda.is_available()

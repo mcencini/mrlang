@@ -34,6 +34,7 @@ import math
 import os
 import subprocess
 import sys
+import threading
 import time
 import warnings
 import weakref
@@ -334,6 +335,8 @@ _ONE_STEP: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "_ONE_STEP", default=False
 )
 
+# Serialize host submissions only. Device work continues asynchronously.
+_COPY_LOCK = threading.Lock()
 #: By device: the stream of those copies.
 _COPIES: dict = {}
 #: By storage: views at different offsets can overlap the same pending copy.
@@ -347,18 +350,29 @@ def _roomy(t: torch.Tensor, device: torch.device) -> bool:
 
 
 def _copies(device: torch.device) -> torch.cuda.Stream:
-    if device not in _COPIES:
-        _COPIES[device] = torch.cuda.Stream(device)
-    return _COPIES[device]
+    with _COPY_LOCK:
+        if device not in _COPIES:
+            _COPIES[device] = torch.cuda.Stream(device)
+        return _COPIES[device]
 
 
 def leaving(t: torch.Tensor) -> bool:
     """Whether a copy of ``t`` is still on its way, so that nobody may write there."""
-    if not _LEAVING:
+    if not t.is_cuda:
         return False
-    for at in [at for at, left in _LEAVING.items() if left.query()]:
-        del _LEAVING[at]
-    return t.untyped_storage().data_ptr() in _LEAVING
+    with _COPY_LOCK:
+        if not _LEAVING:
+            return False
+        events = tuple(_LEAVING.items())
+    # query can release the GIL. Do not retire a newer submission, nor
+    # delete an event another caller has already retired.
+    done = [(at, left) for at, left in events if left.query()]
+    storage = t.untyped_storage().data_ptr()
+    with _COPY_LOCK:
+        for at, left in done:
+            if _LEAVING.get(at) is left:
+                del _LEAVING[at]
+        return storage in _LEAVING
 
 
 def large(t: torch.Tensor) -> bool:
@@ -386,18 +400,22 @@ def aside(t: torch.Tensor, size: int | None = None) -> torch.Tensor | None:
         return None
     copies = _copies(t.device)
     producer = torch.cuda.current_stream(t.device)
-    if not _roomy(t, t.device):
-        # Do not keep the source alive on a second stream under pressure. Publish
-        # completion to the copy queue: backward may run on another stream.
-        held.copy_(t, non_blocking=True)
-        copies.wait_stream(producer)
-    else:
-        copies.wait_stream(producer)
-        with torch.cuda.stream(copies):
+    room = _roomy(t, t.device)
+    # Enqueue and publish together, so the last published event is also
+    # the last enqueued. A consumer cannot see a half-submitted transfer.
+    with _COPY_LOCK:
+        if not room:
+            # Do not keep the source alive on a second stream under pressure. Publish
+            # completion to the copy queue: backward may run on another stream.
             held.copy_(t, non_blocking=True)
-        t.record_stream(copies)
-    # This event covers any earlier transfers from the same storage too.
-    _LEAVING[t.untyped_storage().data_ptr()] = copies.record_event()
+            copies.wait_stream(producer)
+        else:
+            copies.wait_stream(producer)
+            with torch.cuda.stream(copies):
+                held.copy_(t, non_blocking=True)
+            t.record_stream(copies)
+        # This event covers any earlier transfers from the same storage too.
+        _LEAVING[t.untyped_storage().data_ptr()] = copies.record_event()
     return held
 
 

@@ -4,7 +4,6 @@ import contextlib
 
 import pytest
 import torch
-
 from mrlang import _stream
 
 
@@ -118,7 +117,7 @@ def test_allocator_reuse(room, early, monkeypatch):
     monkeypatch.setattr(_stream, "_roomy", lambda *_: room)
     monkeypatch.setattr(_stream, "_COPIES", {})
     monkeypatch.setattr(_stream, "_LEAVING", {})
-    create, allocate, consume = [torch.cuda.Stream(device) for _ in range(3)]
+    create, allocate, consume = (torch.cuda.Stream(device) for _ in range(3))
     with torch.cuda.stream(create):
         original = torch.arange(131073, device=device, dtype=torch.float32)
         held = _stream.aside(original, _stream._LARGE)
@@ -138,3 +137,85 @@ def test_allocator_reuse(room, early, monkeypatch):
         torch.full((131073,), -1.0, device=device)
     consume.synchronize()
     assert torch.equal(saved.cpu(), torch.arange(131073, dtype=torch.float32))
+
+
+def test_concurrent_producers_and_retirement(monkeypatch):
+    """Two offloads of one allocation and cleanup racing a third publication."""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier, Event, get_ident
+    from time import sleep
+
+    device = torch.device("cuda:0")
+    threads, streams = set(), []
+    entered, resume = Event(), Event()
+
+    class Mark:
+        def __init__(self, past):
+            self.past = set(past)
+            self.completed = False
+
+        def query(self):
+            if self.completed:
+                entered.set()
+                assert resume.wait(timeout=10)
+            return self.completed
+
+    class Stream:
+        def __init__(self, dev):
+            assert dev == device
+            streams.append(self)
+            self.past = []
+            sleep(0.01)  # CUDA stream construction may release the GIL.
+
+        def wait_stream(self, producer):
+            self.past.append(producer)
+
+        def record_event(self):
+            return Mark(self.past)
+
+    class Image:
+        is_cuda, shape, dtype = True, (32,), torch.float32
+
+        def __init__(self):
+            self.device = device
+
+        def untyped_storage(self):
+            return self
+
+        def data_ptr(self):
+            return 256
+
+        def copy_(self, source, non_blocking):
+            assert non_blocking
+
+    monkeypatch.setattr(_stream, "_COPIES", {})
+    monkeypatch.setattr(_stream, "_LEAVING", {})
+    monkeypatch.setattr(_stream, "_roomy", lambda *_: False)
+    monkeypatch.setattr(torch.cuda, "Stream", Stream)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda _: get_ident())
+    monkeypatch.setattr(torch, "empty", lambda *a, **k: Image())
+    start = Barrier(2)
+
+    def transfer():
+        start.wait(timeout=10)
+        threads.add(get_ident())
+        _stream.aside(Image(), _stream._LARGE)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        for future in [pool.submit(transfer) for _ in range(2)]:
+            future.result(timeout=10)
+        assert len(streams) == 1
+        previous = _stream._LEAVING[256]
+        assert len(threads) == 2 and previous.past == threads
+        previous.completed = True
+        query = pool.submit(_stream.leaving, Image())
+        assert entered.wait(timeout=10)
+        try:
+            _stream.aside(Image(), _stream._LARGE)
+        finally:
+            resume.set()
+        assert query.result(timeout=10)
+        current = _stream._LEAVING[256]
+        assert current.past == threads | {get_ident()}
+        current.completed = True
+        assert not _stream.leaving(Image())
