@@ -1,5 +1,7 @@
 """Dense real-parameter references for finite and stationary echo pipelines."""
 
+import cmath
+
 import pytest
 import torch
 from mrlang import _runtime
@@ -90,11 +92,15 @@ def check_reference(scan, compact, acquire, op, mode, candidate):
     return result
 
 
+@pytest.fixture(params=["cpu", "cuda"])
+def device(request):
+    if request.param == "cuda" and not torch.cuda.is_available():
+        pytest.skip("requires a physical CUDA device")
+    return request.param
+
+
 @pytest.mark.parametrize("kind", KINDS)
 @pytest.mark.parametrize("compact", [False, True])
-@pytest.mark.parametrize(
-    "device", ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]
-)
 def test_phase_response(kind, compact, device):
     if device == "cpu" and (
         _runtime.cpu_lines() is None or _runtime.solver_library("cpu") is None
@@ -129,10 +135,19 @@ def test_phase_response(kind, compact, device):
     assert rel(result[1], op.N(result[0].to(device)).cpu() + SHIFT * result[0]) < 2e-6
 
 
-def test_refuse_branch_and_magnitude():
-    scan = Scan(5, "cartesian", 30)
-    for value in (0, -1, float("nan")):
-        echo = torch.ones(3, 5, 5, dtype=torch.complex64)
+def test_refuse_branch_and_magnitude(device):
+    scan = Scan(5, "cartesian", 30, device=device)
+    echo = torch.ones(3, 5, 5, dtype=torch.complex64, device=device)
+    # Both sides of the principal branch, just outside and inside the
+    # excluded phase interval. Do not mistake every large angle for a tie.
+    for sign in (-1, 1):
+        echo[-1, 0, 0] = cmath.rect(0.051, sign * (torch.pi - 0.12))
+        outputs = scan.outputs(echo)
+        assert all(t.device == echo.device and t.isfinite().all() for t in outputs)
+        echo[-1, 0, 0] = cmath.rect(1, sign * (torch.pi - 0.08))
+        with pytest.raises(ValueError, match="phase domain"):
+            scan.outputs(echo)
+    for value in (0, 0.049, -1, float("nan")):
         echo[-1, 0, 0] = value
         with pytest.raises(ValueError, match="phase domain"):
             scan.outputs(echo)
@@ -195,13 +210,16 @@ def test_sweep_evidence():
     assert seen == set(cases())
 
 
-def test_replay_counts():
-    if _runtime.cpu_lines() is None or _runtime.solver_library("cpu") is None:
+def test_replay_counts(device):
+    if device == "cpu" and (
+        _runtime.cpu_lines() is None or _runtime.solver_library("cpu") is None
+    ):
         pytest.skip("needs CPU lines and solver libraries")
-    scan = Scan(5, "cartesian", 30, seed=173294)
+    scan = Scan(5, "cartesian", 30, seed=173294, device=device)
     op = scan.op(False)
     scan.calibrate(op)
     late = scan.products(op, op, 14)
+    assert all(t.device == scan.rate.device for t in late)
     assert finite_calls(scan, op, op, late, None) == 14
     assert finite_calls(scan, op, op, late, 4) > 14
     with pytest.raises(ValueError, match="finite"):
