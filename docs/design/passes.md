@@ -282,8 +282,19 @@ both ways and the faster one is remembered; the others go by the memory. `MRLANG
 turns it off. To those who call them, a processor's passes are a line kernel like any other
 (`mrlang_lines_any_call`): repeated calls and the solvers' loops start them without Python.
 
-It does not know samples off the grid (step d). It refuses
-terms with different factors, and a roll of an image, or samples of a grid, of which only a part is there.
+Samples off the grid (step d): a non-uniform transform is weights along each axis
+(the transform of what spreads the samples), a zero-fill, a centred transform and a pass of a kind
+of its own, `CALL`, in which FINUFFT reads the samples off the grid or spreads them, on a card the
+kernels of `runtime/cuda/nufft_points.cuh` (`runtime/cuda/lines/called.cuh`). Everything but that
+pass is planned like any other factor. No points are moved: FINUFFT has k = 0 in the middle of its
+grid, as a centred transform does. On a card the weights of the samples and those of a basis go
+into the same launch and it adds to what is there; what it cannot do itself, such as rows with
+gaps, goes through one image of samples, which counts as memory of the plan. How long such a pass
+takes on a card the score does not say, so these ways are timed against the kernels, and where
+there is no patience for that the kernels run. For tolerances finer than 1e-5 a card has
+cuFINUFFT's own kernels in place of these, and no passes.
+
+It refuses terms with different factors, and a roll of an image, or samples of a grid, of which only a part is there.
 
 `src/tests/test_composed.py` draws products of up to 24 factors and compares them with every
 factor written out in double precision, for the processor's code and for the card's.
@@ -455,8 +466,6 @@ parts (`kernels`):
 - Without a trial (wisdom off, a product that takes too long) the way by the rules runs, on a
   card the kernels where all are there.
   The other ways are then not listed: 0.1 s for a 3-D product with turned axes.
-- On a processor a normal operator can also go a few places at a time (`_places.alone`). That
-  is compared with the winner in the same manner.
 - **A solver on a processor** runs the passes a few places at a time too, with its own sums on the
   same places while they are in the cache. `Composed.by_places` writes the product down for one
   place, and says which arrays move with the place and which stay (`mrlang_lines_any_places`).
@@ -469,6 +478,11 @@ parts (`kernels`):
   packed weights do not. Plain Cartesian products go this way too, without a trial (`by_rules`),
   frames with a pattern each, all of them at a few places along the readout, and sums of such
   products, as of shots with a phase each: every term for the same places (`_items._few_of`).
+  Maps that are made from k-space kernels are made in full for those places, once for all steps,
+  where a memory budget leaves room for them beside the solver's vectors, and in every step
+  otherwise. 16 coils, 24 x 24 x 24 samples each, 128 x 128 x 128, 10 steps of conjugate gradients
+  on 1, 2 and 4 threads of a cloud processor: 2.06, 1.04 and 0.54 s with 27, 37 and 57 MiB beside the
+  images (`Flat.kernels`, the way before: 2.04, 1.04 and 0.54 s, 28, 40 and 63 MiB).
 
 `_composed.told(op, device)` tells the candidates, what is known of each, the times, what was
 taken and why. `_composed.force(op, device, name)` takes one by hand; wisdom is neither asked

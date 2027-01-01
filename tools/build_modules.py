@@ -33,6 +33,7 @@ import pathlib
 import sysconfig
 import tempfile
 
+import cuda_provenance
 from toolchain import (
     FOREIGN,
     ROOT,
@@ -156,8 +157,24 @@ def main() -> None:
                 src = ROOT / "runtime" / "cuda" / f"{source}.cu"
                 host = ["-Xcompiler", "-fPIC", "-Xcompiler", "-fvisibility=hidden"]
                 arch = ["-gencode", "arch=compute_60,code=compute_60", *READY]
-                run([nvcc, "-O3", "-std=c++17", "-ccbin", cxx, *arch, *host, *defines, "-c", src, "-o", obj])  # fmt: skip # noqa: E501
-                run([cxx, obj, cudart, *LINK, "-lpthread", "-ldl", "-lrt", "-o", tmp])
+                flags = ["-O3", "-std=c++17", "-ccbin", cxx, *arch, *host, *defines]
+                info = cuda_provenance.description(nvcc, cxx, cudart, flags, name)
+                stamp = cuda_provenance.stamp(work, cxx, info)
+                run([nvcc, *flags, "-c", src, "-o", obj])
+                run(
+                    [
+                        cxx,
+                        obj,
+                        stamp,
+                        cudart,
+                        *LINK,
+                        "-lpthread",
+                        "-ldl",
+                        "-lrt",
+                        "-o",
+                        tmp,
+                    ]
+                )
                 obj.unlink()
                 finish(tmp, dst)
 

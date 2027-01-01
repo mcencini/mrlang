@@ -245,3 +245,47 @@ during replay of one gradient and Hessian evaluation.
   for FP32 and BF16 respectively. Under 8 MiB they were 245.1 and
   245.4 MiB. The smaller operator allowance need not bind every grid.
   No device conclusions follow from these CPU trials.
+
+## CUDA handoff for #294 M2 and M4
+
+Use the installed wheel and a matching CUDA PyTorch build. Run from the
+checkout for the bench module. Verify that CUDA and the matching solver
+and formula libraries load first. Missing CUDA or skipped CUDA tests are
+an incomplete run.
+
+```sh
+export MRLANG_JIT=0 MRLANG_WISDOM=0
+python -c 'import torch; from mrlang import _runtime, _formula; assert torch.cuda.is_available() and _runtime.solver_library("cuda") and _formula.formula_library("cuda")'
+python -m pytest -q -rs src/tests/test_{cg_steps,func_cg,gauss_newton_steps,encoded_echo_steps,implicit_echo,root_response,proximal_curvature,signal_curvature,stationary_signal}.py bench/test_phase_response.py
+python -m bench.phase_sweep --device cuda > phase-device.jsonl
+```
+
+The test oracles run dense double calculations on the host. Require
+relative errors below 6e-6 for forward and adjoint actions, 2e-5 for
+images, 2e-4 for gradients, 3e-4 for Hessians and 3e-5 for symmetry in
+the small pipeline. Check the derivative pairing and independent
+step-size sweep. A non-default stream exercises finite CG replay.
+Finite and stationary responses are separate targets. Checkpointing
+recomputes prescribed inner steps under ordinary reverse autograd.
+Mutation checks cover versioned inputs and tracked operator weights.
+Custom callback state and captured tensors must stay fixed. Stationary
+signal products require supported smooth equations, matching devices,
+enough formula registers and successful curvature and residual checks.
+A rejected branch does not establish a derivative.
+
+Require 64 distinct size, encoding, SNR, storage and budget combinations
+and no compilation (`total_jit == 0`). Each fresh process checks relative
+residual below 3e-6 and Hessian asymmetry below 1e-4. Apply the existing
+`LIMITS` to storage drift and the 14-step comparison. Report the two-step
+difference independently. For 14 steps and checkpoint interval four,
+compare every output to ordinary finite execution at atol 3e-5 and
+rtol 3e-4. Record original-system residuals, bias, RMSE and derivative
+errors as well as setup, cold and five synchronized warm timings. Compare
+median time and incremental peak allocation for each finite policy.
+`steps` counts normal requests in a separate implicit callback replay.
+`normal_calls` counts finite normal evaluations including recomputation.
+Neither counts physical kernel launches. Report allocated and reserved
+CUDA memory and host RSS separately. The 8 MiB limit is the MRLang
+working budget, excluding framework allocations and retained autograd
+state. No throughput win is assumed. The performance and allocator
+measurements need a physical card.

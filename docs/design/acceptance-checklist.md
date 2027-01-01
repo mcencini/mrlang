@@ -30,6 +30,276 @@ and closures into a percentage.
 | #412 Scheduling | 01–06 | 07 | 7 |
 | **Total** | **53** | **12** | **65** |
 
+## Completion mandate and CPU/GPU handoff (1 January 2027)
+
+Matteo's current assignment: Claude is unavailable until Monday morning
+(4 January, Rome). Codex owns the active development lane in the interim.
+The broader [#151 roadmap](https://github.com/mcencini/mrlang/issues/151)
+defines the architectural scope; this section is the shared execution and
+handoff ledger, not a second acceptance baseline. It supersedes earlier
+ownership instructions for the duration of this assignment.
+
+**Status at handoff:** 53/53 phase 1 CPU scopes, 12/12 phase 2 CPU scopes,
+and 7/7 CPU reviews have evidence on their stated domains. Full original
+requirements remain 42/53 implementation and 8/12 evaluation (50/65);
+15 are open. This does not certify arbitrary programs or all CUDA paths.
+Do not reset, broaden or tick the original IDs merely because the host
+scope is complete.
+
+### One continuous completion plan — Codex
+
+- [x] Inventory current #151 architecture, linked outstanding issues, open
+  PRs and the component gaps below; maintain one dependency-ordered TODO
+  list here or in a linked versioned ledger. Assign each action an owner,
+  evidence and blocker, update it as work lands, and execute until exhausted.
+- [ ] Complete CPU-verifiable #151 architecture: general composable passes
+  and generated alternatives to handwritten kernels, native application of
+  layout and execution-order decisions, native iteration/slab execution
+  (reuse existing `mri.each`, do not reimplement completed work), whole-program
+  optimization across encoding, signal model, solvers and priors, and shared
+  scheduling, cost and memory planning. Verify actual current code before
+  treating earlier gaps as still open.
+- [ ] Complete the CPU-executable or compile-only portions of the residual
+  matrix below. Develop CUDA-targeted code and tests offline when possible;
+  compile, inspect generated IR/PTX, run emulation, independent references,
+  static proofs and negative controls. Do not equate CUDA-targeted code with
+  work requiring a GPU. Do not add handwritten kernels or kernel-catalogue
+  entries.
+- [ ] Review open PRs and subordinate trackers, repair regressions, and merge
+  validated CPU-only work under the established review/CI rules. GPU-sensitive
+  changes lacking required hardware acceptance must remain clearly marked
+  and staged for that check; no bypass of required checks. Parallelize
+  independent work and keep progressing while CI or another task is blocked.
+- [ ] Close each tracker as soon as its **original** acceptance criteria have
+  merged evidence or an agreed scope decision. Prioritize #259 and #290
+  (all numbered requirements checked, final parent gates still open), and
+  review other in-scope trackers independently of #151. A justified negative
+  result may close a conditional investigation, not erase a required feature.
+  No premature closure, no new roadmap expansion, no redundant experiments.
+- [ ] Prepare executable GPU workloads and exact commands for the four
+  remaining phase 2 cross-target rows (294.04, 173.04, 173.05, 412.07),
+  including reference, tolerance, cold/warm timing, device peaks, provenance
+  and failures. Reuse shared CPU checks; leave final #412 cases untouched.
+- [ ] Produce the Monday handoff: for every remaining item, link the exact
+  commit/PR, implementation status, reason physical hardware is indispensable,
+  runnable command, workload, numerical/memory/performance acceptance criteria
+  and known limitation. Explicitly identify unsupported targets. Only
+  conclude CPU completion when no known in-scope offline implementation,
+  static verification or experiment preparation remains.
+
+Treat the list as a single ongoing assignment. Use focused commits and PRs,
+not separate requests for permission after each microchunk. Continue
+autonomously across the list; pause only for genuinely unavailable resources,
+scientific/scope decisions or a required approval. Until the GPU returns,
+do not start speculative new features, public API redesign or broad docs work.
+
+### Dependency order and closure decisions
+
+Codex owns the unchecked implementation and offline checks below. Each
+line refers to the original tracker, including its validation section.
+Physical checks transfer to Claude once the relevant build is available.
+
+1. [x] Inventory at 43480d24. #992–995 and #997 are merged. Reuse
+   #1005 slab loops, #1008 final stores, #1022 joint reductions,
+   #1025 scalar steps, #1030 fits, #1035/#1043 sampling and #1048 place
+   comparisons. Reconcile older local branches against these first.
+2. [ ] Integrate validated compiler and runtime changes. Check #1050
+   map packing against unrestricted and constrained solves. Review #1051
+   solver staging and #1053 trial workspace counts together. Stage #1049
+   pending real-image TV parity, #1052 pending the changed stencil tile.
+   Compare #369 → #378 → #383 patch kernels and #422 shears before
+   replacing existing routes. Keep #1011 separate until independently
+   measured. Audit #610 against current dispatch. #618 is historical
+   protocol work, excluded from current acceptance.
+3. [ ] On matching libraries, finish native layout and execution-order
+   application, grid transfer composition, prior and signal boundaries,
+   budget rejection and general alternatives. Check #173 ownership and
+   asynchronous lifetime obligations against those actual paths.
+4. [ ] In parallel use the residual matrix below for #254, #294,
+   #287 and #412. After integration verify compiler-free packaging,
+   numerical pipelines, launch attribution and cross-target commands.
+5. [x] Review all open trackers for independent closure. No tracker
+   qualifies on the numbered CPU decisions alone. Recheck each affected
+   row after integration or new physical evidence.
+
+| Tracker | Original gate still outstanding |
+|---|---|
+| #259 | Matched setup, convergence, time and host/device peak under both A40 budgets for automatic and locked choices. [CPU evidence](solver-workload.md) covers the host decision. |
+| #290 | [A40 baseline](https://github.com/mcencini/mrlang/issues/290#issuecomment-8258484879) needs the constrained replay with corrected counts (#961), true residuals, state and total peaks. Keep explicit solver locks. |
+| #151, #173, #254, #287, #294, #412 | Implementation and device gates in the matrix and parent decisions below. #590 separately needs AMD and Apple query, build and execution evidence on each backend. |
+| #257 | #993 fixes one invalidation and ownership path. Whole-program dependency tracking, targeted reuse and measured benefit after edits remain open. |
+| #230 | Whole-program sensitivity reuse, nonlinear replica agreement and statistical contracts across composed solves remain open. #881 needs volume variance peaks. |
+| #258 | Legal partitioning, communication and placement costs, equivalence and scaling on multiple devices. |
+| #283 | End-to-end training graph, memory scheduling and matched loss, gradient and optimizer-state evidence under budgets. |
+| #256, #291 | Selectable recurrence scans and general state integration respectively, with derivatives, event semantics and comparison against direct evolution. |
+| #260, #261 | Net benefit on related systems with safe recycling, and independently checked bounded global rewrite search, respectively. |
+| #288, #289, #295 | Composable sparse representation selection with duplicate semantics, shared conservative property inference, and safe transparent and opaque extension contracts. Each requires validation in consuming passes. |
+| #297 → #232 | Cross-feature integration precedes a locked manuscript protocol and independent end-to-end experiments. Neither is satisfied by unit tests. |
+
+### Offline evidence and physical replay
+
+- [x] #1050 and #1058. Fourteen matching-library map packing checks and
+  an old ABI refusal. Rebuild the lines library together with Python.
+  #1051 passed all 126 item tests on the integrated host library.
+- [x] #1056. Native copies, sampling, tensor boxes and eligible smooth
+  map programs. 37 host tests passed, eight device skips. CUDA 13.2
+  compiled sampled and solver objects for sm_86. Unsupported transforms
+  still use the host step. Run the four test files below on the card.
+- [x] #1057. 137 host checks, 42 hardware skips. Use the
+  [derivative commands and limits](phase-response.md#cuda-handoff-for-294-m2-and-m4)
+  for 294.02 and 294.04. A skip does not demonstrate backend support.
+- [x] #1055. Four-format experimental screen and installed-artifact checks.
+  The isolated two-module CUDA wheel passed hash, capacity and symbol
+  checks with plain sampled and compressed formula artifacts built by
+  CUDA 13.2 for sm_80. The full distribution still needs installation
+  and execution on a card. 23 CPU tests passed. Clustered INT8 missed 55 of 64 before correction. Use
+  [the wheel and matching commands](dictionary-arithmetic.md#cuda-comparison-and-package-check-25405-07-08-14).
+  Exact mode still exhausts because GEMM rounding order is uncertified.
+  Reject any missed winner or unbounded score storage. Verify executed
+  Tensor Core instructions, wide accumulation and end-to-end benefit on
+  device before selecting lower precision.
+- [x] #1059. Offline launch records, build stamps, queried limits and
+  invalidation tests. 43 checks and 37 subtests, one device skip. Follow
+  [the attribution commands](schedule-audit.md#cuda-launch-attribution-and-calibration-412-s1-s2-s6).
+  Only a hardware trace can establish which image and kernel ran.
+- [x] #1060. Copy event publication, storage alias and retirement checks,
+  plus 1,024 transpose edge extents and five negative PTX controls.
+  SM80 compilation of packed-map and FP64 reduction probes succeeded.
+  The host reference covers 16,490 input pairs and three partition counts.
+  The barrier audit is scoped to the emitted transpose reduction with
+  valid buffers. Concurrent execution, packed words, reduction accuracy,
+  transform error and moment identities must also pass on the card.
+- [x] #610 audit. The operator probe already matches main byte for byte.
+  The other probes remain individually runnable. Leave the historical
+  execution branch unmerged as requested by its author.
+
+Use matching library builds, an otherwise idle A40, and fresh processes.
+The following are fixed development workloads. Do not mix their timings
+with independent acceptance. Record the SHA, package and driver versions,
+target identity, compiler flags and raw JSON per run.
+
+```bash
+export PYTHONPATH=$PWD:$PWD/src:$PWD/src/tests
+python -c 'import torch; assert torch.cuda.is_available()'
+python verification/diagnostics/check_turned.py --nvcc nvcc
+python -m verification.diagnostics.check_device_numerics --nvcc nvcc --device
+python -m pytest -q src/tests/test_{async_retirement,cpu_transform_envelope,cpu_moment_reference,keeping}.py
+python -m pytest -q src/tests/test_architecture_device.py src/tests/test_solver_{copies,joint_maps,sampled,tensor_bounds}.py
+python -m pytest -q src/tests/test_{partial_fourier,few_places,places,items,epg_profile,models}.py
+python bench/places_by_rule.py --device cuda
+python src/tests/bench_stream.py 16 256
+python src/tests/bench_fits.py cuda 128
+python src/tests/bench_motion_generated.py --device cuda
+python src/tests/bench_motion_solves.py --device cuda
+python src/tests/bench_real_filter.py cuda 192,192,192
+python src/tests/bench_training.py unrolled unet 300 1e-3 cuda 0
+MRLANG_JIT=1 python bench/stencil_walk.py --sizes 64 128 192 256 --steps 6
+```
+
+For #259 and #290 reproduce the six #854 controls with corrected counts
+from #961. First use the unrestricted comparison, then repeat under the
+specified working-memory limit. These limits stress the working set, not
+the resident data. Direct intentionally excludes irregular sampling.
+
+```bash
+for p in random every both mix volume volume-both; do
+  shape=256x256
+  cap=8MiB
+  if [[ $p == volume* ]]; then shape=128x192x192; cap=512MiB; fi
+  for method in auto timed cg lsqr lsmr direct; do
+    if [[ $method == direct && ( $p == random || $p == volume ) ]]; then continue; fi
+    cmd=(python bench/architecture.py "$method" "$shape" --pattern "$p" --device cuda --repeat 9)
+    "${cmd[@]}"
+    "${cmd[@]}" --budget "$cap"
+  done
+done
+```
+
+Require convergence, unchanged explicit methods, and independently
+recomputed relative normal residual at most 1e-4 at damping 0.1. Compare
+the image with CPU LSMR at 3e-6 for planes. Record refusals separately.
+Compare setup including tuning, first call, warm median, spread, operator
+counts, state, host RSS, device allocation and reservation. The driver
+snapshots and retained scratch are **not** transient peaks. Use an isolated
+CUDA allocation trace for non-PyTorch allocations and overlap before
+accepting a budget. A refusal or unexplained excess is not a successful run.
+
+For #643, #685, #735, #881, #1018, #1041 and gradients #410/#421/#453,
+compare complete calls. Run #1049 on its branch and its base separately.
+Use separate output directories for different builds.
+
+```bash
+out=$(mktemp -d)
+for c in real-l1 real-admm-tv real-admm-tgv fista admm-tv admm-tgv pridu-tv pridu-tgv grad-cg grad-fista grad-tv grad-tgv variance echo; do
+  shape=192x192x192
+  if [[ $c == echo ]]; then shape=64x96x128; fi
+  python bench/architecture.py "$c" "$shape" --device cpu --repeat 1 --save "$out/$c.pt"
+  python bench/architecture.py "$c" "$shape" --device cuda --compare "$out/$c.pt"
+  python bench/architecture.py "$c" "$shape" --device cuda --budget 256MiB --compare "$out/$c.pt"
+done
+python bench/architecture.py grad-tgv 256x256x256 --device cuda
+```
+
+Require finite outputs, real constraints, elementwise agreement within
+2e-4 relative and 2e-5 absolute for these controls, and variance 1/64.
+Retain tighter original test tolerances. Compare time per iteration and
+peak against the same case on the baseline. For #1049 retain pairs if
+TV loses (historical 39.98 ms per iteration on its original setup).
+For #1052 verify periodic and clamped halos against the double reference,
+then compare one through six steps, tile resources, peak and synchronized
+times. Keep both drafts staged until the matched measurements are available.
+
+### Residual phase 1 ownership matrix
+
+The classification below is a **starting audit**, not proof every applicable
+device path is implemented. Codex must inspect current code and close
+offline gaps or document existing evidence. Claude owns the actual GPU
+observations, not known missing offline implementation.
+
+| ID | Codex before handoff | Claude on physical hardware |
+|---|---|---|
+| 294.02 | Complete/verify device-compatible finite and stationary products, branch/checkpoint/replay test parametrization and native tape gaps within scope. | Execute device products, independent derivative references, replay and branch checks. |
+| 254.05 | Extend CPU-only installed-package checker to CUDA; inspect exported AOT symbols, bounded variant coverage and compiler-free package contents. | Install/run CUDA wheel without compiler or JIT, verify real device results and peak. |
+| 254.07 | Extend CPU-only four-format dictionary benchmark to GPU-compatible FP32/FP16/BF16/scaled INT8 contractions, using vendor libraries or general generated passes, with independent references and bounded memory. | Verify actual Tensor Core arithmetic, accurate outputs, synchronized time, peak and any benefit; retain wide path when not justified. |
+| 254.08 | Audit/complete GPU candidate exclusion, near-tie FP32 rescoring, conservative guard and exhaustive fallback; test ranking and adversarial ties offline. | Measure device-specific omissions, actual fallback, arithmetic and performance. |
+| 254.14 | Prepare native low-precision GPU experiment with wide accumulation and matched-accuracy reference; do not assume storage-only conversion is native arithmetic. | Measure Tensor Core/other native arithmetic, full-program impact and whether a rewrite is justified. |
+| 287.02 | Generated CUDA stencils/adjoints, offline build and emulation already exist; complete only missing static/test/package coverage. | Run generated 2D/3D routes/adjoints on GPU; numerical, timing and peak checks. |
+| 287.05 | Existing halo/time-blocking generation, formula and benchmark: preserve offline checks, coordinate with #1052 and avoid duplicating it. | Run and validate changed tiles, resource use and measured direct/separable/FFT or repeated-step comparisons; hardware tuning. |
+| 173.03 | Extend applicable static correspondence for emitted device memory access, ownership, synchronization, atomics, stream visibility and retirement; state premises and refusals. Hardware stress tests alone do not prove ordering. | Run concurrent, multi-stream and asynchronous lifetime tests with real driver/runtime; confirm actual execution and investigate observed defects. |
+| 412.01 | Complete/verify offline codegen resource extraction, plan identity/trace linkage, ordered finalists and launch attribution. Retain unknowns explicitly. | Verify actual library, launched symbols, registers, stack, shared memory and execution against the plan. |
+| 412.02 | Complete CUDA target facts, cache/calibration identity and invalidation on architecture, compiler/flags, driver/runtime, variant and calibration changes; remove unjustified fixed resource assumptions, mock queries offline. | Measure hardware calibration and verify live queries, choices and cross-run invalidation. |
+| 412.06 | Audit/complete offline backend lowering, packaging, library and regression coverage. Track AMD/Metal gaps in #590 without claiming hardware evidence. | Verify physical CUDA lowering/runtime, numerical, capacity, calibration and performance; other targets only with hardware or agreed scope. |
+
+The precision experiments must preserve the original error contract,
+explicit user locks, reference checks and no voxel-by-atom score array
+requirement. A low-precision path need not become a production default if
+matched-accuracy measurements do not justify it. Existing CPU evidence
+and scoped negative results remain intact.
+
+### Claude's return — residual physical GPU lane
+
+Claude owns the A40 and physical device validation, hardware-dependent
+failure repair, calibration, profiling and tuning, plus the outstanding
+experimental gates and kernel retirement when permitted. On return,
+consume the current ledger and exact runnable workloads rather than repeat
+CPU work or expand requirements. Coordinate files and shared interfaces
+with Codex if the CPU list is not yet exhausted. A new GPU failure may
+require implementation repair; that does not make a known offline gap
+an acceptable handoff.
+
+### #412 independence and closure
+
+The first final verdict remains **not passed**. The second test is deferred
+pending the independent judge; main is open for development as announced
+in [8262181014](https://github.com/mcencini/mrlang/issues/412#issuecomment-8262181014).
+Do not time or tune on 104, 112, 208 or 232, inspect unreleased cases,
+draw a seed/manifest or acknowledge a freeze on the judge's behalf.
+Do not delete handwritten kernels before the required independent
+acceptance. Preserve previous records, criteria and exact artifact
+provenance; the next candidate needs its own three-start development
+qualification and judge-approved freeze. Runner/scorer proposals require
+independent review; no change to frozen artifacts is authorized here.
+
 ### CPU ownership and next decisions
 
 For a requirement that also calls for hardware measurements, check the
@@ -298,7 +568,7 @@ MRLANG_JIT=0 MRLANG_WISDOM=0 OMP_NUM_THREADS=1 python -m pytest -q src/tests/tes
   - [x] CPU scope. [Generate strided CPU gathers](local-sparse-contract.md#decimated-cpu-stencils) on 2D and 3D grids and replay odd Haar bands with JIT disabled (#929).
   - [x] Generate CPU gathers for routed field and coefficient adjoints, including prebuilt bundle replay with JIT disabled (#919).
   - [x] [Generate the same stencils for a card](local-sparse-contract.md#stencils-on-a-card), with every adjoint, and check them on an emulated card and with NVIDIA's assembler.
-  - [ ] Run them on a card and record time and peak memory.
+  - [ ] Device scope. Run them on a card and record time and peak memory.
   - [x] [Generate products of two samples](local-sparse-contract.md#products-of-two-local-samples) and all three CPU adjoints. Compare quadratic fields, mixed derivatives and prebuilt forms (#924).
 - [x] **287.03** Generate race-free adjoints with boundary multiplicities, nonlinear and coefficient derivatives, weighted normals and linearizations without avoidable intermediates.
   - [x] [Check generated real and complex responses and adjoints](stencil-stages.md).
@@ -311,7 +581,7 @@ MRLANG_JIT=0 MRLANG_WISDOM=0 OMP_NUM_THREADS=1 python -m pytest -q src/tests/tes
   - [x] CPU scope. [Fuse periodic taps, plan routed tiles and reduce energy](stencil-stages.md#composing-periodic-taps). Device shared memory remains open.
   - [x] [Plan repeated scalar CPU stencils and tiled energy](stencil-planning.md). Compare direct, separable and FFT routes. Broader native fusion remains open.
   - [x] [Take several steps in one launch](stencil-planning.md#several-steps-in-one-launch-on-a-card) on a card, halos in shared memory, tile and depth by a formula. Checked on an emulated card.
-  - [ ] Run it on a card, compare its time and peak memory with a launch for each step, and correct the formula.
+  - [ ] Device scope. Run it on a card, compare its time and peak memory with a launch for each step, and correct the formula.
 - [x] **287.06** Validate #258 halo exchange, ownership, synchronization and time blocking without changing the update order or treating coupled tiles as independent solves.
   - [x] [Exchange owned rows and transpose their communication](stencil-halos.md) for finite CPU Jacobi updates. Check blocking and preserve ordering.
 - [x] **287.07** Integrate memory, solver and derivative planning with reach, legality, tiling and fallback diagnostics and explicit scheduling controls.

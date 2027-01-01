@@ -12,6 +12,7 @@ import torch
 from mrlang import (
     _choices,
     _coils,
+    _composed,
     _counts,
     _items,
     _lattice,
@@ -243,12 +244,8 @@ def test_a_mask_alike_along_the_readout_is_not_written_out(monkeypatch, rank):
     assert not shapes
     _close(mr.cg(encoding(True).N, b, lam=0.1, iters=9), x, 1e-6)
     assert not shapes
-    few = E.N(b)  # a product on its own goes by places too
-    assert not shapes
-    # A kernel for the whole volume reads all of it, written out once.
-    monkeypatch.setenv("MRLANG_PLACES", "0")
+    # The kernels of a product on its own read all of it, written out once.
     y = E.N(b)
-    _close(few, y, 1e-6)
     assert len(shapes) == 1
     _close(encoding(True).N(b), y, 1e-6)
     assert E.N(b).equal(y) and len(shapes) == 1
@@ -273,7 +270,9 @@ def test_maps_kept_as_kernels(monkeypatch, axis, rank, wide):
         given["basis"] = torch.linalg.qr(torch.randn(5, 3, generator=g))[0].T
         given["mask"] = _linop.as_given(E._factors()[0])
     monkeypatch.setenv("MRLANG_PLACES", "4")
-    monkeypatch.setattr(_coils._Bank, "make", None)  # the whole bank never exists
+    # The whole bank never exists, but where it is as small as what a core keeps.
+    monkeypatch.setattr(_composed, "WHOLE_MAPS", 0)
+    monkeypatch.setattr(_coils._Bank, "make", None)
     x = mr.cg(mr.Sense(C, **given).N, b, lam=0.1, iters=8)
     _close(mr.cg(mr.Sense(full, **given).N, b, lam=0.1, iters=8), x, 2e-6)
 

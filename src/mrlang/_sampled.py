@@ -119,11 +119,10 @@ def _checked_places(place: torch.Tensor, frames: int | None, spatial: tuple[int,
     return place.to(torch.int32 if small else torch.int64)
 
 
-def _launch(lib, x, out, place, w, B, reached, start, entries, **sizes) -> None:
-    """One gather or scatter of runtime/sampled.h, on the device of ``x``."""
+def _problem(x, out, place, w, B, reached, start, entries, **sizes):
     at = lambda t: None if t is None else t.data_ptr()  # noqa: E731
     frames = 1 if B is None else B.shape[0]
-    problem = _Problem(
+    return _Problem(
         *(at(t) for t in (x, out, place, w, B, reached, start, entries)),
         sizes["coils"],
         1 if B is None else B.shape[1],
@@ -134,6 +133,11 @@ def _launch(lib, x, out, place, w, B, reached, start, entries, **sizes) -> None:
         len(reached),
         sizes["adjoint"],
     )
+
+
+def _launch(lib, x, out, place, w, B, reached, start, entries, **sizes) -> None:
+    """One gather or scatter of runtime/sampled.h, on the device of ``x``."""
+    problem = _problem(x, out, place, w, B, reached, start, entries, **sizes)
     kind, last = x.device.type, ()
     if kind == "cuda":
         last = (ctypes.c_void_p(torch.cuda.current_stream(x.device).cuda_stream),)
@@ -329,6 +333,38 @@ class Sampled(LinearOperator):
                 B = self.basis.detach().to(device, torch.complex64).T.contiguous()
             self._compiled[device] = (*(t.to(device) for t in self._table), w, B)
         return self._compiled[device]
+
+    def _solver_step(self, program, x, y):
+        """Keep the table alive when the solver binds its buffers per product."""
+        from ._runtime import sampled_library
+
+        kind = program.device.type
+        fn = getattr(sampled_library(kind), f"mrlang_{kind}_sampled_step", None)
+        if fn is None or self._table[0].dtype != torch.int32:
+            return False
+        table = self._here(program.device)
+        place, reached, start, entries, weights, basis = table
+        problem = _problem(
+            None,
+            None,
+            place,
+            weights,
+            basis,
+            reached,
+            start,
+            entries,
+            coils=math.prod(self.batch),
+            places=math.prod(self.spatial[: self.d]),
+            readout=math.prod(self.rest),
+            adjoint=int(self.adjoint),
+        )
+        words = [0, 0, 0, 0, ctypes.addressof(problem)]
+        if kind == "cuda":
+            words.append(torch.cuda.current_stream(program.device).cuda_stream)
+        program.call(
+            ctypes.cast(fn, ctypes.c_void_p), words, 2, x, y, keep=(table, problem)
+        )
+        return True
 
     def _run_compiled(self, x: torch.Tensor) -> torch.Tensor | None:
         """Through the module of runtime/sampled.h, where it is built."""

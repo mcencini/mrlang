@@ -2,15 +2,15 @@
  *
  * A processor of a card keeps many threads under way and turns to another
  * warp (32 threads) whenever one waits.  How many it can hold follows from its
- * registers (65536 on every card so far, in four parts, given out by eights to a
+ * registers (estimated in four parts, given out by eights to a
  * thread; those of a warp lie in one part), from the registers a kernel takes, which
  * the driver's compiler decides for each card, and from what the card's generation
  * can keep track of.  Threads come in whole blocks: a kernel of 176 registers has
  * room for two warps in each part, a block of 256 threads or two of 128.
  *
  * C, for driver.c; C++ with nvcc has `Fitted` as well, for the kernels written
- * by hand.  The limits are those of the CUDA programming guide, "Compute
- * Capabilities". */
+ * by hand.  The fallback limits are those of the CUDA programming guide,
+ * "Compute Capabilities". Query each available attribute for live launches. */
 #ifndef MRLANG_CUDA_FITTED_H
 #define MRLANG_CUDA_FITTED_H
 
@@ -22,11 +22,12 @@ enum { MRLANG_WARP = 32, MRLANG_FILE_REGISTERS = 65536, MRLANG_FILE_PARTS = 4 };
 typedef struct {
   int warps, blocks;
   int shared; /* bytes of shared memory */
+  int file;   /* 32-bit registers per multiprocessor */
 } mrlang_limits;
 
 static inline mrlang_limits mrlang_limits_of(int major, int minor) {
   const int at = 10 * major + minor;
-  mrlang_limits l = {48, 16, 100 << 10}; /* 8.6, and cards not known */
+  mrlang_limits l = {48, 16, 100 << 10, MRLANG_FILE_REGISTERS}; /* 8.6, and cards not known */
   if (at < 75)
     l.warps = 64, l.blocks = 32, l.shared = (at == 70 || at == 72 ? 96 : 64) << 10;
   else if (at == 75)
@@ -46,16 +47,52 @@ static inline mrlang_limits mrlang_limits_of(int major, int minor) {
   return l;
 }
 
-/* Warps a processor has registers for. */
-static inline int mrlang_warps_fit(int registers) {
+/* CUdevice_attribute and cudaDeviceAttr use the same numbers here.
+ * Newer attributes can fail independently with an older driver. */
+typedef int (*mrlang_attribute)(int *, int, int);
+static inline mrlang_limits mrlang_queried_limits(int major, int minor, int device,
+                                                 mrlang_attribute get) {
+  mrlang_limits l = mrlang_limits_of(major, minor);
+  int n;
+  if (!get(&n, 39, device) && n >= MRLANG_WARP) /* MAX_THREADS_PER_MULTIPROCESSOR */
+    l.warps = n / MRLANG_WARP;
+  if (!get(&n, 81, device) && n > 0) /* MAX_SHARED_MEMORY_PER_MULTIPROCESSOR */
+    l.shared = n;
+  if (!get(&n, 82, device) && n > 0) /* MAX_REGISTERS_PER_MULTIPROCESSOR */
+    l.file = n;
+  if (!get(&n, 106, device) && n > 0) /* MAX_BLOCKS_PER_MULTIPROCESSOR */
+    l.blocks = n;
+  return l;
+}
+
+#if defined(__CUDACC__) && !defined(MRLANG_CARD_ON_HOST)
+#include <cuda_runtime.h>
+static inline int mrlang_get_attribute(int *out, int what, int device) {
+  if (cudaSuccess == cudaDeviceGetAttribute(out, (enum cudaDeviceAttr)what, device))
+    return 0;
+  cudaGetLastError();
+  return 1;
+}
+static inline mrlang_limits mrlang_runtime_limits(int major, int minor, int device) {
+  return mrlang_queried_limits(major, minor, device, mrlang_get_attribute);
+}
+#else
+static inline mrlang_limits mrlang_runtime_limits(int major, int minor, int device) {
+  (void)device;
+  return mrlang_limits_of(major, minor);
+}
+#endif
+
+/* Estimated allocation granularity is separate from the queried capacity. */
+static inline int mrlang_warps_fit(mrlang_limits l, int registers) {
   const int warp = MRLANG_WARP * ((registers + 7) / 8 * 8);
-  return MRLANG_FILE_PARTS * (MRLANG_FILE_REGISTERS / MRLANG_FILE_PARTS / warp);
+  return MRLANG_FILE_PARTS * (l.file / MRLANG_FILE_PARTS / warp);
 }
 
 /* Warps a processor holds in whole blocks of `threads` with `shared` bytes. */
 static inline int mrlang_warps_held(mrlang_limits l, int registers, int threads,
                                     int64_t shared) {
-  int held = mrlang_warps_fit(registers);
+  int held = mrlang_warps_fit(l, registers);
   held = held < l.warps ? held : l.warps;
   int64_t blocks = held / (threads / MRLANG_WARP);
   blocks = blocks < l.blocks ? blocks : l.blocks;
@@ -109,7 +146,7 @@ struct Fitted {
       cudaGetLastError(); // the launch itself reports what is wrong
       return;
     }
-    limits = mrlang_limits_of(major, minor);
+    limits = mrlang_runtime_limits(major, minor, device);
     registers = a.numRegs, most = a.maxThreadsPerBlock;
   }
 

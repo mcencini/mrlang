@@ -34,3 +34,13 @@ def card_kernels():
     needed = ("runtime_cuda.so", "callbacks_cuda.so")
     if not all(_runtime.kernel_path(name).is_file() for name in needed):
         pytest.skip("needs the libraries for cards")
+
+
+@pytest.fixture(params=["cpu", "cuda"])
+def derivative_device(request):
+    """Run the same derivative contracts on every available backend."""
+    import torch
+
+    if request.param == "cuda" and not torch.cuda.is_available():
+        pytest.skip("requires a physical CUDA device")
+    return request.param

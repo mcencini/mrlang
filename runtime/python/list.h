@@ -330,6 +330,38 @@ PyObject *step_forward(Step &step, PyObject *needs, Flags lent, Flags reads) {
   return holder(compiled_type, step.forward(saved, lent, reads)).release();
 }
 
+PyObject *frame_layout(mrlang::list::Shape shape, mrlang::list::Shape stride, int at,
+                       int64_t size) {
+  if (PyErr_Occurred())
+    return nullptr;
+  const auto tile = Step::frames(shape, stride, at, size);
+  if (tile.image.empty())
+    return none();
+  return tuple(tile.image, tile.stride, tile.near).release();
+}
+
+/// Apply once, after finish and before repeated, on an otherwise unpublished step.
+PyObject *step_by_places(Step &step, std::vector<int> order, int64_t size) {
+  if (PyErr_Occurred())
+    return nullptr;
+  const auto tile = step.by_places(order, size);
+  if (tile.image.empty())
+    return none();
+  return tuple(tile.image, tile.shape, tile.stride, tile.near).release();
+}
+
+/// When given strides, the first axis is that of the frames, at `at` in the
+/// operator of a batch. `local` allows a solve whose reductions are for that part.
+PyObject *step_by_parts(Step &step, std::vector<int> order, int64_t size,
+                        mrlang::list::Shape strides, int at, bool local) {
+  if (PyErr_Occurred())
+    return nullptr;
+  const auto tile = step.by_places(order, size, std::move(strides), at, local);
+  if (tile.image.empty())
+    return none();
+  return tuple(tile.image, tile.shape, tile.stride, tile.near).release();
+}
+
 /// The step repeated: output i is input `state[i]` of the next one.
 PyObject *step_repeated(Step &step, std::vector<int> state, bool tested, Flags mixed, bool rough,
                         bool image) {
@@ -439,6 +471,12 @@ PyMethodDef step_methods[] = {
     python<step_saved>("saved", "saved(needs): what the step keeps for its gradient"),
     python<step_forward>("forward", "forward(needs, lent, reads): the step's list, which makes those outputs "
                                     "that somebody reads"),
+    python<step_by_places>("by_places",
+                           "by_places(order, size): change this step to a tile and return "
+                           "its image shape and carry descriptors, or None without changes"),
+    python<step_by_parts>("by_parts",
+                          "by_parts(order, size, stride, at, local): apply a partition to a step "
+                          "whose handles were bound on the part"),
     python<step_repeated>("repeated",
                           "repeated(state, tested, mixed, rough, image): the step again and again, "
                           "whose outputs are these inputs of the next"),

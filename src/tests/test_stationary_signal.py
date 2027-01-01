@@ -13,7 +13,7 @@ def native():
 
 
 def _model(p):
-    t = torch.tensor([0.25, 0.6, 1.5], dtype=p.dtype)
+    t = torch.tensor([0.25, 0.6, 1.5], dtype=p.dtype, device=p.device)
     a, r = p[..., :1], p[..., 1:]
     return torch.complex(a, a * r * t) * torch.exp(-r * t)
 
@@ -41,7 +41,7 @@ def _mixed_difference(refit, h):
     return (refit(h, h) - refit(h, -h) - refit(-h, h) + refit(-h, -h)) / (4 * h**2)
 
 
-def test_stationary_mixed(monkeypatch):
+def test_stationary_mixed(monkeypatch, derivative_device):
     x0 = torch.tensor([[0.7, 0.8], [0.6, 0.5], [1.1, 0.4]])
     gen = torch.Generator().manual_seed(908)
     dy = torch.randn(3, 3, generator=gen, dtype=torch.complex64)
@@ -49,7 +49,9 @@ def test_stationary_mixed(monkeypatch):
     m = mr.SignalModel(_model)
     y = m(x0) + 0.3 * dy
     x = _refit(x0, y.cdouble(), x0.double(), 2.0)
-    opts = dict(solution=x.float(), lam=2.0)
+    originals = y, x0, dy, dx0
+    y, x0, dy, dx0 = (t.to(derivative_device) for t in originals)
+    opts = dict(solution=x.float().to(derivative_device), lam=2.0)
     a = dict(dy=dy, dlam=0.3)
     b = dict(dx0=dx0)
 
@@ -60,6 +62,7 @@ def test_stationary_mixed(monkeypatch):
     result = m.stationary_mixed(y, x0, a, b, **opts)
 
     def refit(s, t):
+        y, x0, dy, dx0 = originals
         return _refit(
             x,
             y.cdouble() + s * dy.cdouble(),
@@ -68,7 +71,7 @@ def test_stationary_mixed(monkeypatch):
         )
 
     torch.testing.assert_close(
-        result.double(), _mixed_difference(refit, 2e-4), rtol=6e-5, atol=5e-6
+        result.cpu().double(), _mixed_difference(refit, 2e-4), rtol=6e-5, atol=5e-6
     )
     assert not m.stationary_mixed(y, x0, a, {}, **opts).any()
     with pytest.raises(ValueError, match="shape"):

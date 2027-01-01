@@ -47,7 +47,11 @@ def operators(A, device):
         "product": (0.02 * A.N @ A.N, True),
         "rolled": (roll.H @ A.N @ roll, False),
         "function": (lambda v: A.N(v) + 0.3 * v, False),
-        "indexed": (A[:, 2:9].N, False),
+        "indexed": (
+            A[:, 2:9].N,
+            device == "cpu"
+            and hasattr(solver_library("cpu"), "mrlang_cpu_solver_copy"),
+        ),
     }
 
 
@@ -122,7 +126,7 @@ def test_a_card_that_grids_leaves_less_to_the_host(monkeypatch):
     one, need = 8 * b.numel(), _stream.needed(N, card)
     assert 8 * (1.25 * n) ** 3 <= need < one
     assert _stream.needed(N, torch.device("cpu")) == -1
-    flat = mr.Sense(torch.ones(2, n, n) + 0j, traj=traj[..., :2])
+    flat = mr.Sense(torch.ones(2, n, n) + 0j, traj=traj[..., :2], toeplitz=False)
     assert _stream.needed(flat.N, card) == -1  # planes: many at a time
     monkeypatch.setattr(_stream, "_own", lambda _: 0)
     monkeypatch.setattr(_stream, "free_memory", lambda _: 100 * one)

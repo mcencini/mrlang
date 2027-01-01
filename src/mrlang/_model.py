@@ -159,7 +159,7 @@ class SignalModel(NonlinearOperator):
     ) -> LinearOperator:
         """Compile the real-linear operator ``v -> D²F(x)[direction, v]``.
 
-        For smooth voxel equations on CPU, with detached real float32
+        For smooth voxel equations on CPU or CUDA, with detached real float32
         parameters and direction. The adjoint applied to a fixed image
         cotangent gives the Hessian-vector product of its real pairing
         with the signal. As with linearize, contrasts are first on output.
@@ -174,8 +174,10 @@ class SignalModel(NonlinearOperator):
 
     def _second_order(self, x, direction, jvp):
         """Keep the private direction map available for sequential products."""
-        if x.device.type != "cpu" or direction.device != x.device:
-            raise NotImplementedError("second-order signal equations require CPU")
+        if x.device.type not in ("cpu", "cuda") or direction.device != x.device:
+            raise NotImplementedError(
+                "point and direction must share a CPU or CUDA device"
+            )
         if x.dtype != torch.float32 or direction.dtype != x.dtype:
             raise TypeError("expected float32 point and direction")
         if x.shape != direction.shape or not x.numel() or not 2 <= x.ndim <= 5:
@@ -189,7 +191,7 @@ class SignalModel(NonlinearOperator):
         ):
             raise NotImplementedError("pass jvp explicitly for custom derivatives")
         if not _formula.serves(x):
-            raise NotImplementedError("requires the CPU formula library")
+            raise NotImplementedError("requires a formula library for this device")
         # Forward AD expects the same layout for the primal and tangent.
         point = x.clone(memory_format=torch.contiguous_format)
         bound = direction.clone(memory_format=torch.contiguous_format)
@@ -240,7 +242,7 @@ class SignalModel(NonlinearOperator):
         the penalty and residual curvature and both residual checks are
         global because voxels can interact.
 
-        Smooth CPU signal equations with automatic derivatives only.
+        Smooth CPU or CUDA signal equations with automatic derivatives only.
         Supply detached float32 parameters and complex64
         data in acquisition space or contrast-first images. No AD through
         this explicit product.
@@ -286,7 +288,7 @@ class SignalModel(NonlinearOperator):
         trainable sampling weight and basis in at least one dictionary.
 
         Uses the same stationarity and curvature checks and three checked
-        Hessian solves. Requires a smooth CPU equation that also admits a
+        Hessian solves. Requires a smooth CPU or CUDA equation that also admits a
         third derivative. The explicit product is detached.
         """
         from ._signal_sensitivity import mixed_response

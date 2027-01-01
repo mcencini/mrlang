@@ -63,7 +63,8 @@ class Separate:
         #: Whether an operator of ``one`` has weights of its own, in a copy.
         self.copies = False
         #: Makes one operator for so many items that serves them all in turn, by its
-        #: ``at(first)``, where ``one`` does not (``by_passes``).
+        #: ``at(first)``, where ``one`` does not (``by_passes``).  ``few(size, most)``:
+        #: for its maps alone it may take so many bytes.
         self.few: Callable | None = None
         #: Whether an operator is a sum, whose terms read the image once more each.
         self.summed = False
@@ -162,10 +163,13 @@ def _terms(op: LinearOperator) -> list[tuple]:
 
 
 def _few_of(op: LinearOperator, device, sure: bool) -> Callable | None:
-    """``few(axis, size)`` of a product as passes, or of a sum of such."""
-    if terms := _terms(op):
+    """``few(axis, size, most)`` of a product as passes, of a sum of such, or of one
+    for each image of a series."""
+    series = type(op) is _Block and (op.iaxis, op.oaxis) == (0, 0)
+    if terms := op.terms if series and op.inew and op.onew else _terms(op):
         each = [_few_of(term, device, sure) for _, term in terms]
-        return None if None in each else functools.partial(_sum_of, terms, each)
+        how = terms, each, bool(series)
+        return None if None in each else functools.partial(_few_terms, *how)
     new = _lattice.stand_in(op, device)
     if sure:
         passes = _composed.by_rules(new, device)
@@ -173,30 +177,36 @@ def _few_of(op: LinearOperator, device, sure: bool) -> Callable | None:
         passes = _composed.chosen(new, device, torch.complex64)
     if passes is None or new.ishape != op.ishape:
         return None
-    return lambda axis, size: _composed.few(passes, axis, size, device)
+    return lambda axis, size, most=0: _composed.few(passes, axis, size, device, most)
 
 
-def _sum_of(
-    terms: list[tuple], each: list[Callable], axis: int, size: int
+def _few_terms(
+    terms: list[tuple], each: list[Callable], series: bool, axis, size: int, most=0
 ) -> _Few | None:
-    few = [one(axis, size) for one in each]
+    if series and axis == 0:
+        return None
+    # A budget is kept also where no two of them have the same maps.
+    few = [one(axis - series, size, most // len(each)) for one in each]
     if None in few or len({one.axis for one in few}) > 1:
         return None
-    return _Few([(a, one) for (a, _), one in zip(terms, few, strict=True)])
+    made = [(a, one) for (a, _), one in zip(terms, few, strict=True)]
+    return _Few(made, series)
 
 
 class _Few(_Block):
-    """A sum for a few places: those from ``at(first)`` on."""
+    """A sum, or a series, for a few places: those from ``at(first)`` on."""
 
     _refilled = True
 
-    def __init__(self, terms: list) -> None:
-        super().__init__(terms)
-        self.axis = terms[0][1].axis
+    def __init__(self, terms: list, series: bool) -> None:
+        super().__init__(terms, *((0, 0, True, True) if series else ()))
+        self.axis = terms[0][1].axis + series
 
     def at(self, first: int) -> _Few:
+        before: list = []
         for _, term in self.terms:
-            term.at(first)
+            term.at(first, before)
+            before.append(term)
         return self
 
 
@@ -569,7 +579,16 @@ class Items:
     maps, phase = None, None
 
     def __init__(
-        self, found, priors, b, device, size: int, applications: int, held=4, terms=()
+        self,
+        found,
+        priors,
+        b,
+        device,
+        size: int,
+        applications: int,
+        held=4,
+        terms=(),
+        flat=None,
     ) -> None:
         from ._places import replay
 
@@ -587,10 +606,16 @@ class Items:
         self._replay = replay(priors)
         self._own: list | None = None
         self.lock = threading.Lock()  # one solve at a time has the vectors
-        flat = _lying(found, size)
+        if flat is None:
+            flat = _lying(found, size)
         self.flat = types.SimpleNamespace(**flat, fill=lambda *_: None)
+        # What a budget leaves beside the solver's vectors is for maps that are made.
+        budget = _stream.given_budget()
+        most = 2**62
+        if budget is not None:
+            most = max(0, budget - int(8 * held * size * math.prod(inner)))
         #: One operator for all parts, told which they are.
-        self.few = found.few and found.few(size)
+        self.few = found.few and found.few(size, most if applications > 1 else 0)
 
     def vectors(self) -> list[torch.Tensor]:
         """The vectors of a linear solve, the same for all: x and r, and p and q
@@ -697,6 +722,14 @@ def _lying(found: Separate, size: int) -> dict | None:
     whole image (``far``) and in a part (``near``). An operator may have them in another
     order than the image: slices excited together before the coefficients of each. None:
     they are too many."""
+    native = getattr(extension(), "frame_layout", None)
+    if native is not None:
+        layout = native(found.shape, tuple(found.stride), found.at, size)
+        if layout is None:
+            return None
+        image, far, near = layout
+        return {"image": image, "far": far, "near": near}
+    # Wheels with the previous host extension.
     inner, at = found.inner, found.at
     part = (*inner[:at], size, *inner[at:])
     near = list(torch.empty(part, device="meta").stride())
@@ -765,7 +798,7 @@ def _plain_items(found: Separate) -> bool:
     """Whether an item is a plain Cartesian product, for which the general passes are as
     fast as any other way on a processor."""
     flat = _layout._flat(found.one(0, 0))
-    return type(flat) is _layout.Flat and flat.kernels is None
+    return type(flat) is _layout.Flat
 
 
 def _planned(
@@ -784,15 +817,18 @@ def _planned(
         return None
     if any(a in found.axes for g in terms for a in g.axes):
         return None
-    solve = device.type == "cuda", torch.get_num_threads(), applications
+    card = device.type == "cuda"
+    solve = card, torch.get_num_threads(), applications
+    budget = _stream.budget(device) if card else 0
     # A sum however small: 96^3, 6 coils, 3 shots with a phase each, 4 threads, ten
     # steps: 184 ms for 330 of the whole.
     most = math.inf if found.summed else float(vectors)
     size = extension().items(
         *(found.count, math.prod(found.inner), found.whole, found.few is not None),
-        *((*solve, most, 0), _places._asked()),
+        *((*solve, most, budget), _places._asked()),
     )
-    if not size or _lying(found, size) is None:
+    flat = _lying(found, size) if size else None
+    if flat is None:
         return None
     if size > 1:
         priors = [_beside(p, found.at) for p in priors]
@@ -804,7 +840,7 @@ def _planned(
         for g in terms
         for axes in ([kept.index(a) for a in g.axes],)
     ]
-    return Items(found, priors, b, device, size, applications, vectors, terms)
+    return Items(found, priors, b, device, size, applications, vectors, terms, flat)
 
 
 class Turns:

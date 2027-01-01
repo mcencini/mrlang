@@ -963,8 +963,6 @@ PyMethodDef functions[] = {
                                               "budget, lean): axes"),
     answers<mrlang::cost::model_apart>("model_apart", "model_apart(points, budget)"),
     answers<mrlang::cost::series_apart>("series_apart", "series_apart(card, points)"),
-    answers<mrlang::cost::alone_at_once>("alone_at_once", "alone_at_once(places, plane, coils, "
-                                                          "count, threads, budget, asked)"),
     answers<mrlang::cost::sets_apart>("sets_apart", "sets_apart(points, budget)"),
     answers<mrlang::cost::segments_stacked>("segments_stacked", "segments_stacked(segments, "
                                                                 "samples, voxels, axes, budget, card, "
@@ -980,8 +978,12 @@ PyMethodDef functions[] = {
                                        "processor has its axes in the order of the product"),
     answers<mrlang::arrange::open>("may_part", "may_part(applications, asked): whether a solve "
                                                "may go a few places at a time at all"),
+    python<frame_layout>("frame_layout", "frame_layout(shape, stride, at, size): axes of the "
+                                         "frames and their strides before and after the carry"),
     python<arrange_items>("items", "items(count, each, whole, brought, solve, asked): so many "
                                    "frames, phases or contrasts at a time; 0 for all"),
+    python<arrange_crowded>("crowded", "crowded(points, solve): whether the vectors of a solve "
+                                       "of so many points are more than its budget holds"),
     python<arrange_fits>("fits", "fits(product, solve, asked, order): so many places of a fit "
                                  "of a signal model at a time; 0 for all"),
     python<arrange_turned>("turned_on_card", "turned_on_card(applications, copy, points, spare, "

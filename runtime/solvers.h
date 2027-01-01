@@ -37,6 +37,24 @@
 
 namespace mrlang_solvers {
 
+/// A solver's copy between distinct numbered buffers. _native._Copy describes
+/// both views in destination order. Reuse the same tiled moves as Parts and
+/// wavelets, including the zero extension of an extracted block's adjoint.
+struct SolverCopy {
+  int64_t shape[4], from[4], into[4], shift[4];
+  int64_t read, write, clear, threads;
+};
+
+template <class V>
+inline void solver_copy(V &v, const SolverCopy &q, const cx *in, cx *out) {
+  if (q.clear)
+    v.zero(out, q.clear);
+  if (q.shift[0] || q.shift[1] || q.shift[2] || q.shift[3])
+    v.roll(in, q.from, out, q.into, 4, q.shape, q.shift, 1);
+  else
+    v.carry(in + q.read, q.from, out + q.write, q.into, q.shape);
+}
+
 enum Kind : int32_t { KERNEL = 0, HOST = 1, SCALE = 2, ADD = 3, LINES = 4 };
 
 /// Buffers a step names: the operator's own input and output, or a number.
@@ -448,6 +466,7 @@ enum ProxKind : int32_t {
   PROX_NORMALIZED = 10, // the step each[0] of z over its norms, times these
   PROX_BALL = 11,       // sizes of at most `weight`, over the joint entries of `layout`
   PROX_BOX = 12,        // both parts of z between `weight` and `high`
+  PROX_TENSOR_BOX = 13, // function holds TensorBounds over both components
 };
 
 
@@ -625,6 +644,11 @@ template <class V> int prox(V &v, void **buffers, Prox &g, int32_t z, double ste
   case PROX_BALL:
     v.shrink(a, g.weight, g.layout, true);
     return 0;
+  case PROX_TENSOR_BOX:
+    v.numbers(Projected<real, 2>{reinterpret_cast<real *>(a),
+                                 *static_cast<const TensorBounds *>(g.function)},
+              g.size);
+    return 0;
   case PROX_BOX:
     v.boxed(a, g.weight, g.high, g.size);
     return 0;
@@ -785,26 +809,6 @@ template <class V> int64_t each(V &v, Each &f) {
       f.tol = std::max(f.tol, found);
       if (f.most > 0 && found >= f.most) // no part has more
         break;
-    }
-    return 0;
-  }
-  if (f.kind == EACH_PRODUCT) {
-    const auto &product = *static_cast<const Program *>(f.run);
-    cx *const x = static_cast<cx *>(product.buffers[0]);
-    cx *const y = static_cast<cx *>(product.buffers[1]);
-    for (int64_t at = 0; at < parts.count; at += parts.size) {
-      Cut<V> cut(v, parts, at);
-      if (cut.open())
-        return -1;
-      cut.bring(static_cast<const cx *>(f.b), x);
-      if (apply(v, product, 0, 1) || v.failed)
-        return -1;
-      if (f.started) { // added to what is there
-        cut.bring(static_cast<const cx *>(f.x), x);
-        v.combine(true, 1.0, x, y, cut.few());
-      }
-      v.flush();
-      cut.back(y, static_cast<cx *>(f.x));
     }
     return 0;
   }

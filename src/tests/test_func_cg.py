@@ -9,7 +9,7 @@ from test_cg_weights import system
 
 @pytest.mark.parametrize("real", [False, True])
 @pytest.mark.parametrize("kind", ["shared", "maps", "mix"])
-def test_func_cg(kind, real):
+def test_func_cg(kind, real, derivative_device):
     shape = (6,) if kind == "mix" else (4, 4)
     w = cplx(*{"shared": shape, "maps": (3, 4, 4), "mix": (8, 6)}[kind], seed=12) / 3
     b = cplx(*shape, seed=13)
@@ -51,7 +51,11 @@ def test_func_cg(kind, real):
         return t.cdouble() if t.is_complex() else t.double()
 
     want = products(tuple(map(double, args)), tuple(map(double, directions)), True)
-    got = products(args, directions, False)
+    got = products(
+        tuple(t.to(derivative_device) for t in args),
+        tuple(t.to(derivative_device) for t in directions),
+        False,
+    )
     for result, ref in zip(got, want, strict=True):
         torch.testing.assert_close(result, ref.to(result), atol=5e-5, rtol=3e-4)
 
