@@ -32,6 +32,7 @@ import dataclasses
 import functools
 import itertools
 import math
+import operator
 import warnings
 from collections.abc import Callable, Sequence
 
@@ -55,6 +56,14 @@ NEAR, WRONG = 0.05, 0.1
 ROUNDING = 1e-5  # of an output: less is no change of one that has no derivative
 DRAWS = 1 << 44  # of a source: runtime/moments.h has 20 bits of the counter for places
 REPLICAS = 1 << 32  # added to a source's number, so that replicas are other draws
+
+
+def _counter(value: int, name: str, limit: int = 1 << 64) -> int:
+    """Check before a conversion to the native unsigned counter can wrap."""
+    value = operator.index(value)
+    if not 0 <= value < limit:
+        raise ValueError(f"{name}: from 0 to {limit - 1}")
+    return value
 
 
 class _Draw(ctypes.Structure):
@@ -179,8 +188,8 @@ class Noisy:
         self, into: torch.Tensor, seed: int, source: int, number: int, back: bool, at=0
     ):
         """``into``: all, or the entries from ``at`` on of the first axis."""
-        if not 0 <= number < DRAWS:  # it would repeat the noise of another draw
-            raise ValueError(f"number: from 0 to {DRAWS - 1}")
+        seed, source = _counter(seed, "seed"), _counter(source, "source")
+        number = _counter(number, "number", DRAWS)
         outer, C, inner = self._lay
         first, channels, place = 0, C, 0
         whole = into.shape == self.data.shape
@@ -226,7 +235,14 @@ class Noisy:
         conjugate or negative views. It must not require gradients: use a
         detached destination to reuse storage. It must not overlap the stored
         noise scale or covariance factor. Its PyTorch mutation counter is
-        notified before the native write."""
+        notified before the native write. Seed and source are unsigned 64-bit
+        integers. The draw number has 44 bits.
+
+        For a different additive law, override this method in a subclass for
+        use with ``replicas``. Fill and return ``into`` with the whole noise
+        tensor, including its scale and all channel dependencies. The same
+        (seed, source, number) must always give the same draw. Do not retain
+        the destination or mutate the source. See ``replicas``."""
         if into is None:
             into = torch.empty_like(self.data)
         elif (
@@ -332,7 +348,7 @@ class Covariance:
     #: Probes always are.  Replicas need not be: of a threshold that one draw in a
     #: hundred passes, 100 runs show no noise at all in a third of the cases, and this
     #: says 0.07.
-    #: It says nothing about linearity.
+    #: Custom replica laws report nan. It says nothing about linearity.
     error: float
     #: For every output, how far the program is from its derivative over noise of this
     #: size, relative to the noise that it makes; None if it was not measured.
@@ -552,27 +568,30 @@ class _Sensitivity:
         best before there is a draw."""
         if self._along is not None:
             return
-        self._along = [
+        along = [
             torch.zeros_like(self.made[k], requires_grad=True) for k in self._moves
         ]
         with transposing(), torch.enable_grad():
-            pulled = self._gradient(self._along, create_graph=True)
-            self._read = [k for k, g in enumerate(pulled) if g.requires_grad]
-            g = [pulled[k] for k in self._read]
-            self._pulled = _Along.apply(self._moved, *g) if g else None
-            del pulled, g
+            pulled = self._gradient(along, create_graph=True)
+            for k, g in enumerate(pulled):
+                if not g.requires_grad:
+                    raise NotImplementedError(
+                        f"source {k}: the backward pass cannot be transposed for "
+                        "probes. Use gradients for numbers, or uncertainty.replicas"
+                    )
+            # Only publish a reusable plan once every source can contribute.
+            self._pulled = _Along.apply(self._moved, *pulled)
+            self._along = along
 
     def forth(self, moved: Sequence[torch.Tensor]) -> list[torch.Tensor]:
         """``J moved``.  The arrays may be written over: a step of a solver uses the
         memory of what nobody else holds."""
         self.record()
-        found = [None] * len(self._along)
-        self._moved[:] = [moved[k] for k in self._read]
+        self._moved[:] = moved
         try:
-            if self._read:
-                found = torch.autograd.grad(
-                    self._pulled, self._along, retain_graph=True, allow_unused=True
-                )
+            found = torch.autograd.grad(
+                self._pulled, self._along, retain_graph=True, allow_unused=True
+            )
         except NotImplementedError as e:
             raise NotImplementedError(
                 f"{e}. uncertainty.replicas needs none, and neither do numbers "
@@ -750,10 +769,19 @@ def _apart(space: tuple[int, ...], count: int, device):
         yield some.reshape(space)
 
 
+def _custom(s: Noisy) -> bool:
+    return getattr(s.draw, "__func__", None) is not Noisy.draw
+
+
 def _places(sources: Sequence[Noisy]) -> list[torch.Tensor | None]:
     """An array for the draws of each source, or None where they are large, and made in
     parts."""
-    return [None if in_parts(s.data) else torch.empty_like(s.data) for s in sources]
+    # Only the native Gaussian law has an indexed sampler. A user draw may
+    # couple distant entries and must survive repeated reads and overlapping slabs.
+    return [
+        None if not _custom(s) and in_parts(s.data) else torch.empty_like(s.data)
+        for s in sources
+    ]
 
 
 def _again(program, sources, into, draw, by: float = 1.0) -> tuple[torch.Tensor, ...]:
@@ -764,7 +792,26 @@ def _again(program, sources, into, draw, by: float = 1.0) -> tuple[torch.Tensor,
         if v is None:
             given.append(s._drawn(draw[0], source, draw[1], True, by))
             continue
-        s.draw(draw[0], source, draw[1], v)
+        if _custom(s):
+            # Reuse the same allocation. Poison missing entries rather than
+            # silently incorporating values from an earlier replica.
+            address = v.data_ptr()
+            with torch.no_grad():
+                sampled = s.draw(draw[0], source, draw[1], v.fill_(math.nan))
+            if (
+                sampled is not v
+                or v.data_ptr() != address
+                or v.shape != s.data.shape
+                or v.dtype != s.data.dtype
+                or v.device != s.data.device
+                or not v.is_contiguous()
+                or v.is_conj()
+                or v.is_neg()
+                or v.requires_grad
+            ):
+                raise ValueError("custom draw must fill and return the supplied buffer")
+        else:
+            s.draw(draw[0], source, draw[1], v)
         torch.add(s.data, v, alpha=by, out=v)
         given.append(v.view_as(v))
     with torch.no_grad():
@@ -910,6 +957,11 @@ def _within_budget(found: Callable) -> Callable:
             "begins with the adjoint of its encoding. Take fewer images at once, or a "
             "program that needs less itself"
         )
+        if any(_custom(s) for s in data):
+            instead = (
+                "each custom noise sampler requires one whole source buffer. "
+                "Reduce the source size or choose a program that needs less memory"
+            )
         with within_budget(device, f"uncertainty.{found.__name__}", instead):
             return found(program, *data, **how)
 
@@ -961,6 +1013,8 @@ def covariance(
         derivative that is not the program's, of which a warning tells.
     """
     sources = _sources(data)
+    if any(_custom(s) for s in sources):
+        raise ValueError("custom noise laws require uncertainty.replicas")
     if method not in ("auto", "gradients", "probes"):
         raise ValueError(f"method {method!r}: auto, gradients or probes")
     if probes is None:
@@ -1051,9 +1105,16 @@ def replicas(
     ``Covariance.error`` holds for outputs that are normally distributed.  Where a
     threshold, a mask or a best atom changes in few of the runs only, take many more.
 
+    For an overridden ``Noisy.draw``, one full buffer per such source is
+    needed, even for slab processing. Each replica calls it exactly once per
+    source and shares its result across all uses. Only the sampler defines
+    that law. Gaussian covariance propagation is unavailable for custom
+    draws and ``Covariance.error`` is nan.
+
     No run is left out: a voxel that is not finite in one of them has no covariance
     (nan), and a warning says how many there are."""
     sources = _sources(data)
+    seed = _counter(seed, "seed")
     if count < 2:
         raise ValueError("count: at least 2")
     if count > DRAWS:
@@ -1069,7 +1130,9 @@ def replicas(
     value = [torch.empty(s, dtype=d, device=sums.mean.device) for s, d in outputs.like]
     for i, mean in enumerate(sums.mean):
         outputs.view(value, i).copy_(mean)
-    off = 1 / math.sqrt(2 * (count - 1))
+    off = (
+        math.nan if any(_custom(s) for s in sources) else 1 / math.sqrt(2 * (count - 1))
+    )
     maps = sums.maps()
     _failed(maps, "run")
     return Covariance(

@@ -1915,3 +1915,189 @@ def test_a_program_that_writes_into_its_data(recorded):
         found = replicas(program, Noisy(data, 0.1), count=400)
     assert bool((data == 1).all())
     assert found.maps.mean() == pytest.approx(0.04, rel=0.1)
+
+
+def test_draw_identity_has_no_unsigned_wrap():
+    source = Noisy(torch.zeros(5))
+    for value in (-1, 1 << 64, (1 << 64) + 1):
+        for args in ((value, 1, 2), (1, value, 2)):
+            with pytest.raises(ValueError, match="seed|source"):
+                source.draw(*args)
+        with pytest.raises(ValueError, match="seed"):
+            replicas(lambda x: x, source, count=2, seed=value)
+    assert source.draw((1 << 64) - 1, (1 << 64) - 1, 0).isfinite().all()
+
+
+@pytest.mark.parametrize("sparse", [True, False])
+def test_replica_law_survives_forks_and_chunks(device, sparse, monkeypatch):
+    """Enumerate both laws in uncertainty-correspondence.md. They have
+    equal variance but different fourth moments. Each branch reads one draw."""
+    keys = []
+    law = [-2, 2] + [0] * 6 if sparse else [-1, 1] * 4
+
+    class Source(Noisy):
+        def draw(self, seed, source, number, into=None):
+            keys.append((seed, source, number))
+            slot = number if source == uncertainty.REPLICAS else number // len(law)
+            return into.fill_(law[slot % len(law)])
+
+    data = torch.zeros(3, 5, dtype=torch.complex64, device=device)
+    signal = Source(data)
+    other = Source(data)
+
+    def program(a, b):
+        # Independent source identities, overlapping reads of each draw.
+        first = torch.cat((a[:1], a[1:])).real
+        return first, first.square(), 2 * a.real.square(), b.real
+
+    monkeypatch.setattr(uncertainty, "in_parts", lambda _: True)
+    got = replicas(program, signal, other, joint=True, count=64, seed=7)
+    assert keys == [
+        (7, uncertainty.REPLICAS + s, k) for k in range(64) for s in range(2)
+    ]
+    assert math.isnan(got.error) and not data.any()
+    for mean, target in zip(got.value, [0, 1, 2, 0], strict=True):
+        torch.testing.assert_close(mean, torch.full_like(mean, target))
+    for i, j, expected in [
+        (0, 0, 1),
+        (1, 1, 3 * sparse),
+        (1, 2, 6 * sparse),
+        (2, 2, 12 * sparse),
+        (0, 3, 0),
+    ]:
+        # Undo Bessel's correction for an exhaustive finite population.
+        found = got.between(i, j) * (63 / 64)
+        torch.testing.assert_close(found, torch.full_like(found, expected))
+    with pytest.raises(ValueError, match="replicas"):
+        covariance(lambda x: x, signal, method="probes", probes=2)
+
+
+@pytest.mark.parametrize("wrong", ["replace", "resize", "alias"])
+def test_replica_sampler_owns_no_destination(wrong):
+    class Source(Noisy):
+        def draw(self, seed, source, number, into=None):
+            if wrong == "replace":
+                return self.data
+            if wrong == "alias":
+                return into.set_(self.data)
+            return into.resize_(1)
+
+    data = torch.ones(3, 4)
+    with pytest.raises(ValueError, match="fill and return"):
+        replicas(lambda x: x, Source(data), count=2)
+    assert data.eq(1).all()
+
+
+def test_repeat_acquisitions_with_a_discrete_fit(device):
+    """A fixed truth, repeated independent acquisitions and a two-atom
+    dictionary. Compare bias, spread and empirical coverage under that law."""
+    truth = torch.linspace(-1, 1, 257)
+    sigma, n = 0.45, 96
+
+    def fit(y):
+        return torch.where(y >= 0, 1.0, -1.0)
+
+    simulated = replicas(fit, Noisy(truth.to(device), sigma), count=n, seed=23)
+    mean, std = simulated.value[0].cpu(), simulated.std(0).cpu()
+    g = torch.Generator().manual_seed(151)
+    repeated = fit(truth + sigma * torch.randn(4 * n, truth.numel(), generator=g))
+    bias = (repeated.mean(0) - truth).abs().mean()
+    assert abs(float((mean - truth).abs().mean() - bias)) < 0.04
+    assert abs(float(std.mean() - repeated.std(0).mean())) < 0.06
+    # Compare observed interval frequencies against exact Gaussian sign
+    # probabilities. No nominal confidence claim for this discrete output.
+    radius = 1.96 * std
+    fraction = ((repeated - mean).abs() <= radius).float().mean()
+    positive = torch.special.ndtr(truth / sigma)
+    exact = positive * ((1 - mean).abs() <= radius)
+    exact += (1 - positive) * ((-1 - mean).abs() <= radius)
+    assert abs(float(fraction - exact.mean())) < 0.01
+
+
+@pytest.mark.parametrize("every", [None, 1, 2])
+def test_one_finite_sensitivity_serves_forks_and_repeated_directions(
+    derivative_device, every
+):
+    """Use one noise source both for calibration and as RHS. An independent
+    two-column Galerkin solution differentiates exactly the finite iterate."""
+    g = torch.Generator().manual_seed(151)
+    y = torch.randn(5, dtype=torch.complex64, generator=g)
+    base = torch.randn(7, 5, dtype=torch.complex64, generator=g) / 3
+    shift, calls = 0.6, []
+    device = derivative_device
+
+    def observe(x, z):
+        return x.abs().square().sum(), (x.conj() * z).imag.sum()
+
+    def program(z):
+        calls.append(1)
+        w = base.to(device) * (1 + 0.08 * z)
+        op = mr.Mix(w, (5,))
+        x = mr.cg_steps(op.N, z, lam=shift, iters=2, checkpoint_every=every)
+        return observe(x, z)
+
+    def reference(real):
+        z = torch.view_as_complex(real)
+        w = base.cdouble() * (1 + 0.08 * z)
+        A = w.mH @ w + shift * torch.eye(5, dtype=z.dtype)
+        basis = torch.stack([z, A @ z], 1)
+        x = basis @ torch.linalg.solve(basis.mH @ A @ basis, basis.mH @ z)
+        return torch.stack(observe(x, z))
+
+    real = torch.view_as_real(y.cdouble())
+    jac = torch.autograd.functional.jacobian(reference, real).reshape(2, -1)
+    source = Noisy(y.to(device), 0.01)
+    plan = uncertainty._Sensitivity(program, [source])
+    for _ in range(3):
+        v = torch.randn(5, dtype=torch.complex64, generator=g)
+        w = torch.randn(2, generator=g)
+        got = torch.stack(plan.forth([v.to(device)]))
+        want = jac @ torch.view_as_real(v).double().flatten()
+        torch.testing.assert_close(got.cpu().double(), want, rtol=3e-4, atol=2e-5)
+        (back,) = plan.back(list(w.to(device).unbind()))
+        got = torch.view_as_real(back.cpu().resolve_conj()).double().flatten()
+        torch.testing.assert_close(got, w.double() @ jac, rtol=3e-4, atol=2e-5)
+    assert len(calls) == 1
+    found = covariance(program, source, joint=True, space=0, check=False)
+    assert found.method == "gradients" and len(calls) == 2
+    exact = 1e-4 * jac @ jac.T
+    for i, j in found.pairs:
+        torch.testing.assert_close(
+            found.between(i, j).cpu().double(), exact[i, j], rtol=3e-4, atol=1e-8
+        )
+
+    found = covariance(
+        program, source, joint=True, space=0, check=False, method="probes", probes=4
+    )
+    assert found.method == "probes" and len(calls) == 3
+    draws = torch.stack([source.draw(0, 0, k) for k in range(4)]).cpu()
+    expected = torch.view_as_real(draws).double().flatten(1) @ jac.T
+    exact = expected.T @ expected / 4
+    for i, j in found.pairs:
+        torch.testing.assert_close(
+            found.between(i, j).cpu().double(), exact[i, j], rtol=3e-4, atol=1e-8
+        )
+
+
+def test_a_detached_pullback_cannot_silently_drop_a_source():
+    class FirstOrder(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, x):
+            return 2 * x
+
+        @staticmethod
+        def backward(ctx, w):
+            return 2 * w.detach()
+
+    def program(a, b):
+        return a + FirstOrder.apply(b)
+
+    sources = [Noisy(torch.ones(4)) for _ in range(2)]
+    plan = uncertainty._Sensitivity(program, sources)
+    for _ in range(2):
+        with pytest.raises(NotImplementedError, match="source 1.*replicas"):
+            plan.record()
+    with pytest.raises(NotImplementedError, match="source 1.*replicas"):
+        covariance(program, *sources, method="probes", probes=3, check=False)
+    found = covariance(program, *sources, method="gradients", space=0, check=False)
+    torch.testing.assert_close(found.maps, torch.full_like(found.maps, 5))
