@@ -1381,6 +1381,9 @@ def _called(op: LinearOperator, device: torch.device, way: Composed | None):
     for own in ("_keeps", "_origin"):  # plans, and what is written into its weights
         twin.__dict__.pop(own, None)
     twin._kept["composed", device] = way
+    # ``op`` is what stands in on the device already.  Made anew for the copy, it would
+    # be one that nobody has chosen for, whose trial makes the next copy, without end.
+    twin._kept.update({("gridded", device): None, ("short", device): None})
 
     def run(x: torch.Tensor) -> torch.Tensor:
         with torch.no_grad():

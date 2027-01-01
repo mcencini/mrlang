@@ -2856,3 +2856,39 @@ def test_a_derivative_written_over_is_read_anew():
     assert again is J
     for got, want in zip(each(J), each(M.linearize(x)), strict=True):
         assert (got - want).norm() < 1e-2 * want.norm()  # bfloat16
+
+
+def test_a_trial_of_the_kernels_starts_no_other(monkeypatch):
+    """A card runs a copy of a product for its time.  What stands in for a volume off
+    the grid is made anew for each operator: the copy had one that nobody had chosen
+    for, its trial made the next copy, and so on without end."""
+    from mrlang import _gridded
+    from mrlang._linop import _product
+
+    shape = (6, 8, 10)
+    g = torch.Generator().manual_seed(1)
+    traj = (torch.rand(40, 3, generator=g) - 0.5) * torch.tensor(shape[::-1])
+    maps = torch.randn(2, *shape, dtype=torch.complex64, generator=g)
+    op = mr.NUFFT(traj, (2, *shape)) @ mr.Coils(maps, shape)
+    x = torch.randn(shape, dtype=torch.complex64, generator=g)
+    want, trials = op(x), []
+
+    def whole(op, device):
+        if not any(type(f) is mr.NUFFT for f in op._factors()):
+            return None
+        return _product(op._factors())
+
+    def taken(op, found, device):  # as ``_taken`` on a card
+        trials.append(op)
+        assert len(trials) < 5, "a trial within a trial"
+        _composed._called(op, device, None)(x)
+
+    monkeypatch.setattr(_gridded, "whole", whole)
+    monkeypatch.setattr(_composed, "_taken", taken)
+    op = mr.NUFFT(traj, (2, *shape)) @ mr.Coils(maps, shape)
+    assert _rel_of(op(x), want) < 1e-5 and len(trials) == 1
+    monkeypatch.undo()
+
+
+def _rel_of(got, want) -> float:
+    return float((got - want).norm() / want.norm())
