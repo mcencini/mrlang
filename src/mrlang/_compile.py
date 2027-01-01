@@ -476,7 +476,7 @@ class Kept:
     def __init__(self, kind: str, target: Target):
         folder = os.environ.get("MRLANG_OBJECTS")
         self.folder = pathlib.Path(folder) if folder else None
-        if self.folder is None:
+        if self.folder is None and kind != "cuda":
             return
         opt = str(_ROOT / "build" / "compiler" / "mrlang-opt")
         made = hashlib.sha256(f"{kind}\0{target}\0{PIPELINE_VERSION}".encode())
@@ -561,6 +561,16 @@ def build_library(
                 objects = list(pool.map(compiled, unique, [level] * len(unique)))
                 dst = leveled(out, level)
                 extra = []
+                if kind == "cuda" and native:
+                    # Keep the compiler, pipeline and target identity through
+                    # stripping, even when building without an object cache.
+                    stamp = work / "cuda_build.c"
+                    stamp.write_text(
+                        'const char mrlang_mlir_build[] = "MRLANG_MLIR_BUILD_V1:'
+                        + kept.made.hexdigest()
+                        + '";'
+                    )
+                    extra += ["-fPIC", str(stamp)]
                 if target.suffix == ".dylib":
                     extra = ["-Wl,-undefined,dynamic_lookup"]
                 elif target.suffix == ".dll":

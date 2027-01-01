@@ -40,10 +40,12 @@ sys.path.insert(0, str(ROOT / "tools"))
 
 import build_kernels
 import build_modules
+import cuda_provenance
+from objects import compiled
+
 from mrlang import _packed, _runtime
 from mrlang._between import spoke_catalog
 from mrlang._compile import symbol, tool
-from objects import compiled
 
 
 def parts(unit: pathlib.Path, whole) -> list[tuple]:
@@ -345,11 +347,20 @@ def callbacks(out: pathlib.Path, units: list[pathlib.Path], work: pathlib.Path) 
     common += ["-diag-suppress", "177", "-DMRLANG_LINES_CALLBACKS"]
     ptx = ["-Xcompiler", "-fPIC", "-gencode", "arch=compute_60,code=compute_60"]
 
+    lto_flags = [
+        "-dc",
+        "-fatbin",
+        "-gencode=arch=compute_60,code=lto_60",
+        "-DMRLANG_LINES_LTO",
+    ]
+    info = cuda_provenance.description(
+        nvcc, cxx, cudart, [*common[1:], *ptx, *lto_flags], "callbacks"
+    )
+
     def compile_(unit: pathlib.Path) -> pathlib.Path:
         obj, image = work / f"{unit.stem}.cb.o", work / f"{unit.stem}.fatbin"
         if unit.parent != lines:
-            lto = ["-dc", "-fatbin", "-gencode=arch=compute_60,code=lto_60"]
-            lto += ["-DMRLANG_LINES_LTO", "-o", str(image), str(unit)]
+            lto = [*lto_flags, "-o", str(image), str(unit)]
             subprocess.run([*common, *lto], check=True)
             data = image.read_bytes()
             header = work / f"{unit.stem}.image.h"
@@ -369,6 +380,7 @@ def callbacks(out: pathlib.Path, units: list[pathlib.Path], work: pathlib.Path) 
     units = [*units, *(lines / f"{n}.cu" for n in ("support", "blocks", "callbacks"))]
     with concurrent.futures.ThreadPoolExecutor(os.cpu_count()) as pool:
         objs = list(pool.map(compile_, units))
+    objs.append(cuda_provenance.stamp(work, cxx, info))
     dst = out / "callbacks_cuda.so"
     tmp = dst.with_suffix(f".{os.getpid()}.tmp")
     link = [*build_modules.LINK, "-lpthread", "-ldl", "-lrt"]
@@ -521,6 +533,18 @@ def main() -> None:
         else:
             flags += ["-gencode", "arch=compute_60,code=compute_60"]
 
+        info = cuda_provenance.description(
+            nvcc,
+            cxx,
+            cudart,
+            [*flags, *([] if args.dx else build_modules.READY)],
+            "fast" if args.fast else "dx" if args.dx else "lines",
+        )
+        # The shared object cache must agree on compiler and implicit flags,
+        # including NVCC_PREPEND_FLAGS, even if the command looks unchanged.
+        digest = hashlib.sha256(repr(info).encode()).hexdigest()
+        flags.append(f"-DMRLANG_CUDA_BUILD_{digest}=1")
+
         def compile_(given) -> pathlib.Path:
             unit, part = given
             obj = work / f"{unit.stem}.{part}.o"
@@ -539,6 +563,7 @@ def main() -> None:
         if args.share:
             print(f"{len(todo)} objects in {os.environ['MRLANG_OBJECTS']}")
             return
+        objs.append(cuda_provenance.stamp(work, cxx, info))
         dst = out / (f"lines_dx{max(args.dx)}_cuda.so" if args.dx else "lines_cuda.so")
         if args.fast:
             dst = out / "lines_fast_cuda.so"
