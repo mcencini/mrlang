@@ -100,6 +100,50 @@ _DEFAULT = Settings(
 )
 _SETTINGS = Carried("memory", default=_DEFAULT)
 
+# One idle offer per execution context, always owned by an operator.
+# No numerical data or address lookup table lives here. Give the room
+# back before another reservation can plan with it.
+_IDLE: contextvars.ContextVar = contextvars.ContextVar("mrlang_idle", default=None)
+
+
+def _evict(reason):
+    ref = _IDLE.get()
+    if ref is not None:
+        _IDLE.set(None)
+        if (offer := ref()) is not None:
+            offer.drop(reason)
+
+
+def claim(offer):
+    """Stop offering the room for eviction while the caller reads the data."""
+    ref = _IDLE.get()
+    if ref is None or ref() is not offer:
+        offer.drop("scope changed")
+        return False
+    _IDLE.set(None)
+    return bool(offer.entries)
+
+
+def retain(offer, workspace, inspect, work, hits, attempts):
+    """Offer an otherwise dead CPU result to the next normal of its owner."""
+    device = torch.device("cpu")
+    planner = getattr(extension(), "retain", None)
+    if planner is None or _SOLVE.get() is not None:
+        return False
+    if not planner(
+        _allowed(free_memory(device), _own(device), _SETTINGS.get()),
+        workspace,
+        offer.size,
+        inspect,
+        work,
+        hits,
+        attempts,
+    ):
+        return False
+    _evict("replaced")
+    _IDLE.set(weakref.ref(offer))
+    return True
+
 
 @contextlib.contextmanager
 def memory(
@@ -144,10 +188,12 @@ def memory(
         copies=old.copies if copies is None else bool(copies),
         lend=old.lend if lend is None else bool(lend),
     )
+    _evict("scope changed")
     token = _SETTINGS.set(new)
     try:
         yield new
     finally:
+        _evict("scope ended")
         _SETTINGS.reset(token)
 
 
@@ -210,6 +256,8 @@ def reserve(like: torch.Tensor, vectors: float, device=None):
     solve (``_release`` in its recon.py): 2.5 GB, and not slower.
     """
     device = _device(like.device if device is None else device)
+    if device.type == "cpu":
+        _evict("solve")
     state = int(vectors * like.numel() * like.element_size())
     outer = _SOLVE.get()
     if outer is not None and outer.device == device:
@@ -488,7 +536,9 @@ class Early:
 
 
 def release(op: LinearOperator) -> None:
-    """Drop the staging buffers and slab operators ``op`` keeps on the device."""
+    """Drop idle rewrite results, staging buffers and retained slab operators."""
+    if (offer := op._kept.get("idle")) is not None:
+        offer.drop("released")
     split = op._kept.get("split")
     if split is not None:
         split.cache.clear()
@@ -553,6 +603,8 @@ def lends() -> bool:
 def available(device: torch.device) -> int:
     """Bytes a schedule may plan with: what is free less the headroom, or the
     budget set by hand where that is less."""
+    if device.type == "cpu" and _SETTINGS.get().budget is not None:
+        _evict("workspace")
     return _allowed(free_memory(device), _own(device), _SETTINGS.get())
 
 
@@ -570,6 +622,8 @@ class WorkspaceError(MemoryError):
 def manual(device: torch.device) -> int | None:
     """A user limit less solver vectors on this device. No driver query."""
     asked = _SETTINGS.get().budget
+    if asked is not None and device.type == "cpu":
+        _evict("workspace")
     if asked is None:
         return None
     solve = _SOLVE.get()
@@ -660,6 +714,8 @@ def budget(device: torch.device) -> int:
     """Bytes a step that is no operator (a denoiser, a learned prior) may take on
     ``device`` now, inside a solver less what its vectors will."""
     settings, solve = _SETTINGS.get(), _SOLVE.get()
+    if device.type == "cpu" and settings.budget is not None:
+        _evict("workspace")
     left = _allowed(free_memory(device), _own(device), settings)
     if solve is not None and solve.device == device:
         left = min(left, _allowed(solve.free, solve.own, settings) - solve.state)

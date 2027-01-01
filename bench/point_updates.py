@@ -61,7 +61,8 @@ def run(args):
 
     def make():
         if args.temporal:
-            return mr.Sense(maps, mask=mask, basis=basis).N
+            encoding = mr.Sense(maps, mask=mask, basis=basis)
+            return encoding if args.parent else encoding.N
         return mr.Sense(maps, traj=t, weights=w, toeplitz=False)
 
     def change(kind):
@@ -83,20 +84,29 @@ def run(args):
         sync()
         return value, (time.perf_counter_ns() - start) * 1e-6
 
+    def call(op):
+        return op.N(x) if args.parent else op(x)
+
     def first():
         op = make()
-        return op, op(x)
+        return op, call(op)
 
     (op, y), cold = elapsed(first)
     del y
+
+    def update():
+        op._renew()
+        if args.parent:
+            _ = op.N
+
     rows = {}
     for kind in edits:
         renew, apply = [], []
         for _ in range(args.repeat):
             change(kind)
-            _, duration = elapsed(op._renew)
+            _, duration = elapsed(update)
             renew.append(duration)
-            y, duration = elapsed(lambda: op(x))
+            y, duration = elapsed(lambda: call(op))
             apply.append(duration)
             del y
         rows[kind] = dict(
@@ -109,11 +119,13 @@ def run(args):
                 "material_updates" if args.temporal else "point_updates", ()
             ),
         )
+        if (offer := op._kept.get("idle")) is not None:
+            rows[kind].update(retention=offer.status, candidate_bytes=offer.size)
         if card:
 
             def again(kind=kind):
                 change(kind)
-                return op(x)
+                return call(op)
 
             counted, taken = peak(again)
             rows[kind].update(
@@ -125,8 +137,8 @@ def run(args):
     # Keep independent cold checks outside the peak and timing windows.
     for kind in rows:
         change(kind)
-        expected = make()(x)
-        err = float((op(x) - expected).norm() / expected.norm())
+        expected = call(make())
+        err = float((call(op) - expected).norm() / expected.norm())
         if not err < 3e-5:
             raise RuntimeError(f"{kind} relative L2 {err}")
         rows[kind]["relative_l2"] = err
@@ -156,7 +168,14 @@ if __name__ == "__main__":
         action="store_true",
         help="Cartesian normal, 6 coefficients in 17 frames",
     )
+    p.add_argument(
+        "--parent",
+        action="store_true",
+        help="retain the temporal encoding instead of its normal",
+    )
     args = p.parse_args()
+    if args.parent:
+        args.temporal = True
     default = (
         patch.object(_nufft, "reuse_points", lambda *a: ())
         if args.rebuild
@@ -164,7 +183,9 @@ if __name__ == "__main__":
     )
     if args.temporal and args.rebuild:
         default = patch.object(
-            _origin, "materialize", lambda key, inputs, build, wrap: wrap(build())
+            _origin,
+            "materialize",
+            lambda key, inputs, build, wrap, visits: wrap(build()),
         )
     with default, mr.memory(budget=args.budget):
         print(json.dumps(run(args), indent=2, allow_nan=False))

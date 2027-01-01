@@ -13,6 +13,7 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import functools
+import math
 import weakref
 
 import torch
@@ -186,8 +187,7 @@ class Noted:
 _DONORS: contextvars.ContextVar = contextvars.ContextVar("mrlang_donors", default=None)
 
 
-@contextlib.contextmanager
-def _donors(op, origin):
+def _candidates(op, origin):
     from ._linop import Mix, _Compose
 
     entries, events = {}, []
@@ -197,7 +197,7 @@ def _donors(op, origin):
                 continue
             item = vars(part).get("_materialized")
             if item is not None:
-                key, ref, generation = item
+                key, ref, generation, inspect, work = item
                 t = ref()
                 if (
                     t is not None
@@ -205,9 +205,14 @@ def _donors(op, origin):
                     and t._version == generation
                     and not t.requires_grad
                 ):
-                    entries[key] = t
+                    entries[key] = (t, generation, inspect, work)
                 else:
                     events.append((key[0], "changed or expired", 0))
+    return entries, events
+
+
+@contextlib.contextmanager
+def _use(entries, events):
     token = _DONORS.set((entries, events) if entries else None)
     try:
         yield events
@@ -216,7 +221,66 @@ def _donors(op, origin):
         entries.clear()
 
 
-def materialize(key, inputs, build, wrap):
+class _Offer:
+    """One generation between losing an obsolete normal and needing a new one."""
+
+    def __init__(self, entries, history):
+        self.entries = entries
+        self.history = history
+        self.size = sum(t.untyped_storage().nbytes() for t, *_ in entries.values())
+        self.status = "admitted"
+
+    def drop(self, reason):
+        if self.entries:
+            self.entries.clear()
+            self.status = reason
+
+
+def _offer(op, normal, previous):
+    from . import _stream
+    from ._linop import _Compose
+
+    if type(op) is not _Compose or normal is None or _DONORS.get() is not None:
+        return None
+    origin = vars(normal).get("_origin")
+    if origin is None or origin.learned:
+        return None
+    entries, _ = _candidates(normal, origin)
+    if not entries:
+        return None
+    offer = _Offer(entries, previous)
+    # Reserve room for a full replacement on a miss, the sources, and the
+    # intermediates of the forward call. Never include these in saved work.
+    inspect = sum(item[2] for item in entries.values())
+    work = sum(item[3] for item in entries.values())
+    # Use complex-double size here, including when a real Gram is applied
+    # to double-precision images.
+    workspace = offer.size + inspect + sum(16 * math.prod(f.oshape) for f in op.factors)
+    if not _stream.retain(offer, workspace, inspect, work, *previous):
+        offer.drop("declined")
+    return offer
+
+
+@contextlib.contextmanager
+def pending(kept):
+    from . import _stream
+
+    offer = kept["idle"]
+    if not _stream.claim(offer):
+        yield
+        return
+    events = []
+    offer.status = "discarded"
+    with _use(offer.entries, events):
+        yield
+    hits, attempts = offer.history
+    reused = any(reason == "reused" for _, reason, _ in events)
+    kept["reuse_history"] = hits + int(reused), attempts + 1
+    kept["material_updates"] = tuple(events)
+    offer.status = "consumed" if reused else "miss"
+
+
+def materialize(key, inputs, build, wrap, visits):
     """Pure CPU rewrite with one dense result. Compare actual input contents,
     including copied or repacked weights. The rewrite must list every scalar
     and layout dependency in key. Never donate an operator, graph or plan."""
@@ -253,7 +317,10 @@ def materialize(key, inputs, build, wrap):
     value = None
     if (active := _DONORS.get()) is not None:
         entries, events = active
-        value = entries.get(key)
+        if (donor := entries.get(key)) is not None:
+            t, version, *_ = donor
+            if t._version == version and not t.requires_grad:
+                value = t
         events.append(
             (
                 key[0],
@@ -266,7 +333,9 @@ def materialize(key, inputs, build, wrap):
         raise RuntimeError("rewrite inputs changed during materialization")
     result = vars(out).get("weights")
     if result is not None and not result.requires_grad:
-        out._materialized = key, TensorWeakRef(result), result._version
+        inspect = sum(map(_bytes, inputs))
+        work = _bytes(result) * visits
+        out._materialized = key, TensorWeakRef(result), result._version, inspect, work
     return out
 
 
@@ -281,7 +350,7 @@ def renew(op) -> None:
     events = reused = ()
     if origin.written and not _refilled(op):
         try:
-            with outside_transforms(), _donors(op, origin) as events:
+            with outside_transforms(), _use(*_candidates(op, origin)) as events:
                 new = origin.make({})
         except _Lost:
             new = None
@@ -309,7 +378,10 @@ def renew(op) -> None:
     # Written into since by this handle or by another, which shares the description.
     if kept.get("of", None if origin.again else origin) is not origin:
         up = kept.get("up")
+        offer = _offer(op, kept.get("N"), kept.get("reuse_history", (0, 0)))
         kept.clear()
+        if offer is not None:
+            kept["idle"] = offer
         if up is not None:
             kept["up"] = up
     kept["of"] = origin

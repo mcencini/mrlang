@@ -330,7 +330,12 @@ class LinearOperator:
         if "N" not in kept:
             make = self.__dict__.get("_make_normal")
             # Kept, so nothing of a torch.func transform around it may be in it.
-            with contextlib.nullcontext() if live(self) else outside_transforms():
+            waiting = (
+                _origin.pending(kept) if "idle" in kept else contextlib.nullcontext()
+            )
+            with (
+                contextlib.nullcontext() if live(self) else outside_transforms()
+            ), waiting:
                 made = make() if make is not None else None
                 if made is None:
                     made = self._normal()
@@ -2080,7 +2085,7 @@ def _gram(mask: Multiply, basis: Mix, once: bool = False) -> Mix:
     if refilled(mask) or refilled(basis) or live(mask) or live(basis):
         return wrap(build())
     key = ("gram", basis.ishape, basis.axis, once)
-    return _origin.materialize(key, (m, B), build, wrap)
+    return _origin.materialize(key, (m, B), build, wrap, B.shape[0])
 
 
 def _gram_weights(m, B, basis, once):
