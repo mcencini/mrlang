@@ -1,4 +1,4 @@
-"""Checked, explicit CPU products at smooth contractive fixed points."""
+"""Checked, explicit CPU and CUDA products at smooth contractive fixed points."""
 
 import math
 
@@ -11,7 +11,7 @@ from ._solvers import soft_threshold
 def _check(x, like=None):
     if (
         not isinstance(x, torch.Tensor)
-        or x.device.type != "cpu"
+        or x.device.type not in ("cpu", "cuda")
         or x.layout != torch.strided
         or x.dtype
         not in (torch.float32, torch.float64, torch.complex64, torch.complex128)
@@ -19,10 +19,17 @@ def _check(x, like=None):
         or tracked(x)
         or x.is_inference()
         or not torch.isfinite(x).all()
-        or (like is not None and (x.shape != like.shape or x.dtype != like.dtype))
+        or (
+            like is not None
+            and (
+                x.shape != like.shape
+                or x.dtype != like.dtype
+                or x.device != like.device
+            )
+        )
     ):
         raise ValueError(
-            "need finite detached CPU tensors of matching shapes and dtypes"
+            "need finite detached tensors of matching shapes, devices and dtypes"
         )
 
 
@@ -52,7 +59,7 @@ def fixed_point_response(
     tol: float = 1e-5,
     iters: int = 100,
 ):
-    """Differentiate the nearby fixed point of a smooth contractive CPU step.
+    """Differentiate the nearby fixed point of a smooth contractive CPU or CUDA step.
 
     Supply a pure deterministic step(x, *parameters) and a detached
     candidate solution. You must establish twice continuous differentiability
@@ -99,6 +106,8 @@ def fixed_point_response(
     _check(solution)
     for p in parameters:
         _check(p)
+        if p.device != solution.device:
+            raise ValueError("parameters must share the solution device")
     eps = max(torch.finfo(x.dtype).eps for x in (solution, *parameters))
     if not _number(contraction) or not 0 <= contraction < 1 - math.sqrt(eps):
         raise ValueError("need a well-conditioned strict contraction")
@@ -131,7 +140,7 @@ def fixed_point_response(
         raise RuntimeError("fixed-point response residual did not converge")
 
     base = (solution, *parameters)
-    with torch.autocast("cpu", enabled=False):
+    with torch.autocast(solution.device.type, enabled=False):
         if cotangent is not None:
             _check(cotangent, solution)
             point, pull = torch.func.vjp(step, *base)
@@ -274,7 +283,7 @@ def calibration_response(
         )
     n = len(sources)
     if (
-        sources.dtype == torch.float32
+        sources.real.dtype == torch.float32
         and torch.get_float32_matmul_precision() != "highest"
     ):
         raise ValueError("calibration responses require full FP32 matrix products")
