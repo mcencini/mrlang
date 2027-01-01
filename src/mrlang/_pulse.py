@@ -14,6 +14,7 @@ import math
 import torch
 
 from ._autograd import Once
+from ._call import record_stream
 from ._runtime import card_hint, pulse_library
 from .design import GAMMA
 
@@ -54,8 +55,9 @@ def _launch(device, twice, **given) -> None:
         failed = fn(ctypes.byref(p), twice)
     else:
         with torch.cuda.device(device):
-            stream = torch.cuda.current_stream().cuda_stream
-            failed = fn(ctypes.byref(p), twice, stream)
+            stream = torch.cuda.current_stream()
+            record_stream(stream, *given.values())
+            failed = fn(ctypes.byref(p), twice, stream.cuda_stream)
     if failed:
         raise RuntimeError("the simulation of the pulse failed")
 
@@ -129,7 +131,7 @@ class _Play(Once):
                     device,
                     start.dtype == torch.float64,
                     **given,
-                    by_out=by_out.contiguous(),
+                    by_out=by_out.resolve_neg().contiguous(),
                     totals=totals,
                     kept=kept,
                     backward=1,
@@ -158,7 +160,7 @@ def _played(b1, dt, start, gradient, positions, off_resonance, maps, T1, T2):
         b1, channels = b1.sum(0, keepdim=True), 1
 
     def on(x):
-        return torch.as_tensor(x, dtype=real, device=device)
+        return torch.as_tensor(x, dtype=real, device=device).resolve_neg()
 
     counts = []
     if positions is not None:
@@ -181,11 +183,18 @@ def _played(b1, dt, start, gradient, positions, off_resonance, maps, T1, T2):
         raise ValueError(f"spins do not match: {counts} positions, frequencies, ...")
     if (gradient is None) != (positions is None):
         raise ValueError("a gradient needs positions, and positions a gradient")
-    turn, dwell = 2 * math.pi * GAMMA * on(dt), None
+    dt = on(dt).reshape(-1)
+    turn, dwell = 2 * math.pi * GAMMA * dt, None
     if turn.numel() not in (1, b1.shape[1]):
         raise ValueError(f"{turn.numel()} dwells for {b1.shape[1]} samples")
     if gradient is not None:
         gradient = on(gradient)
+        if gradient.ndim not in (1, 2) or (
+            gradient.ndim == 2 and gradient.shape[1] != 3
+        ):
+            raise ValueError("a gradient needs one or three components per sample")
+        if gradient.ndim == 2 and (positions.ndim != 2 or positions.shape[1] != 3):
+            raise ValueError("a three-axis gradient needs three coordinates per spin")
         if gradient.shape[0] != b1.shape[1]:
             raise ValueError(
                 f"{gradient.shape[0]} samples of gradient, {b1.shape[1]} of RF"
@@ -201,17 +210,19 @@ def _played(b1, dt, start, gradient, positions, off_resonance, maps, T1, T2):
         positions = positions.expand(points, 3).mT.contiguous()
     if off_resonance is not None:
         off_resonance = 2 * math.pi * off_resonance
-        if on(dt).numel() == 1:
-            off_resonance = on(dt) * off_resonance
+        if dt.numel() == 1:
+            off_resonance = dt * off_resonance
         else:
-            dwell = on(dt).contiguous()
+            dwell = dt.contiguous()
         off_resonance = off_resonance.expand(points).contiguous()
     if maps is not None:
-        maps = torch.view_as_real(maps.expand(channels, points).resolve_conj())
+        maps = torch.view_as_real(
+            maps.expand(channels, points).resolve_conj().resolve_neg()
+        )
         maps = maps.contiguous()
     drive = torch.view_as_real((b1 * turn).resolve_conj()).contiguous()
     keep = None
-    if (T1 is not None or T2 is not None) and on(dt).numel() != 1:
+    if (T1 is not None or T2 is not None) and dt.numel() != 1:
         raise ValueError("relaxation takes one dwell for all samples")
     if T1 is not None or T2 is not None:
         # Half before the rotation of a sample and half after it.
@@ -219,7 +230,7 @@ def _played(b1, dt, start, gradient, positions, off_resonance, maps, T1, T2):
             (
                 torch.ones((), dtype=real, device=device)
                 if x is None
-                else torch.exp(-0.5e3 * on(dt) / on(x).reshape(-1))
+                else torch.exp(-0.5e3 * dt / on(x).reshape(-1))
             ).expand(points)
             for x in (T1, T2)
         ]

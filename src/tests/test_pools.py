@@ -102,3 +102,34 @@ def test_operators_made_ahead_or_in_the_kernel(letters, bound, device, monkeypat
         out += M._simulate(x, True).unbind(1)
     for a, b in zip(ahead, inside, strict=True):
         assert (a - b).norm() < 2e-5 * a.norm()
+
+
+def test_pool_gradient_descriptor_before_native_access(monkeypatch):
+    tissue = voxels("B", 0, False, "cpu")
+    grad = torch.zeros(1, 2 + len(LENGTHS), _pools.entries_of("B", 0), VOXELS)
+    monkeypatch.setattr(_pools, "pools_library", lambda kind: object())
+    for bad in (
+        grad.half(),
+        grad.double(),
+        grad[..., :-1],
+        grad[:, :-1],
+        grad[:, :, :-1],
+        grad[0],
+    ):
+        with pytest.raises(ValueError, match="pool gradient"):
+            _pools.back_to_tissue(tissue, LENGTHS, "B", 0, bad)
+
+
+def test_absorption_tiles_are_single_precision(monkeypatch):
+    monkeypatch.setattr(_pools, "AT_ONCE", 2)
+    monkeypatch.setattr(_pools, "absorption", lambda b0, t2: b0.expand(3, -1))
+    b0 = torch.arange(5, dtype=torch.float32)
+    bands = [[(0.0, 1.0)]]
+    saved = torch.get_default_dtype()
+    try:
+        for dtype in (torch.float16, torch.float64):
+            torch.set_default_dtype(dtype)
+            got = _pools.saturated(b0, bands, 0.01, 1)
+            torch.testing.assert_close(got[:, 0, 0], b0.expand(3, -1))
+    finally:
+        torch.set_default_dtype(saved)

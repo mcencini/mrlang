@@ -313,7 +313,7 @@ class EPGSequence:
         given = [v for v in (fields, *maps.values()) if isinstance(v, torch.Tensor)]
         device = given[0].device if given else torch.device("cpu")
         if not shims:
-            shims = [torch.ones(1)]
+            shims = [torch.ones(1, dtype=torch.float32)]
         size, phase = self._fields(shims, fields, device)
         if alike and "B1" not in by:
             maps["B1"] = maps.get("B1", 1.0) * size[0]
@@ -400,7 +400,9 @@ class EPGSequence:
         if shims:
             size, phase = self._fields(shims, fields, device)
         else:
-            size = phase = torch.zeros((0, fields.shape[1]), device=device)
+            size = phase = torch.zeros(
+                (0, fields.shape[1]), dtype=torch.float32, device=device
+            )
         out = {**_driven(size, phase), PAIRS: torch.stack(columns, -1)}
         out = {k: v.reshape(*voxels, v.shape[-1]) for k, v in out.items()}
         return maps | out
@@ -467,7 +469,7 @@ class EPGSequence:
         y = signal(self, tissue, names)
         y = y.movedim(1, 0) if names else y[None]
         if "D" in names:
-            scale = torch.ones(1 + len(names), device=device)
+            scale = torch.ones(1 + len(names), dtype=torch.float32, device=device)
             scale[1 + names.index("D")] = self.damping_scale
             y = y * scale[:, None, None]
         if phase is not None:
@@ -726,7 +728,7 @@ class SequenceModel(NonlinearOperator):
             if name in values:
                 v = torch.as_tensor(values[name], dtype=torch.float32, device=device)
             elif low is not None and high is not None:
-                v = torch.tensor(0.5 * (low + high), device=device)
+                v = torch.tensor(0.5 * (low + high), dtype=torch.float32, device=device)
             else:
                 raise ValueError(f"{name} needs a starting value")
             if (low is not None and bool((v <= low).any())) or (

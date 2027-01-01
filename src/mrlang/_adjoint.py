@@ -22,7 +22,7 @@ import sys
 import torch
 
 from ._autograd import Once
-from ._call import call
+from ._call import call, record_stream
 from ._epg import (
     CODES,
     DRIVEN,
@@ -157,7 +157,9 @@ def _pooled(tables, tissue, cotangent, direction, change):
         moved = None if direction is None else {k: t[c] for k, t in direction.items()}
         value, slope = operators_and_rates(full, lengths, letters, semisolid, moved)
         width = 1 + (direction is not None)
-        by_exchange = torch.zeros((width, *value.shape), device=value.device)
+        by_exchange = torch.zeros(
+            (width, *value.shape), dtype=torch.float32, device=value.device
+        )
         maps = {k: t for k, t in some.items() if k in (*TISSUE[2:], *PER_PULSE)}
         ways = {k: t for k, t in (moved or {}).items() if k in TISSUE[2:]}
         lines = None
@@ -186,10 +188,9 @@ def _sweep(tables, tissue, cotangent, direction, change, pools=None):
     """One call of the module.  With ``pools`` the tissue holds only the maps
     that act on a pulse."""
     device, voxels = cotangent.device, cotangent.shape[-1]
-    if tables.profile is not None:
-        _check_cotangent(cotangent, tables.samples, voxels, device=device)
-        if change is not None:
-            _check_cotangent(change, tables.samples, voxels, device=device)
+    _check_cotangent(cotangent, tables.samples, voxels, device=device)
+    if change is not None:
+        _check_cotangent(change, tables.samples, voxels, device=device)
     lib = adjoint_library(device.type)
     if lib is None:
         raise NotImplementedError(
@@ -202,23 +203,24 @@ def _sweep(tables, tissue, cotangent, direction, change, pools=None):
     rows, samples, states = pi.shape[0], si.shape[0], tables.states
 
     def flat(t: torch.Tensor) -> torch.Tensor:
-        return t.detach().to(torch.float32).contiguous()
+        return t.detach().to(torch.float32).resolve_neg().contiguous()
 
     held = {n: flat(t) for n, t in tissue.items() if n not in PER_PULSE}
     moved = {n: flat(t) for n, t in (direction or {}).items()}
-    if tables.profile is not None:
-        _check_maps(
-            (t for maps in (held, moved) for name, t in maps.items() if name in TISSUE),
-            voxels,
-            device,
-        )
+    _check_maps(
+        (t for maps in (held, moved) for name, t in maps.items() if name in TISSUE),
+        voxels,
+        device,
+    )
     v = cotangent.detach().resolve_conj().resolve_neg().contiguous()
     dv = (
         None
         if change is None
         else (change.detach().resolve_conj().resolve_neg().contiguous())
     )
-    by_tissue = torch.empty((parts, len(TISSUE), voxels), device=device)
+    by_tissue = torch.empty(
+        (parts, len(TISSUE), voxels), dtype=torch.float32, device=device
+    )
     p = _Problem(pi.data_ptr(), pv.data_ptr(), si.data_ptr(), st.data_ptr())
     p.factors = f.data_ptr()
     for i, name in enumerate(TISSUE):
@@ -235,7 +237,9 @@ def _sweep(tables, tissue, cotangent, direction, change, pools=None):
     if DRIVEN[0] in tissue:
         shims, alone = driven_rows(tissue), tissue[DRIVEN[0]].shape[1]
         p.driven = shims.shape[0] // 3
-        by_shims = torch.zeros((parts, 3 * p.driven, voxels), device=device)
+        by_shims = torch.zeros(
+            (parts, 3 * p.driven, voxels), dtype=torch.float32, device=device
+        )
         p.shims, p.by_shims = shims.data_ptr(), by_shims.data_ptr()
     if tables.profile is not None:
         shapes = tables.profile_on(device)
@@ -281,7 +285,7 @@ def _sweep(tables, tissue, cotangent, direction, change, pools=None):
         whole = rows * numbers * states * 64 * parts
         p.stretch = rows if whole <= IN_CACHE else math.isqrt(rows - 1) + 1
         groups = min(GROUPS, -(-voxels // 16))
-        sums = torch.zeros((groups, entries, parts), dtype=torch.float64)
+        sums = torch.zeros((groups, entries, parts), dtype=torch.float64, device=device)
         p.by_train = sums.data_ptr()
         lib.mrlang_cpu_epg_adjoint(
             ctypes.byref(p), groups, int(dual), torch.get_num_threads()
@@ -299,14 +303,23 @@ def _sweep(tables, tissue, cotangent, direction, change, pools=None):
             room = free_memory(device) * (1 - _SETTINGS.get().headroom) / 2
         room = int(min(AT_ONCE, room))
         at_once = max(128, min(voxels + 127, room // kept) // 128 * 128)
-        slots = torch.empty(at_once * kept // 4, device=device)
+        slots = torch.empty(at_once * kept // 4, dtype=torch.float32, device=device)
         sums = torch.zeros(
             (at_once // 32, entries, parts), dtype=torch.float64, device=device
         )
         p.trajectory, p.by_train = slots.data_ptr(), sums.data_ptr()
         with torch.cuda.device(device):
-            stream = torch.cuda.current_stream().cuda_stream
-            if lib.mrlang_cuda_epg_adjoint(ctypes.byref(p), at_once, int(dual), stream):
+            stream = torch.cuda.current_stream()
+            record_stream(
+                stream, pi, pv, si, st, f, *held.values(), *moved.values(), v, dv, shims
+            )
+            if tables.profile is not None:
+                record_stream(stream, shapes)
+            if pools is not None:
+                record_stream(stream, value, slope, by_exchange, *(lines or ()))
+            if lib.mrlang_cuda_epg_adjoint(
+                ctypes.byref(p), at_once, int(dual), stream.cuda_stream
+            ):
                 raise RuntimeError("a CUDA launch of the adjoint simulation failed")
     by = {n: by_tissue[-1, i] for i, n in enumerate(TISSUE) if n in held}
     if p.driven:
@@ -495,8 +508,7 @@ def _generated(tables, tissue, cotangent, kind, wrt=(), pools=None):
     """One sweep back by a kernel of the compiler's: ``mri.epg`` with ``back``.
     With ``pools`` the tissue holds only the maps that act on a pulse."""
     device, voxels = cotangent.device, cotangent.shape[-1]
-    if tables.profile is not None:
-        _check_cotangent(cotangent, tables.samples, voxels, 1 + len(wrt), device)
+    _check_cotangent(cotangent, tables.samples, voxels, 1 + len(wrt), device)
     step = _at_once(tables, device, *(pools or (1, False))[:2], len(wrt))
     if voxels > step:
         parts = []
@@ -528,8 +540,8 @@ def _generated(tables, tissue, cotangent, kind, wrt=(), pools=None):
     names = ("T1", "T2", "B1") + (("B0", "inv_efficiency", "T2prime") if kind else ())
     names += ("D",) * ("diffusion" in kind) + ("velocity",) * ("flow" in kind)
     given = [maps[n].detach().to(torch.float32) for n in names]
+    _check_maps(given, voxels, device)
     if tables.profile is not None:
-        _check_maps(given, voxels, device)
         profile = tables.profile_on(device)
         given.append(profile)
     driven = by_shims = None
@@ -547,11 +559,11 @@ def _generated(tables, tissue, cotangent, kind, wrt=(), pools=None):
         given += [exchange.contiguous(), lines.contiguous()]
     numbers = _numbers(tables, count, semisolid, len(wrt))
     entries = rows * PER_PULSE_BACK + samples * PER_SAMPLE_BACK
-    by_tissue = torch.empty((len(TISSUE), voxels), device=device)
+    by_tissue = torch.empty((len(TISSUE), voxels), dtype=torch.float32, device=device)
     v = torch.view_as_real(cotangent.detach().resolve_conj().resolve_neg()).flatten(-2)
     given += [tables.states, v[:, 0].contiguous()]
     if wrt:
-        one = torch.ones(voxels, device=device)
+        one = torch.ones(voxels, dtype=torch.float32, device=device)
         given += [one, one, one.expand(len(wrt), -1), v[:, 1:].contiguous()]
     out = [by_shims] if by_shims is not None else []
     out += [by_exchange] if pools else []
@@ -559,7 +571,9 @@ def _generated(tables, tissue, cotangent, kind, wrt=(), pools=None):
         stretch = math.isqrt(rows - 1) + 1
         slots = (rows - 1) // stretch + 1 + stretch
         blocks = -(-voxels // BLOCK) * BLOCK
-        kept = torch.empty((slots * numbers, blocks), device=device)
+        kept = torch.empty(
+            (slots * numbers, blocks), dtype=torch.float32, device=device
+        )
         shape = (blocks // (WARP if device.type == "cuda" else 1), entries)
         sums = torch.zeros(shape, dtype=torch.float64, device=device)
     else:
@@ -567,9 +581,13 @@ def _generated(tables, tissue, cotangent, kind, wrt=(), pools=None):
         stretch = rows if whole <= IN_CACHE else math.isqrt(rows - 1) + 1
         slots = (rows - 1) // stretch + 1 + stretch
         groups = min(GROUPS, -(-voxels // VECTOR))
-        sums = torch.zeros((groups, entries), dtype=torch.float64)
+        sums = torch.zeros((groups, entries), dtype=torch.float64, device=device)
         threads = min(groups, torch.get_num_threads())
-        kept = torch.empty((threads, slots * numbers * VECTOR))
+        kept = torch.empty(
+            (threads, slots * numbers * VECTOR), dtype=torch.float32, device=device
+        )
+    if device.type == "cuda":
+        record_stream(torch.cuda.current_stream(device), *table, *given, *out)
     call(fn, *table, *given, sums, by_tissue, kept, stretch, *out, kind=device.type)
 
     pulses, times = sums.sum(0).split(
@@ -626,7 +644,7 @@ class _Signal(Once):
         if not names:
             simulate(tables, tissue, y[:, 0])
             return y[:, 0]
-        one = torch.ones((len(names), voxels), device=y.device)
+        one = torch.ones((len(names), voxels), dtype=torch.float32, device=y.device)
         order = tuple(sorted(names, key=PROPERTIES.index))
         simulate(tables, tissue, y[:, 0], wrt=order, chain=one, jacobian=y[:, 1:])
         return _reordered(y, order, names)
@@ -674,7 +692,7 @@ class _Settled(Once):
         order = tuple(sorted(names, key=PROPERTIES.index))
         more = {}
         if names:
-            one = torch.ones((len(names), voxels), device=device)
+            one = torch.ones((len(names), voxels), dtype=torch.float32, device=device)
             unit = torch.ones(voxels, dtype=y.dtype, device=device)
             more = dict(wrt=order, chain=one, amplitude=unit, jacobian=y[:, 1:])
         tissue = dict(zip(properties, maps, strict=True))
