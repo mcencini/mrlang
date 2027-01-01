@@ -125,7 +125,8 @@ inline void halve(const Signals &all, int32_t *which, int64_t count, int64_t hal
 /// goes on with the rest, N^2 steps, and leaves out as many.  Returns whether cones hold: they
 /// are of rows of norm one.
 template <class T>
-inline bool enclosed(const double *given, int64_t count, const Cones<T> &c, bool together) {
+inline bool enclosed(const double *given, int64_t count, const Cones<T> &c, bool together,
+                     double tolerance = 1e-6) {
   const int n = c.n;
   const auto to = [](const T *p) { return const_cast<T *>(p); };
   const auto put = [&](const T *of, int64_t i, int k, double v) {
@@ -133,11 +134,16 @@ inline bool enclosed(const double *given, int64_t count, const Cones<T> &c, bool
            (together ? i % GROUP * n + k : int64_t(k) * GROUP + i % GROUP)] = T(v);
   };
   std::vector<double> all(given, given + count * n);
+  // Rows used for argmax are not necessarily normalized. The angular bound
+  // compares directions while the score includes length. Reject length errors
+  // beyond the rounding allowance of the actual scoring precision, even when
+  // the card's cones for a double search are stored as floats.
+  tolerance = std::min(tolerance, double(slack<T>(n)));
   bool one = true;
 #pragma omp parallel for schedule(static) reduction(&& : one)
   for (int64_t i = 0; i < count; ++i) {
     double *const d = &all[i * n], s = std::inner_product(d, d + n, d, 0.0);
-    one = one && std::fabs(s - 1) < 1e-6;
+    one = one && std::fabs(s - 1) < tolerance;
   }
   const Signals signals{all.data(), c.K, c.parts, n};
   std::vector<int32_t> which(count);
@@ -202,7 +208,10 @@ inline bool enclosed(const double *given, int64_t count, const Cones<T> &c, bool
         least = std::min(least, std::hypot(re, im));
       }
       const double e = Limits<T>::STEP;
-      const double cosine = std::max(0.0, least * (1 - 2 * e));
+      // Normalizing both directions and their inner product each incur
+      // length-dependent double rounding. Subtract before forming sin(r):
+      // a small positive dot error near one otherwise collapses the radius.
+      const double cosine = std::max(0.0, least * (1 - 2 * e) - 4 * slack<double>(n));
       reach[i] = T(cosine);
       reach[room + i] = T(std::sqrt(1 - cosine * cosine) * (1 + 2 * e));
     }
@@ -230,7 +239,8 @@ inline bool enclosed(const double *given, int64_t count, const Twice &c) {
     for (int64_t i = 0; i < count * n; ++i)
       scaled[i] = given[i] / most;
   }
-  const bool one = enclosed(scaled.empty() ? given : scaled.data(), count, c.cones, true);
+  const bool one = enclosed(scaled.empty() ? given : scaled.data(), count, c.cones, true,
+                            slack<double>(n));
   for (int64_t i = 0; i < c.cones.groups * GROUP; ++i)
     std::copy_n(given + c.cones.order[i] * int64_t(n), n, const_cast<double *>(c.rows) + i * n);
   return one && scaled.empty();
