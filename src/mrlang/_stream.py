@@ -563,6 +563,10 @@ def least(split: Split | None) -> int:
     return 8 * max(math.prod(f.oshape) for f in split.core) // split.count
 
 
+class WorkspaceError(MemoryError):
+    """A known allocation would itself exceed the requested budget."""
+
+
 def manual(device: torch.device) -> int | None:
     """A user limit less solver vectors on this device. No driver query."""
     asked = _SETTINGS.get().budget
@@ -1027,7 +1031,7 @@ class Passes:
         if self.divisible and self.work > self.least:
             return False
         if not self.divisible and self.scratch > left:
-            raise MemoryError(
+            raise WorkspaceError(
                 f"indivisible passes require {self.scratch} bytes of scratch, "
                 f"mr.memory budget leaves {left} bytes after solver reservations"
             )
@@ -1528,7 +1532,7 @@ def run(op: LinearOperator, x: torch.Tensor, run_whole, into=None, onto=None):
                 one += x[:1].nbytes
             staged = one * c.slab * c.streams
             if staged > left:
-                raise MemoryError(
+                raise WorkspaceError(
                     f"slab staging requires {staged} bytes, mr.memory budget "
                     f"leaves {left} bytes after solver reservations"
                 )

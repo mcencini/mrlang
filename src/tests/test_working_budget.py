@@ -83,3 +83,20 @@ def test_single_buffer_before_exceeding_limit(monkeypatch):
         assert "exceeds remaining budget" in plan.why
         with mr.memory(streams=2):
             assert _stream.choose(split, CPU).streams == 2
+
+
+def test_required_room_fails_before_allocation_and_preserves_peak(monkeypatch):
+    from mrlang import _runtime
+
+    x = torch.zeros(4, dtype=torch.complex64)
+    with mr.memory(budget=96), mr.reserve(x, 2), _runtime.measuring_room(CPU) as peak:
+        assert _runtime.room(32, CPU).numel() == 32
+        assert peak() == 32
+
+        def refused(*args, **kwargs):
+            pytest.fail("over-budget allocation attempted")
+
+        monkeypatch.setattr(torch, "empty", refused)
+        with pytest.raises(_stream.WorkspaceError, match="33 bytes.*32 bytes"):
+            _runtime.room(33, CPU)
+        assert peak() == 32

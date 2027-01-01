@@ -1289,6 +1289,17 @@ def _taken(
         _choices._give_back(device)
         return no
 
+    def own_bytes():
+        # A speculative measurement can encounter an indivisible grid.
+        # Decline just this alternative, leaving fitting passes available.
+        nonlocal parts
+        try:
+            return _own_of(parts, op, device)
+        except _stream.WorkspaceError:
+            _choices._give_back(device)
+            parts = None
+            return 0
+
     if (name := _choices.remembered("passes", case, among, device)) is not None:
         winner, origin = name
         found = None if winner == PARTS else _way_of(op, device, winner)
@@ -1296,7 +1307,7 @@ def _taken(
         work = works_in(found) if isinstance(found, Composed) else 0
         more = parts is not None and card is not None and most < work <= share
         if more and not declines():
-            most = limit(_own_of(parts, op, device))
+            most = limit(own_bytes())
         fits = work <= most
         if fits and not isinstance(found, str) and (found or parts) is not None:
             told.update(selected=winner, decision="wisdom", most=most, origin=origin)
@@ -1322,8 +1333,10 @@ def _taken(
     if card is not None and parts is not None and _choices.tries():
         times = {n: seconds(listed[n]) for n in held}
         if _held_back(times, held, most, share):
-            own = _own_of(parts, op, device)
-            most, parts = limit(own), (parts[0], parts[1] + own)
+            own = own_bytes()
+            most = limit(own)
+            if parts is not None:
+                parts = parts[0], parts[1] + own
     lean = {n: listed[n] for n, bytes_ in held.items() if bytes_ <= most}
     if not lean and parts is not None:
         told.update(selected=PARTS, decision="memory")
@@ -1365,8 +1378,9 @@ def _taken(
         # hold counts too.  Without it they were taken for leaner by 36 MiB at a peak
         # that was the same.
         if max(held[n] for n in fits) > parts[1] + _choices.SMALL:
-            own = _own_of(parts, op, device)
-            parts = parts[0], parts[1] + own
+            own = own_bytes()
+            if parts is not None:
+                parts = parts[0], parts[1] + own
     if parts is not None:
         kernels = first / 1.1 if ahead else 1.1 * first
         others = list(costs.items())[1:]
