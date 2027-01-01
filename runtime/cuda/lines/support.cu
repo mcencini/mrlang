@@ -123,7 +123,7 @@ mrlang_limits limits(void)
 	    || (cudaSuccess != cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device)))
 		cudaGetLastError();	/* 0.0: as the oldest */
 
-	return c.limits = mrlang_limits_of(major, minor);
+	return c.limits = mrlang_runtime_limits(major, minor, device);
 }
 
 bool planes_wanted(void)
