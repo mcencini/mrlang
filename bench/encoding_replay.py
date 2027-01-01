@@ -33,7 +33,7 @@ def protocol(index):
     raise ValueError(f"unknown protocol {index}")
 
 
-def measure(op, x, repeat):
+def measure(op, x, repeat, *, capture_first=None):
     card = x.is_cuda
     if card:
         torch.cuda.synchronize()
@@ -50,6 +50,8 @@ def measure(op, x, repeat):
         if card:
             allocated.append(torch.cuda.max_memory_allocated())
             reserved.append(torch.cuda.max_memory_reserved())
+        if len(times) == 1 and capture_first is not None:
+            capture_first(result)
         if len(times) <= repeat:
             del result
     return result, dict(
