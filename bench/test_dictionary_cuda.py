@@ -5,7 +5,15 @@ import pytest
 import torch
 from mrlang import _equation
 
-from bench.dictionary_cuda import CAP, FORMATS, Screen, arithmetic, contract, padded
+from bench.dictionary_cuda import (
+    CAP,
+    FORMATS,
+    Screen,
+    arithmetic,
+    audit,
+    contract,
+    padded,
+)
 
 DEVICES = ["cpu"] + ["cuda"] * torch.cuda.is_available()
 
@@ -42,6 +50,12 @@ def test_scores_and_bounds(device, mode, rows, rank, batch):
     assert torch.equal(trial["final"], got["final"])
     torch.testing.assert_close(trial["scale"], got["scale"], atol=2e-6, rtol=2e-5)
     assert not trial["fallback"][0]
+    checked = audit(d.atoms, x, trial)
+    assert checked["ceiling_violations"] == 0
+    assert checked["min_accepted_slack"] >= 0
+    # A missing error allowance cannot be hidden behind successful FP32 recovery.
+    trial["ceiling"][0] = 0
+    assert audit(d.atoms, x, trial)["accepted_violations"] == 1
 
 
 @pytest.mark.parametrize("mode", FORMATS)
@@ -58,6 +72,9 @@ def test_equal_center_and_hidden_winner(device, mode):
     assert result["fallback"].all()
     assert torch.equal(result["final"], table.match(x).index)
     assert result["final"].tolist() == [511, 0, 0]
+    checked = audit(atoms, x, result)
+    assert checked["ceiling_violations"] == 0
+    assert checked["min_accepted_slack"] is None
     if mode == "int8":
         assert result["prefix"][:, 0].tolist() == list(range(CAP))
         assert result["fixed"][0] == 0
