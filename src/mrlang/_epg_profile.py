@@ -146,7 +146,12 @@ def _check_forward(tables, tissue, signal, basis, wrt, amplitude, chain, jacobia
         )
         fixed = tables._on.get(key)
         if fixed is not None:
-            cached = (fixed[2], fixed[4])
+            # Target copies may have different storage from the host
+            # columns, including a separate compact sample projection.
+            cached = fixed
+            compact = fixed[4].__dict__.get("_mrlang_outputs")
+            if compact is not None:
+                cached = (*fixed, compact[0][2], compact[0][4])
     profiles = tables.__dict__.get("_profiles", {})
     _separate(
         outputs,

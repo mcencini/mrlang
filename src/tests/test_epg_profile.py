@@ -1166,3 +1166,27 @@ def test_device_copies_follow_checked_host_rows(target, inference):
         t.sample_ints[:, 2] = 99
         with pytest.raises(ValueError, match="destination"):
             t.on(device, None)
+
+
+@pytest.mark.parametrize("inference", [False, True])
+def test_compact_destinations_require_unchanged_storage(native, inference):
+    t, _, _ = _repeat_case()
+    basis = torch.eye(12)
+    with torch.inference_mode(inference):
+        fixed = t.on(torch.device("cpu"), basis)
+        compact, projected = native.outputs(fixed)
+        assert not projected
+        compact[2][-1, 2] = 12
+        with pytest.raises(ValueError, match="EPG"):
+            native.outputs(fixed)
+
+
+def test_compact_factors_cannot_back_the_signal(native):
+    t, tissue, _ = _repeat_case()
+    basis = torch.eye(12)
+    fixed = t.on(torch.device("cpu"), basis)
+    compact, projected = native.outputs(fixed)
+    assert not projected
+    signal = torch.view_as_complex(compact[4])
+    with pytest.raises(ValueError, match="overlapping EPG"):
+        _epg._check_forward(t, tissue, signal, basis, (), None, None, None)
