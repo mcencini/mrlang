@@ -187,6 +187,7 @@ def renew(op) -> None:
     origin = given.get("_origin")
     if origin is None:
         return
+    reused = ()
     if origin.written and not _refilled(op):
         try:
             with outside_transforms():
@@ -200,6 +201,12 @@ def renew(op) -> None:
                 f"a tensor that {op!r} was made from has been written into, and it "
                 "cannot be made again from what is left: make the operator anew"
             )
+        # Only after the new recipe has succeeded. Never preserve compiled
+        # products, live tapes or dependent weights across this boundary.
+        if not origin.learned and _is_operator(op) and not _learned(new):
+            from ._nufft import reuse_points
+
+            reused = reuse_points(op, new)
         fresh = dict(new.__dict__)
         given.clear()
         given.update(fresh)
@@ -215,6 +222,8 @@ def renew(op) -> None:
         if up is not None:
             kept["up"] = up
     kept["of"] = origin
+    if reused:
+        kept["point_updates"] = reused
 
 
 def _refilled(op) -> bool:

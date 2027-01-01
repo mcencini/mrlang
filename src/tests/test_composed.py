@@ -1038,6 +1038,122 @@ def test_the_last_store_has_a_solvers_sums(last, coils, library, monkeypatch):
     assert ends.done == 0
 
 
+def _composed_step(device, coils, monkeypatch):
+    """Take a proximal step in the last launch, after reducing the coils.
+    Use the same fixed inputs and an independent NumPy transform on either card."""
+    lib = _composed._library(device)
+    assert lib is not None
+    grid, g = (6, 8, 10), torch.Generator().manual_seed(coils)
+
+    def cplx(*n):
+        return torch.randn(n, dtype=torch.complex64, generator=g)
+
+    shape = (coils, *grid)
+    m, w = cplx(*shape), cplx(*grid).abs()
+    x, b = cplx(*grid), cplx(*grid)
+    storage = torch.bfloat16 if coils > 1 else None
+
+    def product(where, axes):
+        maps = mr.Coils(m.to(where), grid, storage=storage)
+        F, W = FFT(shape, axes), Multiply(w.to(where), shape)
+        return _Compose([maps.H, F.H, W, F, maps], simple=True)
+
+    def expected(axes):
+        y = x.cdouble()
+        for f in reversed(product("cpu", axes)._factors()):
+            y = applied(f, y)
+        return y
+
+    def run(made, take, want, *, add=False, short=False, **prior):
+        z, rhs = x.to(device).clone(), b.to(device)
+        out = torch.full_like(z, 7)
+        ends = _native.Ends(
+            p=z.data_ptr(),
+            entries=z.numel() - int(short),
+            b=rhs.data_ptr(),
+            of_p=0.9,
+            of_answer=-0.3,
+            of_b=0.3,
+            **prior,
+        )
+        lib.mrlang_lines_ends(ctypes.byref(ends))
+        try:
+            made._apply_native(z, out, add=add)
+        finally:
+            lib.mrlang_lines_forget()
+        assert bool(ends.done) == take
+        if not take:
+            assert torch.equal(z.cpu(), x)
+        got = z if take else out
+        torch.testing.assert_close(got.cpu().cdouble(), want, rtol=2e-5, atol=2e-5)
+
+    monkeypatch.setenv("MRLANG_STEP_INSIDE", "1")
+    axes = (1, 3)
+    ways = _composed.ways(product(device, axes), device, lacking=False)
+    made = next(w for n, w in ways.items() if n.endswith("launches 1"))
+    y = expected(axes)
+    v = 0.9 * x.cdouble() - 0.3 * y + 0.3 * b.cdouble()
+    a, d = v.real, v.imag
+    run(made, True, v)
+    run(made, True, v * (1 - 0.8 / v.abs().clamp(min=0.8)), then=1, by=0.8)
+    run(made, True, v * 0.25, then=2, by=0.25)
+    run(made, True, torch.complex(a.clamp(min=0), d.clamp(min=0)), then=3)
+    run(made, True, torch.complex(a.clamp(min=0.1), 0 * d), then=4, by=0.1)
+    run(
+        made,
+        True,
+        torch.complex(a.clamp(-0.5, 0.7), d.clamp(-0.5, 0.7)),
+        then=5,
+        by=-0.5,
+        high=0.7,
+    )
+    if coils > 1:
+        together = next(w for n, w in ways.items() if n.endswith(f"launches {coils}"))
+        run(together, True, v * 0.25, then=2, by=0.25)
+    run(made, False, y + 7, add=True)
+    run(made, False, y, short=True)
+    # This one-launch product may still be reading the input.
+    single = _composed.composed(product(device, (2,)), device)
+    assert single.passes == coils
+    run(single, False, expected((2,)))
+    for value in ("0", "10", "yes", ""):
+        monkeypatch.setenv("MRLANG_STEP_INSIDE", value)
+        run(made, False, y)
+    monkeypatch.delenv("MRLANG_STEP_INSIDE")
+    run(made, False, y)
+
+    # The physical solver goes through the native Lines ABI. Compare the
+    # whole accelerated iteration with a separate product and proximal pass.
+    if device.type == "cuda":
+        assert made.in_loop is not None
+
+        def solve():
+            params = mr.priors.L1(1.0), x.to(device), [(0.01, 0.001)] * 6
+            return _loops.fista(
+                made, b.to(device), *params, 0.0, 2, (1.0, 1.0, 4.0), None
+            )[0]
+
+        separate = solve()
+        monkeypatch.setenv("MRLANG_STEP_INSIDE", "1")
+        torch.testing.assert_close(solve(), separate, atol=2e-5, rtol=2e-5)
+
+
+@pytest.mark.parametrize("coils", [1, 3])
+def test_composed_step_on_host(library, monkeypatch, coils):
+    lib, *_ = library
+    if not lib._name.endswith("lines_on_host.so"):
+        pytest.skip("a processor's solvers have loops of their own")
+    monkeypatch.setattr(_composed, "_library", lambda device: _composed._entries(lib))
+    _card_is(lib, 2)
+    _composed_step(torch.device("cpu"), coils, monkeypatch)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a card")
+@pytest.mark.parametrize("coils", [1, 3])
+def test_composed_step_on_card(monkeypatch, coils):
+    _composed_step(torch.device("cuda", 0), coils, monkeypatch)
+
+
 def test_a_solvers_loop_starts_the_passes_itself(library, monkeypatch):
     """On a card: no call of Python in an iteration, with the same iterates."""
     lib, *_ = library

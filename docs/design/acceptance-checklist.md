@@ -65,7 +65,7 @@ scope is complete.
   static proofs and negative controls. Do not equate CUDA-targeted code with
   work requiring a GPU. Do not add handwritten kernels or kernel-catalogue
   entries.
-- [ ] Review open PRs and subordinate trackers, repair regressions, and merge
+- [x] Review open PRs and subordinate trackers, repair regressions, and merge
   validated CPU-only work under the established review/CI rules. GPU-sensitive
   changes lacking required hardware acceptance must remain clearly marked
   and staged for that check; no bypass of required checks. Parallelize
@@ -201,6 +201,33 @@ Physical checks transfer to Claude once the relevant build is available.
   The other probes remain individually runnable. Leave the historical
   execution branch unmerged as requested by its author.
 
+- [x] #1064 and #1066. [Generated samples and coefficient map banks](fused-line-transforms.md).
+  Five generated sampling compositions passed on the host. A mixed-basis
+  composition compiled for sm_86. 72 host measurements with map banks
+  had maximum small-volume relative L2 error 9.01e-5 against 8e-4.
+  Compare separate and fused execution on the card, including time
+  and peak limits per call. Keep the optional traversal disabled pending
+  actual-device accuracy and resource checks.
+- [x] #1065. Mandatory scratch refusal and budget restoration. All six
+  insufficient-budget Cartesian basis calls refused with 18,432 bytes
+  required. Run `python -m pytest -qs src/tests/test_working_budget.py`
+  for forward, adjoint and normal at relative error below 2e-5. Record
+  advisory minimum-slab warnings separately from hard refusals.
+- [x] #1067. No omitted-score bound violation in 16 audited comparisons.
+  Only Mix and FP32 met both strict host subspace thresholds.
+  Run `python -m bench.subspace_cuda --rounds 9` with
+  [the profiler and fitting controls](subspace-arithmetic.md).
+- [x] #1068. [Packed transforms](real-filters.md#generated-transform-control-151).
+  68 forms each under CPU and CUDA emulation with ASan, eight sm_86
+  images assembled. Includes a full complex-weight filter. Retains the
+  full intermediate spectrum and requires explicit IR opt-in.
+- [x] #1069. [Pointwise priors and momentum](solvers.md). 17 CPU tests
+  and 18 emulated checks passed. Both solver and composed CUDA units
+  compiled to compute_86 PTX. Run the two commands in that section on
+  matching libraries with and without `MRLANG_STEP_INSIDE=1`. Require
+  the pre-proximal carry and six-step FISTA parity at 2e-5. Compare time,
+  scratch and registers before enabling the new CUDA stores by default.
+
 Use matching library builds, an otherwise idle A40, and fresh processes.
 The following are fixed development workloads. Do not mix their timings
 with independent acceptance. Record the SHA, package and driver versions,
@@ -251,6 +278,27 @@ counts, state, host RSS, device allocation and reservation. The driver
 snapshots and retained scratch are **not** transient peaks. Use an isolated
 CUDA allocation trace for non-PyTorch allocations and overlap before
 accepting a budget. A refusal or unexplained excess is not a successful run.
+
+For a separate allocation replay on the same candidate, use the matching
+method, shape, pattern and budget from each timed command. For example,
+
+```bash
+trace=$(mktemp -d)
+nsys profile --sample=none --cpuctxsw=none --trace=cuda --cuda-memory-usage=true \
+  -o "$trace/solver" python bench/architecture.py lsmr 256x256 --pattern random \
+  --device cuda --repeat 9 --budget 8MiB
+nsys export --type sqlite --output "$trace/solver.sqlite" "$trace/solver.nsys-rep"
+python -m bench.architecture_memory "$trace/solver.sqlite"
+```
+
+Record the high-water mark of overlapping device allocations, including
+retained allocations. The parser checks one process, one GPU and matching
+releases. It rejects unsupported storage kinds. Eleven synthetic checks
+passed. Confirm the export schema, trace completeness and operation codes
+on the installed Nsight version before using its output. Dropped events
+invalidate the measurement. Check context, code and pool residency separately
+against the device trace. Do not add a tensor peak to the backing allocations
+or use profiled latency in the performance comparison.
 
 For #643, #685, #735, #881, #1018, #1041 and gradients #410/#421/#453,
 compare complete calls. Run #1049 on its branch and its base separately.
@@ -327,6 +375,30 @@ acceptance. Preserve previous records, criteria and exact artifact
 provenance; the next candidate needs its own three-start development
 qualification and judge-approved freeze. Runner/scorer proposals require
 independent review; no change to frozen artifacts is authorized here.
+
+For **412.07**, the [proposed development runner and scorer](https://github.com/mcencini/mrlang/issues/412#issuecomment-8261715296)
+are pending independent review. The runner at 35aeb442 was checked
+against the posted SHA-256. Use only a reviewed runner, its dependencies
+and the published development manifest in a separate candidate checkout.
+If either artifact changes, obtain the judge's reviewed identity before
+using it. The commands below are for that development replay only.
+
+```bash
+set -e
+runner=bench/schedule_data/frozen_v2/runner.py
+printf '%s  %s\n' 03e6bebb7c0d3f5676fc6bd85c48170cfad12c3627c9143531196d115e9cafcc "$runner" \
+  652b8672f8f2f385b81970a3235bf6eeba3c71e6d9a6c9f8acf63aadceb19199 "${DEV_MANIFEST:?}" | sha256sum -c -
+out=$(mktemp -d)
+python "$runner" "$out/pilot.jsonl" --manifest "$DEV_MANIFEST" --device cuda --of A40 \
+  --starts 1 --only c00-53,c00-55,c10-54,c10-55 --public
+```
+
+Only after reviewing pilot references, clocks, input digests, replay
+and cold peaks, run `python "$runner" "$out/dev.jsonl" --manifest "$DEV_MANIFEST" --device cuda --of A40 --starts 3 --public`.
+Retain all rows, refusals, companion run files and unchanged library
+hashes. The proposed isolated 16-call reference and scoring changes
+require independent audit. The [historical replay](scheduling-acceptance.md)
+cannot qualify a new candidate. No final command is authorized.
 
 ### CPU ownership and next decisions
 

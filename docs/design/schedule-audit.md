@@ -477,3 +477,38 @@ Timing is the median of seven CUDA-event batches of 32 warm applications.
 The peak is additional PyTorch-allocator memory only. Neither substitutes
 for the end-to-end memory budget or independent performance criteria of
 #412. No schedule-search protocol or candidate is exercised here.
+
+## AMD image validation (#590)
+
+Use LLVM 18 with the AMDGPU target, LLD, the current optimizer and
+`PYTHONPATH=$PWD:$PWD/src`. A fixed complex diagonal goes through
+the shared MRI and Linalg passes, GPU outlining, ROCDL conversion and
+code object linking. The supplied chip must exist in the local LLVM
+build. Each destination is new.
+
+```bash
+python -m pytest -q bench/test_hip_image.py
+python -m bench.hip_image /tmp/mrlang-gfx90a --chip gfx90a
+python -m bench.hip_image /tmp/mrlang-gfx1100 --chip gfx1100 --threads 128 --n 1025
+```
+
+On a physical AMD machine with ROCm PyTorch, use the matching target
+and add `--device`. Compare group sizes 64, 128 and 256 in separate
+processes with the same input. Check target and subgroup identity, LDS
+and group limits, residency where exposed, two guard words, both
+unchanged inputs and relative L2 below 2e-6 against CPU complex128.
+Record the first synchronized call and nine warm samples, observed
+tensor peaks, image hashes and tool versions. Tensor peaks exclude
+module and driver memory. Do not select or claim a speedup from this
+control. Register counts and spills are per compiled variant. HIP
+does not give a portable hard VGPR or SGPR pool limit through these
+queries. Keep missing limits unknown.
+
+LLVM 18.1.8 linked both images, 527 entries on gfx90a and 1,025 on
+gfx1100. With a 256-thread group the gfx90a object reported 9 VGPRs,
+12 SGPRs, wave size 64 and zero static LDS. The host checks substitute
+only the block and lane identities in device LLVM IR and execute every
+lane, including the tail. This verifies a standalone pointwise image.
+FFT/library dispatch, arbitrary programs, integrated target calibration
+and an installed ROCm runtime remain outside this control. It does not
+establish HIP support or change the #412 candidate.

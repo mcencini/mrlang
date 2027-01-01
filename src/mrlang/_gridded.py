@@ -238,7 +238,8 @@ class _Kernel:
 
         from ._runtime import adding
 
-        words, at = self.words, self.at
+        # Another caller can bind this same kernel while we prepare the grid.
+        words, at = self.words.copy(), self.at
         words[0] = words[1] = x.data_ptr()
         words[at] = words[at + 1] = out.data_ptr()
         with torch.cuda.device(x.device):

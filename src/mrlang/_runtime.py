@@ -321,6 +321,8 @@ def nufft_library(kind: str = "cpu") -> ctypes.CDLL:
         take = getattr(lib, pre + "take")
         take.argtypes = [ctypes.c_void_p] * (4 if kind == "cuda" else 2)
         take.restype = ctypes.c_int
+        if hasattr(lib, pre + "matches"):
+            getattr(lib, pre + "matches").argtypes = [ctypes.c_void_p] * 2
         getattr(lib, pre + "apply").argtypes = (
             [ctypes.c_void_p, ctypes.c_void_p]
             if kind == "cuda"

@@ -14,6 +14,7 @@ import ctypes
 import hashlib
 import itertools
 import math
+import threading
 import warnings
 import weakref
 from collections.abc import Sequence
@@ -90,6 +91,7 @@ class _Transform(ctypes.Structure):
 #: second of the same samples in a row, another coil's or the way back, finds out which
 #: parts of the fine grid they touch, and those after it are told.
 _LAST: dict[tuple[int, int], list[weakref.ref]] = {}
+_SEEN = threading.RLock()
 #: So many samples are remembered at a time, such as the images of a series that a fit
 #: goes through again and again: each takes 1/256 of a fine grid (0.4 MiB at 192^3).
 REMEMBERED = 64
@@ -106,6 +108,8 @@ class _Points:
     kept.  On CUDA one plan serves both directions and holds the order of the
     samples; the fine grid is PyTorch's memory, taken for a call (``release``
     frees the plans)."""
+
+    private_on: int | None = None
 
     def __init__(
         self,
@@ -142,6 +146,13 @@ class _Points:
             self.framed = None  # ``grid``
             self.seen_on = None
             self.version = self.places._version
+            # Reuse only a private snapshot, already required by this
+            # layout. A borrowed tensor could have unobserved external writes.
+            self.private_on = (
+                torch.cuda.current_stream(self.device).cuda_stream
+                if self.places.data_ptr() != traj.data_ptr()
+                else None
+            )
             ptrs = [self.places.data_ptr(), (ctypes.c_float * 3)(*turns)]
         else:  # copied by the library, in radians per pixel
             comps = [(k[:, i] * turn).contiguous() for i, turn in enumerate(turns)]
@@ -242,26 +253,32 @@ class _Points:
             if self._apply(self.handle, ctypes.byref(how)):
                 raise RuntimeError(self._error().decode())
 
-    def _look(self, stream: int) -> tuple[int | None, bool]:
-        """Which parts of the fine grid the samples touch, from the second transform
-        in a row on: where that is kept, and whether it was found before."""
+    def _look(self, stream: int) -> tuple[torch.Tensor | None, bool]:
+        """Borrow initialized touch bits on this stream, or prepare a private
+        buffer for publication after marking is successfully enqueued."""
         now = (self.device.index or 0, stream)
-        last = [r for r in _LAST.get(now, ()) if r() is not None]
-        again = bool(last) and last[-1]() is self
-        if not again:
-            last = [r for r in last if r() is not self] + [weakref.ref(self)]
-            for r in last[:-REMEMBERED]:
-                r().touched = None
-            _LAST[now] = last[-REMEMBERED:]
-        if self.seen_on != now:  # found on another stream, perhaps not yet
-            self.touched, self.seen_on = None, now
-        known = self.touched is not None
-        if not known:
-            size = self.lib.mrlang_cuda_nufft_bits(self.handle)
-            if not again or not size:
-                return None, False
-            self.touched = torch.empty(size, dtype=torch.uint8, device=self.device)
-        return self.touched.data_ptr(), known
+        with _SEEN:
+            last = [r for r in _LAST.get(now, ()) if r() is not None]
+            again = bool(last) and last[-1]() is self
+            if not again:
+                last = [r for r in last if r() is not self] + [weakref.ref(self)]
+                for r in last[:-REMEMBERED]:
+                    old = r()
+                    if old is not None and old.seen_on == now:
+                        old.touched, old.seen_on = None, None
+                _LAST[now] = last[-REMEMBERED:]
+            if self.seen_on != now:
+                self.touched, self.seen_on = None, now
+            if self.touched is not None:
+                return self.touched, True
+        if not again or not (size := self.lib.mrlang_cuda_nufft_bits(self.handle)):
+            return None, False
+        return torch.empty(size, dtype=torch.uint8, device=self.device), False
+
+    def _remember(self, stream: int, touched: torch.Tensor) -> None:
+        with _SEEN:
+            if self.seen_on == (self.device.index or 0, stream):
+                self.touched = touched
 
     def grid(self) -> tuple[tuple[int, ...], list[torch.Tensor]] | None:
         """The fine grid of a volume, (z, y, x), and the kernel's transform along each
@@ -326,22 +343,30 @@ class _Points:
         fine grid, and the arrays that must live until it is launched.  ``both``: there
         and back, with the samples of one image between."""
         stream = torch.cuda.current_stream().cuda_stream
-        size = 8 * math.prod(self.grid()[0])
+        # Sort, then reuse the same allocation. Both live regions of a round
+        # trip must fit the budget together, including on an already sorted plan.
+        grid = 8 * math.prod(self.grid()[0])
+        size = grid + (8 * self.count if both else 0)
         room = self._sorted(stream, lambda: size)
         if room is None or room.numel() < size:
             room = _runtime.room(size, self.device)
         touched, known = self._look(stream)
         told, held = SamplesOfGrid(), [room]
+        bits = None
+        if touched is not None:
+            # Even a cache hit must live through submission. Another producer
+            # can evict it while ctypes releases the GIL.
+            held.append(touched)
+            bits = touched.data_ptr()
         if not self.lib.mrlang_cuda_nufft_samples(
-            self.handle, ctypes.byref(told), touched, known, stream
+            self.handle, ctypes.byref(told), bits, known, stream
         ):
             return None
+        if touched is not None and not known:
+            self._remember(stream, touched)
         told.grid = room.data_ptr()
         if both:
-            held.append(
-                torch.empty(8 * self.count, dtype=torch.uint8, device=self.device)
-            )
-            told.between = held[-1].data_ptr()
+            told.between = told.grid + grid
         return told, held
 
     def _size(self, how: _Transform) -> int:
@@ -354,7 +379,10 @@ class _Points:
         """The samples in order, if they are not or have moved since: the room they
         were sorted in, of ``size()`` bytes or more, where a transform can go on with
         it."""
+        if self.private_on != stream:
+            self.private_on = None
         if self.version != self.places._version:
+            self.private_on = None
             self.release()
             self.version = self.places._version
         if self.lib.mrlang_cuda_nufft_planned(self.handle):
@@ -385,7 +413,9 @@ class _Points:
     def release(self) -> None:
         if self.kind == "cuda":
             self.lib.mrlang_cuda_nufft_release(self.handle)
-            self.radians = self.touched = None
+            self.radians = None
+            with _SEEN:
+                self.touched = self.seen_on = None
 
     def take(self, other: _Points) -> int:
         """Take the plans of ``other``, pointed at these samples: the number
@@ -398,13 +428,88 @@ class _Points:
             with torch.cuda.device(self.device):
                 stream = torch.cuda.current_stream().cuda_stream
                 room = self._room()
+                self.private_on = other.private_on = None
                 taken = take(self.handle, other.handle, room.data_ptr(), stream)
                 if taken:
                     # Kept where cuFINUFFT goes on reading it.
                     kept = self.lib.mrlang_cuda_nufft_plan(self.handle, None, stream)
                     self.radians, other.radians = room if kept else None, None
+                    with _SEEN:
+                        self.touched = self.seen_on = None
+                        other.touched = other.seen_on = None
                 return int(taken)
         return int(take(self.handle, other.handle))
+
+
+def _agrees_on_card(target, source) -> bool:
+    # Equal int32 views compare even signed zeros bit for bit. Never
+    # synchronize a capture or infer ownership from a reused address.
+    if source.private_on is None or source.private_on != target.private_on:
+        return False
+    with torch.cuda.device(target.device):
+        return (
+            not torch.cuda.is_current_stream_capturing()
+            and torch.cuda.current_stream().cuda_stream == source.private_on
+            and source.version == source.places._version
+            and torch.equal(
+                source.places.view(torch.int32), target.places.view(torch.int32)
+            )
+        )
+
+
+def reuse_points(previous, fresh) -> tuple:
+    """Keep immutable NUFFT geometry through a renewal of the same operator.
+
+    Only library-owned pure leaves of the old product can donate. The
+    candidate is already prepared in the new description. It has no plan
+    yet, so the comparison transiently costs the usual coordinate arrays,
+    never a second plan. A donor remains valid for other branches.
+    """
+    from ._linop import _Compose
+
+    if type(previous) not in (NUFFT, _Compose):
+        return ()
+    old = previous.factors if type(previous) is _Compose else (previous,)
+    new = fresh.factors if type(fresh) is _Compose else (fresh,)
+    by_input = {}
+    for part in old:
+        if type(part) is NUFFT:
+            points = part._points
+            by_input.setdefault(id(points.given[0]), []).append(points)
+    if not by_input:
+        return ()
+    report = []
+    for part in new:
+        if type(part) is not NUFFT:
+            continue
+        target = part._points
+        t = target.given[0]
+        if (
+            type(t) not in (torch.Tensor, torch.nn.Parameter)
+            or t.requires_grad
+            or t.is_inference()
+        ):
+            continue
+        matches = getattr(target.lib, f"mrlang_{target.kind}_nufft_matches", None)
+        reason = "trajectory replaced"
+        for source in by_input.get(id(t), ()):
+            if source is target:
+                reason = "already shared"
+                break
+            if source.lib is not target.lib or not matches:
+                reason = "backend"
+            elif source.given[1:] != target.given[1:]:
+                reason = "grid or accuracy"
+            elif not matches(target.handle, source.handle):
+                reason = "different coordinates, workers or plan unavailable"
+            elif target.kind == "cuda" and not _agrees_on_card(target, source):
+                reason = "borrowed, another stream or changed device coordinates"
+            else:
+                part._points = source
+                reason = "plan reused"
+                break
+        report.append((reason, target.count * 4 * len(part.spatial)))
+    return tuple(report)
 
 
 class _Centred:
