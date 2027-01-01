@@ -1486,7 +1486,7 @@ inline unsigned filling(int registers, size_t shared)
 {
 	const mrlang_limits l = limits();
 	int warps = mrlang_warps_fit(l, registers);
-	int blocks = l.shared / (int)shared;
+	int blocks = mrlang_shared_blocks(l, shared);
 
 	warps = (warps < l.warps) ? warps : l.warps;
 	blocks = (blocks < 2) ? 2 : ((blocks < l.blocks) ? blocks : l.blocks);

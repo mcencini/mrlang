@@ -23,11 +23,13 @@ typedef struct {
   int warps, blocks;
   int shared; /* bytes of shared memory */
   int file;   /* 32-bit registers per multiprocessor */
+  int optin;  /* dynamic shared bytes per block, 0 if unavailable */
+  int reserved; /* shared bytes the driver keeps per block, 0 if unavailable */
 } mrlang_limits;
 
 static inline mrlang_limits mrlang_limits_of(int major, int minor) {
   const int at = 10 * major + minor;
-  mrlang_limits l = {48, 16, 100 << 10, MRLANG_FILE_REGISTERS}; /* 8.6, and cards not known */
+  mrlang_limits l = {48, 16, 100 << 10, MRLANG_FILE_REGISTERS, 0, 0}; /* 8.6, and cards not known */
   if (at < 75)
     l.warps = 64, l.blocks = 32, l.shared = (at == 70 || at == 72 ? 96 : 64) << 10;
   else if (at == 75)
@@ -60,6 +62,10 @@ static inline mrlang_limits mrlang_queried_limits(int major, int minor, int devi
     l.shared = n;
   if (!get(&n, 82, device) && n > 0) /* MAX_REGISTERS_PER_MULTIPROCESSOR */
     l.file = n;
+  if (!get(&n, 97, device) && n > 0) /* MAX_SHARED_MEMORY_PER_BLOCK_OPTIN */
+    l.optin = n;
+  if (!get(&n, 111, device) && n >= 0) /* RESERVED_SHARED_MEMORY_PER_BLOCK */
+    l.reserved = n;
   if (!get(&n, 106, device) && n > 0) /* MAX_BLOCKS_PER_MULTIPROCESSOR */
     l.blocks = n;
   return l;
@@ -89,15 +95,22 @@ static inline int mrlang_warps_fit(mrlang_limits l, int registers) {
   return MRLANG_FILE_PARTS * (l.file / MRLANG_FILE_PARTS / warp);
 }
 
+/* Shared memory available to whole blocks, including driver overhead. */
+static inline int mrlang_shared_blocks(mrlang_limits l, int64_t shared) {
+  if (shared < 0 || shared > l.shared || (l.optin > 0 && shared > l.optin))
+    return 0;
+  shared += l.reserved;
+  return shared > 0 && l.shared / shared < l.blocks ? (int)(l.shared / shared) : l.blocks;
+}
+
 /* Warps a processor holds in whole blocks of `threads` with `shared` bytes. */
 static inline int mrlang_warps_held(mrlang_limits l, int registers, int threads,
                                     int64_t shared) {
   int held = mrlang_warps_fit(l, registers);
   held = held < l.warps ? held : l.warps;
   int64_t blocks = held / (threads / MRLANG_WARP);
-  blocks = blocks < l.blocks ? blocks : l.blocks;
-  if (shared > 0 && blocks > l.shared / shared)
-    blocks = l.shared / shared;
+  const int room = mrlang_shared_blocks(l, shared);
+  blocks = blocks < room ? blocks : room;
   return (int)blocks * (threads / MRLANG_WARP);
 }
 

@@ -54,11 +54,28 @@ constexpr Batch together(size_t held, size_t count, size_t wide, size_t coils, s
 /// What two blocks of 256 threads leave of a processor's registers: no third one.
 constexpr int TOGETHER = 2;
 
-/// Bytes of shared memory a processor gives its blocks, a little less than there are.
+/// Historical estimate for offline counts without a target.
 constexpr size_t ROOM = 100 << 10;
 
 /// Bytes a block may have where a kernel asks for more than 48 KiB: Volta and later.
 constexpr size_t OPT_IN = 99 << 10;
+
+/// Shared-memory residency estimate used by both the cost model and
+/// column staging. A cooperative launch still needs the kernel-specific
+/// occupancy check. A zero optional limit supplies no additional bound.
+struct Capacity {
+  int shared = int(ROOM);
+  int optin = 0;
+  int blocks = 0;
+
+  int held(double bytes, double reserved) const {
+    if (!(bytes >= 1) || !(reserved >= 0) || shared <= 0 ||
+        (optin > 0 && bytes > optin))
+      return 0;
+    const int resident = int(double(shared) / (bytes + reserved));
+    return blocks > 0 ? std::min(blocks, resident) : resident;
+  }
+};
 
 /// Values of shared memory of a line kernel's block: its table, spread, and a tile of T
 /// lines, which leaves room for that but with sixteen lines.

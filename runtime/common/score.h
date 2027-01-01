@@ -33,6 +33,7 @@ struct Room {
   int64_t (*tile)(int64_t length, int axis) = nullptr; ///< lines of a block
   int64_t most = 0; ///< images of a matrix beyond which each item has launches of its own
   int64_t rows = 0; ///< and how many rows one of them makes, where it has more columns than that
+  planes::Capacity capacity = {}; ///< offline estimate unless supplied by the device
 };
 
 /// The part of a card that so many blocks keep busy, each with `bytes` of shared memory: all of
@@ -40,7 +41,9 @@ struct Room {
 inline double filled(double blocks, double bytes, const Room &room) {
   if (!(room.processors > 0) || !(blocks > 0))
     return 1;
-  const double each = std::max(1.0, std::floor(double(counts::SHARED) / (bytes + room.reserved)));
+  const int each = room.capacity.held(bytes, room.reserved);
+  if (!each)
+    return 1;
   return std::min(1.0, blocks / (room.processors * each));
 }
 
@@ -467,7 +470,7 @@ in_planes(const compose::Plan &plan, const std::vector<compose::Planes> &all, co
   for (const compose::Planes &some : all) {
     const planes::Slices s = slices(plan, some, columns, turned);
     const planes::Laid a = s.items ? planes::best(s, size_t(processors), [&](size_t bytes) {
-      return std::min(int(double(counts::SHARED) / (double(bytes) + room.reserved)), int(planes::TOGETHER));
+      return std::min(room.capacity.held(double(bytes), room.reserved), planes::TOGETHER);
     }) : planes::Laid{};
     if (!a)
       return {};

@@ -3714,7 +3714,8 @@ struct Any {
 
 		const auto laid = mrlang::planes::laid(slices, (size_t)sized);
 
-		return (!laid || (laid.room > mrlang::planes::OPT_IN)) ? "planes that take more shared memory than a block may have"
+		const auto cap = mrlang_lines::limits();
+		return (!laid || (cap.optin > 0 && laid.room > (size_t)cap.optin)) ? "planes that take more shared memory than a block may have"
 			: "a plane of more blocks, which wait for each other, than the card holds at once";
 	}
 
@@ -5585,17 +5586,14 @@ struct Any {
 					return {};
 
 		mrlang::score::Room room;
-		int device = 0, bytes = 0;
+		const auto cap = mrlang_lines::limits();
+		room.capacity = { cap.shared, cap.optin, cap.blocks };
+		room.reserved = (double)cap.reserved;
 
 		room.processors = (double)processors();
 		room.tile = [](int64_t P, int axis) { return (int64_t)((2 == axis) ? row_tile_of((unsigned)P) : tile_of((unsigned)P)); };
 		room.most = MRLANG_LINES_MOST;
 		room.rows = MRLANG_ANY_MOST;
-
-		if ((cudaSuccess == cudaGetDevice(&device)) && (cudaSuccess == cudaDeviceGetAttribute(&bytes, cudaDevAttrReservedSharedMemoryPerBlock, device)))
-			room.reserved = (double)bytes;
-		else
-			cudaGetLastError();
 
 		if ((PLANES != taken()) && !flatly())
 			return mrlang::score::launches(plan, groups, room, IMAGES == way);

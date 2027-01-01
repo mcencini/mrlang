@@ -530,7 +530,9 @@ int columned_ahead(const Columned& f, const Map& map, Length z, Length y)
 {
 	const size_t flat = f.n[0] * f.n[1], nx = f.n[2];
 	const mrlang::planes::Slices all{ f.n[0], f.n[1], z.P, y.P, 1, nx };
-	const auto way = mrlang::planes::best(all, processors(), [](size_t room) { return (int)(mrlang::planes::ROOM / room); });
+	const auto cap = limits();
+	const mrlang::planes::Capacity capacity{ cap.shared, cap.optin, cap.blocks };
+	const auto way = mrlang::planes::best(all, processors(), [&](size_t room) { return capacity.held((double)room, cap.reserved); });
 
 	if (!way || !planes_wanted() || !launches_together() || f.adds || (0 != f.apart[2]) || ((1 < f.n[0]) && (f.apart[0] != f.apart[1] * f.n[1])) || (1 != f.apart[1]))
 		return 1;
