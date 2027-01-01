@@ -147,3 +147,23 @@ def test_a_card_is_told_by_seconds(monkeypatch):
     assert less.chosen.block == 3 and not any(
         c.parts == 1 and c.representation == "direct" for c in less.candidates
     )
+
+
+def test_a_step_takes_as_long_as_what_it_waits_for():
+    """The memory, the cache and the arithmetic of a card go on meanwhile: a small
+    step takes as long as its field and its answer take to cross.  Neighbours along the
+    last axis come from the cache in one line.  A40, 256^3: 0.49 ms a step."""
+    n, device = 256, torch.device("cpu")
+    machine = _stencil_walk._machine(device)
+
+    def seconds(offsets):
+        edges, w = ("periodic",) * 3, torch.ones(len(offsets))
+        spec = _stencil_plan._spec((n,) * 3, w, offsets, edges, torch.complex64)
+        return _stencil_walk.alone(spec, device) - machine.launch
+
+    crossing = 16 * n**3 / machine.memory
+    near = [(0, 0, d) for d in range(-3, 4)]
+    assert seconds(near) == pytest.approx(crossing)
+    assert seconds(laplacian(n).offsets) < 1.5 * crossing
+    apart = [(0, 20 * d, 0) for d in range(-3, 4)]
+    assert seconds(apart) > 1.2 * seconds(near)

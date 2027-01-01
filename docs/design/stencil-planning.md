@@ -139,16 +139,28 @@ The planner takes the tile and the number of steps from a formula in
 `runtime/common/walks.h`, which the compiler shares for the halos. It counts
 the bytes between memory and card, what the first step reads again from the
 cache, and the products of all steps, halos and idle threads included. A
-block has at most 48 KiB of shared memory. The time is divided by the part of
-the card that is busy, which ends with the blocks there are, the shared
-memory of a processor or its registers. All ways are ranked in seconds, with
+block has at most 48 KiB of shared memory. The three go on meanwhile, so a
+launch takes as long as the longest of them. That of the products is divided
+by the part of the card that is busy, which ends with the blocks there are,
+the shared memory of a processor or its registers. All ways are ranked in seconds, with
 the measured speeds of the card in use. `tile` fixes the tile, which a
 prebuilt bundle needs: another card may prefer another one.
 
-For seven taps on a periodic complex 192³ grid and the shipped speeds of an
-A40 the formula takes three steps at once in tiles of 96 × 16 × 16. It
-expects 0.31 ms a step instead of 0.57 ms, with 31 % more places worked out
-and 23 KiB of shared memory. **These are predictions. No card has run it.**
+Measured on an A40, six steps with seven taps on periodic complex volumes, ms,
+with the largest error 3.6e-7:
+
+| steps a launch | 128³ | 192³ | 256³ |
+|---|---|---|---|
+| 1 | 0.45 | 1.29 | 2.93 |
+| 3 | 0.33 | 0.81 | 2.42 |
+| 4 | 0.35 | 0.83 | 1.96 |
+| 6 | 1.10 | 2.35 | 5.13 |
+
+They hold two fields (256 MiB at 256³), six steps in one launch only one. The
+formula tells 0.87 times these on average, all between 0.54 and 1.41 times. It
+takes three steps, which is 24 % behind four at 256³: the two are 1 % apart
+by the formula, and nothing times them yet. For 192³ it now prefers tiles of
+96 × 16 × 32 to the measured 96 × 16 × 16. **No card has run those.**
 `bench/stencil_walk.py` compares images, times and memory on one.
 
 Run `python -m pytest compiler/test/test_stencil_walk.py` for random chains
