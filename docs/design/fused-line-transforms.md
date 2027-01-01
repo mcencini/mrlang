@@ -458,6 +458,40 @@ of storage precision. Device timings for the separate catalogue entries
 in [#186](https://github.com/mcencini/mrlang/pull/186) do not measure
 this shared form.
 
+For #1010, first compare all twelve calls with direct complex128 sums
+(relative L2 below 8e-4). Use a doubled fine grid at tolerance 1e-4 on
+the small volume so the CUDA grid admission rule can take it. Then
+reproduce #186 at its original 1.25, 1e-3 and five repeats on a quiet
+A40, with the installed CUDA modules from one build.
+
+```sh
+export PYTHONPATH=$PWD:$PWD/src:$PWD/src/tests MRLANG_JIT=0 MRLANG_WISDOM=0
+python -m pytest -q bench/test_map_banks.py
+small="--shape 10 12 14 --rank 3 --frames 4 --coils 2 --spokes 1 --upsampling 2 --tolerance 1e-4 --check --repeat 1"
+python -m bench.map_banks --device cpu $small
+# On the card
+for layout in shared varying transposed; do
+  for route in separate fused public; do
+    python -m bench.map_banks $small --layout "$layout" --route "$route" || exit 1
+  done
+done
+for n in 128 192; do
+  python -m bench.map_banks --size "$n" --route separate > "separate-$n.json" || exit 1
+  python -m bench.map_banks --size "$n" --route public > "public-$n.json" || exit 1
+  python -m bench.map_banks --size "$n" --route fused --compare "separate-$n.json" > "fused-$n.json" || exit 1
+done
+```
+
+The two forced routes suppress general off-grid passes for this process.
+The separate route also stops fusion at the maps. Both reject an unexpected
+plan. The public route reports the unmodified planner's choice. Compare
+like runs in fresh processes. For every varying-bank call the best
+synchronized time and additional card peak must both be no higher than
+for the separate step. The device sampler can miss short peaks, so inspect
+allocator peaks and medians too. To examine constrained operation, pass
+`--free-mib 8192` to each command on a card with that much initially free.
+Record failures or changed dispatch separately from the uncapped run.
+
 The same sample boundary can be emitted independently of image transforms.
 `--mri-emit-lines` accepts a fine grid to samples, its adjoint, or a
 gather followed by a spread. The [boundary](../../runtime/cuda/lines/sample_pass.cuh)
