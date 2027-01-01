@@ -422,6 +422,24 @@ Physical checks transfer to Claude once the relevant build is available.
   These 105 calls check executable coverage. Use the independent
   references above for absolute accuracy.
 
+- [x] #1126. Coalesce only contiguous copy axes in the solver
+  descriptor. The earlier CPU FISTA penalty did not reproduce across
+  128 pinned pairs. The [paired controls and separate-process peaks](step-layout.md)
+  show timing spread and do not establish device parity.
+- [x] Motion and map planning at 2406ff71 and c38eeb03. 128 shear
+  comparisons (64 emulated), 26 additional processor checks, 25
+  device skips and five map checks including a complex128 reference.
+  The rebuilt integration passed 158 checks with 54 device skips.
+  Rebuild the call extension together with Python. Compare pose
+  gradients and tangent costs on device before replacing any path.
+- [x] Place comparison at 05040203. All six 20 × 48 × 40 controls
+  with four coils ran CG and FISTA for 100 iterations in four modes.
+  Maximum relative difference to whole was 7.38e-7. The comparison
+  now records the actual routes per solver and exercises distinct
+  general and specialized arms on a plain image. Exclude fallbacks
+  and identical routes from replacement evidence. Compare peak and
+  synchronized time on the same device with the same coil count.
+
 For the #151 no-regression gate use the same runner on the matching base
 and candidate builds. Use a fresh shared directory outside both trees
 and the same host, package options and driver. From each checkout set
@@ -495,7 +513,7 @@ python src/tests/bench_fits.py cuda 128
 python src/tests/bench_motion_generated.py --device cuda
 python src/tests/bench_motion_solves.py --device cuda
 python src/tests/bench_real_filter.py cuda 192,192,192
-python src/tests/bench_training.py unrolled unet 300 1e-3 cuda 0
+python src/tests/bench_training.py how=unrolled net=unet steps=300 rate=1e-3 device=cuda seed=0
 MRLANG_JIT=1 python bench/stencil_walk.py --sizes 64 128 192 256 --steps 6
 ```
 
