@@ -118,3 +118,35 @@ def test_what_images_say_of_a_voxels_maps_together(kind, maps, device):
     want = torch.stack(want).flatten(1)
     got = between.coupled(density.tolist())
     assert float((got - want).norm() / want.norm()) < 2e-6
+
+
+def test_coupled_native_width_and_cached_operands(monkeypatch):
+    s, w = made("half", 3, 5)
+    coils = cplx(2, *GRID)
+    with pytest.raises(ValueError, match="buffer"):
+        Between(s, w.half(), coils)
+    b = Between(s, w, coils)
+    with pytest.raises(ValueError, match="complex64"):
+        b(0, False, torch.empty(5, *GRID), cplx(2, 5, *GRID))
+    with pytest.raises(ValueError, match="extent"):
+        b(2, False, cplx(5, *GRID), cplx(2, 5, *GRID))
+    seen = []
+    monkeypatch.setattr(
+        torch.Tensor,
+        "record_stream",
+        lambda t, stream: seen.append((t.data_ptr(), stream)),
+    )
+    stream = object()
+    b._record_stream(stream)
+    assert seen == [(t.data_ptr(), stream) for t in (coils, w, s)]
+    monkeypatch.setattr(b, "kernel", lambda *args: object())
+    monkeypatch.setattr(b, "run", lambda calls: None)
+    with pytest.raises(ValueError, match="density"):
+        b.coupled([1.0] * 6)
+    saved = torch.get_default_dtype()
+    try:
+        for dtype in (torch.float16, torch.float64):
+            torch.set_default_dtype(dtype)
+            assert b.coupled([1.0] * 5).dtype == torch.float32
+    finally:
+        torch.set_default_dtype(saved)

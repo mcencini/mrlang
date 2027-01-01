@@ -441,6 +441,29 @@ class Between:
             self.kind = "amplitude" if one else "complex" if w.is_complex() else "half"
             signals = s.reshape(1, -1) if one else s.flatten(1)
             self.arrays = [(w.flatten(2), True, True), (signals, not one, True)]
+        # Cached memrefs carry addresses and strides, never dtype or device.
+        if self.kind in ("decay", "echoes"):
+            types = (torch.complex64, torch.complex64, torch.float32, torch.float32)
+            if self.kind == "echoes":
+                types += (torch.float32, torch.complex64)
+            types += (torch.complex64,)
+        else:
+            types = (
+                torch.complex64 if self.kind == "complex" else torch.bfloat16,
+                torch.complex64,
+            )
+        self.images = min(len(v) for v, each, _ in self.arrays if each)
+        for (v, _, wide), dtype in zip(self.arrays, types, strict=True):
+            if (
+                v.dtype != dtype
+                or v.device != S.device
+                or v.is_neg()
+                or v.is_conj()
+                or (wide and (v.size(-1) != self.voxels or v.stride(-1) != 1))
+            ):
+                raise ValueError(
+                    "invalid signal or derivative buffer for generated kernel"
+                )
         self.words = [
             (memref(v), v.stride(0) * size * each, size * wide)
             for v, each, wide in self.arrays
@@ -556,16 +579,44 @@ class Between:
         """Between ``x``, the maps and the coils' changes behind them, and the images
         ``u`` from ``t`` on, ``(coils, images, *spatial)`` or, ``apart``, ``(images,
         coils, *spatial)``."""
+        if any(
+            v.dtype != torch.complex64
+            or v.device != self.S.device
+            or not v.is_contiguous()
+            or v.is_neg()
+            or v.is_conj()
+            for v in (x, u, self.S)
+        ):
+            raise ValueError("expected contiguous complex64 map and image buffers")
         x, u = x.view(-1), u.view(-1)  # in one piece: they are given by address
-        count = len(u) // (len(self.S) * self.voxels)
+        count, tail = divmod(len(u), len(self.S) * self.voxels)
+        if (
+            tail
+            or t < 0
+            or t + count > self.images
+            or len(x) < (self.maps + len(self.S)) * self.voxels
+        ):
+            raise ValueError("invalid map or image extent for generated kernel")
+        if x.is_cuda:
+            stream = torch.cuda.current_stream(x.device)
+            x.record_stream(stream)
+            u.record_stream(stream)
         ends = x.data_ptr(), u.data_ptr()
         calls = self.calls(t, count, gather, factor, apart, *ends)
         self.run([(fn, words) for fn, words, _ in calls])
+
+    def _record_stream(self, stream):
+        """Keep all cached addresses live on the consuming CUDA stream."""
+        self.S.record_stream(stream)
+        for v, _, _ in self.arrays:
+            v.record_stream(stream)
 
     def run(self, calls: list[tuple]) -> None:
         device = self.S.device
         here = device.type == "cpu" or torch.cuda.current_device() == device.index
         with contextlib.nullcontext() if here else torch.cuda.device(device):
+            if self.S.is_cuda:
+                self._record_stream(torch.cuda.current_stream(device))
             for fn, words in calls:
                 call(fn, *words, kind=device.type)
 
@@ -578,8 +629,10 @@ class Between:
         if fn is None:
             raise self.missing()
         weights = torch.tensor(density, dtype=torch.float32, device=self.S.device)
+        if weights.ndim != 1 or len(weights) > self.images:
+            raise ValueError("invalid density extent for generated kernel")
         count = self.maps * (self.maps + 1) // 2 + 1
-        out = torch.empty((count, self.voxels), device=self.S.device)
+        out = weights.new_empty((count, self.voxels))
         ends = *memref(weights), *memref(out)
         self.run([(fn, [*self.given(0, len(density)), *ends])])
         return out
