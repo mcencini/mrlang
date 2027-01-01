@@ -190,3 +190,152 @@ def test_side_stream_borrows_inputs_until_pulse_completion(monkeypatch):
     consumer.synchronize()
     assert consumer in events
     torch.testing.assert_close(result, expected)
+
+
+def _matrix_pulse(
+    b1, dt, gradient, positions, off_resonance, maps, start=None, T1=None, T2=None
+):
+    """Double CPU reference with no spinor trigonometry or custom derivatives."""
+    rf = GAMMA * (b1.mT @ maps)
+    z = GAMMA * (gradient @ positions.mT) + off_resonance
+    turns = 2 * torch.pi * dt.reshape(-1, 1, 1) * torch.stack((rf.real, rf.imag, z), -1)
+    if start is None:
+        pauli = torch.tensor(
+            [[[0, 1], [1, 0]], [[0, -1j], [1j, 0]], [[1, 0], [0, -1]]],
+            dtype=torch.complex128,
+        )
+        rotations = -0.5j * torch.einsum("spi,iab->spab", turns.cdouble(), pauli)
+        state = torch.eye(2, dtype=torch.complex128)
+        for turn in torch.linalg.matrix_exp(rotations):
+            state = turn @ state
+        return torch.view_as_real(state[:, 0]).flatten(1).mT
+    x, y, z = turns.unbind(-1)
+    zero = torch.zeros_like(x)
+    skew = torch.stack((zero, -z, y, z, zero, -x, -y, x, zero), -1).unflatten(
+        -1, (3, 3)
+    )
+    rest = start.new_tensor([0, 0, 1])
+    halves = torch.exp(-500 * dt[:, None, None] / torch.stack((T2, T2, T1), -1))
+    state = start
+    for turn, half in zip(torch.linalg.matrix_exp(skew), halves, strict=True):
+        before = rest + (state - rest) * half
+        state = rest + ((turn @ before[..., None])[..., 0] - rest) * half
+    return state.mT
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("spinor", [False, True])
+@pytest.mark.parametrize("large", [False, True])
+def test_generated_pulse_against_exponentials(monkeypatch, device, spinor, large):
+    from mrlang import _formula, _pulse
+
+    # Asymmetric points, multiple channels, two complete groups and a tail.
+    values = case(dtype=torch.float32, large=large)
+    values["b1"] = values["b1"][:, :11]
+    values["gradient"] = values["gradient"][:11]
+    values["dt"] = torch.linspace(DT, 1.3 * DT, 11) if spinor else torch.tensor(DT)
+    if not spinor:
+        values.update(
+            start=values["positions"].roll(2, 0),
+            T1=torch.linspace(0.5, 40, POINTS),
+            T2=torch.linspace(0.2, 20, POINTS),
+        )
+    values["b1"][:, 0] = 0
+    values["gradient"][0] = 0
+    values["off_resonance"][0] = 0
+    values["off_resonance"][1] = 1e-8
+    probe = torch.randn(
+        4 if spinor else 3, POINTS, generator=torch.Generator().manual_seed(151)
+    )
+
+    def apply(f, inputs):
+        for v in inputs.values():
+            v.requires_grad_()
+        out = f(**inputs)
+        return out.detach(), *torch.autograd.grad(
+            out, tuple(inputs.values()), probe.to(out)
+        )
+
+    inputs = {
+        k: v.cdouble() if v.is_complex() else v.double() for k, v in values.items()
+    }
+    # A single shared dwell collects terms with potentially opposite signs.
+    # Take independent derivatives first to bound cancellation in their sum.
+    inputs["dt"] = inputs["dt"].expand(11).clone()
+    reference = apply(_matrix_pulse, inputs)
+    calls = []
+    run = _formula.Formula._run
+
+    def count(self, what, first, contrasts, *args, **kwargs):
+        calls.append((what, self.unknowns))
+        return run(self, what, first, contrasts, *args, **kwargs)
+
+    def alternative(**kwargs):
+        return _pulse._played(
+            **({"start": None, "T1": None, "T2": None} | kwargs), generated=True
+        )
+
+    monkeypatch.setattr(
+        _pulse, "_launch", lambda *a, **kw: pytest.fail("handwritten pulse")
+    )
+    monkeypatch.setattr(_formula.Formula, "_run", count)
+    got = apply(alternative, {k: v.to(device) for k, v in values.items()})
+    assert [what for what, _ in calls] == [_formula.SIGNAL] * 3 + [_formula.ADJOINT] * 3
+    assert len({width for _, width in calls}) == 2
+    for name, x, y in zip(["state", *values], got, reference, strict=True):
+        assert x.device.type == device
+        bound = 1e-4 * y.norm()
+        if name == "dt" and not spinor:
+            bound = 1e-5 * y.abs().sum()
+            y = y.sum()
+        assert x.shape == y.shape
+        error = (x.cpu().to(y) - y).norm()
+        assert error <= bound + 2e-6, (name, error, y.norm(), bound)
+
+
+def test_generated_pulse_guards_and_empty(monkeypatch):
+    from mrlang import _formula, _pulse
+
+    def play(b1):
+        return _pulse._played(
+            b1, DT, None, None, None, None, None, None, None, generated=True
+        )
+
+    with pytest.raises(TypeError, match="FP32"):
+        play(torch.zeros(5, dtype=torch.complex128))
+    torch.testing.assert_close(
+        play(torch.empty(0)), torch.tensor([[1.0], [0.0], [0.0], [0.0]])
+    )
+    monkeypatch.setattr(_formula, "_most", lambda *_: 1)
+    with pytest.raises(NotImplementedError, match="register"):
+        play(torch.zeros(5))
+
+
+def test_generated_group_carry_does_not_save_expanded_controls():
+    from mrlang import _formula
+
+    def step(state, fixed, row):
+        return state * fixed + row
+
+    initial = torch.ones(2, 17, requires_grad=True)
+    fixed = torch.linspace(0.1, 0.9, 17).reshape(1, 17).requires_grad_()
+    rows = torch.linspace(-1, 1, 9).reshape(9, 1).requires_grad_()
+    saved = []
+
+    def pack(t):
+        saved.append(t.shape)
+        return t
+
+    with torch.autograd.graph.saved_tensors_hooks(pack, lambda t: t):
+        out = _formula.recurrence(step, initial, fixed, rows, group=3)
+    assert saved == [(2, 17), (1, 17), (3, 1)] * 3
+
+    ref = initial
+    for row in rows:
+        ref = step(ref, fixed, row)
+
+    def gradients(y):
+        return torch.autograd.grad(y.square().sum(), (initial, fixed, rows))
+
+    torch.testing.assert_close(out, ref)
+    torch.testing.assert_close(gradients(out), gradients(ref))

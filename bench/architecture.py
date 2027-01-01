@@ -5,7 +5,9 @@ import json
 import resource
 import statistics
 import time
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
+from unittest.mock import patch
 
 import mrlang as mr
 import torch
@@ -59,6 +61,61 @@ def operator(shape, given, to):
     return mr.Diagonal(to(given), (8, *shape)) @ E
 
 
+def _setup_peaks(report):
+    for name, value in (
+        ("setup_peak_bytes", torch.cuda.max_memory_allocated()),
+        ("setup_reserved_peak_bytes", torch.cuda.max_memory_reserved()),
+    ):
+        report[name] = max(report.get(name, 0), value)
+
+
+@contextmanager
+def _tuning_peaks(report):
+    """Preserve the absolute high-water marks before each per-trial reset.
+
+    This benchmark owns one process and device. The tuner synchronizes before
+    resetting, outside its solve timer. Keep the resets and their semantics.
+    """
+    reset = torch.cuda.reset_peak_memory_stats
+
+    def observe(*args, **kwargs):
+        _setup_peaks(report)
+        return reset(*args, **kwargs)
+
+    with patch.object(torch.cuda, "reset_peak_memory_stats", observe):
+        yield
+
+
+@contextmanager
+def _cg_parts(report):
+    """Observe the two counter reads already made by _cg_on_card.
+
+    The first clears stale counts. The last supplies the maximum iteration
+    count (#961), which alone cannot tell how much work all slabs took.
+    """
+    from mrlang import _native
+
+    read = _native.solves
+    counts = []
+
+    def observe(like):
+        result = read(like)
+        counts.append(result[0])
+        return result
+
+    with patch.object(_native, "solves", observe):
+        yield
+    if counts:
+        work = report["solves"][-1]
+        if (
+            len(counts) != 2
+            or work["method"] != "cg"
+            or counts[-1].most != work["iterations"]
+        ):
+            raise RuntimeError("native CG counts do not match the measured solve")
+        work["cg_parts"] = counts[-1]._asdict()
+
+
 def solver(case, shape, device, pattern, report):
     flat, volume = (256, 256) if len(shape) == 3 else shape, (
         shape if len(shape) == 3 else (1, *shape)
@@ -72,15 +129,25 @@ def solver(case, shape, device, pattern, report):
     data += 0.02 * data.abs().square().mean().sqrt() * noise
     options = dict(damp=0.1, tol=1e-4, iters=400)
     plan = None
+    report.update(options=options, solves=[])
     if case == "timed":
-        plan = mr.tune_least_squares(op, data, allow_normal=True, **options)
+        with _tuning_peaks(report) if data.is_cuda else nullcontext():
+            plan = mr.tune_least_squares(op, data, allow_normal=True, **options)
         report.update(
             tuning_ms=plan.tuning_ns / 1e6,
+            selected=plan.method,
+            selected_check=plan.check,
+            baseline=plan.baseline.method,
+            break_even=plan.break_even(),
             trials=[
                 dict(
                     method=t.method,
                     check=t.check,
                     median_ns=t.median_ns,
+                    times_ns=t.times_ns,
+                    iterations=t.iterations,
+                    relative_residuals=t.relative_residuals,
+                    added_peak_bytes=t.peak_bytes,
                     refused=t.rejection,
                 )
                 for t in plan.trials
@@ -95,25 +162,17 @@ def solver(case, shape, device, pattern, report):
                 op, data, method=case, allow_normal=case == "auto", **options
             )
         )
-        if (
-            not result.converged
-            or case not in ("timed", "auto")
-            and case != result.method
-        ):
+        expected = plan.method if plan is not None else case
+        if expected != "auto" and expected != result.method:
+            raise RuntimeError(f"locked {expected} returned {result.method}")
+        if not result.converged:
             raise RuntimeError(result.reason)
-        report.update(
-            {
-                k: getattr(result, k)
-                for k in (
-                    "method",
-                    "iterations",
-                    "forward_calls",
-                    "adjoint_calls",
-                    "state_bytes",
-                    "converged",
-                )
-            }
-        )
+        # Iterations can vary across replays. Preserve the final summary
+        # and a one-to-one history alongside times_ms and the memory peaks.
+        work = result._asdict()
+        del work["x"]
+        report["solves"].append(work)
+        report.update(work)
         return result.x
 
     def check(y):
@@ -336,21 +395,21 @@ def main():
         )
         if card:
             torch.cuda.synchronize()
-            report.update(
-                setup_peak_bytes=torch.cuda.max_memory_allocated(),
-                device_name=torch.cuda.get_device_name(),
-            )
+            _setup_peaks(report)
+            report.update(device_name=torch.cuda.get_device_name())
         report.update(setup_ms=1000 * (time.perf_counter() - begin))
         for i in range(args.repeat + 1):
             if card:
                 torch.cuda.synchronize()
                 torch.cuda.reset_peak_memory_stats()
                 before = torch.cuda.memory_allocated()
-            start = time.perf_counter()
-            out = run()
-            if card:
-                torch.cuda.synchronize()
-            timings.append(1000 * (time.perf_counter() - start))
+            measure_cg = card and args.case in METHODS
+            with _cg_parts(report) if measure_cg else nullcontext():
+                start = time.perf_counter()
+                out = run()
+                if card:
+                    torch.cuda.synchronize()
+                timings.append(1000 * (time.perf_counter() - start))
             if card:
                 allocated.append(torch.cuda.max_memory_allocated())
                 peaks.append(torch.cuda.max_memory_allocated() - before)
