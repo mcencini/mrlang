@@ -260,8 +260,7 @@ def outputs(fixed: tuple) -> tuple:
     sample, in the place of a column for each.  Others as they are, and whether
     they are projected."""
     factors = fixed[4]
-    kept = factors.__dict__.setdefault("_mrlang_outputs", [])
-    if not kept:
+    if "_mrlang_outputs" not in factors.__dict__:
         used = (factors != 0).any(-1).cpu()
         to = used.int().argmax(1)
         filled = torch.cummax(to, 0).values  # samples that go nowhere add zero
@@ -269,16 +268,26 @@ def outputs(fixed: tuple) -> tuple:
             (used.sum(1) <= 1).all() and (filled[used.any(1)] == to[used.any(1)]).all()
         )
         if alone and bool(used.any(0).all()):
-            ints = fixed[2].clone()
-            ints[:, 2] = filled.to(ints)
-            each = torch.arange(len(filled), device=factors.device)
-            own = factors[each, filled.to(factors.device)][:, None].contiguous()
-            kept.append(((*fixed[:2], ints, fixed[3], own), False))
+            # These become native destination indices. Keep versioned
+            # copies even in inference mode, without waiting on the device
+            # to repeat the range check on subsequent uses.
+            with torch.inference_mode(False), torch.no_grad():
+                ints = fixed[2].clone()
+                ints[:, 2] = filled.to(ints)
+                each = torch.arange(len(filled), device=factors.device)
+                own = factors[each, filled.to(factors.device)][:, None].contiguous()
+            compact = (*fixed[:2], ints, fixed[3], own)
+            factors._mrlang_outputs = compact, ints._version, own._version
         else:
-            # Remember eligibility without keeping a tuple containing factors on
-            # factors itself. Temporary projections must be released promptly.
-            kept.append(None)
-    return (fixed, True) if kept[0] is None else kept[0]
+            # Never keep a tuple containing factors on factors itself.
+            factors._mrlang_outputs = None
+    cached = factors._mrlang_outputs
+    if cached is None:
+        return fixed, True
+    compact, indices, values = cached
+    if compact[2]._version != indices or compact[4]._version != values:
+        raise ValueError("invalid EPG compact sample cache")
+    return compact, False
 
 
 def simulated(
@@ -322,7 +331,7 @@ def simulated(
             lo, hi = torch.aminmax(fixed[2][:, 2])
             if int(lo) < 0 or int(hi) >= signal.shape[0]:
                 raise ValueError("invalid EPG repeat output index")
-        _separate(checked, (fixed[2], fixed[4], rotations, profile))
+    _separate(checked, (fixed[2], fixed[4], rotations, profile), device)
     if device.type == "cuda" and fixed[4].shape[1] > COEFFICIENTS:
         return False
     keep.append(None if amplitude is None else amplitude.resolve_conj().contiguous())
