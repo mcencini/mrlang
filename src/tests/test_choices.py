@@ -11,10 +11,9 @@ import subprocess
 import sys
 import types
 
+import mrlang as mr
 import pytest
 import torch
-
-import mrlang as mr
 from mrlang import (
     _apply,
     _choices,
