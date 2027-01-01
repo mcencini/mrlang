@@ -114,7 +114,11 @@ def test_lower_a_cached_limit_even_below_a_single_slab(monkeypatch):
         assert not limit.passed(32, CPU)
 
 
-def test_cartesian_basis_below_minimum_rechecks_retained_launch(monkeypatch):
+@pytest.mark.parametrize("device", ["cpu"] + ["cuda"] * torch.cuda.is_available())
+@pytest.mark.parametrize("role", ["forward", "adjoint", "normal"])
+def test_cartesian_basis_below_minimum_rechecks_retained_launch(
+    monkeypatch, role, device
+):
     # Isolate the passes from optional whole-product kernels and timing.
     from mrlang import _choices
 
@@ -125,13 +129,58 @@ def test_cartesian_basis_below_minimum_rechecks_retained_launch(monkeypatch):
     basis = torch.randn(3, 7, dtype=torch.complex64, generator=g)
     maps = torch.randn(6, *shape, dtype=torch.complex64, generator=g)
     mask = (torch.rand(7, *shape, generator=g) < 0.4).float()
-    normal = mr.Sense(maps, mask=mask, basis=basis).N
-    x = torch.randn(normal.ishape, dtype=torch.complex64, generator=g)
-    want = normal(x)
-    passes = normal._kept.get(("composed", CPU))
+    encoding = mr.Sense(maps.to(device), mask=mask.to(device), basis=basis.to(device))
+    op = {"forward": encoding, "adjoint": encoding.H, "normal": encoding.N}[role]
+    x = torch.randn(op.ishape, dtype=torch.complex64, generator=g)
+    dims = (-2, -1)
+
+    def centred(fn, z):
+        return torch.fft.fftshift(
+            fn(torch.fft.ifftshift(z, dims), dim=dims, norm="ortho"), dims
+        )
+
+    # Independent coil, basis and Fourier products, always in CPU complex128.
+    want = x.cdouble()
+    if role != "adjoint":
+        frames = torch.einsum("cf,cyx->fyx", basis.cdouble(), want)
+        want = centred(torch.fft.fft2, maps[:, None] * frames) * mask
+    if role != "forward":
+        images = centred(torch.fft.ifft2, want * mask)
+        frames = (images * maps[:, None].conj()).sum(0)
+        want = torch.einsum("cf,fyx->cyx", basis.cdouble().conj(), frames)
+    x = x.to(device)
+
+    def run():
+        if x.is_cuda:
+            torch.cuda.synchronize()
+            torch.cuda.reset_peak_memory_stats()
+            base = torch.cuda.memory_allocated()
+        result = op(x)
+        if x.is_cuda:
+            torch.cuda.synchronize()
+            print(
+                role,
+                "PyTorch peak above baseline including result",
+                torch.cuda.max_memory_allocated() - base,
+                "result bytes",
+                result.nbytes,
+            )
+        assert (result.cpu().cdouble() - want).norm() < 2e-5 * want.norm()
+
+    run()
+    passes = op._kept.get(("composed", x.device))
     if passes is None:
-        pytest.skip("needs native CPU line passes")
-    assert passes.work > 0
-    with mr.memory(budget=1), pytest.raises(_stream.WorkspaceError, match="1 bytes"):
-        normal(x)
-    torch.testing.assert_close(normal(x), want, rtol=2e-5, atol=1e-4)
+        pytest.skip("needs native line passes")
+    # An alternative with zero scratch also meets this limit. Do not treat
+    # allocator rounding or the returned image as proof of scratch use.
+    for left in (1, max(1, 8 * passes.work // 16)):
+        with mr.memory(budget=left):
+            try:
+                run()
+            except _stream.WorkspaceError as err:
+                assert "bytes" in str(err)
+                print(role, err)
+            else:
+                selected = op._kept.get(("composed", x.device))
+                assert selected is not None and 8 * selected.work <= left
+    run()
