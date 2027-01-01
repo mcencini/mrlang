@@ -433,7 +433,8 @@ class Program:
                 self._through(op, x, y, "runs a few places at a time")
                 return
         apart = _apply._parts(op, self.device, self.pool.dtype) is not None
-        split = None if apart else _stream.find_split(op)
+        whole = apart or op.__dict__.get("_whole")
+        split = None if whole else _stream.find_split(op)
         if split is not None:  # passes hold little by themselves, as outside a solver
             passes = _composed.chosen(op, self.device, self.pool.dtype)
             if passes is not None:

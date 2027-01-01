@@ -681,7 +681,7 @@ def test_real_images_are_turned_on_a_card_as_complex_ones_are(
     """ADMM took twice as long for an image known to be real (A40, 192^3, 60 ms for 32):
     the constraint hid the encoding from the plan, whose kernel then turned the maps in
     every product.  Here the plan of a card with the kernels of a processor."""
-    from mrlang import _places, _solvers
+    from mrlang import _composed, _places, _solvers
 
     g = torch.Generator().manual_seed(3)
     shape = 24, 28, 32
@@ -737,7 +737,20 @@ def test_real_images_are_turned_on_a_card_as_complex_ones_are(
     monkeypatch.setattr(_places, "plan", lambda *_, **__: None)
     monkeypatch.setattr(_solvers, "PAIRED", ("cpu",))
     monkeypatch.setattr(_solvers, "_in_pairs", seen)
+    solve()
+    for found in orders, pairs, volumes:
+        found.clear()
+    tried, taken = [], _composed._taken
+
+    def trial(op, *given):
+        tried.append(op)
+        return taken(op, *given)
+
+    monkeypatch.setattr(_composed, "_taken", trial)
     got = solve()
+    # The turned operator is new in each solve: a trial of its ways made FISTA take ten
+    # times as long (A40, 192^3).
+    assert not any(isinstance(f, mr.RealPart) for op in tried for f in op._factors())
     assert orders == [(2, 0, 1), None]  # turned once
     assert volumes == [shape] * known
     if solver == "admm":
