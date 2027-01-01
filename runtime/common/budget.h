@@ -43,6 +43,16 @@ inline int64_t allowed(int64_t free, int64_t own, double headroom, int64_t asked
   return asked < 0 ? room : std::min(room, asked);
 }
 
+/// Keep the entire expanded bank only where no smaller slab was
+/// requested, and within both the fixed cap and one eighth of available
+/// memory. Other plans can generate weights where they are read. Check
+/// by division so the full byte count need never be representable.
+template <class Available>
+bool whole_maps(int64_t coils, int64_t one, int64_t slab, int64_t cap, Available available) {
+  return coils > 0 && one > 0 && (slab < 0 || slab >= coils) &&
+         one <= cap / coils && one <= available() / 8 / coils;
+}
+
 /// An otherwise dead pure artifact may bridge an edit if there is room
 /// for it beside the next call (including replacing it on a miss). Compare
 /// byte traffic: the cost of checking every input against the expected

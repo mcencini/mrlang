@@ -333,9 +333,9 @@ def _whole(coils: int, one: int, device) -> bool:
     """Whether maps kept as kernels, of ``one`` bytes a coil, may be made for all
     coils at once: few bytes, and nobody asked for fewer coils at a time."""
     slab = _stream._SETTINGS.get().slab
-    if slab is not None and slab < coils:
-        return False
-    return coils * one <= min(WHOLE_MAPS, _stream.available(device) // 8)
+    return _call.extension().whole_maps(
+        coils, one, -1 if slab is None else slab, WHOLE_MAPS, _stream.available, device
+    )
 
 
 def _expanded(f, device, held: list, adjoint: bool) -> list[list[int]] | None:

@@ -1862,6 +1862,36 @@ def test_weights_told_anew_may_lie_anywhere(sums, each, mixed, library, monkeypa
             assert (got - want).abs().max() < 2e-5 * want.abs().max(), (name, order)
 
 
+def test_native_ramp_dependencies():
+    """A stationary row can have a nonzero tangent, and the reverse
+    gathers into the original slots even when a row was an identity."""
+    from mrlang._call import extension
+
+    select = extension().active_ramps
+    shape, axes = (3, 1, 8), (0, 1, 2, 0, 2, 0)
+    # No restriction on the sequence of axes. Along x, the two
+    # coefficients multiply y and z. Along z they multiply x and y.
+    rows = (0, 0, 0, 7, 0, 5, 0.25, 0, 0, 0, 0.125, 0, 0.5, 0, 0, 0, 0, -2)
+    rates = (0, 0.25, 0) + (0,) * 15
+    assert select(shape, axes, rows, (), False, 0.5) == (4, 5)
+    assert select(shape, axes, rows, rates, False, 0.5) == (0, 4, 5)
+    assert select(shape, axes, rows, (), True, 0.5) == (0, 2, 3, 4, 5)
+    assert select((1, 1, 1), axes, rows, rates, True, 0.5) == ()
+    # Boundaries count as still. Even one representable step above
+    # that threshold must keep the original position in the sequence.
+    above = math.nextafter(0.125, math.inf)
+    changed = (*rows[:10], above, *rows[11:])
+    assert select(shape, axes, changed, (), False, 0.5) == (3, 4, 5)
+    for indices, values, tangents in [
+        (axes, rows[1:], ()),
+        (axes, rows, rates[:-1]),
+        ((3, *axes[1:]), rows, ()),
+        ((-1, *axes[1:]), rows, ()),
+    ]:
+        with pytest.raises(RuntimeError, match="affine ramp"):
+            select(shape, indices, values, tangents, False, 0.5)
+
+
 @pytest.mark.parametrize("seed", range(16))
 @pytest.mark.parametrize("what", range(4))
 def test_a_volume_or_two_through_shears(what, seed, library, monkeypatch):

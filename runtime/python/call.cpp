@@ -39,6 +39,17 @@ bool probe_flag(PyObject *probe) {
   return value && PyObject_IsTrue(value.get()) > 0;
 }
 
+PyObject *whole_maps(int64_t coils, int64_t one, int64_t slab, int64_t cap,
+                     PyObject *available, PyObject *device) {
+  if (PyErr_Occurred())
+    return nullptr;
+  const bool whole = mrlang::budget::whole_maps(coils, one, slab, cap, [&]() -> int64_t {
+    Ref room(PyObject_CallFunctionObjArgs(available, device, nullptr));
+    return room ? From<int64_t>::get(room.get()) : 0;
+  });
+  return PyErr_Occurred() ? nullptr : object(whole);
+}
+
 PyObject *bind_family(bool enabled, PyObject *flat, bool plain, bool card, PyObject *several,
                       PyObject *frames) {
   if (PyErr_Occurred())
@@ -1087,6 +1098,7 @@ PyMethodDef functions[] = {
     answers<mrlang::cost::segments_in_cache>("segments_in_cache", "segments_in_cache(segments, "
                                                                   "points, budget, card)"),
     answers<mrlang::arrange::item_orders>("item_orders", "Candidate permutations for items"),
+    answers<mrlang::arrange::active_ramps>("active_ramps", "Active affine Fourier ramps in order"),
     python<volume_order>("volume_order", "volume_order(rank, axes, automatic, probe): first "
                                         "independent plane order and binding"),
     answers<mrlang::arrange::volume_orders>("volume_orders", "volume_orders(rank, axes, automatic): "
@@ -1142,6 +1154,7 @@ PyMethodDef functions[] = {
     python<uncertainty_plan>("uncertainty_plan", "cost of pullbacks and streamed moments"),
     answers<mrlang::budget::probe_width>("probe_width", "bounded concurrent probe directions"),
     answers<mrlang::budget::draw_parts>("draw_parts", "indexed sources under one draw budget"),
+    python<whole_maps>("whole_maps", "Whether to keep all expanded coil maps for a product"),
     answers<mrlang::budget::allowed>("allowed", "allowed(free, own, headroom, asked or -1): bytes"),
     answers<mrlang::budget::retain>("retain", "retain(room, workspace, bytes, inspect, work, "
                                             "hits, attempts): keep a reusable artifact"),

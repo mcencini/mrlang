@@ -427,3 +427,79 @@ def test_places_as_one_number_go_with_every_encoding(sets, axes, weighted):
     want = A[False].N(x)
     assert (A[True].N(x) - want).norm() < 2e-6 * want.norm()
     assert (A[True].H(A[True](x)) - want).norm() < 2e-5 * want.norm()
+
+
+def test_expanded_map_admission(monkeypatch):
+    """Probe the real factor lowering on both sides of the byte boundary.
+    A smaller slab or map cap must not ask about device room at all."""
+    from mrlang import _composed, _stream
+
+    g = torch.Generator().manual_seed(203)
+    grid = (7, 11)
+    coils = 3
+    kernels = torch.randn(coils, 3, 5, dtype=torch.complex64, generator=g)
+    scale = torch.rand(grid, generator=g)
+    one = 8 * math.prod(grid)
+    full = coils * one
+    with torch.device("meta"):
+        assert mr.CoilKernels(kernels, grid)._inflated_bytes == one
+
+    for slab, cap, room, whole in [
+        (None, full, 8 * full, True),
+        (coils, full + 1, 8 * full - 1, False),
+        (None, full - 1, None, False),
+        (coils - 1, full, None, False),
+    ]:
+        C = mr.CoilKernels(kernels, grid, scale=scale)
+        monkeypatch.setattr(_composed, "WHOLE_MAPS", cap)
+        monkeypatch.setattr(
+            _stream,
+            "available",
+            lambda device, n=room: (
+                n if n is not None else pytest.fail("unexpected device query")
+            ),
+        )
+        with mr.memory(slab=slab):
+            records = _composed._records(C, torch.device("cpu"), [])
+        assert (C._bank.made is not None) == whole
+        assert any(row[2] & _composed.EXPANDED for row in records) != whole
+
+
+def test_map_admission_cannot_wrap():
+    from mrlang._call import extension
+
+    most = 2**63 - 1
+    assert not extension().whole_maps(2**32, 2**32, -1, most, lambda _: most, None)
+
+    def unavailable(_):
+        raise RuntimeError("budget unavailable")
+
+    with pytest.raises(RuntimeError, match="budget unavailable"):
+        extension().whole_maps(1, 1, -1, most, unavailable, None)
+
+
+def test_native_map_choice_matches_padded_spectrum(monkeypatch):
+    from mrlang import _composed, _runtime
+
+    if _runtime.cpu_lines() is None:
+        pytest.skip("requires the CPU passes")
+    g = torch.Generator().manual_seed(203)
+    grid = (7, 11)
+    kernels = torch.randn(3, 3, 5, dtype=torch.complex64, generator=g)
+    scale = torch.rand(grid, generator=g)
+    x = torch.randn(grid, dtype=torch.complex64, generator=g)
+    padded = torch.zeros(3, *grid, dtype=torch.complex128)
+    padded[:, 2:5, 3:8] = kernels
+    axes = (1, 2)
+    padded = torch.fft.ifftshift(padded, dim=axes)
+    maps = torch.fft.fftshift(torch.fft.ifftn(padded, dim=axes, norm="ortho"), dim=axes)
+    want = torch.fft.fftn(maps * scale * x, dim=axes, norm="ortho")
+    for whole in (False, True):
+        monkeypatch.setattr(_composed, "WHOLE_MAPS", (1 << 20) if whole else 0)
+        C = mr.CoilKernels(kernels, grid, scale=scale)
+        F = mr.FFT(C.oshape, axes=axes, centred=False)
+        plan = _composed.composed(F @ C, x.device)
+        assert not isinstance(plan, str), plan
+        got = plan._apply_native(x)
+        assert (C._bank.made is not None) == whole
+        torch.testing.assert_close(got.to(want), want, rtol=2e-5, atol=2e-6)
