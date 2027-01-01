@@ -163,8 +163,8 @@ def _terms(op: LinearOperator) -> list[tuple]:
 
 
 def _few_of(op: LinearOperator, device, sure: bool) -> Callable | None:
-    """``few(axis, size, most)`` of a product as passes, of a sum of such, or of one for each
-    image of a series."""
+    """``few(axis, size, most)`` of a product as passes, of a sum of such, or of one
+    for each image of a series."""
     series = type(op) is _Block and (op.iaxis, op.oaxis) == (0, 0)
     if terms := op.terms if series and op.inew and op.onew else _terms(op):
         each = [_few_of(term, device, sure) for _, term in terms]

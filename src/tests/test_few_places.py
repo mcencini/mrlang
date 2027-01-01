@@ -331,7 +331,10 @@ def _sum_or_frames(kind, shape=(10, 12, 14), coils=3, frames=4, kernels=False):
     g = torch.Generator().manual_seed(3)
     image = (frames, *shape) if kind == "frames" else shape
     if kind == "series":
-        terms = [(1.0, _sum_or_frames("one", shape, n)[0]) for n in (2, 3, 4, 3)]
+        terms = [
+            (1.0, _sum_or_frames("one", shape, n, kernels=kernels)[0])
+            for n in (2, 3, 4, 3)
+        ]
         return _Block(terms, 0, 0, True, True), _complex((4, *shape), g)
     full = (coils, *image)
     if kernels:
