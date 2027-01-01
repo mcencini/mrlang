@@ -32,6 +32,67 @@
 
 namespace {
 
+bool probe_flag(PyObject *probe) {
+  if (PyErr_Occurred())
+    return false;
+  Ref value(PyObject_CallNoArgs(probe));
+  return value && PyObject_IsTrue(value.get()) > 0;
+}
+
+PyObject *bind_family(bool enabled, PyObject *flat, bool plain, bool card, PyObject *several,
+                      PyObject *frames) {
+  if (PyErr_Occurred())
+    return nullptr;
+  Ref places = Ref::borrowed(flat), items(none());
+  const bool first = arrange::frames_first(enabled, flat != Py_None, plain, card, [&] {
+    places = Ref(PyObject_CallNoArgs(several));
+    return places.get() != Py_None;
+  });
+  if (first && places)
+    items = Ref(PyObject_CallNoArgs(frames));
+  if (!places || !items)
+    return nullptr;
+  return tuple(std::move(places), std::move(items)).release();
+}
+
+PyObject *direct_parts(bool frames, int64_t width, bool nested, bool card, bool admm,
+                       PyObject *flat) {
+  const bool direct = arrange::direct_parts(frames, width, nested, card, admm,
+                                            [&] { return probe_flag(flat); });
+  return PyErr_Occurred() ? nullptr : object(direct);
+}
+
+PyObject *bind_frames(arrange::Shape image, std::vector<int> seen, std::vector<int> axes,
+                      int64_t count, bool card, int64_t asked, bool sure, double vectors,
+                      PyObject *plain, PyObject *summed, PyObject *probe, PyObject *bind) {
+  if (PyErr_Occurred())
+    return nullptr;
+  Ref candidate, result;
+  const bool accepted = arrange::select_frames(
+      image, seen, axes, count, card, asked, sure, vectors, [&] { return probe_flag(plain); },
+      [&] { return probe_flag(summed); },
+      [&](const auto &order, bool certain) {
+        if (PyErr_Occurred())
+          return true;
+        Ref perm(object(order)), flag(object(certain));
+        if (perm && flag)
+          candidate = Ref(PyObject_CallFunctionObjArgs(probe, perm.get(), flag.get(), nullptr));
+        return candidate.get() != Py_None;
+      },
+      [&](bool general, double most) {
+        if (PyErr_Occurred())
+          return true; // do not run fallback after an exception
+        Ref size(object(most));
+        if (size)
+          result = Ref(PyObject_CallFunctionObjArgs(bind, general ? candidate.get() : Py_None,
+                                                    size.get(), nullptr));
+        return result.get() != Py_None;
+      });
+  if (PyErr_Occurred())
+    return nullptr;
+  return accepted ? result.release() : none();
+}
+
 /// Native code may throw (e.g. allocating host workspace). Restore the GIL
 /// before unwinding Python references or calling the stream cleanup.
 struct Unlocked {
@@ -1034,6 +1095,9 @@ PyMethodDef functions[] = {
                                         "independent plane order and binding"),
     answers<mrlang::arrange::volume_orders>("volume_orders", "volume_orders(rank, axes, automatic): "
                                                             "candidate plane permutations"),
+    python<bind_family>("bind_family", "Bind a summed layout and decide when to try frames"),
+    python<bind_frames>("bind_frames", "Select and bind an independent axis or original frames"),
+    python<direct_parts>("direct_parts", "Whether a solver should run directly over the parts"),
     python<bind_places>("bind_places", "bind_places(products, priors, terms, solve, asked, order, "
                                        "bind): select the first legal bindable layout"),
     python<arrange_places>("places", "places(products, priors, terms, solve, asked, order): which of "

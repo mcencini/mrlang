@@ -168,17 +168,19 @@ def plan(
     inner, real, weight = _layout.about_image(normal)
     card = device.type == "cuda"
     flat = _layout._flat(inner)
-    if flat is None and card:  # a sum goes by the rule of its factors on a processor
-        flat = _layout.several(inner)
-    # The general passes of a processor go by places too, by a rule of the factors.
     plain = type(flat) is _layout.Flat
-    if items and (flat is None or (plain and not card)):
-        how = device, applications, vectors, terms, plain
-        few = _items.plan(normal, priors, b, *how)
-        if few is not None or flat is None:
-            return few
-    if flat is None:
-        return None
+    flat, few = extension().bind_family(
+        items,
+        flat,
+        plain,
+        card,
+        lambda: _layout.several(inner),
+        lambda: _items.plan(
+            normal, priors, b, device, applications, vectors, terms, plain
+        ),
+    )
+    if few is not None or flat is None:
+        return few
     here = card and b.device == device
     folds = here and flat.kernels is None and flat.maps.device == device
     folds = folds and _layout.folded(normal, device)
