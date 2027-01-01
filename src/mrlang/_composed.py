@@ -14,6 +14,7 @@ import math
 import os
 import types
 import weakref
+from collections.abc import Sequence
 from itertools import pairwise
 
 import torch
@@ -608,7 +609,7 @@ def _entries(lib):
     if hasattr(lib, "mrlang_lines_any_few"):
         lib.mrlang_lines_any_few.argtypes = [place, *[count] * 3, *[place] * 2]
         lib.mrlang_lines_any_few.restype = place
-        lib.mrlang_lines_any_at.argtypes = [place, count]
+        lib.mrlang_lines_any_at.argtypes = [place, count, place, count]
     if hasattr(lib, "mrlang_lines_any_rest"):
         lib.mrlang_lines_any_rest.argtypes = [place]
         lib.mrlang_lines_any_rest.restype = None
@@ -825,8 +826,11 @@ class Few(Composed):
         self._refilled = True  # what is found out about it holds for these places alone
         self.parts, self.passes, self.work, self.launches, self.moved = passes[1:]
 
-    def at(self, first: int) -> Few:
-        self._lib.mrlang_lines_any_at(self._passes.at, first)
+    def at(self, first: int, others: Sequence[Few] = ()) -> Few:
+        """``others``: of the same places already, whose weights are read and not packed
+        again where they are those of these passes too.  They outlive this one."""
+        there = (ctypes.c_void_p * len(others))(*(o._passes.at for o in others))
+        self._lib.mrlang_lines_any_at(self._passes.at, first, there, len(others))
         self._first = first
         if (back := self._kept.get("H")) is not None:
             back.at(first)

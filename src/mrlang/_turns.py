@@ -15,7 +15,7 @@ import dataclasses
 import torch
 
 from . import _stream, _tape
-from ._autograd import live
+from ._autograd import live, tracked
 from ._linop import LinearOperator
 
 
@@ -144,9 +144,12 @@ def _described(
 
 
 def learns(block, normal, *arrays) -> bool:
-    """Whether a gradient is wanted of what a block does."""
+    """Whether a gradient is wanted of what a block, or several in turn, does.  A weight
+    may be any tensor, such as what a network says, and no parameter of the block."""
+    from ._blocks import given  # made on top of this
+
     return torch.is_grad_enabled() and (
-        any(p.requires_grad for p in block.parameters())
+        any(map(tracked, given(block)))
         or any(t is not None and t.requires_grad for t in arrays)
         or not isinstance(normal, LinearOperator)
         or live(normal)

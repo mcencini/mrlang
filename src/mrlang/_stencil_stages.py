@@ -20,6 +20,7 @@ from ._stencil_plan import (
     _slab,
     _walk_schedule,
     _walks,
+    launched,
 )
 from ._stencil_response import Pointwise, read
 from ._stencil_steps import _integer, _window
@@ -293,7 +294,8 @@ class StagePlan:
     scalar_out: bool
 
     def __call__(self, x, *, weights=None):
-        weights = self.weights if weights is None else tuple(weights)
+        own = weights is None
+        weights = self.weights if own else tuple(weights)
         if (
             x.device != self.weights[0].device
             or x.layout != torch.strided
@@ -319,10 +321,19 @@ class StagePlan:
             raise ValueError("stage plan exceeds memory slab")
         if c.peak_bytes > _stream.budget(x.device):
             raise MemoryError("stage plan exceeds remaining budget")
-        if c.representation == "walk":
-            grid = tuple(x.shape[1:])
-            specs = [_spec(s, grid, x.dtype, x.device.type) for s in self.stages]
-            x = _walks(x, specs, weights, c)
+        grid, kind = tuple(x.shape[1:]), x.device.type
+
+        def steps():
+            return [_spec(s, grid, x.dtype, kind) for s in self.stages], weights
+
+        # Weights given with the call are not the plan's to keep.
+        y = launched(self, x, weights, steps) if own and c.parts == 1 else None
+        if y is not None:
+            x = y
+            if self.reduction == "energy":
+                return _energy(x)
+        elif c.representation == "walk":
+            x = _walks(x, *steps(), c)
             if self.reduction == "energy":
                 return _energy(x)
         elif c.parts == 1:

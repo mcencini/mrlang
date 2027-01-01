@@ -23,7 +23,7 @@ import torch
 
 from . import _items, _layout, _places, _stream, _turns
 from ._autograd import Once, constant, live, transposing
-from ._blocks import ADMMBlock, FISTABlock, ISTBlock, _inside
+from ._blocks import ADMMBlock, FISTABlock, ISTBlock, _inside, given
 from ._linop import LinearOperator
 from ._norms import above
 from ._pridu import PRIDUBlock
@@ -55,6 +55,7 @@ def solved(module, blocks, normal, b, x0, iterations: int, tol=0.0):
     learns = _turns.learns(module, normal, b, x0)
     if learns and (not isinstance(normal, LinearOperator) or live(normal)):
         return None
+    inputs = b, x0, *given(module)
     priors = [q for p in blocks for q in p.priors]
     times = iterations * max(getattr(p, "cg_iters", 1) for p in blocks)
     vectors = blocks[0].held(b)
@@ -91,9 +92,8 @@ def solved(module, blocks, normal, b, x0, iterations: int, tol=0.0):
                 return x
 
             return _layout.solved(laid, turned, b, x0)
-    inputs = b, x0, *module.parameters()
     needs = [x is not None and x.requires_grad for x in inputs]
-    run = Parts(module, parts, divisor, vectors, needs, tol)
+    run = Parts(module, parts, divisor, vectors, needs, tol, inputs[2:])
     if learns:
         # A network moves to its device at its first run: before its parameters are
         # recorded, so that the gradients fit them.
@@ -109,10 +109,10 @@ def solved(module, blocks, normal, b, x0, iterations: int, tol=0.0):
 class Parts:
     """The iterations of a ``module`` on one part of the image after another."""
 
-    def __init__(self, module, parts, divisor, vectors, needs, tol) -> None:
+    def __init__(self, module, parts, divisor, vectors, needs, tol, inputs) -> None:
         self.module, self.parts, self.divisor = module, parts, divisor
         self.vectors, self.needs, self.tol = vectors, needs, tol
-        self.given = list(module.parameters())
+        self.given = list(inputs)
         self.size = _items.size(parts.b, tol)
         self.graphs: dict = {}
 

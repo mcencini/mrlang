@@ -5,7 +5,7 @@ import math
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _apply, _coils, _items, _layout, priors
+from mrlang import _apply, _coils, _items, _layout, _places, priors
 from mrlang._call import extension
 
 FRAMES = 5
@@ -185,6 +185,55 @@ def test_unrolled_steps_and_their_gradient(kind, device, monkeypatch):
 
     for got, want in zip(run(), whole(run, monkeypatch), strict=True):
         close(got.detach(), want.detach(), 2e-3)
+
+
+@pytest.mark.parametrize("image", [True, False])
+def test_what_the_function_of_a_prior_reads_gets_its_gradient(image, monkeypatch):
+    """A prior of one's own, whose step has a tensor that only it knows of."""
+    A = problem("volumes")
+    b = A.N(cplx(*A.ishape))
+    b = (b / b.abs().max()).requires_grad_(image)
+    level = torch.tensor(0.1, requires_grad=True)
+
+    class Own(priors.L1):
+        def prox(self, v, step):
+            return v / (1 + level * step)
+
+    def run():
+        x = mr.Unrolled(mr.ISTBlock(Own(0.1)), 4)(A.N, b)
+        given = (b, level) if image else (level,)
+        return x, *torch.autograd.grad(x.abs().square().sum(), given)
+
+    for got, want in zip(run(), whole(run, monkeypatch), strict=True):
+        close(got.detach(), want.detach(), 1e-3)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("image", [True, False])
+@pytest.mark.parametrize("step", [mr.ADMMBlock, mr.FISTABlock])
+def test_a_weight_that_is_a_plain_tensor_gets_its_gradient(
+    step, image, device, monkeypatch
+):
+    """Of a weight that some network made; with that by the data, and alone."""
+    A = problem("volumes", device)
+    b = A.N(cplx(*A.ishape).to(device))
+    b = (b / b.abs().max()).requires_grad_(image)
+    from_ = torch.tensor(0.2, requires_grad=True, device=device)
+    plan, parts = _places.plan, []
+    monkeypatch.setattr(
+        _places, "plan", lambda *a, **k: parts.append(plan(*a, **k)) or parts[-1]
+    )
+
+    def run():
+        prior = priors.L1(from_.square())
+        x = mr.Unrolled(step(prior), 6)(A.N, b)
+        given = (b, from_) if image else (from_,)
+        return x, *torch.autograd.grad(x.abs().square().sum(), given)
+
+    got = run()
+    assert any(type(p) is _items.Items for p in parts)
+    for a, want in zip(got, whole(run, monkeypatch), strict=True):
+        close(a.detach(), want.detach(), 2e-2)
 
 
 @pytest.mark.parametrize("device", DEVICES)
