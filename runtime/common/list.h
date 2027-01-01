@@ -1763,6 +1763,38 @@ public:
     return true;
   }
 
+  // Input frames per I/O, independent solve width, free-axis block
+  // width and padding, and how many arrays of one place can be live.
+  static Shape seriesLayout(const Shape &image, int64_t memory, int threads) {
+    if (image.size() != 4 || !entries(image) || threads < 1 || memory < 0 ||
+        entries(image) > std::numeric_limits<int64_t>::max() / 8)
+      throw std::invalid_argument("invalid series layout");
+    const int64_t bytes = 8 * entries(image), n = image[1];
+    const int64_t frame = bytes / image[0], place = bytes / n;
+    const int64_t room = std::max<int64_t>(1, memory / place);
+    const int64_t width = std::min<int64_t>(8, n);
+    return {std::clamp<int64_t>((32 << 20) / frame, 1, image[0]),
+            std::min({n, int64_t(4) * threads, std::max<int64_t>(1, room / 6)}),
+            width, ((n - 1) / width + 1) * width, room};
+  }
+
+  // The list applies momentum at the start of the next row. A shifted
+  // block writes that carry before releasing the current row instead.
+  static std::vector<double> carries(int64_t count, const std::vector<double> &pqr) {
+    if (pqr.size() != 3 || count < 0)
+      throw std::invalid_argument("invalid FISTA carry");
+    Fista plan({{1.}, {1.}, 1, false}, pqr, 0);
+    plan.begin(0, 0., 0.);
+    plan.row(0);
+    std::vector<double> weights(count);
+    for (int64_t i = 0; i < count; ++i) {
+      weights[i] = -plan.row(i + 1)[4];
+      if (!std::isfinite(weights[i]))
+        throw std::invalid_argument("invalid FISTA momentum");
+    }
+    return weights;
+  }
+
   // A non-overlapping shifted partition in each iteration. A padded
   // position consumes the input of its real owner at that iteration,
   // even when that owner has already advanced or left the live window.

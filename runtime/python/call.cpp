@@ -1048,6 +1048,8 @@ PyMethodDef functions[] = {
     python<plan_frames>("plan_frames", "plan_frames(image, axes, shape, stride, at, coupled, "
                                      "reads, whole, brought, solve, asked): frame program"),
     python<recurrence>("recurrence", "recurrence(steps, initial, step, last): final carry"),
+    answers<mrlang::list::Step::seriesLayout>("series_layout", "Working set for a series"),
+    answers<mrlang::list::Step::carries>("block_carries", "Momentum of a shifted block"),
     python<walk_blocks>("walk_blocks", "Run a shifted block wavefront and return live peaks"),
     python<block_passes>("block_passes", "Group iterations under a place budget"),
     python<visit_parts>("visit_parts", "visit_parts(count, width, copies, reuse, run): "

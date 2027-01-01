@@ -230,3 +230,20 @@ def test_mutually_padded_blocks_are_both_stepped(device, monkeypatch):
     want = mr.fista(A.N, A.H(y), prior, step=0.01, iters=5)
     got = mr.joint_series(A.N, y, prior, prepare=A.H, step=0.01, iters=5, device=device)
     assert off(got, want) < 2e-6
+
+
+def test_series_layout_limits():
+    ext = _across.extension()
+    for frames, places, y, x in [(1, 1, 1, 1), (17, 33, 5, 6), (19, 27, 512, 512)]:
+        shape = frames, places, y, x
+        for room in (0, 5, 6, 11, 12, 144, 256):
+            result = ext.series_layout(shape, 8 * frames * y * x * room, 3)
+            batch, size, width, padded, arrays = result
+            assert batch == min(frames, max(1, (32 << 20) // (8 * places * y * x)))
+            assert size == min(places, 12, max(1, room // 6))
+            assert width == min(8, places)
+            assert places <= padded < places + width and padded % width == 0
+            assert arrays == max(1, room)
+    for shape in ((1, 0, 2, 3), (2, 3), (2**60, 1, 1, 1)):
+        with pytest.raises(RuntimeError, match="invalid series layout"):
+            ext.series_layout(shape, 0, 2)

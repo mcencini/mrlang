@@ -30,9 +30,6 @@ from ._call import extension
 #: Of the free memory, what a series takes when no ``memory`` is given.
 SHARE = 4
 
-#: Frames written to a file together take so many bytes.
-CHUNK = 32 << 20
-
 
 def joint_series(
     normal,
@@ -122,9 +119,10 @@ def joint_series(
     device = torch.device("cpu" if device is None else device)
     memory = _stream.free_memory(torch.device("cpu")) // SHARE if not memory else memory
     image = tuple(whole[a] for a in order)
+    some, size, *_ = extension().series_layout(image, memory, torch.get_num_threads())
     with torch.no_grad(), ThreadPoolExecutor(1, "mrlang-read") as reader:
         with _Turned(image, scratch) as b, _Turned(image, scratch) as x:
-            like = _bring(y, prepare, b, reader, flat.order, shape)
+            like = _bring(y, prepare, b, reader, flat.order, shape, some)
             if step is None and not transformed:
                 step = 0.95 / _solvers.top(normal, like)
             if low:
@@ -138,8 +136,6 @@ def joint_series(
                 few = _few(flat, ends, like, device)
                 _Sweep(few, turned[0], image, steps, pqr).run(b, x, memory, scratch)
             else:
-                size = max(1, memory // (8 * count * math.prod(image[2:]) * 6))
-                size = min(size, image[1], 4 * torch.get_num_threads())
                 few = _few(flat, ends, like, device, size)
                 again = _places.replay(turned)
 
@@ -174,11 +170,10 @@ def _few(flat, ends, like, device, size: int = 1) -> _places.Places:
     return _places.Places(flat, [], like, device, size, *(ends or ()))
 
 
-def _bring(y, prepare, into, reader, order, shape) -> torch.Tensor:
+def _bring(y, prepare, into, reader, order, shape, some) -> torch.Tensor:
     """``b`` of every frame, places first, to a file; the first frame's as it is."""
     source, like = _files._Frames(y), None
     ahead = reader.submit(source.read, 0)
-    some = max(1, min(len(y), CHUNK // (8 * math.prod(shape))))
     room = torch.empty((some, *(shape[a] for a in order)), dtype=torch.complex64)
     for i in range(len(y)):
         frame = ahead.result()
@@ -246,10 +241,9 @@ class _Sweep:
         self.few, self.prior, self.image, self.steps = few, prior, image, steps
         self.block, self.sizes, self.weight = prior._grid(image)
         self.axes = [a % 4 for a in prior.axes]
-        n = image[1]
         self.along = self.axes.index(1) if 1 in self.axes else None
         if self.along is None:  # every place by itself, some of them together
-            self.width, self.wide = min(8, n), -(-n // min(8, n)) * min(8, n)
+            self.width, self.wide = extension().series_layout(image, 0, 1)[2:4]
         else:
             self.width, self.wide = self.block[self.along], self.sizes[self.along]
         random = prior.randshift
@@ -257,12 +251,7 @@ class _Sweep:
         self.shifts = [
             prior._shifts(self.block, image) if random else zero for _ in steps
         ]
-        p, q, r = pqr
-        t, self.momenta = (p + math.sqrt(q + r)) / 2, []
-        for _ in steps:
-            longer = (p + math.sqrt(q + r * t * t)) / 2
-            self.momenta.append((t - 1) / longer)
-            t = longer
+        self.momenta = extension().block_carries(len(steps), tuple(pqr))
         few.size, few.maps = self.width, few.flat.room(self.width, few.device)
         few.normal = few.flat.around(few.maps, few.between)
         if few.phase is not None:
@@ -291,8 +280,7 @@ class _Sweep:
 
     def passes(self, memory: int) -> list[tuple[int, int]]:
         """Group iterations by live arrays, including saved periodic prefixes."""
-        one = 8 * self.image[0] * math.prod(self.image[2:])
-        room = max(1, memory // one)
+        room = extension().series_layout(self.image, memory, 1)[4]
         return list(extension().block_passes(*self._wave(), room))
 
     def run(self, b: _Turned, x: _Turned, memory: int, scratch) -> None:
