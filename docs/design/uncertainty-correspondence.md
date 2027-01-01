@@ -91,13 +91,14 @@ loop, their agreement, or that descriptors encode legal addresses.
   requires full replicas to capture atom switches. Explicit derivative
   semantics, support and failure policies stay separate from moment correctness.
 
-## Other noise laws: minimal proposed boundary (not implemented)
+## Other noise laws
 
-Keep the existing Gaussian additive `Noisy` behavior and the estimator
-selection under user control. A future replica-law extension needs a declared
-joint source sampler, a stable logical source/draw identity, dtype/shape/device
-contract, and explicit full-array or partition-consistent sampling capability.
-It must not infer the requested distribution from a covariance alone.
+The `Noisy.draw` override in [uncertainty](uncertainty.md#draws-and-sums)
+provides the whole-source sampler boundary. The joint law, per-source
+identity and reproducibility belong to the sampler. The runtime checks
+the returned buffer and reuses a single sample across all branches.
+`test_replica_law_survives_forks_and_chunks` enumerates both laws below
+and their independent joint distribution.
 
 For a concrete exact acceptance fixture, compare two centered scalar laws:
 X = ±1 with probability 1/2 each; and X = 0 with probability 3/4,

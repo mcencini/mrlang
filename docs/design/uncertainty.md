@@ -86,6 +86,17 @@ were kept for the gradient; a fixed point adds up `d + J d + J J d + ...` for th
 the data make in one step. PyTorch's forward mode itself would run the program again for every draw, and
 cannot run a signal model written in PyTorch, which nests it.
 
+**Finite iterations.** Choose the derivative in the program itself. For a
+prescribed two-step reconstruction write `mr.cg_steps(A.N, b, lam=0.1,
+iters=2, checkpoint_every=1)`. The recorded sensitivity includes changes in
+the steps, the data and the operator. Checkpointing may recompute segments
+during differentiation. `mr.cg` differentiates the solution equation, even
+with a short iteration cap. The test `test_one_finite_sensitivity_serves_forks_and_repeated_directions`
+compares three forward and reverse applications from one program evaluation
+against a dense two-column Krylov solve with shared calibration data. A
+custom backward that detaches a source's pullback cannot supply probes.
+Ordinary gradients for numbers and full nonlinear replicas remain available.
+
 **Linearity.** `covariance` runs the program twice more, with one further draw of the noise
 added and taken away, and gives half the difference less `J v`, relative to the noise in the
 output, as `linearity`. It is large where the noise is too large for first order, where a
@@ -121,6 +132,39 @@ it would save nothing in a map.
 A number comes from Philox 4x32-10 by seed, source, draw and place (as in BART's
 `src/num/philox.inc`), so that threads, parts and devices do not change it beyond the rounding of
 `log` and `cos`. Probes and replicas of one seed are different draws.
+
+Seed and source are unsigned 64-bit integers. Draw numbers are in
+`[0, 2**44)`. The counter rejects values outside these ranges.
+
+**Other additive laws.** A `Noisy` subclass can override `draw` for
+`replicas`. For example, with real data and unit scale:
+
+    class Signs(uncertainty.Noisy):
+        def draw(self, seed, source, number, into=None):
+            noise = super().draw(seed, source, number, into)
+            return noise.ge_(0).mul_(2).sub_(1)
+
+    result = uncertainty.replicas(program, Signs(y), count=256, seed=7)
+
+The method fills and returns the supplied contiguous buffer with the
+noise, including any scaling and joint dependence. It must leave the
+source unchanged, retain no buffer and reproduce a draw from the same
+seed, source and number. Distinct sources need independent streams.
+Each custom source uses one full source-sized buffer even under slab
+processing. Every branch reads that same sample. Only the built-in
+Gaussian sampler can generate pieces independently. `covariance` refuses
+custom samplers and their `replicas` result has `error=nan`. Neither the
+distribution nor a sampling error is inferred from a variance alone.
+
+Check the two exact finite laws, independent simulated repeat acquisitions,
+and finite-iteration sensitivity with the following command on CPU or CUDA.
+
+    python -m pytest -q src/tests/test_uncertainty.py -k 'replica_law or repeat_acquisitions or finite_sensitivity or detached_pullback'
+
+The repeat test fixes the true signal across a two-atom decision boundary.
+It compares bias and spread with separately simulated noisy acquisitions,
+and empirical interval coverage with the exact probabilities of the two
+outcomes. That check does not imply nominal coverage on a clinical scan.
 
 `add_voxel` adds the chosen products of the outputs of a voxel; for replicas around the
 running mean (Welford), and `MERGE` joins the sums of two parts (Chan, Golub, LeVeque). A part
