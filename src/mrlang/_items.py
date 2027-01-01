@@ -63,7 +63,7 @@ class Separate:
         #: Whether an operator of ``one`` has weights of its own, in a copy.
         self.copies = False
         #: Makes one operator for so many items that serves them all in turn, by its
-        #: ``at(first)``, where ``one`` does not (``by_passes``).  ``few(size, most)``:
+        #: ``at(first)``, where ``one`` does not.  ``few(size, most)``:
         #: for its maps alone it may take so many bytes.
         self.few: Callable | None = None
         #: Whether an operator is a sum, whose terms read the image once more each.
@@ -104,31 +104,6 @@ def separate(normal: LinearOperator) -> Separate | None:
     if "_separate" not in kept:
         kept["_separate"] = _separate(normal)
     return kept["_separate"]
-
-
-def by_passes(
-    normal: LinearOperator, device, seen: set[int], sure: bool = False
-) -> Separate | None:
-    """The places along an axis of the image that no factor of ``normal`` and nothing
-    else looks along (``seen``), by a rule of the factors alone (runtime/common/cut.h):
-    whatever kind of product it is, where the general passes take it.  ``sure``: nothing
-    else is as fast for a few of them, so there is no need to try."""
-    if live(normal) or normal.ishape != normal.oshape:
-        return None
-    few = _few_of(normal, device, sure)
-    if few is None:
-        return None
-    view = torch.empty(normal.ishape, device="meta")
-    # The more there are along an axis, the less memory a few of them take.
-    for order in extension().item_orders(tuple(view.shape), tuple(seen)):
-        axis = order[0]
-        if (one := few(axis, 1)) is None:
-            continue
-        found = Separate(view.permute(order), None, one.axis, view.dim())
-        found.whole, found.axes, found.summed = True, (axis,), bool(_terms(normal))
-        found.few = functools.partial(few, axis)
-        return found
-    return None
 
 
 def _terms(op: LinearOperator) -> list[tuple]:
@@ -771,29 +746,60 @@ def plan(
     terms: Sequence[Gradient] = (),
     sure: bool = False,
 ) -> Items | None:
-    """How to solve for one item after another, or None; see ``_places.plan``, and
-    ``by_passes`` for ``sure``."""
+    """Bind the decomposition selected by arrange::select_frames. When
+    ``sure``, the general passes need no timing trial for a few items."""
     from . import _places
 
     device = _stream._device(device)
-    found, seen = separate(normal), None
-    # Not timed on a card yet: there only where places are asked for.
-    if device.type == "cpu" or (found is None and _places._asked() > 0):
-        seen = _seen(priors, terms, b.dim())
-    how = priors, b, device, applications, vectors, terms
-    if seen is not None and (found is None or _plain_items(found)):
-        # Of frames with a pattern each, all go through a few places along the readout:
-        # those are smaller than a frame, and lie in a cache.  Ten steps of conjugate
-        # gradients, ms: 4 threads, 20 of 24 x 128^2, 6 coils 424 for 941, 4 of 128^3, 4
-        # coils 384 for 393; 2 threads, 8 of 160^2 x 64, 4 coils 1450 for 2765.
-        sure = sure or found is not None or bool(_terms(normal))
-        few = by_passes(normal, device, seen, sure)
-        if found is None:
-            found = few
-        elif few is not None and few.axes != found.axes and few.count > found.count:
-            if (made := _planned(few, *how)) is not None:
-                return made
-    return None if found is None else _planned(found, *how)
+    found = separate(normal)
+    reads = _seen(priors, terms, b.dim())
+    if reads is None:
+        return None
+
+    @functools.cache
+    def passes(certain):
+        if live(normal) or normal.ishape != normal.oshape:
+            return None
+        return _few_of(normal, device, certain)
+
+    def probe(order, certain):
+        few = passes(certain)
+        axis = order[0]
+        if few is None or (one := few(axis, 1)) is None:
+            return None
+        view = torch.empty(normal.ishape, device="meta").permute(order)
+        cut = Separate(view, None, one.axis, view.dim())
+        cut.whole, cut.axes, cut.summed = True, (axis,), bool(_terms(normal))
+        cut.few = functools.partial(few, axis)
+        return cut
+
+    def bind(cut, most):
+        return _planned(
+            found if cut is None else cut,
+            priors,
+            b,
+            device,
+            applications,
+            vectors,
+            terms,
+            reads,
+            most,
+        )
+
+    return extension().bind_frames(
+        tuple(normal.ishape),
+        tuple(sorted(reads)),
+        () if found is None else found.axes,
+        -1 if found is None else found.count,
+        device.type == "cuda",
+        _places._asked(),
+        sure,
+        float(vectors),
+        lambda: _plain_items(found),
+        lambda: bool(_terms(normal)),
+        probe,
+        bind,
+    )
 
 
 def _plain_items(found: Separate) -> bool:
@@ -804,21 +810,22 @@ def _plain_items(found: Separate) -> bool:
 
 
 def _planned(
-    found: Separate, priors, b, device, applications: int, vectors: float, terms
+    found: Separate,
+    priors,
+    b,
+    device,
+    applications: int,
+    vectors: float,
+    terms,
+    reads,
+    most,
 ) -> Items | None:
     from . import _places
 
-    reads = _seen(priors, terms, b.dim())
-    plan = getattr(extension(), "plan_frames", None)
-    if reads is None or plan is None:
-        return None
     card = device.type == "cuda"
     solve = card, torch.get_num_threads(), applications
     budget = _stream.budget(device) if card else 0
-    # A sum however small: 96^3, 6 coils, 3 shots with a phase each, 4 threads, ten
-    # steps: 184 ms for 330 of the whole.
-    most = math.inf if found.summed else float(vectors)
-    result = plan(
+    result = extension().plan_frames(
         tuple(b.shape),
         found.axes,
         found.shape,

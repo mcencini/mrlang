@@ -16,6 +16,7 @@ from collections.abc import Callable
 import torch
 
 from . import _items, _layout, _native, _places, _stream
+from ._call import extension
 
 
 class _Turning:
@@ -47,11 +48,15 @@ def _given(c: _native.Each, b: torch.Tensor, x: torch.Tensor, n: int) -> None:
 def _fits(parts, solver: str) -> bool:
     """Whether the solver runs on the parts as they are: a frame may still have an
     order of its axes that suits it better, or linear solves taken apart alone."""
-    if isinstance(parts, _places.Places) or parts.size > 1:
-        return True
-    if parts.places is not None or _layout._flat(parts.at(0)) is None:
-        return True
-    return parts.device.type == "cuda" and solver != "admm"
+    frames = not isinstance(parts, _places.Places)
+    return extension().direct_parts(
+        frames,
+        parts.size,
+        frames and parts.places is not None,
+        parts.device.type == "cuda",
+        solver == "admm",
+        lambda: _layout._flat(parts.at(0)) is not None,
+    )
 
 
 def largest(parts, iters: int, noise: Callable, most: float = 0.0) -> float | None:

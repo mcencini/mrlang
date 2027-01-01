@@ -1,0 +1,116 @@
+"""Frame and place policies in arrange.h, including unmeasured card paths
+checked with descriptors alone. No device or operator compilation required."""
+
+import itertools
+import math
+
+import pytest
+from mrlang._call import extension
+
+
+def test_frame_family_and_direct_parts():
+    native = extension()
+    for enabled, flat, plain, card in itertools.product((False, True), repeat=4):
+        layout = "flat" if flat else None
+        fallback = native.bind_family(
+            enabled, layout, plain, card, lambda: None, lambda: 1
+        )
+        trial = enabled and (not flat or (plain and not card))
+        assert fallback == (layout, 1 if trial else None)
+        summed = native.bind_family(
+            enabled, layout, plain, card, lambda: "sum", lambda: 1
+        )
+        if not flat and card:
+            assert summed == ("sum", None)
+        else:
+            assert summed == fallback
+
+    for frames, wide, nested, card, admm, flat in itertools.product(
+        (False, True), repeat=6
+    ):
+
+        _check_direct(frames, wide, nested, card, admm, flat)
+
+
+def _check_direct(frames, wide, nested, card, admm, flat):
+    native = extension()
+
+    def probe():
+        assert frames and not wide and not nested
+        return flat
+
+    reorderable = frames and not wide and not nested and flat
+    direct = not reorderable or (card and not admm)
+    assert native.direct_parts(frames, 1 + wide, nested, card, admm, probe) == direct
+
+
+def test_frame_binding():
+    # Axis 3 is read by a prior. Axis 1 cannot be lowered, leaving
+    # axis 2 as the largest feasible independent axis.
+    for count, plain, card, asked, sure, summed, reject in itertools.product(
+        (-1, 3, 5),
+        (False, True),
+        (False, True),
+        (-1, 1),
+        (False, True),
+        (False, True),
+        (False, True),
+    ):
+        _check_binding(count, plain, card, asked, sure, summed, reject)
+
+
+def _check_binding(count, plain, card, asked, sure, summed, reject):
+    probes, bindings = [], []
+
+    def probe(order, certain):
+        probes.append((order[0], certain))
+        if order[0] == 2:
+            return order
+        return None
+
+    def bind(order, vectors):
+        bindings.append((order, vectors))
+        if reject and order is not None:
+            return None
+        return len(bindings)
+
+    existing = count >= 0
+    result = extension().bind_frames(
+        (3 if count < 0 else count, 7, 5, 13),
+        (3,),
+        (0,) if existing else (),
+        count,
+        card,
+        asked,
+        sure,
+        4.5,
+        lambda: plain,
+        lambda: summed,
+        probe,
+        bind,
+    )
+    trial = (not existing and asked > 0) if card else (not existing or plain)
+    certain = sure or existing or summed
+    axes = [1, 0, 2] if count == 5 else [1, 2]
+    assert probes == ([(a, certain) for a in axes] if trial else [])
+    expected = []
+    if trial and count < 5:
+        expected.append(((2, 0, 1, 3), math.inf if summed else 4.5))
+    if existing and (not expected or reject):
+        expected.append((None, 4.5))
+    assert bindings == expected
+    assert result == (len(expected) if expected and (existing or not reject) else None)
+
+
+@pytest.mark.parametrize("index", range(4))
+def test_frame_exceptions_stop_fallback(index):
+    def fail(*args):
+        raise RuntimeError("operator binding failed")
+
+    def bind(cut, most):
+        pytest.fail("unwanted fallback")
+
+    callbacks = [lambda: True, lambda: False, lambda order, sure: order, bind]
+    callbacks[index] = fail
+    with pytest.raises(RuntimeError, match="operator binding failed"):
+        extension().bind_frames((2, 9), (), (0,), 2, False, -1, False, 2.0, *callbacks)

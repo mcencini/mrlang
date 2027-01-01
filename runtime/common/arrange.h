@@ -44,6 +44,55 @@ inline std::vector<std::vector<int>> item_orders(Shape image, std::vector<int> s
   return orders;
 }
 
+/// A sum of Cartesian products can share a place layout on a card.
+/// On a processor it goes through the general passes instead. Without
+/// either layout try frames. Also let the passes compete with a plain
+/// product on the processor.
+template <class Several>
+bool frames_first(bool enabled, bool flat, bool plain, bool card, Several several) {
+  if (!flat && card)
+    flat = several();
+  return enabled && (!flat || (plain && !card));
+}
+
+/// Try an independent cut through the general passes before binding an
+/// existing frame decomposition. A larger count means less live data per
+/// item. Only compare the first feasible (largest) axis and preserve the
+/// original split on ties. General cuts on a card still require opt-in.
+/// Earlier ten-step CPU CG measurements (ms, readout vs frame): 20 of
+/// 24 x 128^2, 6 coils, 4 threads 424 vs 941; 4 of 128^3, 4 coils, 4
+/// threads 384 vs 393; 8 of 160^2 x 64, 4 coils, 2 threads 1450 vs 2765.
+template <class Plain, class Summed, class Probe, class Bind>
+bool select_frames(const Shape &image, const std::vector<int> &seen,
+                   const std::vector<int> &axes, int64_t count, bool card, int64_t asked,
+                   bool sure, double vectors, Plain plain, Summed summed, Probe probe, Bind bind) {
+  const bool existing = count >= 0;
+  if ((!card || (!existing && asked > 0)) && (!existing || plain())) {
+    const bool sum = summed();
+    for (const auto &order : item_orders(image, seen)) {
+      if (!probe(order, sure || existing || sum))
+        continue;
+      const int axis = order.front();
+      const bool different = axes.size() != 1 || axes.front() != axis;
+      // A sum can win even when small: ten steps on 96^3, 6 coils,
+      // 3 shots, 4 threads took 184 ms vs 330 ms whole. Override only
+      // the admission estimate, never the live vector count of the solve.
+      if ((!existing || (different && image[axis] > count)) &&
+          bind(true, sum ? std::numeric_limits<double>::infinity() : vectors))
+        return true;
+      break;
+    }
+  }
+  return existing && bind(false, vectors);
+}
+
+/// A single frame may benefit from reordering or a nested linear solve.
+/// Probe for such a layout only when this would change the decision.
+template <class Flat>
+bool direct_parts(bool frames, int64_t width, bool nested, bool card, bool admm, Flat flat) {
+  return !frames || width > 1 || nested || (card && !admm) || !flat();
+}
+
 /// Permutations of a volume into independent planes.  Keep coefficient
 /// axes ahead of the remaining spatial axes. Prefer the fastest axis,
 /// unless a caller requested a specific sequence (including no axes).
