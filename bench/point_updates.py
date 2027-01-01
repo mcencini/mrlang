@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 import mrlang as mr
 import torch
-from mrlang import _nufft, _runtime
+from mrlang import _nufft, _origin, _runtime
 
 _tests = str(pathlib.Path(__file__).parents[1] / "src" / "tests")
 sys.path.insert(0, _tests)
@@ -39,24 +39,38 @@ def run(args):
     def rand(*n, dtype=torch.float32):
         return torch.randn(*n, generator=g, dtype=dtype).to(args.device)
 
-    t = rand(samples, 3)[:, :2]
-    t.mul_(args.size / 8).clamp_(-args.size / 2, args.size / 2)
-    if args.contiguous:
-        t = t.contiguous()
-    w = rand(samples).abs_()
-    maps = rand(args.coils, *shape, dtype=torch.complex64)
-    x = rand(*shape, dtype=torch.complex64)
+    if args.temporal:
+        mask = rand(17, *shape)
+        basis = rand(6, 17, dtype=torch.complex64)
+        maps = rand(args.coils, *shape, dtype=torch.complex64)
+        x = rand(6, *shape, dtype=torch.complex64)
+        edits = ("warm", "mask", "map", "basis")
+    else:
+        t = rand(samples, 3)[:, :2]
+        t.mul_(args.size / 8).clamp_(-args.size / 2, args.size / 2)
+        if args.contiguous:
+            t = t.contiguous()
+        w = rand(samples).abs_()
+        maps = rand(args.coils, *shape, dtype=torch.complex64)
+        x = rand(*shape, dtype=torch.complex64)
+        edits = ("warm", "weight", "map", "trajectory")
 
     def sync():
         if card:
             torch.cuda.synchronize()
 
     def make():
+        if args.temporal:
+            return mr.Sense(maps, mask=mask, basis=basis).N
         return mr.Sense(maps, traj=t, weights=w, toeplitz=False)
 
     def change(kind):
         if kind == "map":
             maps[0].neg_()
+        elif kind == "mask":
+            mask[::2].mul_(0.999)
+        elif kind == "basis":
+            basis[::2].neg_()
         elif kind == "weight":
             w[::2].neg_()
         elif kind == "trajectory":
@@ -76,7 +90,7 @@ def run(args):
     (op, y), cold = elapsed(first)
     del y
     rows = {}
-    for kind in ("warm", "weight", "map", "trajectory"):
+    for kind in edits:
         renew, apply = [], []
         for _ in range(args.repeat):
             change(kind)
@@ -91,7 +105,9 @@ def run(args):
             total_ms=statistics.median(
                 [a + b for a, b in zip(renew, apply, strict=True)]
             ),
-            reason=op._kept.get("point_updates", ()),
+            reason=op._kept.get(
+                "material_updates" if args.temporal else "point_updates", ()
+            ),
         )
         if card:
 
@@ -135,11 +151,20 @@ if __name__ == "__main__":
     p.add_argument("--budget")
     p.add_argument("--contiguous", action="store_true")
     p.add_argument("--rebuild", action="store_true")
+    p.add_argument(
+        "--temporal",
+        action="store_true",
+        help="Cartesian normal, 6 coefficients in 17 frames",
+    )
     args = p.parse_args()
     default = (
         patch.object(_nufft, "reuse_points", lambda *a: ())
         if args.rebuild
         else nullcontext()
     )
+    if args.temporal and args.rebuild:
+        default = patch.object(
+            _origin, "materialize", lambda key, inputs, build, wrap: wrap(build())
+        )
     with default, mr.memory(budget=args.budget):
         print(json.dumps(run(args), indent=2, allow_nan=False))
