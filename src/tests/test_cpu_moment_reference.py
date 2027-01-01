@@ -1,15 +1,18 @@
-"""Finite moment, partition and solver witnesses. No stochastic sampling.  The moments
-are checked on a card too, where there is one, under the same bounds."""
+"""Finite moment, partition and solver witnesses. No stochastic sampling.
+Use the same bounds on both backends."""
 
 import math
 
-import mrlang as mr
 import pytest
 import torch
+
+import mrlang as mr
 from mrlang import uncertainty as u
 
+WHERE = ["cpu"] + ["cuda"] * torch.cuda.is_available()
 
-@pytest.mark.parametrize("device", ["cpu"] + ["cuda"] * torch.cuda.is_available())
+
+@pytest.mark.parametrize("device", WHERE)
 @pytest.mark.parametrize("joint", [False, True])
 @pytest.mark.parametrize("centred", [False, True])
 @pytest.mark.parametrize("offset,scale", [(0.0, 1.0), (1024.0, 0.25), (0.0, 2.0**40)])
@@ -61,15 +64,16 @@ def test_moments(joint, centred, offset, scale, device):
 
 
 @pytest.mark.parametrize("bad", [float("nan"), float("inf"), 2.0**80])
-def test_failure_visible(bad):
-    healthy = torch.ones(1031)
+@pytest.mark.parametrize("device", WHERE)
+def test_failure_visible(bad, device):
+    healthy = torch.ones(1031, device=device)
     badrow = healthy.clone()
     badrow[-1] = bad
     outputs = u._Outputs([healthy], 1, True)
     sums = u._Moments(outputs, healthy.device, True)
     for t in (healthy, badrow, healthy):
         sums.add([t])
-    maps = sums.maps()
+    maps = sums.maps().cpu()
     assert torch.equal(maps[0, :-1], torch.zeros(1030))
     assert not maps[0, -1].isfinite()
     with pytest.warns(Warning):
@@ -85,30 +89,37 @@ def triangular(n, dtype):
 
 @pytest.mark.parametrize("axis", [None, 0, 1, 2, 3])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.complex64])
-def test_absolute_places(axis, dtype):
+@pytest.mark.parametrize("device", WHERE)
+def test_absolute_places(axis, dtype, device):
     shape = (4, 3, 5, 2)
     data = torch.arange(math.prod(shape), dtype=torch.float32).reshape(shape) / 53
     data = data.to(dtype)
     if data.is_complex():
         data = data + 1j * data.flip(2)
     factor = triangular(shape[axis], dtype) if axis is not None else None
+    given = data.to(device)
     for dims in [(), (4, 1, 1, 1), (3, 1, 1), (4, 1, 5, 2), shape]:
         scale = torch.linspace(0.01, 0.07, math.prod(dims)).reshape(dims)
         if factor is None:
-            source = u.Noisy(data, scale)
+            source = u.Noisy(given, scale.to(device))
             ref = data.double() if not data.is_complex() else data.cdouble()
             ref = ref * scale
         else:
-            source = u.Noisy(data, scale, coils=factor @ factor.mH, axis=axis)
+            source = u.Noisy(
+                given,
+                scale.to(device),
+                coils=(factor @ factor.mH).to(device),
+                axis=axis,
+            )
             adj = factor.to(torch.complex128 if data.is_complex() else torch.float64).mH
             ref = (data.to(adj.dtype) * scale).movedim(axis, -1) @ adj.T
             ref = ref.movedim(-1, axis)
-        whole = source._back(data)
-        torch.testing.assert_close(whole.to(ref.dtype), ref, rtol=1e-6, atol=2e-8)
+        whole = source._back(given)
+        torch.testing.assert_close(whole.cpu().to(ref.dtype), ref, rtol=1e-6, atol=2e-8)
         if axis == 0:
             assert source._pieces() == [slice(0, 4)]
         else:
-            parts = [source._back(data[a:b], a) for a, b in [(0, 1), (1, 3), (3, 4)]]
+            parts = [source._back(given[a:b], a) for a, b in [(0, 1), (1, 3), (3, 4)]]
             torch.testing.assert_close(torch.cat(parts), whole, rtol=0, atol=0)
 
 
@@ -117,7 +128,8 @@ def real_rows(z):
 
 
 @pytest.mark.parametrize("shared", [False, True])
-def test_same_data_calibration(shared):
+@pytest.mark.parametrize("device", WHERE)
+def test_same_data_calibration(shared, device):
     # The same complex measurements can both calibrate a gain and supply
     # its input. Separate positional sources with identical data stay distinct.
     g = torch.Generator().manual_seed(173052)
@@ -125,7 +137,7 @@ def test_same_data_calibration(shared):
     y = torch.randn(shape, dtype=torch.complex64, generator=g)
     std = torch.linspace(0.02, 0.2, 15).view(3, 1, 5)
     L = triangular(2, y.dtype)
-    noisy = u.Noisy(y, std, coils=L @ L.mH, axis=1)
+    noisy = u.Noisy(y.to(device), std.to(device), coils=(L @ L.mH).to(device), axis=1)
     noisy._pieces = lambda: [slice(0, 1), slice(1, 3)]
 
     def task(data, scan=None):
@@ -160,7 +172,7 @@ def test_same_data_calibration(shared):
     matrix = torch.stack(columns, 1)
     cov = matrix @ matrix.T
     torch.testing.assert_close(
-        found.maps.double(),
+        found.maps.cpu().double(),
         cov[torch.triu_indices(2, 2).unbind()],
         rtol=2e-6,
         atol=2e-9,
@@ -169,7 +181,8 @@ def test_same_data_calibration(shared):
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
-def test_coupled_response(dtype):
+@pytest.mark.parametrize("device", WHERE)
+def test_coupled_response(dtype, device):
     # T(x,p)=tanh(Ax+p). ||A||2 < .42 gives a global contraction.
     g = torch.Generator().manual_seed(173053)
     a = torch.randn(9, 9, generator=g, dtype=dtype)
@@ -185,6 +198,9 @@ def test_coupled_response(dtype):
     jv = jac @ v.double()
     jw = jac @ w.double()
     mixed = jac @ (-2 * x * (A @ jv + v.double()) * (A @ jw + w.double()))
+
+    rhs = jac.T @ w.double()
+    a, p, v, w, x = (t.to(device) for t in (a, p, v, w, x))
 
     def response(**options):
         return mr.fixed_point_response(
@@ -202,8 +218,8 @@ def test_coupled_response(dtype):
     second = response(mixed=((v,), (w,)))
     tol = 3e-5 if dtype == torch.float32 else 3e-12
     errors = []
-    for got, exact in [(tangent, jv), (pull, jac.T @ w.double()), (second, mixed)]:
-        errors.append(float((got.double() - exact).norm() / exact.norm()))
+    for got, exact in [(tangent, jv), (pull, rhs), (second, mixed)]:
+        errors.append(float((got.cpu().double() - exact).norm() / exact.norm()))
         assert errors[-1] < tol, errors
     with pytest.raises(RuntimeError, match="candidate failed fixed-point residual"):
         mr.fixed_point_response(

@@ -336,7 +336,7 @@ _ONE_STEP: contextvars.ContextVar[bool] = contextvars.ContextVar(
 
 #: By device: the stream of those copies.
 _COPIES: dict = {}
-#: By address: when the image there has left the card.
+#: By storage: views at different offsets can overlap the same pending copy.
 _LEAVING: dict[int, torch.cuda.Event] = {}
 
 
@@ -358,7 +358,7 @@ def leaving(t: torch.Tensor) -> bool:
         return False
     for at in [at for at, left in _LEAVING.items() if left.query()]:
         del _LEAVING[at]
-    return t.data_ptr() in _LEAVING
+    return t.untyped_storage().data_ptr() in _LEAVING
 
 
 def large(t: torch.Tensor) -> bool:
@@ -384,15 +384,20 @@ def aside(t: torch.Tensor, size: int | None = None) -> torch.Tensor | None:
         held = torch.empty(t.shape, dtype=t.dtype, pin_memory=True)
     except RuntimeError:  # the host is short of memory too
         return None
-    if not _roomy(t, t.device):
-        # The memory is given on in the order of this stream: nothing has to wait.
-        return held.copy_(t, non_blocking=True)
     copies = _copies(t.device)
-    copies.wait_stream(torch.cuda.current_stream(t.device))
-    with torch.cuda.stream(copies):
+    producer = torch.cuda.current_stream(t.device)
+    if not _roomy(t, t.device):
+        # Do not keep the source alive on a second stream under pressure. Publish
+        # completion to the copy queue: backward may run on another stream.
         held.copy_(t, non_blocking=True)
-    t.record_stream(copies)
-    _LEAVING[t.data_ptr()] = copies.record_event()
+        copies.wait_stream(producer)
+    else:
+        copies.wait_stream(producer)
+        with torch.cuda.stream(copies):
+            held.copy_(t, non_blocking=True)
+        t.record_stream(copies)
+    # This event covers any earlier transfers from the same storage too.
+    _LEAVING[t.untyped_storage().data_ptr()] = copies.record_event()
     return held
 
 
@@ -448,7 +453,10 @@ class Early:
 
     def take(self) -> torch.Tensor:
         """The image, for what is computed from here on."""
-        torch.cuda.current_stream(self.t.device).wait_event(self.there)
+        consumer = torch.cuda.current_stream(self.t.device)
+        consumer.wait_event(self.there)
+        # A wait orders reads, but cannot delay reuse on the allocating stream.
+        self.t.record_stream(consumer)
         self.there = None
         return self.t
 
