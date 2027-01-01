@@ -12,7 +12,7 @@ the checkout is needed there. Run on a quiet machine:
     python -m bench.metal_image run /tmp/diagonal --repeat 31 > metal-report.json
 
 Repeat for --n 1048589 and different --threads values in separate directories.
-Require a completed command, intact tail and relative L2 <= 2e-6 against
+Require a completed command, unchanged inputs, intact tail and relative L2 <= 2e-6 vs
 complex128. Compare warmed medians and ranges on the same Mac. GPU times
 are whole command buffers. Effective payload rate is not memory bandwidth.
 Neither a unified address space nor a recommended working set is a hard
@@ -51,9 +51,8 @@ def _module(text, kind):
 
 
 def build(folder, n, threads):
-    from mrlang import _compile
-
     from bench.portable_image import opt, outline
+    from mrlang import _compile
 
     gpu = opt(
         outline(n, threads),
@@ -252,7 +251,7 @@ def run(folder, repeat, report):
     if info["limits"]["exceeded"]:
         raise RuntimeError("launch exceeds a queried limit")
     groups = math.ceil(n / threads)
-    count = groups * threads
+    count = max(n + 1, groups * threads)  # retain a guard for exact tiles too
     size = count * 8
     if info["max_buffer"] is not None and size > info["max_buffer"]:
         raise MemoryError("exceeds maxBufferLength")
@@ -271,6 +270,7 @@ def run(folder, repeat, report):
     w[:] = rng.standard_normal(count) + 1j * rng.standard_normal(count)
     out[:] = complex(19, 31)
     expected = x[:n].astype(np.complex128) * w[:n]
+    inputs = _digest(x), _digest(w)
     elapsed, gpu = [], []
     for i in range(repeat + 1):
         with objc.autorelease_pool():
@@ -296,6 +296,8 @@ def run(folder, repeat, report):
                     gpu.append(round((b - a) * 1e9))
             else:
                 report["cold_ns"] = wall
+    if inputs != (_digest(x), _digest(w)):
+        raise RuntimeError("modified Metal input")
     error = float(np.linalg.norm(out[:n] - expected) / np.linalg.norm(expected))
     if not error <= 2e-6 or not np.all(out[n:] == complex(19, 31)):
         raise RuntimeError(f"wrong value or tail, relative L2 {error}")
@@ -303,6 +305,8 @@ def run(folder, repeat, report):
         relative_l2=error,
         buffer_bytes=size * 3,
         wall_ns=_measurements(elapsed),
+        warm_ns=elapsed,
+        warm_gpu_ns=gpu,
         command_gpu_ns=_measurements(gpu) if len(gpu) == repeat else None,
         payload_bytes_per_wall_second=round(24 * n * 1e9 / statistics.median(elapsed)),
         repeat=repeat,
