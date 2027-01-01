@@ -376,6 +376,7 @@ def callbacks(out: pathlib.Path, units: list[pathlib.Path], work: pathlib.Path) 
         )
         return obj
 
+    kernels = len(units)
     units = [*units, *(lines / f"{n}.cu" for n in ("support", "blocks", "callbacks"))]
     with concurrent.futures.ThreadPoolExecutor(os.cpu_count()) as pool:
         objs = list(pool.map(compile_, units))
@@ -389,7 +390,7 @@ def callbacks(out: pathlib.Path, units: list[pathlib.Path], work: pathlib.Path) 
     subprocess.run([strip, "--strip-unneeded", str(tmp)], check=True)
     os.replace(tmp, dst)
     size = dst.stat().st_size / 2**20
-    print(f"{dst.name}: {len(units) - 2} kernels, {size:.1f} MiB")
+    print(f"{dst.name}: {kernels} kernels, {size:.1f} MiB")
 
 
 def too_new(library: bytes) -> str:
@@ -496,6 +497,10 @@ def main() -> None:
             )
             own += ('"spokes.cuh"',)
             units = [u for u in units if not any(t in u.read_text() for t in own)]
+        if args.fast:
+            missing = set(FAST) - {u.stem for u in units}
+            if missing:
+                sys.exit(f"missing cuFFTDx forms: {', '.join(sorted(missing))}")
         if args.callbacks:
             callbacks(out, units, work)
             return

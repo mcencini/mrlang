@@ -164,13 +164,22 @@ allocations. Check process memory separately before claiming savings.
 
 With matching installed CPU, CUDA and CUDA lines wheels, the first
 command checks SHA256 records, unpacking, exported symbols and formula
-capacity without a compiler or card. The second checks runtime library
-identity and compares labels exactly and complex scales and FP32/BF16
-coil forward and adjoint actions against independent double references
-at the tolerances above. Both disable JIT and remove compiler paths.
+capacity without a compiler or card. `--catalog` binds the installed
+runtime and verifies eight generated 2D and 3D coil signatures (FP32 and
+BF16, forward and adjoint), a signal model and the BF16 normal in both
+generic lines and cuFFT callbacks. It also executes the CPU references.
+`--distribution` adds the other CUDA modules and checks cuFFTDx build
+targets. It defers external cuFFT calls until a card is present.
+`--device` checks the distribution and compares labels exactly and
+complex scales and coil actions against independent double references at
+the tolerances above. It reports the absolute PyTorch allocator peak
+for the device workload, excluding external library and driver memory.
+All commands disable JIT and remove compiler paths.
 
 ```sh
 python -I tools/check_precision_cuda.py
+python -I tools/check_precision_cuda.py --catalog
+python -I tools/check_precision_cuda.py --distribution
 python -I tools/check_precision_cuda.py --device
 export PYTHONPATH=$PWD:$PWD/src/tests MRLANG_JIT=0 MRLANG_WISDOM=0
 python -m pytest -q bench/test_dictionary_cuda.py bench/test_precision_cuda_wheel.py
