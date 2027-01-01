@@ -592,6 +592,7 @@ def test_bound_moves(library, tmp_path, monkeypatch):
         cut,
         mr.Roll(shape, 2, 1),
         mr.Roll(shape, -1, 2, mode="constant"),
+        mr.Roll(shape, -5, 1, mode="constant"),
         mr.Permute(shape, (1, 2, 0)),
     ]
     examples = []

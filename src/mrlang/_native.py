@@ -393,52 +393,28 @@ def _copy_of(op) -> _Copy | None:
     """One strided move between distinct contiguous solver buffers."""
     from ._shape import Extract, Permute, Roll
 
-    if type(op) not in (Permute, Extract, Roll):
-        return None
-    if min((*op.ishape, *op.oshape), default=0) <= 0:
-        return None
-    q = _Copy()
-    q.threads = torch.get_num_threads()
-    src = torch.empty(op.ishape, device="meta").stride()
-    dst = torch.empty(op.oshape, device="meta").stride()
-    shape = list(op.oshape)
-    shift = [0] * len(shape)
     if type(op) is Permute:
-        src = tuple(src[i] for i in op.order)
+        kind, args = "permute", op.order
     elif type(op) is Extract:
-        if op.adjoint:
-            shape = list(op.ishape)
-            q.write = sum(i * s for i, s in zip(op.start, dst, strict=True))
-            q.clear = math.prod(op.oshape)
-        else:
-            q.read = sum(i * s for i, s in zip(op.start, src, strict=True))
-    elif op.mode == "wrap":
-        shift[op.axis] = op.shift % shape[op.axis]
-    elif op.mode == "constant" and abs(op.shift) < shape[op.axis]:
-        delta = -op.shift if op.adjoint else op.shift
-        q.read = max(-delta, 0) * src[op.axis]
-        q.write = max(delta, 0) * dst[op.axis]
-        q.clear = math.prod(shape)
-        shape[op.axis] -= abs(delta)
+        kind, args = "extract", op.start
+    elif type(op) is Roll and op.mode in ("wrap", "constant"):
+        shift = op.shift
+        # Python integers have no fixed width. Even the inverse of INT64_MIN
+        # needs narrowing before it can cross the signed descriptor ABI.
+        if op.mode == "wrap" and shift.bit_length() > 63 and op.ishape[op.axis] > 0:
+            shift %= op.ishape[op.axis]
+        kind, args = op.mode, (op.axis, shift)
     else:
         return None
-
-    # Collapse adjacent axes only when they are contiguous in both views.
-    axes = []
-    for n, a, b, d in zip(shape, src, dst, shift, strict=True):
-        if n == 1:
-            continue
-        if axes and not d and axes[-1][1:] == (n * a, n * b, 0):
-            n *= axes.pop()[0]
-        axes.append((n, a, b, d))
-    if len(axes) > 4:
+    module = _call.extension()
+    if module is None:
         return None
-    # roll() copies the innermost axis in contiguous spans.
-    if any(shift) and axes[-1][1:3] != (1, 1):
-        return None
-    axes = [(1, 0, 0, 0)] * (4 - len(axes)) + axes
-    q.shape[:], q.source[:], q.into[:], q.shift[:] = zip(*axes, strict=True)
-    return q
+    if not hasattr(module, "solver_copy"):
+        raise RuntimeError("rebuild the call extension for solver copy planning")
+    packed = module.solver_copy(
+        kind, op.ishape, op.oshape, args, op.adjoint, torch.get_num_threads()
+    )
+    return None if packed is None else _Copy.from_buffer_copy(packed)
 
 
 class Program:
@@ -571,7 +547,10 @@ class Program:
                 and (copy := _copy_of(op))
             ):
                 lib = library(self.pool.buffers[0], self.device)
-                fn = getattr(lib, f"mrlang_{self.device.type}_solver_copy", None)
+                move = "copy" if copy.shape[0] else "clear"
+                fn = getattr(lib, f"mrlang_{self.device.type}_solver_{move}", None)
+                if lib is not None and fn is None:
+                    raise RuntimeError(f"rebuild solver modules for solver_{move}")
                 if fn is not None:
                     words = [0, 0, 0, 0, ctypes.addressof(copy)]
                     if self.device.type == "cuda":

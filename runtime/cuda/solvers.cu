@@ -844,6 +844,15 @@ EXPORT int64_t mrlang_cuda_solver_copy(const cx *in, const cx *, cx *out, cx *,
   return checked(int64_t(0));
 }
 
+/// A constant shift by the entire axis has no input span. In particular
+/// zero times the input would propagate NaNs from samples we must drop.
+EXPORT int64_t mrlang_cuda_solver_clear(const cx *, const cx *, cx *out, cx *,
+                                       const SolverCopy *copy, void *queue) {
+  Cuda v(queue);
+  v.zero(out, copy->clear);
+  return checked(int64_t(0));
+}
+
 /// out = d in, for a `Symbol` d.  Called as a kernel is.
 EXPORT int64_t mrlang_cuda_symbol(const cx *in, const cx *, cx *out, cx *, const Symbol<real> *s,
                                   void *queue) {

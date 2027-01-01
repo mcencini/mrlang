@@ -27,6 +27,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/copy.h"
 #include "common/differences.h"
 #include "common/lines.h"
 #include "common/ops.h"
@@ -36,14 +37,6 @@
 #include "parts.h"
 
 namespace mrlang_solvers {
-
-/// A solver's copy between distinct numbered buffers. _native._Copy describes
-/// both views in destination order. Reuse the same tiled moves as Parts and
-/// wavelets, including the zero extension of an extracted block's adjoint.
-struct SolverCopy {
-  int64_t shape[4], from[4], into[4], shift[4];
-  int64_t read, write, clear, threads;
-};
 
 template <class V>
 inline void solver_copy(V &v, const SolverCopy &q, const cx *in, cx *out) {

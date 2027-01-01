@@ -65,6 +65,7 @@ def library(name: str, out: pathlib.Path, *flags: str) -> ctypes.CDLL:
     # They launch too, or say what the threads of a block share.
     headers = (
         "levels.cuh",
+        "solver_order.cuh",
         "swept.cuh",
         "lines/turned.cuh",
         "lines/spokes.cuh",

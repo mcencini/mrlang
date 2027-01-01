@@ -1607,6 +1607,16 @@ EXPORT int64_t mrlang_cpu_solver_copy(const cx *in, const cx *, cx *out, cx *,
   return 0;
 }
 
+/// A constant shift by the entire axis has no input span. In particular
+/// zero times the input would propagate NaNs from samples we must drop.
+EXPORT int64_t mrlang_cpu_solver_clear(const cx *, const cx *, cx *out, cx *,
+                                      const SolverCopy *copy) {
+  const SolverCopy &q = *copy;
+  Cpu v{static_cast<int>(q.threads)};
+  v.zero(out, q.clear);
+  return 0;
+}
+
 /// out = d in, for a `Symbol` d.  Called as a kernel is.
 EXPORT int64_t mrlang_cpu_symbol(const cx *in, const cx *, cx *out, cx *, const Symbol<real> *q) {
   const Symbol<real> s = *q;

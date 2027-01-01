@@ -571,14 +571,18 @@ image is made for Python.
   periodic or zero boundaries use the existing solver copies in single
   and double precision. Adjacent axes collapse only where their strides
   permit the same flattening in both arrays. Up to four resulting axes
-  fit the native move.
+  fit the native move. The native call extension checks shapes, strides,
+  extraction bounds and byte counts before packing the shared
+  `SolverCopy` descriptor. A zero-padded shift by the entire axis
+  uses the existing zero fill alone, so even a dropped NaN leaves zero.
+  Mirror boundaries and larger uncollapsed ranks keep their host paths.
 - `Sampled` and its adjoint use the sampling module for complex64
   data with 32-bit indices. Repeated positions add up, including with a
   complex temporal basis. The program holds the table, weights and basis
   while the native loop runs. An adjoint clears the reused output before
   scattering, even on a later iteration.
 
-With the CPU modules `solvers`, `solvers64` and `sampled` built, check
+With matching `call`, `solvers`, `solvers64` and `sampled` modules, check
 these moves against independent solutions with
 `python -m pytest -q src/tests/test_solver_copies.py src/tests/test_solver_sampled.py`.
 The tests forbid calls back into the corresponding Python products.
