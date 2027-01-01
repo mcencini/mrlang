@@ -134,8 +134,9 @@ def test_mixed_fit_curvature(checkpoint, inverted, derivative_device):
             torch.testing.assert_close(direct, actual[0], rtol=2e-5, atol=2e-6)
 
 
-def test_finite_fit_contract():
-    model = mr.MultiEcho([0.01, 0.02], (2, 2))
+def test_finite_fit_contract(derivative_device):
+    times = torch.tensor([0.01, 0.02], device=derivative_device)
+    model = mr.MultiEcho(times, (2, 2))
     x0 = model.initial(water=1)
     y = model(x0)
     settings = dict(iters=1, cg_iters=1, lam=0.1)
@@ -147,15 +148,15 @@ def test_finite_fit_contract():
     with pytest.raises(TypeError, match="complex64"):
         solve(model, y, x0.real, **settings)
     with pytest.raises(NotImplementedError, match="unsmoothed"):
-        solve(mr.MultiEcho([0.01, 0.02], (2, 2), smooth=(1.0, 2.0)), y, x0, **settings)
+        solve(mr.MultiEcho(times, (2, 2), smooth=(1.0, 2.0)), y, x0, **settings)
     with torch.inference_mode(), pytest.raises(RuntimeError, match="no_grad"):
         solve(model, y, x0, **settings)
     for value in (
         0,
         -1.0,
         float("inf"),
-        torch.tensor(1e-60, dtype=torch.float64),
-        torch.ones(1),
+        torch.tensor(1e-60, dtype=torch.float64, device=derivative_device),
+        times.new_ones(1),
     ):
         with pytest.raises(ValueError, match="lam"):
             solve(model, y, x0, **(settings | {"lam": value}))

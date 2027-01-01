@@ -61,6 +61,7 @@ def test_native_mixed_and_residual_curvature(manual, monkeypatch, derivative_dev
     assert correction.norm() > 0.05 * gn.norm()
 
     # Differentiate the original double expression in reverse twice.
+    point, direction, probe = x, d, v
     x, d, v, y = (t.cpu() for t in (x, d, v, y))
     gn, correction, mixed = gn.cpu(), correction.cpu(), mixed.cpu()
     p = x.double().requires_grad_()
@@ -80,9 +81,11 @@ def test_native_mixed_and_residual_curvature(manual, monkeypatch, derivative_dev
     )
     torch.testing.assert_close(mixed, reference.cfloat(), rtol=5e-5, atol=2e-6)
     # Later edits of the caller's point and direction cannot move the snapshot.
-    x.zero_()
-    d.zero_()
-    torch.testing.assert_close(second(v), mixed)
+    point.zero_()
+    direction.zero_()
+    after = second(probe)
+    assert after.device == probe.device
+    torch.testing.assert_close(after.cpu(), mixed)
 
 
 def test_user_equation_and_guards():

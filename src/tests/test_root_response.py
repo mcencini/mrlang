@@ -59,12 +59,14 @@ def check_products(product, reference, params, x, *, tol=2e-7):
         fine = (4 * errors[2][k] - errors[1][k]) / 3
         torch.testing.assert_close(actual, fine.to(actual), rtol=tol, atol=tol)
         if x.dtype in (torch.float64, torch.complex128):
-            assert (errors[2][k] - actual).norm() < 0.13 * (
-                errors[0][k] - actual
+            # Independent refits and their differences stay on the host.
+            target = actual.cpu()
+            assert (errors[2][k] - target).norm() < 0.13 * (
+                errors[0][k] - target
             ).norm()
 
 
-def test_nonlinear_state_curvature():
+def test_nonlinear_state_curvature(derivative_device):
     a = torch.tensor([[0.2, 0.1], [-0.07, 0.3]], dtype=torch.double)
     b = torch.tensor([0.3, -0.5], dtype=torch.double)
 
@@ -79,7 +81,8 @@ def test_nonlinear_state_curvature():
             x -= torch.linalg.solve(matrix, x.atanh() - w @ x - y)
         return x
 
-    x = refit(a, b)
+    x = refit(a, b).to(derivative_device)
+    a, b = a.to(derivative_device), b.to(derivative_device)
     # tanh is nonexpansive and the Frobenius norm is below 0.5.
     f = partial(
         fixed_point_response, step, x, (a, b), contraction=0.5, radius=1, tol=1e-12
@@ -157,8 +160,8 @@ def test_grappa_calibration(dtype, derivative_device):
     check_products(f, fit, params, x, tol=accuracy)
 
 
-def test_refusals():
-    b = torch.ones(3)
+def test_refusals(derivative_device):
+    b = torch.ones(3, device=derivative_device)
     f = partial(
         fixed_point_response,
         lambda x, y: 0.5 * x + y,
@@ -176,7 +179,7 @@ def test_refusals():
             f(contraction=contraction)
     with pytest.raises(ValueError, match="exactly one"):
         f(contraction=0.5, cotangent=b)
-    w = torch.tensor(0.5)
+    w = b.new_tensor(0.5)
     opts = dict(step=0.5, solution=b * 0, cotangent=b)
     with pytest.raises(RuntimeError, match="candidate"):
         ist_response(b, b, w, **opts)
@@ -186,7 +189,8 @@ def test_refusals():
         ist_response(b * 0, b, w, **opts)
     with pytest.raises(ValueError, match="contraction"):
         ist_response(b * 1e-6, b, w, **opts)
-    s = torch.ones(2, 3)
+    s = b.new_ones(2, 3)
+    identity = torch.eye(2, device=derivative_device)
     for source, ridge, reason in [
         (s, 0, "positive"),
         (s, 1e-7, "contraction"),
@@ -194,7 +198,7 @@ def test_refusals():
     ]:
         with pytest.raises(ValueError, match=reason):
             calibration_response(
-                source, s, w * ridge, solution=torch.eye(2), cotangent=torch.eye(2)
+                source, s, w * ridge, solution=identity, cotangent=identity
             )
 
 
