@@ -85,7 +85,8 @@ def test_offline_toolkit(ptx, tmp_path):
     if not all(shutil.which(t) for t in ("cuobjdump", "fatbinary", "ptxas", "c++filt")):
         pytest.skip("optional offline CUDA tools")
     source = tmp_path / "probe.ptx"
-    source.write_text("""// synthetic
+    source.write_text(
+        """// synthetic
 .version 7.1
 .target sm_86
 .address_size 64
@@ -97,7 +98,8 @@ mov.u32 %v, %tid.x;
 st.global.u32 [%rd], %v;
 ret;
 }
-""")
+"""
+    )
     profile = "compute_86" if ptx else "sm_86"
     if not ptx:
         obj = tmp_path / "probe.cubin"
@@ -206,6 +208,7 @@ def test_compiler_stamp_survives_stripping_and_packing(tmp_path, monkeypatch):
 
     pytest.importorskip("mrlang")
     from mrlang import _packed
+
     from tools import cuda_provenance as provenance
 
     cxx = shutil.which("g++")

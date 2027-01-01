@@ -41,11 +41,10 @@ sys.path.insert(0, str(ROOT / "tools"))
 import build_kernels
 import build_modules
 import cuda_provenance
-from objects import compiled
-
 from mrlang import _packed, _runtime
 from mrlang._between import spoke_catalog
 from mrlang._compile import symbol, tool
+from objects import compiled
 
 
 def parts(unit: pathlib.Path, whole) -> list[tuple]:

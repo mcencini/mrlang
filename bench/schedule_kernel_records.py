@@ -135,6 +135,7 @@ def _join(rows, records, source):
 def _source(library, arch, wanted):
     """Match native images first, even for libraries containing both ELF and PTX."""
     from mrlang import _packed
+
     from tools import cuda_provenance
 
     library = Path(library).resolve()
@@ -181,7 +182,7 @@ def annotated(launches, library, arch):
         return [dict(row, stack_unknown="no passes library") for row in rows]
     if not re.fullmatch(r"sm_[0-9]+[af]?", arch):
         raise ValueError("expected an sm architecture")
-    files = [library] if isinstance(library, (str, Path)) else library
+    files = [library] if isinstance(library, str | Path) else library
     wanted = {r["kernel"] for r in rows}
     matches = [[] for _ in rows]
     errors = []
@@ -236,7 +237,6 @@ def _launches(events, index):
 def observe(x):
     """Pass to _composed.told on an idle process. One extra execution on CUDA."""
     import torch
-
     from mrlang import _apply, _composed, _cuda_target, _runtime
 
     @torch.no_grad()
@@ -302,9 +302,8 @@ def observe(x):
 
 def _fixture(device):
     """Fixed asymmetric SENSE normal independent of any scheduling corpus."""
-    import torch
-
     import mrlang as mr
+    import torch
 
     shape = (16, 24, 32)
     i = torch.arange(math.prod(shape), dtype=torch.float64).reshape(shape)
@@ -334,9 +333,9 @@ def audit(device):
     import statistics
 
     import torch
+    from mrlang import _choices, _composed, _cuda_target, _runtime, _wisdom
 
     from bench.schedule_trace import decision
-    from mrlang import _choices, _composed, _cuda_target, _runtime, _wisdom
 
     if device.type != "cuda" or torch.version.hip:
         raise ValueError("the launch audit needs CUDA")

@@ -7,7 +7,6 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-
 from mrlang import _choices, _cuda_target, _runtime, _wisdom
 
 CARD = torch.device("cuda", 3)
