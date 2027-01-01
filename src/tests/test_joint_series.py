@@ -129,3 +129,121 @@ def test_what_it_cannot_do_is_refused():
         mr.joint_series(N, y, low_rank())
     with pytest.raises(TypeError, match="tol"):
         mr.joint_series(A.N, y, low_rank(), prepare=A.H, tol=1e-3)
+
+
+def test_shifted_wavefront_dependencies_and_storage():
+    """Each step consumes the exact input saved by its padded prefix owner."""
+    rng = np.random.default_rng(151)
+    ext = _across.extension()
+    for _ in range(160):
+        n = int(rng.integers(1, 38))
+        width = int(rng.integers(1, n + 1))
+        wide = -(-n // width) * width
+        shifts = tuple(map(int, rng.integers(-2 * width, 3 * width, size=9)))
+        first, last = 2, 9
+        args = n, width, wide, shifts
+        events = []
+        peak = ext.walk_blocks(
+            *args, first, last, lambda *e, events=events: events.append(e)
+        )
+        assert peak == ext.walk_blocks(*args, first, last, None)
+        live, prefix, finished = {}, set(), set()
+        places = arrays = 0
+        staged = set()
+        for kind, i, part in events:
+            if kind == 0:
+                for p in part:
+                    assert 0 <= p < n and p not in finished and p not in live
+                    live[p] = first
+            elif kind in (1, 3):
+                assert len(part) == width
+                assert (part[0] + shifts[i]) % width == 0
+                assert part == tuple((part[0] + j) % wide for j in range(width))
+                for p in part:
+                    if p < n:
+                        assert live[p] == i
+                        if kind == 1:
+                            live[p] += 1
+                        if p < wide - n and (i, part) not in staged:
+                            prefix.add((i, p))
+            else:
+                assert kind == 2
+                for p in part:
+                    assert live.pop(p) == last
+                    finished.add(p)
+            places = max(places, len(live))
+            if kind == 3:
+                staged.add((i, part))
+            arrays = max(
+                arrays, 3 * len(live) + len(prefix) + (3 + len(staged)) * width
+            )
+            if kind == 3:
+                continue
+            staged.discard((i, part))
+            for p in part:
+                if p >= n:
+                    prefix.remove((i, p - n))
+        assert not staged and not prefix and not live and finished == set(range(n))
+        assert peak == (places, arrays)
+        room = int(rng.integers(1, 4 * wide + 6 * width))
+        passes = ext.block_passes(*args, room)
+        assert [i for a, b in passes for i in range(a, b)] == list(range(last))
+        for a, b in passes:
+            if b > a + 1:
+                assert ext.walk_blocks(*args, a, b, None)[1] <= room
+            if b != last:
+                assert ext.walk_blocks(*args, a, b + 1, None)[1] > room
+
+
+def test_wavefront_aborts_on_exception():
+    ext = _across.extension()
+    calls = []
+
+    def fail(kind, i, places):
+        calls.append(kind)
+        raise OSError("read failed")
+
+    with pytest.raises(OSError, match="read failed"):
+        ext.walk_blocks(7, 3, 9, (0, 1), 0, 2, fail)
+    assert calls == [0]
+    for args in [(7, 0, 9), (7, 3, 8), (7, 3, 12), (7, 8, 8), (7, 3, 6)]:
+        with pytest.raises(RuntimeError, match="extent"):
+            ext.walk_blocks(*args, (0, 1), 0, 2, None)
+    assert ext.item_orders((1, 5, 3, 5, 7), (4,)) == (
+        (1, 0, 2, 3, 4),
+        (3, 0, 1, 2, 4),
+        (2, 0, 1, 3, 4),
+    )
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_mutually_padded_blocks_are_both_stepped(device, monkeypatch):
+    # A shift of six at width 26 on 29 places needs periodic inputs
+    # from both blocks. Neither can project before the other publishes.
+    A, y = series((4, 8, 29))
+    prior = low_rank(block=(2, 4, 26))
+    monkeypatch.setattr(
+        type(prior),
+        "_shifts",
+        lambda self, block, shape: [6 if b == 26 else 0 for b in block],
+    )
+    want = mr.fista(A.N, A.H(y), prior, step=0.01, iters=5)
+    got = mr.joint_series(A.N, y, prior, prepare=A.H, step=0.01, iters=5, device=device)
+    assert off(got, want) < 2e-6
+
+
+def test_series_layout_limits():
+    ext = _across.extension()
+    for frames, places, y, x in [(1, 1, 1, 1), (17, 33, 5, 6), (19, 27, 512, 512)]:
+        shape = frames, places, y, x
+        for room in (0, 5, 6, 11, 12, 144, 256):
+            result = ext.series_layout(shape, 8 * frames * y * x * room, 3)
+            batch, size, width, padded, arrays = result
+            assert batch == min(frames, max(1, (32 << 20) // (8 * places * y * x)))
+            assert size == min(places, 12, max(1, room // 6))
+            assert width == min(8, places)
+            assert places <= padded < places + width and padded % width == 0
+            assert arrays == max(1, room)
+    for shape in ((1, 0, 2, 3), (2, 3), (2**60, 1, 1, 1)):
+        with pytest.raises(RuntimeError, match="invalid series layout"):
+            ext.series_layout(shape, 0, 2)

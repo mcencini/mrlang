@@ -202,3 +202,32 @@ test passed 889 cases with 23 skips. One more needed two pre-existing
 compiled forms missing in the local library. That failure reproduced on
 the base and passed with the matching forms. The separate step-layout
 and first-use run passed 117 cases with 54 device skips. Results overlap.
+
+## Joint series and shifted blocks
+
+`Step::seriesLayout` chooses the input batch and place width from the
+frame, worker count and byte limit. For a low-rank prior the native list
+uses the same FISTA coefficients as an in-memory solve. The prior owns
+the random shifts. `Step::Wavefront` uses them to order the block updates
+and group successive iterations by the peak number of live arrays.
+Python supplies tensor operations and file reads and writes. The
+diagnostic order is materialized only for inspection.
+
+A block owns the unpadded places in its interval. Its padded suffix
+consumes saved gradient inputs, once each, before projection. Two blocks
+can each need the other's input. At 29 places, width 26 and shift six,
+the earlier planner made no progress and the output file ended early.
+The native list stages the second input first, accounts for its memory
+and releases each saved prefix on its final read. A callback failure
+aborts the visit. The limit covers image payloads with a one-iteration
+minimum. It does not bound process RSS, the I/O batch, the allocator,
+the SVD or library scratch.
+
+Run `python -m pytest -q -rs src/tests/test_joint_series.py src/tests/test_items.py`
+with rebuilt libraries on host and target. The original 168 host checks
+passed. New controls cover 160 shifted grids, live intervals, budget
+cuts, exceptions, stable axis preferences, shape overflow and the
+two-block regression. Require relative image error below 2e-6 against
+whole-series FISTA. For a card also check copy and solver ordering and
+compare peak allocation and synchronized time with the same in-memory
+and file-backed controls. A host test cannot measure device residency.

@@ -339,6 +339,28 @@ PyObject *recurrence(int64_t steps, PyObject *initial, PyObject *step, PyObject 
   return result.release();
 }
 
+PyObject *walk_blocks(int64_t n, int64_t width, int64_t wide, mrlang::list::Shape shifts,
+                      int64_t first, int64_t last, PyObject *run) {
+  if (PyErr_Occurred())
+    return nullptr;
+  Step::Wavefront wave{n, width, wide, std::move(shifts)};
+  auto peak = wave.walk(first, last, [&](int kind, int64_t i, const auto &places) {
+    if (run == Py_None)
+      return true;
+    Ref args = tuple(kind, i, places);
+    Ref result(args ? PyObject_CallObject(run, args.get()) : nullptr);
+    return bool(result);
+  });
+  return PyErr_Occurred() ? nullptr : tuple(peak.places, peak.arrays).release();
+}
+
+PyObject *block_passes(int64_t n, int64_t width, int64_t wide, mrlang::list::Shape shifts,
+                       int64_t room) {
+  if (PyErr_Occurred())
+    return nullptr;
+  return object(Step::Wavefront{n, width, wide, std::move(shifts)}.passes(room));
+}
+
 PyObject *visit_parts(int64_t count, int64_t width, int64_t copies, bool reuse, PyObject *run) {
   if (PyErr_Occurred())
     return nullptr;

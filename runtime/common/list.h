@@ -1763,6 +1763,181 @@ public:
     return true;
   }
 
+  // Input frames per I/O, independent solve width, free-axis block
+  // width and padding, and how many arrays of one place can be live.
+  static Shape seriesLayout(const Shape &image, int64_t memory, int threads) {
+    if (image.size() != 4 || !entries(image) || threads < 1 || memory < 0 ||
+        entries(image) > std::numeric_limits<int64_t>::max() / 8)
+      throw std::invalid_argument("invalid series layout");
+    const int64_t bytes = 8 * entries(image), n = image[1];
+    const int64_t frame = bytes / image[0], place = bytes / n;
+    const int64_t room = std::max<int64_t>(1, memory / place);
+    const int64_t width = std::min<int64_t>(8, n);
+    return {std::clamp<int64_t>((32 << 20) / frame, 1, image[0]),
+            std::min({n, int64_t(4) * threads, std::max<int64_t>(1, room / 6)}),
+            width, ((n - 1) / width + 1) * width, room};
+  }
+
+  // The list applies momentum at the start of the next row. A shifted
+  // block writes that carry before releasing the current row instead.
+  static std::vector<double> carries(int64_t count, const std::vector<double> &pqr) {
+    if (pqr.size() != 3 || count < 0)
+      throw std::invalid_argument("invalid FISTA carry");
+    Fista plan({{1.}, {1.}, 1, false}, pqr, 0);
+    plan.begin(0, 0., 0.);
+    plan.row(0);
+    std::vector<double> weights(count);
+    for (int64_t i = 0; i < count; ++i) {
+      weights[i] = -plan.row(i + 1)[4];
+      if (!std::isfinite(weights[i]))
+        throw std::invalid_argument("invalid FISTA momentum");
+    }
+    return weights;
+  }
+
+  // A non-overlapping shifted partition in each iteration. A padded
+  // position consumes the input of its real owner at that iteration,
+  // even when that owner has already advanced or left the live window.
+  struct Wavefront {
+    int64_t n, width, wide;
+    Shape shifts;
+
+    struct Peak {
+      int64_t places = 0, arrays = 0;
+    };
+
+    template <class Visit> Peak walk(int64_t first, int64_t last, Visit visit) const {
+      if (width < 1 || width > n || wide < n || wide - n >= width || wide % width ||
+          first < 0 || last <= first || uint64_t(last) > shifts.size() ||
+          wide > std::numeric_limits<int64_t>::max() / 8 ||
+          (wide - n && last - first > std::numeric_limits<int64_t>::max() / 8 / (wide - n)))
+        throw std::invalid_argument("invalid wavefront extent");
+      Shape done(n, first - 1), block, real;
+      std::vector<std::vector<bool>> left(last - first, std::vector<bool>(wide / width, true));
+      int64_t held = 0, saved = 0;
+      Peak peak;
+      auto count = [&]() {
+        peak.places = std::max(peak.places, held);
+        peak.arrays = std::max(peak.arrays, 3 * held + saved + 3 * width);
+      };
+      for (int64_t start = 0; start < n; start += width) {
+        real.clear();
+        for (int64_t p = start; p < std::min(n, start + width); ++p) {
+          done[p] = first;
+          real.push_back(p);
+          ++held;
+        }
+        count();
+        if (!visit(0, first, real))
+          return {};
+        bool progress = true;
+        while (progress) {
+          progress = false;
+          for (int64_t i = first; i < last; ++i) {
+            auto &pending = left[i - first];
+            const int64_t shift = shifts[i] % wide;
+            // With two very wide blocks, padding can straddle both.
+            // If each needs the other's input, stage the second before
+            // projecting either. Its real part contains the end of the
+            // axis. No cyclic pair exists with three or more blocks.
+            const int64_t s = (shift % width + width) % width, pad = wide - n;
+            if (wide == 2 * width && s < pad && width - s < pad) {
+              if (!pending[0] || !std::all_of(done.begin(), done.end(),
+                                              [i](int64_t d) { return d == i; }))
+                continue;
+              Shape other;
+              block.clear();
+              for (int64_t j = 0; j < width; ++j) {
+                block.push_back((wide - s + j) % wide);
+                other.push_back(width - s + j);
+              }
+              if (!visit(3, i, other))
+                return {};
+              // One staged block, and all periodic sources before copies.
+              saved += width + pad;
+              count();
+              saved -= width + pad;
+              for (const auto *part : {&block, &other}) {
+                if (!visit(1, i, *part))
+                  return {};
+                real.clear();
+                for (int64_t p : *part)
+                  if (p < n) {
+                    done[p] = i + 1;
+                    real.push_back(p);
+                  }
+                if (i + 1 == last) {
+                  held -= int64_t(real.size());
+                  if (!visit(2, i, real))
+                    return {};
+                }
+              }
+              pending[0] = pending[1] = false;
+              progress = true;
+              continue;
+            }
+            for (int64_t k = 0; k < wide / width; ++k) {
+              if (!pending[k])
+                continue;
+              const int64_t begin = (k * width + wide - shift) % wide;
+              bool ready = true;
+              real.clear();
+              block.clear();
+              for (int64_t j = 0; j < width; ++j) {
+                int64_t p = (begin + j) % wide;
+                block.push_back(p);
+                if (p < n) {
+                  real.push_back(p);
+                  ready &= done[p] == i;
+                } else {
+                  // An owner inside this block publishes before padding.
+                  const int64_t owner = p - n;
+                  ready &= (owner + wide - begin) % wide < width || done[owner] > i;
+                }
+                if (!ready)
+                  break;
+              }
+              if (!ready)
+                continue;
+              pending[k] = false;
+              progress = true;
+              for (int64_t p : real) {
+                done[p] = i + 1;
+                saved += p < wide - n;
+              }
+              count();
+              saved -= width - int64_t(real.size());
+              if (!visit(1, i, block))
+                return {};
+              if (i + 1 == last) {
+                held -= int64_t(real.size());
+                if (!visit(2, i, real))
+                  return {};
+              }
+            }
+          }
+        }
+      }
+      if (held || saved)
+        throw std::logic_error("incomplete wavefront");
+      return peak;
+    }
+
+    std::vector<Shape> passes(int64_t room) const {
+      std::vector<Shape> ranges;
+      const int64_t count = int64_t(shifts.size());
+      for (int64_t first = 0; first < count;) {
+        int64_t last = first + 1; // one iteration is the minimum working set
+        while (last < count &&
+               walk(first, last + 1, [](int, int64_t, const Shape &) { return true; }).arrays <= room)
+          ++last;
+        ranges.push_back({first, last});
+        first = last;
+      }
+      return ranges;
+    }
+  };
+
   /// Apply a permutation and a split to a freshly finished image-only list before
   /// repeated() assigns storage.  The caller binds the operator and proximal handles
   /// on the returned tile.  As in Parts, the place comes first, before any padding.
