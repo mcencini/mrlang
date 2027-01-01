@@ -56,6 +56,20 @@ int count(int k, int items, int in_planes, double processors) {
   }
   return int(passes.size());
 }
+double fill_on(int shared, int optin, int reserved, int blocks) {
+  score::Room room{16, double(reserved), eight};
+  room.capacity = {shared, optin, blocks};
+  return score::filled(16, 32 * 1024, room);
+}
+int planes_on(int k, int shared, int optin, int blocks) {
+  const auto &plan = found[size_t(k)].plan;
+  score::Room room{84, 1024, eight};
+  room.capacity = {shared, optin, blocks};
+  auto all = score::in_planes(plan, compose::planes(plan), room, 16);
+  if (!all) return -1;
+  passes = *all;
+  return int(passes.size());
+}
 double total(int what) {
   double all = 0;
   for (const auto &p : passes)
@@ -87,6 +101,7 @@ def score(tmp_path_factory):
     )
     lib = ctypes.CDLL(str(built))
     lib.images.restype = lib.total.restype = lib.seconds.restype = ctypes.c_double
+    lib.fill_on.restype = ctypes.c_double
     lib.name.restype = ctypes.c_char_p
     lib.count.argtypes = [ctypes.c_int] * 3 + [ctypes.c_double]
     return lib
@@ -180,3 +195,19 @@ def test_what_is_not_known_is_no_number(score, monkeypatch):
     assert score.count(0, 1, 0, 1000) == n
     assert score.total(FILL) < n
     assert score.seconds() > full  # a small launch on a large card
+
+
+def test_target_capacity_changes_fill_and_plane_work(score, monkeypatch):
+    assert score.fill_on(64 << 10, 48 << 10, 0, 16) == 0.5
+    assert score.fill_on(64 << 10, 48 << 10, 1024, 16) == 1
+    assert score.fill_on(164 << 10, 96 << 10, 1024, 16) == 0.25
+    assert score.fill_on(228 << 10, 96 << 10, 0, 2) == 0.5
+    assert _look(score, monkeypatch, _alike(8, (12, 192, 192)))
+    k = _whole(score)
+    assert score.planes_on(k, 164 << 10, 48 << 10, 16) == -1
+    assert score.planes_on(k, 100 << 10, 99 << 10, 16) == 1
+    one = score.total(WORK)
+    assert score.planes_on(k, 164 << 10, 99 << 10, 16) == 1
+    assert score.total(WORK) < 0.75 * one
+    assert score.planes_on(k, 164 << 10, 99 << 10, 1) == 1
+    assert score.total(WORK) == one

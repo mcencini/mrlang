@@ -288,15 +288,20 @@ HELD = r"""
 #include "fitted.h"
 static int query(int *out, int what, int device) {
   if (device != 2 || what == 106) return 1; /* partial support */
-  *out = what == 39 ? 1024 : what == 81 ? 16384 : 32768;
+  *out = what == 39 || what == 111 ? 1024 :
+         what == 81 ? 16384 : what == 97 ? 12288 : 32768;
   return 0;
 }
 int main() {
   const mrlang_limits l = mrlang_limits_of(8, 6);
   const mrlang_limits live = mrlang_queried_limits(8, 6, 2, query);
   if (live.warps != 32 || live.shared != 16384 || live.blocks != l.blocks ||
-      live.file != 32768 || mrlang_warps_fit(live, 80) != 12 ||
-      mrlang_warps_held(live, 80, 128, 16384) != 4) return 5;
+      live.file != 32768 || live.optin != 12288 || live.reserved != 1024 ||
+      l.optin || l.reserved || mrlang_warps_fit(live, 80) != 12 ||
+      mrlang_warps_held(live, 80, 128, 16384) != 0 ||
+      mrlang_warps_held(live, 80, 128, 12288) != 4 ||
+      mrlang_warps_held(live, 80, 128, 8192) != 4 ||
+      mrlang_warps_held(live, 80, 128, 7168) != 8) return 5;
   /* Four parts of 16384 registers, and a warp's lie in one of them: with 80 of
      them 768 threads fit a processor, with 88 it is 640 and not 736. */
   if (mrlang_warps_fit(l, 80) != 24 || mrlang_warps_fit(l, 88) != 20) return 1;

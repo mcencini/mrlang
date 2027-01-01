@@ -563,6 +563,7 @@ extern "C" void mrlang_lines_blocks_forget(void)
 		c.second.watches.clear();
 		c.second.best.clear();
 		c.second.processors = 0;
+		c.second.limits = {};
 	}
 
 	news.clear();
