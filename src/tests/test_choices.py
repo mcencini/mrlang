@@ -1394,6 +1394,16 @@ def test_what_kernels_work_in_by_themselves_is_read_after_a_run(monkeypatch):
     monkeypatch.setattr(_apply, "_run", lambda *of: ran.append(of) or given(*of))
     monkeypatch.setattr(_choices, "_give_back", lambda device: kept.pop(0))
     assert _composed._own_of(parts, A, HOST) == 40 and len(ran) == 2
+    kept += [70, 40]
+    takes = iter([[300], [200, 250]])  # of PyTorch's memory, kernel after kernel
+
+    def run(*of):
+        for size in next(takes):
+            _runtime.room(size, HOST)
+
+    monkeypatch.setattr(_apply, "_run", run)
+    assert _composed._own_of(parts, A, HOST) == 40 + 250
+    monkeypatch.undo()
     monkeypatch.setattr(_choices, "example", lambda *of: None)  # no room for a trial
     assert _composed._own_of(parts, A, HOST) == 0
 
@@ -1617,3 +1627,21 @@ def test_the_core_of_a_model_s_normal_goes_whole_under_a_budget(monkeypatch):
         got = N(x)
     torch.testing.assert_close(got, want, rtol=1e-4, atol=1e-3)
     assert not any("stage" in k for k in split.cache if isinstance(k, tuple))
+
+
+def test_workspace_is_local_to_a_trial():
+    from concurrent.futures import ThreadPoolExecutor
+
+    with _runtime.measuring_room(HOST) as peak:
+        _runtime.room(17, HOST)
+        with ThreadPoolExecutor(1) as pool:
+            pool.submit(_runtime.room, 180, HOST).result()
+        _runtime.room(230, torch.device("meta"))
+        with pytest.raises(RuntimeError, match="stop"):
+            with _runtime.measuring_room(HOST) as nested:
+                _runtime.room(200, HOST)
+                assert nested() == 200
+                raise RuntimeError("stop")
+        assert peak() == 17
+    with _runtime.measuring_room(HOST) as peak:
+        assert peak() == 0

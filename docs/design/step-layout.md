@@ -1,0 +1,127 @@
+# Applying a layout to a solver step (#151, part 2.1)
+
+The native pass starts from the original image, after `finish` has recorded
+dependencies and before `forward` or `repeated` assigns storage. A normal
+can couple all axes except the place that the existing product analysis
+certified independent. A prior declares its own dependencies. The pass
+checks every operation and array before changing anything. It moves the axis
+bits and all image shapes together and emits the source and local strides
+for the existing native carries. These describe the contiguous image that
+the runner receives, even when the user gave a strided stack. The last,
+overlapping tile still follows the existing rule.
+
+The list pass handles unpreconditioned CG, fixed-iteration FISTA and POGM,
+and ADMM with independent inner solves. In ADMM the tape lists each array
+on the original domain, with handles bound to their local image. Only the
+independent runner can declare that the CG residual carried from one
+iteration to the next belongs to that part. The cache key includes the
+domain, order, width and strides. On refusal the runner rebuilds a local
+list without the transformation.
+
+The product can be flat or the sum of several shots whose layouts agree.
+A frame axis drops out for a batch of one, otherwise returning to its
+operator's axis. For a spatial cut within a frame the inner solver gets
+the layout pass and the outer loop uses the native compressed frame
+descriptors. Full-volume permutations leave all dependencies intact,
+including a grouped prior that looks across the leading axis. For TV,
+the gradient direction axis stays in front of the transformed image.
+Wavelet, local sparse and low-rank handles declare their local scratch
+before assignment. A rejected ADMM layout rebuilds the list in local
+coordinates. An odd centered Fourier factor can introduce phases that
+prevent proving independence. Explicit transforms of only the remaining
+axes still allow this pass.
+
+Width and order rules are in `arrange.h`. Python still discovers
+candidate products, binds reordered priors, copies or lends whole arrays
+and arranges nested runners. A measured iteration, an unsafe split,
+an unrecognized prior, a saved differentiation tape or a missing
+extension method keeps its existing path. The folded-product rule stands.
+
+## CPU development check
+
+Fresh CPU call extension on the x86-64-v4 build, single thread on a Xeon
+Platinum 8573C. Use an existing CPU kernel directory with the line, solver
+and SENSE modules, and rebuild the call extension there.
+
+```sh
+export PYTHONPATH=$PWD:$PWD/src:$PWD/src/tests CUDA_VISIBLE_DEVICES=''
+export MRLANG_JIT=0 MRLANG_HALVES=0 MRLANG_WISDOM=0
+export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 OMP_WAIT_POLICY=PASSIVE
+python tools/build_modules.py "$MRLANG_KERNELS" --only call
+taskset -c 4 python -m pytest -q -p no:cacheprovider src/tests/test_step_layout.py src/tests/test_places.py src/tests/test_items.py -k 'test_step_layout or (test_fista_takes_the_same_steps and not wavelet) or (test_shots_with_a_phase and cg) or (test_a_solve_goes_item_by_item and (planes or volumes or contrasts) and not radial) or test_conjugate_gradients or test_what_looks or test_the_step_is_that' --tb=short
+taskset -c 4 python bench/step_layout.py
+taskset -c 4 python bench/step_layout.py --paired
+taskset -c 4 python bench/step_layout.py --admm --cases 100
+for flag in --legacy ''; do taskset -c 4 python bench/step_layout.py --time admm $flag; done
+taskset -c 4 python bench/step_layout.py --paired --admm
+for kind in cg fista pogm; do for flag in --legacy ''; do taskset -c 4 python bench/step_layout.py --time "$kind" $flag; done; done
+```
+
+112 focused tests plus nine dedicated full-order and compression tests passed, including all rank-one through rank-four
+permutations at widths one and full, rejection without mutation, and
+bitwise comparisons against the previous split solver with grouped priors,
+starts and subspace images. A separate 300 synthetic solves used four
+coils, binary masks, seeds 5000–5299, three place axes, widths 2–5, and
+checked entry to the native layout pass on each solve. Maximum relative
+CG residual was 8.35e-6. FISTA and POGM had maximum relative image
+errors 2.17e-7 and 3.03e-7 against the Python recurrence using an
+independent double-precision PyTorch FFT normal. Seeds 6000–6099 tested
+ADMM separately. In the reference, 24 Richardson steps replace each
+inner CG solve. With normalized maps, binary masks and unit penalty the
+system spectrum is in [1, 2], so a step of 2/3 contracts the error by
+at least a factor of three. Maximum relative image error was 6.34e-7.
+These cases isolate the new path. The broader random-solver campaign remains open.
+
+The timing fixture has shape 48 × 64 × 32, width 5 on the last axis.
+Both arms use the same build. The first bypasses the pass and uses the
+previous shape and stride calculation. Each row gives the bypass then the
+pass. Cold and median of seven warm wall times are from separate processes.
+Linux peak RSS includes interpreter and libraries, measured before checking
+the image. Two additional paired runs give median process CPU times for
+16 warm solves in alternating order (one paired run for ADMM).
+Times in ms, peaks in KiB. These numbers were measured at the first
+working builds of each path, before broadening coverage.
+
+| Solve | Cold | Warm | Peak | CPU run 1 | CPU run 2 | Relative error either arm |
+|---|---|---|---|---|---|---|
+| CG | 138 / 512 | 50.7 / 112.5 | 304876 / 304720 | 41.11 / 40.79 | 37.01 / 38.14 | 4.07e-6 residual |
+| FISTA | 331 / 331 | 117.4 / 115.6 | 306512 / 304856 | 40.95 / 43.52 | 41.63 / 42.06 | 1.56e-7 |
+| POGM | 145 / 239 | 70.5 / 95.7 | 305056 / 304788 | 50.74 / 48.97 | 44.62 / 46.17 | 2.60e-7 |
+| ADMM | 1882 / 1851 | 1753.7 / 1359.4 | 308792 / 305832 | 346.42 / 342.22 | — | 3.47e-7 |
+
+Concurrent builds shared the CPU quota. Wall times varied widely and
+FISTA cost more CPU in both paired runs. These results do not establish
+the no-regression criterion.
+
+
+## Device validation for #151
+
+Both backends use the same host-side frame compression and solver list
+transformation. A non-dense frame view is ineligible. The CUDA paired
+storage pass runs after the permutation. The host can compile both
+descriptors and check local list identity without a CUDA context.
+Actual device carries, pairing, residuals, peak allocator use and
+throughput require the target. Use an installed package with matching
+native bindings, CUDA line kernels and solver libraries.
+
+```sh
+export MRLANG_JIT=0 MRLANG_WISDOM=0
+python -c 'import torch; assert torch.cuda.is_available()'
+python -m pytest -q -rs src/tests/test_step_layout.py
+python -m bench.step_layout --device cuda --cases 300
+python -m bench.step_layout --device cuda --admm --cases 100
+for kind in cg fista pogm admm; do
+  for flag in --legacy ''; do python -m bench.step_layout --device cuda --time "$kind" $flag; done
+done
+python -m bench.step_layout --device cuda --paired
+python -m bench.step_layout --device cuda --paired --admm
+```
+
+Require entry to the native layout pass on the prescribed solves and
+bitwise agreement with the previous split solver for the same backend
+and storage. Compare to the independent host reference at relative
+residual below 1.1e-5 for CG and relative solution error below 4e-6 for
+the finite iterations. Report cold and warm synchronized wall time,
+paired medians, allocated and reserved peaks and RSS in separate arms.
+The transformation preserves the selected width and solver budget.
+No new performance or hardware acceptance threshold is implied.

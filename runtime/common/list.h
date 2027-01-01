@@ -1726,6 +1726,199 @@ public:
         inputs.push_back(v);
   }
 
+  /// Apply a permutation and a split to a freshly finished image-only list before
+  /// repeated() assigns storage.  The caller binds the operator and proximal handles
+  /// on the returned tile.  As in Parts, the place comes first, before any padding.
+  /// No change on refusal.  Unknown dependencies and global reductions stay whole.
+  struct Tile {
+    Shape image, shape, stride, near;
+  };
+  // A frame view can join several axes. Validate once before building
+  // either the carry descriptors or a specialized list. The caller has
+  // checked that entries(shape) is positive and fits in an int64_t.
+  static bool dense_frames(const Shape &shape, const Shape &stride) {
+    if (stride.size() != shape.size())
+      return false;
+    std::vector<std::size_t> axes;
+    for (std::size_t i = 0; i < shape.size(); ++i) {
+      if (stride[i] < 0)
+        return false;
+      if (shape[i] > 1)
+        axes.push_back(i);
+    }
+    std::sort(axes.begin(), axes.end(), [&](auto a, auto b) { return stride[a] < stride[b]; });
+    int64_t expected = 1;
+    for (const auto i : axes) {
+      if (stride[i] != expected)
+        return false;
+      expected *= shape[i];
+    }
+    return true;
+  }
+
+  /// The loop over frames has four indices. Collapse adjacent dimensions
+  /// whenever both the image and the frame operator see them as one. In the
+  /// result image still has all frames, while near describes just the batch.
+  static Tile frames(const Shape &shape, const Shape &stride, int at, int64_t size) {
+    if (shape.size() < 2 || shape.size() != stride.size() || at < 0 ||
+        at >= int(shape.size()) || !entries(shape) || size <= 0 || size > shape[0] ||
+        !dense_frames(shape, stride))
+      return {};
+    Shape part(shape.begin() + 1, shape.end());
+    part.insert(part.begin() + at, size);
+    Shape near(part.size());
+    int64_t n = 1;
+    for (int i = int(part.size()) - 1; i >= 0; --i) {
+      near[i] = n;
+      n *= part[i];
+    }
+    const int64_t own = near[at];
+    near.erase(near.begin() + at);
+    using Axis = std::array<int64_t, 3>;
+    std::vector<Axis> beside;
+    for (std::size_t i = 1; i < shape.size(); ++i) {
+      if (shape[i] == 1)
+        continue;
+      const int64_t far = stride[i], few = near[i - 1];
+      if (far <= 0 || far > std::numeric_limits<int64_t>::max() / shape[i])
+        return {};
+      if (!beside.empty() && beside.back()[1] == shape[i] * far &&
+          beside.back()[2] == shape[i] * few) {
+        beside.back() = {beside.back()[0] * shape[i], far, few};
+      } else {
+        beside.push_back({shape[i], far, few});
+      }
+    }
+    if (beside.size() > 3)
+      return {};
+    if (beside.empty())
+      beside.push_back({1, 1, 1});
+    if (beside.size() == 1) {
+      const Axis one{1, 0, 0};
+      beside.insert(beside.front()[1] == 1 ? beside.begin() : beside.end(), one);
+    }
+    Tile t{{shape[0]}, {}, {stride[0]}, {own}};
+    for (auto [extent, far, few] : beside) {
+      t.image.push_back(extent);
+      t.stride.push_back(far);
+      t.near.push_back(few);
+    }
+    return t;
+  }
+
+  Tile by_places(const std::vector<int> &order, int64_t size, Shape strides = {},
+                 int at = 0, bool local_solve = false) {
+    // Card-specific pairing runs later in Compiled, on the local shapes.
+    if (shapes.empty() || outputs.empty() || measured || count || !kept.empty())
+      return {};
+    const Shape &whole = shapes.front();
+    const int rank = int(order.size());
+    if (!rank || rank > 4 || order.size() != whole.size() || size <= 0 || !entries(whole))
+      return {};
+    uint32_t seen = 0;
+    for (int a : order) {
+      if (a < 0 || a >= rank || (seen & (1u << a)))
+        return {};
+      seen |= 1u << a;
+    }
+    const int along = order.front();
+    const bool frames = !strides.empty();
+    if (size > whole[along] || at < 0 || at >= rank || (frames && rank < 2))
+      return {};
+    if (frames && !dense_frames(whole, strides))
+      return {};
+    for (const Shape &s : shapes) {
+      // Finite differences stack directions in front of the image. Keep
+      // that leading axis as the gradient handle has it on the part.
+      if (s != whole && !(local_solve && s.size() == whole.size() + 1 && s.front() > 0 &&
+                          std::equal(whole.begin(), whole.end(), s.begin() + 1)))
+        return {};
+    }
+    for (const Node &n : nodes) {
+      // A solve inside an iteration is legal only with explicitly local residuals
+      // and reductions (the ADMM runner selected independent solves before tracing).
+      const bool single = nodes.size() == 1 && n.known == Known::Nothing;
+      if (n.kind != RUN && n.kind != SUM && n.kind != LEAP && n.kind != STEP &&
+          !(n.kind == SOLVE && (single || local_solve)) &&
+          !(local_solve && (n.kind == SHRINK || n.kind == CLAMP || n.kind == LIFT)))
+        return {};
+      if (n.kind != SUM && n.kind != LEAP) {
+        if (n.what < 0 || n.what >= int(whats.size()) || whats[n.what].across != n.across)
+          return {};
+      }
+      if ((n.across & ~seen) || (size != whole[along] && ((n.across >> along) & 1)))
+        return {};
+    }
+    for (const What &w : whats) {
+      if (w.apart || w.real != NONE || w.second || w.point || w.beyond)
+        return {};
+      if (!local_solve && (w.first || !w.room.empty() || !w.behind.empty() ||
+                           !w.image.empty() || !w.result.empty() || !w.terms.empty()))
+        return {};
+      for (int k : w.terms)
+        if (k < 0 || k >= int(whats.size()))
+          return {};
+    }
+
+    // Both products fit because array() checked the full shape and the tile is smaller.
+    Tile t{Shape(rank), Shape(4, 1), Shape(4), Shape(4)};
+    if (!frames) {
+      strides.resize(rank);
+      int64_t far = 1;
+      for (int i = rank - 1; i >= 0; --i) {
+        strides[i] = far;
+        far *= whole[i];
+      }
+    }
+    // Carries enumerate the parts first. In the solver itself a batch of frames
+    // returns to its operator's axis, and a single frame loses the axis.
+    const bool drop = frames && size == 1;
+    auto batched = [&](int i) { return i == 0 ? at : i - int(i <= at); };
+    auto axis = [&](int i) { return drop ? i - 1 : batched(i); };
+    Shape local(rank);
+    int64_t near = 1;
+    for (int i = 0; i < rank; ++i) {
+      const int j = i ? i + 4 - rank : 0;
+      t.shape[j] = i ? whole[order[i]] : size;
+      t.stride[j] = strides[order[i]];
+      t.image[batched(i)] = t.shape[j];
+    }
+    for (int i = rank - 1; i >= 0; --i) {
+      local[i] = near;
+      near *= t.image[i];
+    }
+    for (int i = 0; i < rank; ++i)
+      t.near[i ? i + 4 - rank : 0] = local[batched(i)];
+    if (drop)
+      t.image.erase(t.image.begin() + at);
+    for (const What &w : whats) {
+      if (w.image.empty() && w.result.empty())
+        continue;
+      if (!w.plain || !w.grid || w.image != t.image || w.axes <= 0 ||
+          w.result.size() != t.image.size() + 1 || w.result.front() != w.axes ||
+          !std::equal(t.image.begin(), t.image.end(), w.result.begin() + 1))
+        return {};
+    }
+    auto moved = [&](uint32_t mask) {
+      uint32_t result = 0;
+      for (int i = int(drop); i < rank; ++i)
+        if ((mask >> order[i]) & 1)
+          result |= 1u << axis(i);
+      return result;
+    };
+    for (Node &n : nodes)
+      n.across = moved(n.across);
+    for (What &w : whats)
+      if (w.across != EVERY)
+        w.across = moved(w.across);
+    for (Shape &s : shapes) {
+      // The batched or squeezed frame axis may have changed the rank.
+      s.resize(s.size() - rank);
+      s.insert(s.end(), t.image.begin(), t.image.end());
+    }
+    return t;
+  }
+
   /// The shrinkage whose result is kept in the place of the input v that it reads, or null.
   /// An input is there anyway and nothing has to be made for it, but in halves its result
   /// is far closer to the derivative: rounding v moves entries over the threshold, and the
