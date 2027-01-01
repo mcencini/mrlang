@@ -20,20 +20,34 @@ from bench.dictionary_arithmetic import BATCH, CAP, FORMATS, TILE, fixture, pack
 def arithmetic():
     """Don't let the FP32 baseline use TF32, or low formats reduce in low precision."""
     backend = torch.backends.cuda.matmul
-    names = (
-        "allow_tf32",
-        "allow_fp16_reduced_precision_reduction",
-        "allow_bf16_reduced_precision_reduction",
-    )
-    previous = {k: getattr(backend, k) for k in names}
-    try:
-        for name in names:
+    with contextlib.ExitStack() as stack:
+        # Keep the caller's split-K policy. On recent PyTorch setting just
+        # a boolean also unconditionally enables split-K, even on restore.
+        for fmt in ("fp16", "bf16"):
+            name = f"allow_{fmt}_reduced_precision_reduction"
+            old = getattr(backend, name)
+            split = getattr(backend, name + "_split_k", None)
+            previous = old if split is None else (old, split)
+            stack.callback(setattr, backend, name, previous)
+            setattr(backend, name, False if split is None else (False, split))
+        # Half accumulation has a separate switch from reduced reductions.
+        if hasattr(backend, "allow_fp16_accumulation"):
+            name = "allow_fp16_accumulation"
+            stack.callback(setattr, backend, name, getattr(backend, name))
             setattr(backend, name, False)
-        with torch.autocast("cuda", enabled=False):
+        if hasattr(backend, "fp32_precision"):
+            stack.callback(setattr, backend, "fp32_precision", backend.fp32_precision)
+            backend.fp32_precision = "ieee"
+        else:
+            stack.callback(
+                torch.set_float32_matmul_precision, torch.get_float32_matmul_precision()
+            )
+            torch.set_float32_matmul_precision("highest")
+        with (
+            torch.autocast("cuda", enabled=False),
+            torch.autocast("cpu", enabled=False),
+        ):
             yield
-    finally:
-        for name, value in previous.items():
-            setattr(backend, name, value)
 
 
 def contract(rows, columns):
