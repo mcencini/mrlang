@@ -665,6 +665,15 @@ public:
 		return to.to.data();
 	}
 
+	/* All of one image, from numbers that are somebody else's next time. */
+	void whole(const Boxed& b, cplx* out)
+	{
+		begin();
+		turns(1);
+		all();
+		make(b, out);
+	}
+
 	static Expanding& mine(void)
 	{
 		static thread_local Expanding all;
