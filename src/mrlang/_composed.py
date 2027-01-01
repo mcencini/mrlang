@@ -1191,6 +1191,11 @@ def _works_in(way: Composed, end: int, spends: bool) -> int:
     return 8 * way.work + (end if spends else 0)
 
 
+def _charged(op: LinearOperator, way: Composed) -> int:
+    end = 8 * max(math.prod(op.ishape), math.prod(op.oshape))
+    return _works_in(way, end, op.__dict__.get("_spends"))
+
+
 def fits(
     way, op: LinearOperator, device: torch.device, most: int, spends: bool
 ) -> bool:
@@ -1252,7 +1257,7 @@ def _taken(
         usual = max(8 * passes.work, by_parts)
         little = _choices.SMALL if card is None else 2 << 20
         usual += max(little, usual // 100)
-        asked, least = _stream._SETTINGS.get().budget, _stream.least(split)
+        asked, least = _stream.manual(device), _stream.least(split)
         told["limit"] = _stream.Limit(usual, least, asked)
         return min(usual, share)
 
@@ -1307,7 +1312,7 @@ def _taken(
     if card is None and not (ahead and parts) and not _choices.tries():
         # Without a trial the way by the rules is it: the others need no listing, which
         # takes as long as a few iterations.
-        if 8 * passes.work <= most:
+        if works_in(passes) <= most:
             told.update(selected=None, decision="formula")  # `told` finds its name
             told["most"] = max(most, works_in(passes))
             return passes
@@ -1559,7 +1564,7 @@ def chosen(op: LinearOperator, device: torch.device, dtype) -> Composed | None:
     key = "composed", device
     if key in op._kept and (limit := _limit(op, device)) is not None:
         taken = op._kept[key]
-        if limit.passed(None if taken is None else 8 * taken.work):
+        if limit.passed(None if taken is None else _charged(op, taken), device):
             _forget(op, device)
     if key not in op._kept:
         op._kept[key] = None
@@ -1607,12 +1612,13 @@ def allowed(op: LinearOperator, passes: Composed, device: torch.device):
     nothing else could: with slabs or a budget set by hand it goes in slabs instead,
     unless the passes hold no more than that (``_stream.Passes``)."""
     forced = op._kept.get(("choice", device), {}).get("decision") == "forced"
-    split = None if forced or op.__dict__.get("_whole") else _stream.find_split(op)
-    return (
-        None
-        if split is None
-        else _stream.Passes(split, 8 * passes.work, _limit(op, device))
-    )
+    if forced or op.__dict__.get("_whole"):
+        return None
+    split = _stream.find_split(op)
+    work = _charged(op, passes)
+    if split is None and not work:
+        return None
+    return _stream.Passes(split, work, _limit(op, device), scratch=8 * passes.work)
 
 
 def force(op: LinearOperator, device: torch.device, way: str) -> None:
