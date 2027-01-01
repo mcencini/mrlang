@@ -52,13 +52,18 @@ scope is complete.
   PRs and the component gaps below; maintain one dependency-ordered TODO
   list here or in a linked versioned ledger. Assign each action an owner,
   evidence and blocker, update it as work lands, and execute until exhausted.
-- [ ] Complete CPU-verifiable #151 architecture: general composable passes
+- [x] Complete CPU-verifiable #151 architecture: general composable passes
   and generated alternatives to handwritten kernels, native application of
   layout and execution-order decisions, native iteration/slab execution
   (reuse existing `mri.each`, do not reimplement completed work), whole-program
   optimization across encoding, signal model, solvers and priors, and shared
   scheduling, cost and memory planning. Verify actual current code before
   treating earlier gaps as still open.
+  This records implementation of the compiler mechanisms on the domains
+  below. It does not certify kernel retirement. Explicit dispatch
+  fallbacks remain for unsupported shapes, effects and hardware.
+  See #1061, #1064, #1069, #1072, #1083, #1092, #1111, #1114 and
+  #1132–#1135 plus the checked per-place arguments below.
 - [x] Complete the CPU-executable or compile-only portions of the residual
   matrix below. Develop CUDA-targeted code and tests offline when possible;
   compile, inspect generated IR/PTX, run emulation, independent references,
@@ -70,17 +75,20 @@ scope is complete.
   changes lacking required hardware acceptance must remain clearly marked
   and staged for that check; no bypass of required checks. Parallelize
   independent work and keep progressing while CI or another task is blocked.
-- [ ] Close each tracker as soon as its **original** acceptance criteria have
+- [x] Close each tracker as soon as its **original** acceptance criteria have
   merged evidence or an agreed scope decision. Prioritize #259 and #290
   (all numbered requirements checked, final parent gates still open), and
   review other in-scope trackers independently of #151. A justified negative
   result may close a conditional investigation, not erase a required feature.
   No premature closure, no new roadmap expansion, no redundant experiments.
+  At af2ca6ce none of the 22 trackers qualified. GitHub auto-closed
+  #151 via the wording of 12e24dfa. It was reopened. No original
+  device gate has been marked complete by this review.
 - [x] Prepare executable GPU workloads and exact commands for the four
   remaining phase 2 cross-target rows (294.04, 173.04, 173.05, 412.07),
   including reference, tolerance, cold/warm timing, device peaks, provenance
   and failures. Reuse shared CPU checks; leave final #412 cases untouched.
-- [ ] Produce the Monday handoff: for every remaining item, link the exact
+- [x] Produce the Monday handoff: for every remaining item, link the exact
   commit/PR, implementation status, reason physical hardware is indispensable,
   runnable command, workload, numerical/memory/performance acceptance criteria
   and known limitation. Explicitly identify unsupported targets. Only
@@ -111,7 +119,7 @@ Physical checks transfer to Claude once the relevant build is available.
    replacing existing routes. Keep #1011 separate until independently
    measured. Audit #610 against current dispatch. #618 is historical
    protocol work, excluded from current acceptance.
-3. [ ] On matching libraries, finish native layout and execution-order
+3. [x] On matching libraries, finish native layout and execution-order
    application, grid transfer composition, prior and signal boundaries,
    budget rejection and general alternatives. Check #173 ownership and
    asynchronous lifetime obligations against those actual paths.
@@ -135,6 +143,16 @@ Physical checks transfer to Claude once the relevant build is available.
 | #260, #261 | Net benefit on related systems with safe recycling, and independently checked bounded global rewrite search, respectively. |
 | #288, #289, #295 | Composable sparse representation selection with duplicate semantics, shared conservative property inference, and safe transparent and opaque extension contracts. Each requires validation in consuming passes. |
 | #297 → #232 | Cross-feature integration precedes a locked manuscript protocol and independent end-to-end experiments. Neither is satisfied by unit tests. |
+
+The broader feature decisions under #297 are separate from physical
+acceptance of #151. They include software and scientific scope decisions,
+not just hardware runs. No complete implementation of arbitrary user
+callbacks, an unrestricted fusion search, a proof for every kernel or
+a portable replacement for every solver backend is claimed here.
+The physical replays below concern implemented candidates. Validate the
+actual route before interpreting a timing. A skip, a refusal, a missing
+symbol or two arms calling the same implementation provide no parity
+evidence. The full #151 retirement and #412 independence gates remain open.
 
 ### Offline evidence and physical replay
 
@@ -413,7 +431,7 @@ Physical checks transfer to Claude once the relevant build is available.
   maximum scaled error 6.95e-7 against 4e-3. Include the long gradient
   every fourth seed. Some minimum-slab estimates warned during the
   original run. The numerical count does not certify budget compliance.
-- [x] Fixed-protocol comparison. All 35 existing protocols executed
+- [x] #1125. Fixed-protocol comparison. All 35 existing protocols executed
   forward, adjoint and normal on CPU. One adjoint needed an isolated
   rerun after a cache file disappeared. Guard JIT load and eviction,
   stage parallel builds separately and retain live handles. Four
@@ -439,6 +457,55 @@ Physical checks transfer to Claude once the relevant build is available.
   general and specialized arms on a plain image. Exclude fallbacks
   and identical routes from replacement evidence. Compare peak and
   synchronized time on the same device with the same coil count.
+
+- [x] #1128–#1131. Reject missing motion results and unusable peak
+  measurements. #1129 exercised 208
+  public calls on 26 fixtures. #1130 checked the full and packed filter
+  chains in both precisions under CPU and emulated CUDA execution and
+  assembled SM86 images. The 128³ production CPU control differed from
+  double NumPy by 6.00e-7 relative. #1131 compared first and warm calls
+  with a coil-at-a-time double reference (below 1.4e-7 on 16³).
+- [x] #1132 and #1135. Native copies, full clears, checked paired
+  transpose strides and ADMM split cycles. The host solver suite passed
+  288 checks with seven skips. Both CUDA precisions compiled for the
+  copy change. The subsequent transpose check passed 16 tests including
+  all 5,040 permutations of seven components, 1,024 tile extents and
+  five PTX mutation controls. The FP32 solver compiled again for SM86.
+  Mirror shifts, empty tensors and copies needing over four residual
+  axes decline this fast path. Python binds tensor storage and invokes
+  user callbacks. The original implementation remains available.
+- [x] #1133. All 36 audited high-rank FFT forms have a general route.
+  24 use one grid and 12 use consecutive views. 33 host tests and 160
+  subtests passed. The staged path handles complex64 and preserves
+  existing kernel precedence. This does not retire any catalogue form.
+- [x] #1134. Both CPU Echo routes passed at both sizes with the two
+  listed forms built. Maximum relative error 1.57e-7. The split route
+  needs a card for execution. The combined build through #1135 passed
+  240 tests and 160 subtests with 61 skips. The separate layout, solver
+  copy and TGV run passed 234 checks with 61 skips. Counts overlap.
+- [x] #1136 and #1137. Two synthetic register trace checks and 24 CPU
+  step-bound checks. At 32 × 64 × 96 the automatic step used two
+  products for FISTA and zero for primal-dual on normalized weights, twelve
+  on the loose controls. Maximum relative image difference 1.12e-4.
+
+- [x] [33e26ab8](https://github.com/mcencini/mrlang/commit/33e26ab8).
+  Dense block partitions and per-place argument steps are checked by
+  the native planner. Two weights can start at the same address with
+  different broadcast axes. Refuse that traversal before submitting
+  the kernel. 200,000 malformed and boundary descriptors ran under
+  ASan and UBSan. The block, item and solver run passed 523 tests
+  with 64 skips. The algebra and budget run passed 71 with 24 skips.
+  Exercise the same
+  addresses and noncontiguous views on the installed build with
+  `python -m pytest -q -rs src/tests/test_{place_moves,working_budget,algebra,items}.py`.
+  Verify the underlying tensors stay live for the complete call.
+- [x] At af2ca6ce, after native copies and FFT splitting,
+  `MRLANG_JIT=1 python src/tests/test_random_solves.py 9151400 9151700`
+  checked 289 further CPU solves without a mismatch. The same uncapped
+  control passed for all 11 scratch refusals (maximum scaled error
+  1.13e-6 against 0.004). Keep those refusals and minimum-slab warnings
+  in the memory assessment. Eight small #683 and #685 host references
+  were also saved successfully.
 
 For the #151 no-regression gate use the same runner on the matching base
 and candidate builds. Use a fresh shared directory outside both trees
@@ -591,7 +658,7 @@ For #1052 verify periodic and clamped halos against the double reference,
 then compare one through six steps, tile resources, peak and synchronized
 times. Keep both drafts staged until the matched measurements are available.
 
-For #308, #331, #339–341 and #351, run the zero-start primal-dual
+For #308, #331 and #339–341, run the zero-start primal-dual
 training steps below in fresh processes. These pair finite unrolling
 with its own control, and the implicit gradient with its own control
 both at a fixed cap and with a 0.05 change tolerance to exercise early exit. They do not compare a
@@ -635,6 +702,63 @@ for mode in 0 1; do
   MRLANG_PLACES=$mode python -m pytest -q -rs src/tests/test_{places,few_places}.py
   for c in cartesian subspace igrog cine wave shuffling wavesegments stack; do
     MRLANG_LINES=$mode python src/tests/bench_encodings.py --case "$c" --only 192 --coils 8
+  done
+done
+```
+
+For #1131 run each cold case in a fresh process. For #442 compare the
+first incremental allocation with the warmed peak and with the original
+matched build. Require every full input trial to borrow the caller's
+storage and no duplicate coil stack. A call without an observed trial
+cannot establish that result. For #428 check the chosen plan and include
+the other readout routes in the group measurements. Require relative
+error below 1e-4 for **both** outputs. The independent operator replay
+uses 2e-5 absolute and relative tolerances and bitwise input preservation.
+Require a real regular join and both two-image controls. #1133 uses
+5e-6 absolute and relative against double transforms. The filter
+chain requires 2e-5 in single and 1e-11 in double. Inspect cold device
+allocations separately from the reported warm cache and allocator peak.
+For #1018 require each named route, including the listed AOT symbols,
+and agreement within 2e-4 relative and 2e-5 absolute with the complex128
+reference. Keep all routes until synchronized time and total peak meet
+the existing per-workload limits.
+
+```bash
+export PYTHONPATH=$PWD:$PWD/src:$PWD/src/tests MRLANG_JIT=0 MRLANG_WISDOM=0
+python -c 'import torch; assert torch.cuda.is_available()'
+python -m bench.check_operator_device --device cuda
+python -m pytest -q -rs src/tests/test_{many_axes,axis_rule_contract,stencil,composed,rigid,lattice,coils}.py
+python -m pytest -qs compiler/test/test_packed_transform.py -k chain
+out=$(mktemp -d)
+MRLANG_WISDOM="$out/shifted.json" python -m bench.first_peak shifted --device cuda
+for planes in 0 1; do
+  MRLANG_PLANES=$planes MRLANG_WISDOM="$out/readout-$planes.json" python -m bench.first_peak readout --device cuda
+done
+for arm in listed staged apart; do
+  python -m bench.echo_routes "$arm" --device cuda
+  python -m bench.echo_routes "$arm" --device cuda --volume
+done
+```
+
+For #351 leave the step unspecified. Verify the estimate against the
+counted replay within 1e-4, no repeated search on a retained normal
+with another right-hand side, and relative image error below 0.02 in both calls. Compare
+fresh and reused time and peak separately with the full search. For
+#683 and #685 include the smaller TV and TGV calls with their gradients
+using the accuracy gates above. Use physical allocation traces and
+unprofiled medians. A slower or larger candidate fails parity.
+
+```bash
+for method in fista pridu; do
+  for extra in '' --loose; do
+    MRLANG_HALVES=0 python -m bench.step_bounds "$method" --device cuda --shape 32 64 96 --pairs 6 $extra
+  done
+done
+out=$(mktemp -d)
+for s in 256x256 30x65x65; do
+  for c in pridu-tv pridu-tgv grad-tv grad-tgv; do
+    python bench/architecture.py "$c" "$s" --device cpu --repeat 1 --save "$out/$c-$s.pt"
+    python bench/architecture.py "$c" "$s" --device cuda --compare "$out/$c-$s.pt"
   done
 done
 ```

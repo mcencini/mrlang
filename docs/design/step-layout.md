@@ -70,7 +70,8 @@ ADMM separately. In the reference, 24 Richardson steps replace each
 inner CG solve. With normalized maps, binary masks and unit penalty the
 system spectrum is in [1, 2], so a step of 2/3 contracts the error by
 at least a factor of three. Maximum relative image error was 6.34e-7.
-These cases isolate the new path. The broader random-solver campaign remains open.
+These cases isolate the new path. The [subsequent solver batches](acceptance-checklist.md#offline-evidence-and-physical-replay)
+check numerical agreement separately from workspace refusals.
 
 The timing fixture has shape 48 × 64 × 32, width 5 on the last axis.
 Both arms use the same build. The first bypasses the pass and uses the
