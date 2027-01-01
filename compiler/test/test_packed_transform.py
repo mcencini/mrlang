@@ -150,6 +150,8 @@ def test_packed_ir():
         *itertools.product((False, True, None), (False, True), ("plain",)),
         (None, False, "each-pairs"),
         (None, True, "each"),
+        (None, False, "chain"),
+        (None, True, "chain"),
     ],
 )
 def test_device_image(tmp_path, dual, double, storage):
@@ -167,7 +169,11 @@ def test_device_image(tmp_path, dual, double, storage):
     if not assembler and not torch.cuda.is_available():
         pytest.skip("needs ptxas or a CUDA device")
     shape = (17, 127, 190) if storage == "plain" else (7, 126, 190)
-    case = Packed(0, shape, True, False, dual, double, storage)
+    case = (
+        FilterChain(0, (128, 128, 128), True, double)
+        if storage == "chain"
+        else Packed(0, shape, True, False, dual, double, storage)
+    )
     packed = case.text.replace("@s0", "@mrlang_kernel")
     full = packed.replace(", mri.packed_real", "")
     path = tmp_path / "compare.so"
@@ -198,36 +204,176 @@ def test_device_image(tmp_path, dual, double, storage):
     y = x.new_empty(reference.shape)
     weights = [torch.from_numpy(a).cuda() for a in case.values]
     args = [p for a in (x, *weights, y) for p in _apply._memref(a)]
-    for label, text in (("full", full), ("packed", packed)):
-        fn = getattr(library, _compile.symbol(text, False))
-        fn.restype = None
+
+    def compare(label, text):
+        torch.cuda.synchronize()
+        runtime.mrlang_cuda_fft_release()
+        runtime.mrlang_cuda_release_cache()
+        assert runtime.mrlang_cuda_cached_bytes() == 0
+        assert runtime.mrlang_cuda_fft_held_bytes() == 0
+        baseline = torch.cuda.memory_allocated() - y.nbytes
+        if text is not None:
+            fn = getattr(library, _compile.symbol(text, False))
+            fn.restype = None
+
+            def apply():
+                fn(*args)
+
+        else:
+            native = case.handwritten(weights)
+
+            def apply():
+                native._apply_native(x, y)
+
         y.fill_(float("nan"))
         torch.cuda.synchronize()
         runtime.mrlang_cuda_clear_error()
         before = runtime.mrlang_cuda_launch_count()
         times = []
         for calls in (1, 20):
+            if calls > 1:
+                # The steady-state peak includes the output, turn tables,
+                # all cached scratch and the shared FFT work area. A new
+                # temporary outside either cache invalidates this measure.
+                torch.cuda.reset_peak_memory_stats()
+                allocations = runtime.mrlang_cuda_allocation_count()
+                scratch = runtime.mrlang_cuda_cached_bytes()
+                fft = runtime.mrlang_cuda_fft_held_bytes()
             start = time.perf_counter()
             for _ in range(calls):
-                fn(*args)
+                apply()
             torch.cuda.synchronize()
             times.append(1000 * (time.perf_counter() - start) / calls)
             assert not runtime.mrlang_cuda_last_error()
-        assert runtime.mrlang_cuda_launch_count() > before
+        assert allocations == runtime.mrlang_cuda_allocation_count()
+        assert scratch == runtime.mrlang_cuda_cached_bytes()
+        assert fft == runtime.mrlang_cuda_fft_held_bytes()
+        peak = torch.cuda.max_memory_allocated() - baseline + scratch + fft
+        assert peak >= y.nbytes
+        if text is not None:
+            assert runtime.mrlang_cuda_launch_count() > before
         error = np.linalg.norm(y.cpu().numpy() - reference) / np.linalg.norm(reference)
         print(
             label,
+            storage,
             dual,
             double,
             "relative error",
             error,
             "first and warm ms",
             times,
+            "warm peak bytes (including output)",
+            peak,
             "scratch and FFT retained bytes",
-            runtime.mrlang_cuda_cached_bytes(),
-            runtime.mrlang_cuda_fft_held_bytes(),
+            scratch,
+            fft,
         )
         assert error < (1e-11 if double else 2e-5)
         np.testing.assert_array_equal(x.cpu().numpy(), case.x)
         for actual, expected in zip(weights, case.values, strict=True):
             np.testing.assert_array_equal(actual.cpu().numpy(), expected)
+
+    compare("full", full)
+    compare("packed", packed)
+    if storage == "chain" and not double:
+        compare("handwritten", None)
+
+
+class FilterChain(test_lowering.Form):
+    """Four frequency diagonals interleaved with spatial weights, on pairs."""
+
+    def __init__(self, seed, dims, centered, double):
+        self.dims, self.centered, self.fp64 = dims, centered, double
+        super().__init__(seed)
+
+    def written(self):
+        self.double = self.fp64
+        n = self.dims
+        small = (*n[:-1], n[-1] // 2)
+        pair = self.emit(f"mri.pairs as {self.linop(small,n)}"), small, n
+        axes = ", ".join(map(str, range(len(n))))
+        how = ", centered" * self.centered
+        fft = (
+            self.emit(
+                f"mri.fft {{axes = array<i64: {axes}>{how}, mri.packed_real}} : "
+                f"{self.linop(n)}"
+            ),
+            n,
+            n,
+        )
+
+        def spatial():
+            w = self.weights(n, w=n, kind="real")
+            self.values[-1] = 0.5 + np.abs(self.values[-1])
+            return self.product(self.adjoint(pair), w, pair)
+
+        def frequency(kind):
+            h = self.weights(n, w=n, kind=kind)
+            # Exact Hermitian symmetry, including DC and Nyquist planes.
+            raw = self.values[-1]
+            reflected = np.roll(np.flip(raw), 1, axis=tuple(range(len(n))))
+            even = (raw + reflected.conj()) / 2
+            self.values[-1] = np.fft.fftshift(even) if self.centered else even
+            return self.product(self.adjoint(pair), self.adjoint(fft), h, fft, pair)
+
+        f, g = frequency("complex"), frequency("real")
+        a, b, c = spatial(), spatial(), spatial()
+        return self.kernel(
+            self.product(a, self.adjoint(f), b, self.adjoint(g), c, g, b, f, a)
+        )
+
+    def handwritten(self, weights):
+        import mrlang as mr
+        from mrlang import _real_filter
+        from mrlang._linop import RealPairs
+
+        fft = mr.FFT(self.dims, tuple(range(len(self.dims))), centred=self.centered)
+        h, k, a, b, c = map(mr.Diagonal, weights)
+        left = fft.H @ k @ fft @ b @ fft.H @ h @ fft @ a
+        native = _real_filter.of(
+            left.H @ c @ left, RealPairs(self.dims), weights[0].device
+        )
+        assert isinstance(native, _real_filter.RealFilter)
+        assert len(native.functions) == 4
+        return native
+
+    def meant(self, _):
+        h, k, a, b, c = map(test_lowering.exact, self.values)
+        if self.centered:
+            h, k = map(np.fft.ifftshift, (h, k))
+        x = self.x.astype(np.complex128).view(np.float64) * a
+        for d, w in ((h, b), (k, c), (k, b), (h.conj(), a)):
+            x = np.fft.ifftn(np.fft.fftn(x) * d) * w
+        assert np.linalg.norm(x.imag) < 1e-12 * np.linalg.norm(x)
+        return x.real[..., ::2] + 1j * x.real[..., 1::2]
+
+
+@pytest.mark.parametrize("card", [False, True])
+def test_filter_chain(card, monkeypatch):
+    cases = [
+        FilterChain(i, *spec)
+        for i, spec in enumerate(
+            itertools.product(((5, 10), (3, 6, 14)), (False, True), (False, True))
+        )
+    ]
+    text = cases[-1].text
+    for packed in (True, False):
+        lowered = subprocess.check_output(
+            [str(test_lowering.OPT), "--canonicalize", "--mri-lower-to-linalg"],
+            input=text if packed else text.replace(", mri.packed_real", ""),
+            text=True,
+        )
+        ffts = [line for line in lowered.splitlines() if "mri.fft_kernel" in line]
+        assert len(ffts) == 8
+        # The compact pass absorbs centering into its diagonal and runs
+        # uncentered transforms on the original packed dimensions.
+        assert all(("centered" not in line) == packed for line in ffts)
+    monkeypatch.setattr(
+        test_lowering, "rewritten", lambda text: {f"s{c.seed}": None for c in cases}
+    )
+    assert not test_lowering.differences(
+        cases,
+        "x86-64",
+        build=test_card_lowering.compiled if card else None,
+        rtol32=2e-5,
+    )

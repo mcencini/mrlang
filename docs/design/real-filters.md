@@ -152,6 +152,18 @@ On a CUDA host with the matching runtime it also compares full and
 packed 17 × 127 × 190 transforms and 7 × 126 × 190 grouped
 diagonals to NumPy (relative error below 2e-5
 or 1e-11 for double), checks input preservation and reports synchronized
-first and warm times and retained bytes. These counts exclude transient
-peaks. Compare complete chains and peak memory before considering
-replacement under the #151 retirement gate.
+first and warm times.
+
+The same command with `-k chain` exercises a complete weighted normal
+operator with four Hermitian frequency diagonals and five spatial weights.
+CPU and host-emulated CUDA runs use asymmetric 2D and 3D images, both
+centerings and both precisions under AddressSanitizer. On a card the
+128³ comparison runs the full and compact versions, plus the production
+real filter for single precision. All use the same inputs and a full
+complex NumPy reference. The warm peak beyond inputs includes the
+output, PyTorch peak allocation increment (including turn tables),
+native scratch and shared cuFFT workspace. Each route starts with these
+native caches empty. After one warmup, new native allocations or changes
+to workspace size invalidate the measurement. This excludes module and
+plan creation and transient cold-start memory. The #151 retirement gate
+still requires physical measurements.
