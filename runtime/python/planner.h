@@ -86,6 +86,21 @@ PyObject *arrange_places(std::vector<arrange::Product> products, std::vector<arr
     return nullptr;
   return object(arrange::places(products, priors, {terms.begin(), terms.end()}, solve, asked, order));
 }
+PyObject *volume_order(int rank, std::vector<int> axes, bool automatic, PyObject *probe) {
+  if (PyErr_Occurred())
+    return nullptr;
+  Ref match;
+  auto order = arrange::volume(rank, std::move(axes), automatic, [&](int axis) {
+    match = Ref(PyObject_CallFunction(probe, "i", axis));
+    return match.get() != Py_None; // stop on exceptions too
+  });
+  if (PyErr_Occurred())
+    return nullptr;
+  if (order.empty())
+    return none();
+  return tuple(order, std::move(match)).release();
+}
+
 PyObject *bind_places(std::vector<arrange::Product> products, std::vector<arrange::Prior> priors,
                       std::vector<int64_t> terms, arrange::Solve solve, int64_t asked,
                       int order, PyObject *bind) {

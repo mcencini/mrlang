@@ -4373,7 +4373,8 @@ def test_zero_filled_normal_a_unit_at_a_time(splits, rank):
 
 @pytest.mark.parametrize("rank", [0, 3])
 @pytest.mark.parametrize("schedule", ["lines", "sets"])
-def test_a_plan_asked_for_before_the_first_unit_is_there(schedule, rank):
+@pytest.mark.parametrize("device", DEVICES)
+def test_a_plan_asked_for_before_the_first_unit_is_there(schedule, rank, device):
     """What the slot holds until then says nothing of the function: memory that is
     alike along an axis, as fresh memory is, once left a transform out for good."""
     g = torch.Generator().manual_seed(22)
@@ -4384,6 +4385,10 @@ def test_a_plan_asked_for_before_the_first_unit_is_there(schedule, rank):
     maps = torch.randn(2, *n, dtype=torch.complex64, generator=g)
     x = torch.randn(*((rank,) if rank else ()), *n, dtype=torch.complex64, generator=g)
 
+    if basis is not None:
+        basis = basis.to(device)
+    maps, traj, x = maps.to(device), traj.to(device), x.to(device)
+
     def made():
         E = mr.Sense(maps, traj=traj, basis=basis, toeplitz=schedule)
         nufft = next(f for f in E._factors() if isinstance(f, mr.NUFFT))
@@ -4391,10 +4396,15 @@ def test_a_plan_asked_for_before_the_first_unit_is_there(schedule, rank):
         return E.N
 
     N = made()
-    for slot in N._slots():
+    slots = N._slots()
+    assert slots and all(slot.device == x.device for slot in slots)
+    for slot in slots:
         slot.zero_()
-    assert "host memory" in N.plan()
-    assert rel(N(x), made()(x)) < 1e-5
+    assert "host memory" in N.plan(device)
+    cold = made()
+    for _ in range(2):
+        planned, unplanned = N(x), cold(x)
+        assert rel(planned, unplanned) < 1e-5
 
 
 @pytest.mark.parametrize("slab", [1, 2])

@@ -174,3 +174,31 @@ positive widths through signed 64-bit counts. This assumes independent
 places, successful calls and the stated storage layout. It does not show
 that a particular prior is separable or that different streams synchronize.
 The executable order and derivative tests above check the native binding.
+
+## Volume axis selection and first use
+
+The shared C++ planner enumerates volume permutations, asks for the
+first legal binding and stops. A coefficient axis stays before the
+remaining spatial axes. The MRI rewrite checks whether the transforms
+can be omitted. Python supplies the actual tensors and axis equality
+observations only when asked. Explicit restrictions, including an empty
+set, survive. An exception while inspecting weights must abort selection.
+Rebuild the call extension together with Python.
+
+Run the two commands on host and target, with the full installed line
+library. The second command covers #956. A zeroed slot before the plan
+must not make a refilled function look constant. Require relative error
+below 1e-5 against first use without a plan, for both schedules with and
+without a basis, over two traversals. The card must actually stream the
+function from host memory. Check copy/compute overlap separately.
+
+```bash
+python -m pytest -q -rs src/tests/test_{layout,step_layout,places,items,few_places}.py
+MALLOC_PERTURB_=170 python -m pytest -q -rs src/tests/test_frontend.py::test_a_plan_asked_for_before_the_first_unit_is_there
+```
+
+The host layout, places, items and few-places run including the direction
+test passed 889 cases with 23 skips. One more needed two pre-existing
+compiled forms missing in the local library. That failure reproduced on
+the base and passed with the matching forms. The separate step-layout
+and first-use run passed 117 cases with 54 device skips. Results overlap.

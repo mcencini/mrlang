@@ -969,6 +969,10 @@ PyMethodDef functions[] = {
                                                                 "chains, one)"),
     answers<mrlang::cost::segments_in_cache>("segments_in_cache", "segments_in_cache(segments, "
                                                                   "points, budget, card)"),
+    python<volume_order>("volume_order", "volume_order(rank, axes, automatic, probe): first "
+                                        "independent plane order and binding"),
+    answers<mrlang::arrange::volume_orders>("volume_orders", "volume_orders(rank, axes, automatic): "
+                                                            "candidate plane permutations"),
     python<bind_places>("bind_places", "bind_places(products, priors, terms, solve, asked, order, "
                                        "bind): select the first legal bindable layout"),
     python<arrange_places>("places", "places(products, priors, terms, solve, asked, order): which of "

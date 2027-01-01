@@ -552,3 +552,36 @@ def test_frame_dependencies_share_the_carry_order():
     assert choose(reads=(3,)) is None
     assert choose((0, 2))[:4] == (2, (3, 2, 3), (1, 0, 2), (0, -2, 2))
     assert choose((0, 2), grouped=False)[:4] == (1, (3, 3), (1, 0, 2), (0, -2, 1))
+
+
+def test_volume_direction_search():
+    ext = _call.extension()
+    for rank in (3, 4, 5):
+        for axes in permutations(range(3)):
+            for mask in range(8):
+                calls = []
+
+                def probe(axis, calls=calls, mask=mask):
+                    calls.append(axis)
+                    return (axis,) if mask & (1 << axis) else None
+
+                order = ext.volume_order(rank, axes, False, probe)
+                if mask == 0:
+                    assert order is None and calls == list(axes)
+                    continue
+                chosen = next(a for a in axes if mask & (1 << a))
+                first = rank - 3 + chosen
+                assert order == (
+                    (first, *(i for i in range(rank) if i != first)),
+                    (chosen,),
+                )
+                assert calls == list(axes[: axes.index(chosen) + 1])
+    assert ext.volume_orders(4, (), True) == ((3, 0, 1, 2), (2, 0, 1, 3), (1, 0, 2, 3))
+    for rank, axes in ((2, (0,)), (33, (2,)), (4, ()), (3, (-1,)), (3, (3,))):
+        assert ext.volume_order(rank, axes, False, pytest.fail) is None
+
+    def fail(axis):
+        raise ValueError("unavailable")
+
+    with pytest.raises(ValueError, match="unavailable"):
+        ext.volume_order(4, (), True, fail)
