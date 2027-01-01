@@ -103,7 +103,7 @@ Physical checks transfer to Claude once the relevant build is available.
    #1005 slab loops, #1008 final stores, #1022 joint reductions,
    #1025 scalar steps, #1030 fits, #1035/#1043 sampling and #1048 place
    comparisons. Reconcile older local branches against these first.
-2. [ ] Integrate validated compiler and runtime changes. Check #1050
+2. [x] Integrate validated compiler and runtime changes. Check #1050
    map packing against unrestricted and constrained solves. Review #1051
    solver staging and #1053 trial workspace counts together. Stage #1049
    pending real-image TV parity, #1052 pending the changed stencil tile.
@@ -141,6 +141,34 @@ Physical checks transfer to Claude once the relevant build is available.
 - [x] #1050 and #1058. Fourteen matching-library map packing checks and
   an old ABI refusal. Rebuild the lines library together with Python.
   #1051 passed all 126 item tests on the integrated host library.
+- [x] #1053. 102 choice tests passed with the two relevant generated
+  host line forms. 14 focused checks passed again on the integrated
+  runtime. Check the fine-grid charge on device with
+  `python bench/samples_in_passes.py --device cuda`. Report retained
+  driver workspace separately from tensor peaks.
+- [x] #1061. [Native layout pass and exact commands](step-layout.md).
+  117 tests on the rebuilt extension, 54 hardware skips. Python still
+  binds candidates and unsupported paths. The #151 parent stays open.
+- [x] #287 offline edge coverage. The #1052 three-step 16 × 32 tile
+  passed periodic and clamped 7 × 17 × 35 controls under host-emulated
+  AddressSanitizer. Both generated libraries built for asymmetric 2D
+  and 3D stencils and CPU replay passed with JIT disabled. On CUDA run
+  `python -m pytest -q src/tests/test_stencil_bundle.py -k plane_and_volume_bundle`
+  with LLVM 18 and mrlang-opt installed for the build phase. Require both
+  input and weight adjoints and values within 3e-5 relative, 3e-6 absolute
+  of independent double references. The device measurement boxes remain open.
+- [x] Staged #369 → #378 → #383 together at
+  [f686cbfc](https://github.com/mcencini/mrlang/blob/f686cbfc/docs/design/steps-on-patches.md).
+  Use that revision's paired commands and thresholds. The previous
+  32 × 128³ rank result regressed from 17.89 to 20.01 ms. Keep the
+  existing route until the new integrated candidate matches accuracy,
+  peak and time. #422 at a3350bae uses
+  `python -m bench.rigid_rows --device cuda --shape 128 160 192`,
+  requiring both paths and relative L2 error below 2e-6. Compare peaks
+  and medians on the same A40. #1011 at bec67e44 contains the isolated
+  ordering rule without changes to the protocol archive. Its three
+  enumeration checks passed. Compare only under a separately qualified
+  development protocol, never on previous final cases.
 - [x] #1056. Native copies, sampling, tensor boxes and eligible smooth
   map programs. 37 host tests passed, eight device skips. CUDA 13.2
   compiled sampled and solver objects for sm_86. Unsupported transforms

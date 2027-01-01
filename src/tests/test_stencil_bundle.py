@@ -147,3 +147,56 @@ def test_empty_or_failed_build(tmp_path):
 
 if __name__ == "__main__":
     replay(Path(sys.argv[1]))
+
+
+@pytest.mark.usefixtures("compiler")
+def test_plane_and_volume_bundle(tmp_path, monkeypatch):
+    """Build both targets on CPU. Replay with JIT disabled, including both adjoints."""
+    from test_stencil_steps import reference
+
+    def apply_case(x, w, offsets, edges):
+        return stencil(
+            x,
+            w,
+            offsets,
+            [e == "periodic" for e in edges],
+            clamp=[e == "clamp" for e in edges],
+        )
+
+    directory = tmp_path / "both"
+    cases = [
+        ((7, 9), [(0, 0), (-2, 1), (1, -3)], ("clamp", "periodic")),
+        (
+            (3, 5, 8),
+            [(0, 0, 0), (1, -2, 3), (-1, 1, -1)],
+            ("zero", "periodic", "clamp"),
+        ),
+    ]
+    with mr.build_stencils(directory, kinds=("cpu", "cuda")):
+        for shape, offsets, edges in cases:
+            apply_case(
+                torch.ones(shape, dtype=torch.complex64),
+                torch.ones((len(offsets), *shape)),
+                offsets,
+                edges,
+            )
+    assert (directory / "stencils_cuda.so").is_file()
+    monkeypatch.setenv("MRLANG_JIT", "0")
+    g = torch.Generator().manual_seed(28702)
+    with mr.use_stencils(directory):
+        for shape, offsets, edges in cases:
+            x = torch.randn(shape, generator=g, dtype=torch.complex64)
+            w = torch.randn((len(offsets), *shape), generator=g)
+            probe = torch.randn(shape, generator=g, dtype=x.dtype)
+            a, b = x.cdouble().requires_grad_(), w.double().requires_grad_()
+            expected = reference(a, b, offsets, edges, 1)
+            dx, dw = torch.autograd.grad(expected, (a, b), probe.cdouble())
+            for kind in ["cpu"] + ["cuda"] * torch.cuda.is_available():
+                u = x.to(kind).requires_grad_()
+                v = w.to(kind).requires_grad_()
+                out = apply_case(u, v, offsets, edges)
+                du, dv = torch.autograd.grad(out, (u, v), probe.to(kind))
+                for actual, want in ((out, expected), (du, dx), (dv, dw)):
+                    torch.testing.assert_close(
+                        actual.cpu(), want.to(actual.dtype), atol=3e-6, rtol=3e-5
+                    )
