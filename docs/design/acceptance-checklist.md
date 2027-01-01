@@ -400,6 +400,59 @@ Physical checks transfer to Claude once the relevant build is available.
   norm errors below 1e-4 for FP32 and 0.03 for BF16. For the RF
   comparison use the script's 1e-4 reference norm plus 2e-6 gate.
 
+- [x] #1124. The generated pool tables use compiled FP32 expressions
+  for rates and pullbacks and double-precision library exponentials.
+  27 CPU tests passed. Check the seven exchanging and dipolar
+  configurations at 2e-5. Include mixed reverse and the complete MRF
+  workloads. Keep the existing route unless both time and peak match.
+- [x] Random solver verification at 4330cae1 (merged in #1119).
+  `MRLANG_JIT=1 python src/tests/test_random_solves.py 9151000 9151400`
+  checked 383 solves with no numerical failure. 17 explicit scratch
+  refusals were retested separately using the same inputs with only
+  `at["budget"] = None` in the input callback to `gap`. All 17 passed,
+  maximum scaled error 6.95e-7 against 4e-3. Include the long gradient
+  every fourth seed. Some minimum-slab estimates warned during the
+  original run. The numerical count does not certify budget compliance.
+- [x] Fixed-protocol comparison. All 35 existing protocols executed
+  forward, adjoint and normal on CPU. One adjoint needed an isolated
+  rerun after a cache file disappeared. Guard JIT load and eviction,
+  stage parallel builds separately and retain live handles. Four
+  concurrent host compilers produced the right diagonal products with
+  one retained library. Five cache and frontend checks passed.
+  These 105 calls check executable coverage. Use the independent
+  references above for absolute accuracy.
+
+For the #151 no-regression gate use the same runner on the matching base
+and candidate builds. Use a fresh shared directory outside both trees
+and the same host, package options and driver. From each checkout set
+`PYTHONPATH` to its src directory and the directory containing the
+runner's bench package. Use identical one_kernel.py sources. Point
+MRLANG_KERNELS at that checkout's rebuilt libraries. Each command
+starts a fresh process per protocol and direction and returns failure
+if any call failed. Keep the JSON lines, including any refusal. Replace
+the second invocation with `--compare` as shown after switching builds.
+
+```bash
+export MRLANG_JIT=0 MRLANG_WISDOM=0
+refs=$(mktemp -d)
+python -m bench.encoding_replay --device cuda --save "$refs/open" > "$refs/base.jsonl"
+python -m bench.encoding_replay --device cuda --budget 64MiB --save "$refs/tight" > "$refs/base-tight.jsonl"
+# Now use the candidate and matching libraries in the same shell.
+python -m bench.encoding_replay --device cuda --compare "$refs/open" > "$refs/current.jsonl"
+python -m bench.encoding_replay --device cuda --budget 64MiB --compare "$refs/tight" > "$refs/current-tight.jsonl"
+```
+
+For example, isolate the last adjoint with `--case 34 --direction H`
+and a file argument instead of a directory. Require relative L2 at
+most 1e-4 on grid and 4e-2 for the default off-grid approximation.
+These are screening bounds. Apply any tighter per-protocol accuracy
+gate as well. Inspect both plans, synchronized first and warm calls,
+RSS, peak allocated and reserved bytes plus the driver trace below.
+Report each regression individually. Investigate noise with repeated
+matched runs. A fallback to the same kernel in both arms provides no
+kernel retirement evidence. The 64 MiB replay is a stress control,
+separate from the original application budgets.
+
 
 For **173.04 and 173.05**, run the numerical replay below as well as the
 device probe and pytest cases. The new runner passed both CPU controls
@@ -433,6 +486,9 @@ python -m pytest -q -rs src/tests/test_{pulse,lengths,lattice,launch_lifetime,st
 MRLANG_TEST_GRAPH_BACKEND=inductor python -m pytest -q src/tests/test_denoiser.py -k network_reductions
 python src/tests/bench_compiled.py cuda reductions=1 patch=16
 python src/tests/bench_pulse.py cuda --generated
+MRLANG_JIT=1 python -m pytest -q src/tests/test_pools.py
+MRLANG_JIT=1 python src/tests/bench_pools.py cuda 8 tables
+MRLANG_JIT=1 python src/tests/bench_pools.py cuda 8 generated
 python bench/places_by_rule.py --device cuda
 python src/tests/bench_stream.py 16 256
 python src/tests/bench_fits.py cuda 128
