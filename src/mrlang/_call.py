@@ -222,6 +222,17 @@ def _error_state(kind: str) -> tuple[int, int]:
     return _address(lib.mrlang_cuda_clear_error), _address(lib.mrlang_cuda_last_error)
 
 
+def record_stream(stream, *given) -> None:
+    """Keep CUDA storage borrowed by a raw launch until the stream is done.
+
+    This covers allocator lifetime. The submitting code still orders producers
+    before consumers, as it does for PyTorch operations on a side stream.
+    """
+    for value in given:
+        if isinstance(value, torch.Tensor) and value.is_cuda:
+            value.record_stream(stream)
+
+
 def call(fn, *given, kind: str) -> None:
     """A compiled kernel once, with these tensors and integers: for one whose
     arguments differ from call to call."""

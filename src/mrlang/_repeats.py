@@ -10,6 +10,7 @@ import ctypes
 
 import torch
 
+from ._call import record_stream
 from ._epg_profile import (
     _check_forward,
     _check_maps,
@@ -325,7 +326,9 @@ def simulated(
     ]
     stream = ()
     if device.type == "cuda":
-        stream = (torch.cuda.current_stream(device).cuda_stream,)
+        current = torch.cuda.current_stream(device)
+        record_stream(current, *fixed, rotations, profile, *keep, signal, jacobian)
+        stream = (current.cuda_stream,)
     run = getattr(library, f"mrlang_{device.type}_repeats")
     # A few derivatives at a time, each time with the signal.
     for first in range(0, max(len(wrt), 1), _DERIVATIVES):

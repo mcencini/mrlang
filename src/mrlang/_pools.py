@@ -22,6 +22,7 @@ import math
 
 import torch
 
+from ._call import record_stream
 from ._runtime import pools_library
 
 LETTERS = "BCDE"
@@ -202,13 +203,27 @@ def _compiled(tissue, lengths, letters, bound, along=(), rates=False, grad=None)
     given = stacked(tissue)
     moved = torch.stack([stacked(maps) for maps in along]) if along else None
     voxels, parts = given.shape[-1], 1 + len(along)
-    times = lengths.to(given.device, torch.float64).contiguous()
+    if (
+        given.ndim != 2
+        or (moved is not None and moved.shape[1:] != given.shape)
+        or lengths.ndim != 1
+    ):
+        raise ValueError("invalid pool tissue or interval dimensions")
+    times = lengths.to(given.device, torch.float64).resolve_neg().contiguous()
     entries = entries_of(letters, bound)
     if grad is None:
         padded = voxels + -voxels % VECTOR
         shape = (1 + len(times) + rates, parts * entries, padded)
     else:
-        grad, padded = grad.contiguous(), grad.shape[-1]
+        if (
+            grad.ndim != 4
+            or grad.shape[:3] != (parts, 1 + len(times) + rates, entries)
+            or grad.shape[-1] < voxels
+            or grad.device != given.device
+            or grad.dtype != torch.float32
+        ):
+            raise ValueError("invalid pool gradient buffer")
+        grad, padded = grad.resolve_neg().contiguous(), grad.shape[-1]
         shape = (parts, len(names), voxels)
     out = torch.empty(shape, dtype=torch.float32, device=given.device)
     if not voxels:
@@ -221,7 +236,9 @@ def _compiled(tissue, lengths, letters, bound, along=(), rates=False, grad=None)
         failed = fn(ctypes.byref(p))
     else:
         with torch.cuda.device(given.device):
-            failed = fn(ctypes.byref(p), torch.cuda.current_stream().cuda_stream)
+            stream = torch.cuda.current_stream()
+            record_stream(stream, times, grad)
+            failed = fn(ctypes.byref(p), stream.cuda_stream)
     if failed:
         raise RuntimeError("the pools' operators failed")
     return out
@@ -497,7 +514,9 @@ def saturated(b0: torch.Tensor, bands, t2_ms: float, bound: int) -> torch.Tensor
     super-Lorentzian, in which the dipolar order is measured as well."""
     if b0.shape[0] > AT_ONCE:  # which takes twenty times its result on the way
         entries = 3 if bound > 1 else 1
-        out = torch.empty((3, len(bands), entries, b0.shape[0]), device=b0.device)
+        out = torch.empty(
+            (3, len(bands), entries, b0.shape[0]), dtype=torch.float32, device=b0.device
+        )
         for v in range(0, b0.shape[0], AT_ONCE):
             some = slice(v, v + AT_ONCE)
             out[..., some] = saturated(b0[some], bands, t2_ms, bound)

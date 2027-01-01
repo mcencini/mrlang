@@ -151,3 +151,42 @@ def test_one_axis_and_a_dwell_per_sample(device):
         mr.spinors(b1, DT, gradient=gradient)
     with pytest.raises(ValueError, match="do not match"):
         mr.spinors(b1, DT, gradient=gradient, positions=z, off_resonance=z[:5])
+
+
+@pytest.mark.parametrize("cols,places", [(2, 3), (4, 3), (3, 2), (3, 1)])
+def test_bad_vector_width_cannot_reach_native_pulse(cols, places, monkeypatch):
+    from mrlang import _pulse
+
+    monkeypatch.setattr(
+        _pulse, "_launch", lambda *a, **kw: pytest.fail("malformed pulse launched")
+    )
+    with pytest.raises(ValueError, match="gradient"):
+        mr.spinors(
+            torch.ones(7, dtype=torch.complex64),
+            DT,
+            gradient=torch.ones(7, cols),
+            positions=torch.ones(5, places),
+        )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA streams")
+def test_side_stream_borrows_inputs_until_pulse_completion(monkeypatch):
+    given = case("cuda", torch.float32)
+    expected = mr.spinors(dt=DT, **given)
+    producer = torch.cuda.current_stream()
+    consumer = torch.cuda.Stream()
+    consumer.wait_stream(producer)
+    events = []
+    original = torch.Tensor.record_stream
+
+    def recorded(t, stream):
+        events.append(stream)
+        return original(t, stream)
+
+    monkeypatch.setattr(torch.Tensor, "record_stream", recorded)
+    with torch.cuda.stream(consumer):
+        result = mr.spinors(dt=DT, **given)
+    del given
+    consumer.synchronize()
+    assert consumer in events
+    torch.testing.assert_close(result, expected)

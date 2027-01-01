@@ -1053,3 +1053,89 @@ def test_handwritten_adjoint_of_another_device_refuses_too(native, bad):
         direction = {"B1": torch.ones(4, device=META)}
     with pytest.raises(ValueError, match="EPG"):
         _adjoint._sweep(t, tissue, out, direction, None)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float64])
+@pytest.mark.parametrize("device", ["cpu"] + ["cuda"] * torch.cuda.is_available())
+def test_simulation_scratch_is_not_the_default_dtype(dtype, device):
+    if _adjoint.adjoint_library(device) is None:
+        pytest.skip("needs native adjoint module")
+    t, tissue, out = _case()
+    tissue["B1"] = torch.linspace(0.1, 0.9, out.shape[1])
+    tissue = {k: v.to(device) for k, v in tissue.items()}
+    v = torch.full_like(out, 1 + 1j, device=device)
+    expected = _adjoint.adjoint(t, tissue, v)
+    saved = torch.get_default_dtype()
+    try:
+        torch.set_default_dtype(dtype)
+        direct = _adjoint.adjoint(t, tissue, v)
+        generated = _adjoint._back(t, tissue, v[:, None])
+    finally:
+        torch.set_default_dtype(saved)
+    for result in (direct, generated):
+        assert result[0].dtype == torch.float64
+        assert all(m.dtype == torch.float32 for m in result[1].values())
+        torch.testing.assert_close(result, expected, rtol=2e-5, atol=2e-5)
+
+
+def test_plain_epg_refuses_wrong_width_before_launch(monkeypatch):
+    t = _epg.Train().pulse(1.0).sample().tables(1)
+    tissue = dict(T1=torch.full((5,), 1000.0), T2=torch.full((5,), 100.0))
+    out = torch.empty(1, 5, dtype=torch.complex64)
+
+    def reject(*a, **kw):
+        pytest.fail("unvalidated operands reached dispatch")
+
+    monkeypatch.setattr(_adjoint, "adjoint_library", reject)
+    monkeypatch.setattr(_epg, "kernel", reject)
+    with pytest.raises(ValueError, match="signal"):
+        _epg.simulate(t, tissue, out.real)
+    with pytest.raises(ValueError, match="chain"):
+        _epg.simulate(
+            t,
+            tissue,
+            out,
+            wrt=("T1",),
+            chain=torch.ones(1, 5, dtype=torch.float16),
+            jacobian=torch.empty_like(out)[:, None],
+        )
+    with pytest.raises(ValueError, match="cotangent"):
+        _adjoint.adjoint(t, tissue, out.real)
+
+
+def test_packed_fit_refuses_undersized_or_mistyped_operands(monkeypatch):
+    t = _epg.Train().pulse(1.0).sample().tables(1)
+    tissue = dict(T1=torch.full((5,), 1000.0), T2=torch.full((5,), 100.0))
+    y = torch.zeros(1, 5, dtype=torch.complex64)
+    monkeypatch.setattr(
+        _epg, "kernel", lambda *a, **kw: pytest.fail("invalid fit dispatched")
+    )
+    for data, guess in (
+        (y.cdouble(), y[0]),
+        (y, y[0, :4]),
+        (y[:0], y[0]),
+        (y, y.real[0]),
+    ):
+        with pytest.raises(ValueError, match="fit data"):
+            _epg.packed_products(t, tissue, data, guess)
+
+
+def test_unprofiled_derivatives_under_nonstandard_defaults():
+    import mrlang as mr
+
+    seq = mr.MRF([20.0, 30.0, 35.0], TR=12.0, TI=40.0)
+    T1 = torch.linspace(400.0, 800.0, 17, requires_grad=True)
+    T2 = torch.linspace(40.0, 100.0, 17)
+
+    def products():
+        y = seq.derivatives("T1", T1=T1, T2=T2)
+        return y, torch.autograd.grad(y.abs().square().sum(), T1)[0]
+
+    expected = products()
+    saved = torch.get_default_dtype()
+    try:
+        for dtype in (torch.float16, torch.float64):
+            torch.set_default_dtype(dtype)
+            torch.testing.assert_close(products(), expected)
+    finally:
+        torch.set_default_dtype(saved)

@@ -70,7 +70,7 @@ def _separate(outputs, inputs, device=CPU):
 
 
 def _check_forward(tables, tissue, signal, basis, wrt, amplitude, chain, jacobian):
-    """Profile descriptors, before shortcuts or zeroing an average."""
+    """Shared EPG descriptors, before shortcuts or zeroing an average."""
     device = signal.device
     rows = tables.samples if basis is None else basis.shape[1] * tables.parts
     voxels, columns = signal.shape[-1], len(wrt)

@@ -31,7 +31,7 @@ from contextlib import nullcontext
 import torch
 
 from ._autograd import plain
-from ._call import call
+from ._call import call, record_stream
 from ._epg_profile import ARRAY, _borrow, _check_forward, _check_maps, _check_profile
 from ._links import (
     BY_DELAY,
@@ -1133,8 +1133,8 @@ def simulate(
 def _simulate(tables, tissue, signal, basis, wrt, amplitude, chain, jacobian):
     device, voxels = signal.device, signal.shape[-1]
     given = (basis, wrt, amplitude, chain, jacobian)
+    checked = _check_forward(tables, tissue, signal, *given)
     if tables.profile is not None:
-        checked = _check_forward(tables, tissue, signal, *given)
         if not REPEATED and simulated(tables, tissue, signal, *given, checked):
             return
     several = tables.profile is not None and tables.profile.shape[0] > 1
@@ -1186,7 +1186,9 @@ def _simulate(tables, tissue, signal, basis, wrt, amplitude, chain, jacobian):
         for v in range(0, voxels, step):
             c = slice(v, min(v + step, voxels))
             wide = held[..., : c.stop - v]
-            full = torch.zeros((len(kwrt), c.stop - v), device=device)
+            full = torch.zeros(
+                (len(kwrt), c.stop - v), dtype=torch.float32, device=device
+            )
             full[at] = chain[:, c].to(torch.float32)
             simulate(
                 tables,
@@ -1269,8 +1271,8 @@ def _launch(
         )
     keep = [tissue["T1"], tissue["T2"]] + ([b1] if b1 is not None else [])
     keep += [tissue[name] for name in (*PROPERTIES[3:7], "velocity") if name in tissue]
+    _check_maps(keep, voxels, device)
     if tables.profile is not None:
-        _check_maps(keep, voxels, device)
         whole = averages(kind, capacity)
         profile = tables.profile_on(device, whole)
         keep.append(profile)
@@ -1303,6 +1305,8 @@ def _launch(
     out += period[:3] if period else ()
     where = torch.cuda.device(device) if device.type == "cuda" else nullcontext()
     with where:
+        if device.type == "cuda":
+            record_stream(torch.cuda.current_stream(device), *fixed, *keep, *out)
         call(fn, *fixed, *keep, tables.states, *out, kind=device.type)
 
 
@@ -1348,6 +1352,14 @@ def packed_products(
     """The ``products`` as the kernel leaves them, that of its columns ``i <= j`` in
     row ``j (j + 1) / 2 + i``, and which of its columns each of ``v`` is."""
     device, voxels, kind = data.device, data.shape[-1], simulation_kind(tissue)
+    if (
+        data.shape != (tables.samples, voxels)
+        or guess.shape != (voxels,)
+        or data.dtype != torch.complex64
+        or guess.dtype != torch.complex64
+        or guess.device != device
+    ):
+        raise ValueError("invalid EPG fit data or amplitude buffer")
     kwrt = fitted(tables, wrt, kind)
     if kwrt is None:
         raise NotImplementedError(f"no kernel for a fit of {', '.join(wrt)}")
@@ -1357,7 +1369,7 @@ def packed_products(
     )
     if voxels:
         tissue = _complete(tissue, kwrt, kind, device, voxels)
-        fit = (data.resolve_conj(), guess.resolve_conj())
+        fit = (data.resolve_conj().resolve_neg(), guess.resolve_conj().resolve_neg())
         _launch(tables, tissue, packed, None, kwrt, None, None, None, kind, fit=fit)
     # The kernel's columns: the signal, its derivatives, the misfit.
     return packed, [1 + kwrt.index(CODES[n]) for n in wrt] + [0, columns - 1]
@@ -1411,7 +1423,11 @@ def _with_pools(tables, tissue, signal, basis, wrt, amplitude, chain, jacobian):
         lines = saturated(b0, tables.bands, t2, bound)[:2]
         lines = lines.transpose(0, 1).flatten(0, 2)
     else:
-        lines = torch.zeros((2 * len(tables.bands), signal.shape[-1]), device=device)
+        lines = torch.zeros(
+            (2 * len(tables.bands), signal.shape[-1]),
+            dtype=torch.float32,
+            device=device,
+        )
     for v in range(0, signal.shape[-1], step):
         c = slice(v, min(v + step, signal.shape[-1]))
         some = {k: t[c] for k, t in tissue.items() if t is not None}
@@ -1424,7 +1440,9 @@ def _with_pools(tables, tissue, signal, basis, wrt, amplitude, chain, jacobian):
             made = make(some, tables.lengths, letters, semisolid, by)
             more = (None, None, None)
             if kwrt:
-                full = torch.zeros((len(kwrt), count), device=device)
+                full = torch.zeros(
+                    (len(kwrt), count), dtype=torch.float32, device=device
+                )
                 wide = torch.empty(
                     (signal.shape[0], len(kwrt), count),
                     dtype=signal.dtype,
@@ -1490,7 +1508,7 @@ def _complete(tissue, kwrt, kind, device, voxels):
         if tissue.get(name) is None
     }
     if "shims" in kind and DRIVEN[0] not in tissue:
-        still = torch.zeros((voxels, 1), device=device)
+        still = torch.zeros((voxels, 1), dtype=torch.float32, device=device)
         missing |= {DRIVEN[0]: still + 1.0, DRIVEN[1]: still}
     return {**tissue, **missing} if missing else tissue
 
