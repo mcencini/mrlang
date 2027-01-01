@@ -1581,6 +1581,78 @@ MRLANG_WITHIN void any_round_block(const Geom& m, L l, const cplx* table, const 
 	end.total(sum, reinterpret_cast<double*>(smem), bx + by * ((m.nx + T - 1) / T), tid, nthreads);
 }
 
+/* Rows of a block at their places: a plane and a row of it are found for every value, which is a
+ * third of what a load does. */
+template <class Line>
+struct PlacedRows {
+
+	const Line& line;
+	const RowsAt& rows;
+
+	MRLANG_DEVICE cplx load(unsigned c, unsigned j) const
+	{
+		const RowAt at = rows(c);
+
+		return line.load(0, at.z, at.y, j);
+	}
+
+	MRLANG_DEVICE void store(cplx v, unsigned c, unsigned j) const
+	{
+		const RowAt at = rows(c);
+
+		line.store(0, v, at.z, at.y, j);
+	}
+};
+
+/* Rows that lie one after the other: place and row by fixed steps from the block's first one. */
+struct StraightRows {
+
+	cplx* p;
+	unsigned e2, from, n, adds;
+	cplx scale;
+
+	MRLANG_DEVICE cplx load(unsigned c, unsigned j) const
+	{
+		const bool there = j - from < n;	/* else the first one, and dropped, as in `KnownLine` */
+		const cplx v = p[c * e2 + (there ? j - from : 0)];
+
+		return { there ? v.x : 0.f, there ? v.y : 0.f };
+	}
+
+	MRLANG_DEVICE void store(cplx v, unsigned c, unsigned j) const
+	{
+		if (j - from >= n)
+			return;
+
+		cplx* const to = p + (c * e2 + (j - from));
+
+		v = cmul(v, scale);
+		*to = (0 != adds) ? cadd(*to, v) : v;
+	}
+};
+
+template <class Line>
+struct asks<PlacedRows<Line>> : asks<Line> {};
+
+/* `run` with the first `live` rows of a block of an operation along the last axis.  They lie one
+ * after the other if its planes have no gap between them or the block stays within one; and
+ * weights ask for the place of their own.  Only for `AnyRows`: beside the loops for every kind of
+ * weight these took registers that all of them then read from the stack (32 to 2312 bytes of
+ * loads in the kernel with weights at the frequencies, ptxas -v, sm_80). */
+template <bool LOADS, class Line, class Run>
+MRLANG_DEVICE void settled_rows(const Line& op, const RowsAt& rows, unsigned live, const Run& run)
+{
+	if constexpr (std::is_same_v<Line, AnyRows<2>>) {
+
+		const Side& s = LOADS ? op.in : op.out;
+
+		if ((0 == s.w.n) && (0 == s.row.many) && ((s.e1 == rows.plane) || (rows.from.y + live <= rows.plane)))
+			return run(StraightRows{ s.p + s.at(rows.from.z, rows.from.y, 0) + op.item * s.image, s.e2, s.from, s.n, s.adds, op.scale });
+	}
+
+	settled<LOADS>(op, [&](const auto& line) { run(PlacedRows<std::decay_t<decltype(line)>>{ line, rows }); });
+}
+
 /* The same along the last axis: T rows of a plane, or of the next. */
 template <class Mid, class Line = AnyLine<2>>
 struct AnyRowRound {
@@ -1649,13 +1721,12 @@ MRLANG_WITHIN void any_row_round_block(size_t rows, size_t plane, L l, const cpl
 	cplx* const tile = staged(smem, table, l, tid, nthreads);
 	const RowsAt row(first, plane);
 
-	settled<true>(op.line, [&](const auto& line) {
+	settled_rows<true>(op.line, row, live, [&](const auto& line) {
 
 		ahead<ahead_of<decltype(line)>>(T, filled, tid, nthreads, [&](unsigned c, unsigned j) {
 
-			const RowAt at = row((c < live) ? c : live - 1);	/* past the last: nobody stores it */
-
-			return signed_at(line.load(0, at.z, at.y, j), j, centred);
+			/* Past the last one: nobody stores it. */
+			return signed_at(line.load((c < live) ? c : live - 1, j), j, centred);
 
 		}, [&](unsigned c, unsigned j, cplx v) { tile[(size_t)j * Q + c] = v; });
 	});
@@ -1663,15 +1734,11 @@ MRLANG_WITHIN void any_row_round_block(size_t rows, size_t plane, L l, const cpl
 	MRLANG_SYNC();
 	middle_rows(tile, Q, T, l, turns, filled, live, tid, nthreads, first, plane, op.mid);
 
-	settled<false>(op.line, [&](const auto& line) {
+	settled_rows<false>(op.line, row, live, [&](const auto& line) {
 
-		for (unsigned c = 0; c < live; c++) {
-
-			const RowAt at = row(c);
-
+		for (unsigned c = 0; c < live; c++)
 			for (unsigned j = tid; j < filled; j += nthreads)
-				line.store(0, signed_at(tile[(size_t)j * Q + c], j, centred), at.z, at.y, j);
-		}
+				line.store(signed_at(tile[(size_t)j * Q + c], j, centred), c, j);
 	});
 }
 
