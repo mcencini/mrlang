@@ -454,11 +454,27 @@ support and CUDA tools. Start two processes using the same fresh wisdom file.
 ```sh
 python -m pytest -q -rs src/tests/test_cuda_target.py::test_device_limits
 dir=$(mktemp -d)
-for run in 1 2; do
-  MRLANG_JIT=0 MRLANG_WISDOM="$dir/wisdom.json" \
-    python -m bench.schedule_kernel_records --device 0 > "$dir/run-$run.json" || exit 1
-done
+MRLANG_JIT=0 MRLANG_WISDOM="$dir/wisdom.json" \
+  python -m bench.schedule_kernel_records --device 0 --calibrate > "$dir/run-1.json" || exit 1
+MRLANG_JIT=0 MRLANG_WISDOM="$dir/wisdom.json" \
+  python -m bench.schedule_kernel_records --device 0 > "$dir/run-2.json" || exit 1
+python - "$dir" <<'CHECK'
+import json, pathlib, sys
+a, b = [json.loads((pathlib.Path(sys.argv[1]) / f"run-{i}.json").read_text()) for i in (1, 2)]
+assert a["calibration"] and a["launches"] and b["launches"]
+for key in ("machine", "rates", "calibration", "arithmetic"):
+    assert a[key] == b[key], key
+CHECK
 ```
+
+The first invocation refreshes local rates even for a model with shipped
+estimates. Allow at least 270 MiB plus library scratch for calibration.
+An ordinary plan without that room can use initial rate estimates and
+retry later. It cannot inherit cache capacity from a shipped profile.
+Trial records depend on the active arithmetic policy. If neither driver
+nor PyTorch can identify the visible instance by UUID, wisdom is local to
+that process and ordinal. In that case the cross-process check fails by
+design and reuse remains unverified.
 
 This fixed 16 × 24 × 32 four-coil weighted Cartesian normal is independent
 of the schedule-search experiments. Require relative L2 error ≤ 2e-5 against

@@ -7,6 +7,7 @@ import functools
 import hashlib
 import json
 import os
+import uuid
 from pathlib import Path
 
 import torch
@@ -64,6 +65,13 @@ def _driver(index):
             versions["driver_api"] = value.value
         # PyTorch has initialized the driver, honor its visible ordinal.
         if not driver.cuDeviceGet(ctypes.byref(device), index):
+            # v2 distinguishes MIG instances. Older driver UUIDs may
+            # identify the parent GPU only.
+            query = getattr(driver, "cuDeviceGetUuid_v2", None)
+            if query is not None:
+                raw = (ctypes.c_ubyte * 16)()
+                if not query(ctypes.byref(raw), device) and any(raw):
+                    versions["driver_uuid"] = str(uuid.UUID(bytes=bytes(raw)))
             for name, attribute in _ATTRIBUTES.items():
                 if not driver.cuDeviceGetAttribute(
                     ctypes.byref(value), attribute, device
@@ -119,7 +127,7 @@ def facts(index: int) -> dict:
             limits[key] = getattr(props, field, None) if field else None
             if limits[key] is not None:
                 sources[key] = "torch." + field
-    uid = getattr(props, "uuid", None)
+    uid = versions.get("driver_uuid") or getattr(props, "uuid", None)
     planner = _runtime._file("call", "cpu")
     return dict(
         name=props.name,
@@ -140,6 +148,40 @@ def facts(index: int) -> dict:
 
 def index(device):
     return torch.cuda.current_device() if device.index is None else device.index
+
+
+@functools.cache
+def _local(index, pid):
+    """No cross-process or cross-ordinal reuse for unidentifiable devices."""
+    return uuid.uuid4().hex
+
+
+def arithmetic():
+    """Math policy belongs to the trial, not to the underlying bandwidth."""
+    matmul = torch.backends.cuda.matmul
+    precision = getattr(matmul, "fp32_precision", None)
+    flags = (
+        "allow_fp16_accumulation",
+        "allow_fp16_reduced_precision_reduction",
+        "allow_fp16_reduced_precision_reduction_split_k",
+        "allow_bf16_reduced_precision_reduction",
+        "allow_bf16_reduced_precision_reduction_split_k",
+    )
+    return dict(
+        fp32_precision=(
+            precision if precision is not None else torch.get_float32_matmul_precision()
+        ),
+        **{key: getattr(matmul, key, None) for key in flags},
+        deterministic=torch.are_deterministic_algorithms_enabled(),
+        autocast_dtype=(
+            str(torch.get_autocast_dtype("cuda"))
+            if torch.is_autocast_enabled("cuda")
+            else None
+        ),
+        workspace=os.getenv("CUBLAS_WORKSPACE_CONFIG"),
+        tf32_override=os.getenv("NVIDIA_TF32_OVERRIDE"),
+        torch_tf32_override=os.getenv("TORCH_ALLOW_TF32_CUBLAS_OVERRIDE"),
+    )
 
 
 def identity(index):
@@ -171,7 +213,9 @@ def identity(index):
             "MRLANG_FIND_BLOCKS",
         )
     }
-    return _digest(("cuda-target-1", deployment, _runtime.identity("cuda"), settings))
+    if not deployment["uuid"]:
+        settings["process_local"] = _local(index, os.getpid())
+    return _digest(("cuda-target-2", deployment, _runtime.identity("cuda"), settings))
 
 
 def calibration(known):

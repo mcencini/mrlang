@@ -149,3 +149,128 @@ def test_device_limits():
     assert limits["l2_bytes"] > 0 and facts["driver_api"] > 0
     major, minor = torch.cuda.get_device_capability(device)
     assert facts["architecture"] == f"sm_{major}{minor}"
+
+
+def test_driver_uuid_for_visible_instance(monkeypatch):
+    class Driver:
+        @staticmethod
+        def cuDriverGetVersion(out):
+            return 1
+
+        @staticmethod
+        def cuDeviceGet(device, index):
+            assert index == 3
+            ctypes.cast(device, ctypes.POINTER(ctypes.c_int))[0] = 5
+            return 0
+
+        @staticmethod
+        def cuDeviceGetUuid_v2(out, device):
+            assert device.value == 5
+            ctypes.memmove(out, bytes(range(16)), 16)
+            return 0
+
+    monkeypatch.setattr(ctypes, "CDLL", lambda _: Driver())
+    versions, _ = _cuda_target._driver(3)
+    assert versions["driver_uuid"] == "00010203-0405-0607-0809-0a0b0c0d0e0f"
+
+
+def test_unidentified_gpu_has_only_local_wisdom(target, monkeypatch):
+    props, versions, _ = target
+    props.uuid = None
+    first = _cuda_target.identity(3)
+    assert first == _cuda_target.identity(3) != _cuda_target.identity(2)
+    monkeypatch.setattr(_cuda_target.os, "getpid", lambda: 0)
+    assert first != _cuda_target.identity(3)
+    versions["driver_uuid"] = "visible-uuid"
+    _cuda_target.facts.cache_clear()
+    assert _cuda_target.facts(3)["uuid"] == "visible-uuid"
+    assert _cuda_target.identity(3) == _cuda_target.identity(2)
+
+
+def test_precision_changes_invalidate_trial_only(target, monkeypatch):
+    matmul = SimpleNamespace(fp32_precision="ieee", allow_fp16_accumulation=False)
+    monkeypatch.setattr(torch.backends.cuda, "matmul", matmul)
+
+    def case():
+        return _choices._case("passes", (17,), ("a", "b"), CARD)
+
+    original, key = case()
+    _wisdom.put("winners", key, {"pick": "a"})
+    for change in (
+        lambda: setattr(matmul, "fp32_precision", "tf32"),
+        lambda: setattr(matmul, "allow_fp16_accumulation", True),
+        lambda: monkeypatch.setenv("CUBLAS_WORKSPACE_CONFIG", ":16:8"),
+        lambda: monkeypatch.setattr(
+            torch, "are_deterministic_algorithms_enabled", lambda: True
+        ),
+    ):
+        change()
+        name, new = case()
+        assert name == original and new != key
+        assert _wisdom.get("winners", new) is None
+        key = new
+
+
+def test_tight_budget_does_not_poison_calibration(target, monkeypatch):
+    seen = []
+    name = _choices.name(CARD)
+    profile = _choices.Machine(
+        1e11, 2e11, 17 << 20, 4e11, 3e11, 1e11, 2e-6, processors=59
+    )
+
+    def measure(device):
+        seen.append(device)
+        if len(seen) == 1:
+            raise torch.cuda.OutOfMemoryError("synthetic scratch")
+        return profile
+
+    monkeypatch.setattr(_choices, "measured", measure)
+    monkeypatch.setattr(_choices._stream, "spare", lambda _: 1 << 30)
+    with _choices.within(240 << 20):
+        fallback = _choices.raw(CARD)
+        assert not seen and _wisdom.get("machines", name) is None
+        assert fallback.holds == 17 << 20 and fallback.processors == 59
+        with pytest.raises(MemoryError, match="CUDA calibration"):
+            _choices.calibrate(CARD)
+    assert _choices.raw(CARD) == fallback
+    assert _wisdom.get("machines", name) is None
+    assert _choices.raw(CARD) == _choices.raw(CARD) == profile
+    assert seen == [CARD, CARD]
+    assert _wisdom.get("machines", name)["memory"] == profile.memory
+
+
+def test_explicit_calibration_overrides_shipped_estimate(target, monkeypatch):
+    props, _, limits = target
+    props.name = "NVIDIA A40"
+    limits.clear()
+    local = _choices.Machine(1e11, 2e11, 1, 4e11, 3e11, 1e11, 2e-6, processors=59)
+    monkeypatch.setattr(_choices, "measured", lambda _: local)
+    monkeypatch.setattr(_choices._stream, "spare", lambda _: 1 << 30)
+    initial = _choices.raw(CARD)
+    assert initial.holds == 1 and initial != local
+    before = _choices._case("passes", (16,), ("a", "b"), CARD)
+    _choices.calibrate(CARD)
+    assert _choices.raw(CARD) == local
+    assert _choices._case("passes", (16,), ("a", "b"), CARD) != before
+    monkeypatch.setattr(_wisdom, "_ON", False)
+    with pytest.raises(ValueError, match="wisdom"):
+        _choices.calibrate(CARD)
+
+
+def test_calibration_sizes_are_independent_of_torch_defaults(target, monkeypatch):
+    ones, requests = torch.ones, []
+
+    def allocate(*args, **kwargs):
+        requests.append(kwargs)
+        return ones(*args, dtype=kwargs["dtype"], device="meta")
+
+    monkeypatch.setattr(torch, "ones", allocate)
+    monkeypatch.setattr(torch, "empty_like", lambda x, **kw: x)
+    monkeypatch.setattr(_choices, "_best", lambda *a, **k: 0.25)
+    monkeypatch.setattr(_choices, "_give_back", lambda _: None)
+    m = _choices.measured(CARD)
+    assert m.crossing == (1 << 24) * 4 / 0.25
+    assert all(r["dtype"] in (torch.float32, torch.complex64) for r in requests)
+    assert [r for r in requests if r.get("pin_memory")] == [
+        dict(device="cpu", dtype=torch.float32, pin_memory=True)
+    ]

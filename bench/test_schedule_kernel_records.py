@@ -288,3 +288,17 @@ def test_generated_ptx_without_a_driver(tmp_path):
     assert launch["compiled"]["registers_per_thread"] > 0
     lib.write_bytes(b"MRZ1")
     assert records.annotated([launch], lib, "sm_86")[0]["stack_bytes"] is None
+
+
+def test_local_calibration_requires_device(monkeypatch, capsys):
+    import sys
+
+    pytest.importorskip("torch")
+    monkeypatch.setattr(sys, "argv", ["audit", "--library", "image", "--calibrate"])
+    with pytest.raises(SystemExit):
+        records.main()
+    assert "needs a CUDA device" in capsys.readouterr().err
+    monkeypatch.setattr(sys, "argv", ["audit", "--device", "3", "--calibrate"])
+    monkeypatch.setattr(records, "audit", lambda d, *, calibrate: [str(d), calibrate])
+    records.main()
+    assert json.loads(capsys.readouterr().out) == ["cuda:3", True]
