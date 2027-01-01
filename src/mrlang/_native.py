@@ -40,7 +40,7 @@ from ._linop import (
 from ._precond import around, bind
 from ._rounding import halves
 from ._runtime import (
-    block_transform_library,
+    block_steps_library,
     host_settings,
     lines_ends,
     low_rank_library,
@@ -1080,6 +1080,7 @@ class ProxStep:
     ) -> None:
         from . import priors as P
 
+        prior = P.in_cpp(prior, tuple(shape))
         self.prior, self.shape, self.kind = prior, tuple(shape), pool.device.type
         self.call = getattr(prior, "prox", prior)
         self.why = "" if hasattr(prior, "prox") else "a function"
@@ -1140,7 +1141,7 @@ class ProxStep:
             return
         elif kind in P.STEPS and pool.dtype != torch.complex64:
             self.why = "its module computes in single precision"
-        elif kind in (P.LocallyLowRank, P.LocallySparse):
+        elif kind in (P.LocallyLowRank, P.LocallySparse, P.BlockSteps):
             self._on_blocks(turns, skip, coefficients)
         elif kind is P.Wavelet:
             self._wavelet(turns, skip, coefficients)
@@ -1267,8 +1268,8 @@ class ProxStep:
             what = "shrinkage" if low else "transform"
             self.why = f"its blocks are too large for the compiled {what}"
             return
-        lib = (low_rank_library if low else block_transform_library)(kind)
-        name = f"mrlang_{kind}_" + ("low_rank" if low else "block_transform")
+        lib = (low_rank_library if low else block_steps_library)(kind)
+        name = f"mrlang_{kind}_" + ("low_rank" if low else "block_steps")
         # Both modules take the table of runtime/blocks.h and have one signature.
         c.kind = PROX_LOW_RANK
         c.function = ctypes.cast(getattr(lib, name), ctypes.c_void_p)
@@ -1688,6 +1689,7 @@ def coefficients(prior, shape) -> tuple[int, ...] | None:
     overlap or of an average.  None for other priors."""
     from . import priors as P
 
+    prior = P.in_cpp(prior, shape)
     if type(prior) is P.LocallyLowRank:
         if prior._window() is None:
             return None
@@ -1698,7 +1700,7 @@ def coefficients(prior, shape) -> tuple[int, ...] | None:
         kinds = ("cpu", "cuda") if torch.cuda.is_available() else ("cpu",)
         kinds = [k for k in kinds if low_rank_library(k) is not None]
         return (max(_priors._low_rank_room(k, table) for k in kinds),)
-    if type(prior) is P.LocallySparse:
+    if type(prior) in (P.LocallySparse, P.BlockSteps):
         room = prior._room(shape)
         return room and (room,)
     if type(prior) is P.Slope:

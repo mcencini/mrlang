@@ -146,6 +146,7 @@ CASES = {
     "one contrast": (1, (19, 16), (4, 3), (5, 5), 2, 12),
     "one patch": (5, (12, 13), (4, 4), (0, 0), 4, 1),
     "more contrasts than voxels": (9, (11, 12), (2, 2), (3, 3), 2, 2),
+    "references far apart": (2, (5, 33, 33), (5, 5, 5), (0, 1, 1), 4, 3),
     "a patch as wide as the image": (3, (4, 21), (6, 5), (3, 6), 3, 6),
 }
 

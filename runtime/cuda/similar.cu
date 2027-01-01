@@ -9,23 +9,21 @@
 #include <cuda_runtime.h>
 
 #include "../similar.h"
-#include "matrices.h"
-
-#include <algorithm>
+#include "patches.h"
 
 using mrlang_similar::Similar;
 
 namespace {
 
 #ifdef MRLANG_CARD_ON_HOST // each thread is one of the processor's
-constexpr int THREADS = 32, WIDEST = 32;
+constexpr int THREADS = 32, WIDEST = 32, COVERED = 800;
 #else
-constexpr int THREADS = 128, WIDEST = 1024;
+// Voxels that a block of `k_look` covers, a thread each.  A processor has four times 16,384
+// registers, and with 80 a thread six warps fit each quarter: a card refuses larger blocks.
+constexpr int THREADS = 128, WIDEST = 768, COVERED = WIDEST;
 #endif
 constexpr int SHARED = 48 << 10, ENOUGH = 24 << 10; // bytes
 constexpr int TILE = 8; // references along an axis whose places are found together
-
-enum Kind { STEP, ALONG, BACK };
 
 /// The working memory of a pass: planes z % planes of the image, and of what a derivative
 /// is along, as [y][x][joint].
@@ -186,76 +184,28 @@ __global__ void k_leave(Similar p, Room room, int64_t from, int64_t to) {
 
 // --- the arrays ---------------------------------------------------------------------------
 
-/// What a thread block holds in shared memory, in this order: the matrices being worked on,
-/// those that are kept, partial sums, corners of patches, and voxels of the array.
-struct Shared {
-  int wide; // voxels of a patch at a time
-  int each[2]; // entries of the first matrix that is kept, and of the others
-  size_t kept, parts, corners, held, bytes;
-  Shared(const Similar &p, int kind, int wide) : wide(wide) {
-    const int n = (p.K + 1) & ~1, l = (p.joint + 1) & ~1, m = std::max(p.K, p.joint);
-    kept = (scratch_bytes(m, kind == STEP ? 2 : 3) + 7) & ~size_t(7);
-    each[0] = n * n, each[1] = kind == BACK ? l * l : n * n;
-    parts = kept + (each[0] + (kind == STEP ? 0 : kind == ALONG ? 1 : 2) * each[1]) * sizeof(cx);
-    corners = parts + THREADS * sizeof(cx);
-    held = corners + ((3 * p.K + 1) & ~1) * sizeof(int);
-    bytes = held + (kind == STEP ? 2 : 4) * size_t(p.K) * p.joint * wide * sizeof(cx);
-  }
-};
-
-/// As many voxels at a time as leave room for other thread blocks; 0: not even one fits.
-int voxels_held(const Similar &p, int kind) {
-  int wide = 0;
-  while (wide < p.voxels() &&
-         Shared(p, kind, wide + 1).bytes <= size_t(wide ? ENOUGH : SHARED))
-    ++wide;
-  return wide;
-}
-
-/// Some voxels of the array as a matrix, a row for each patch or for each joint entry.
-struct View {
-  int K, L, wide;
-  bool joint;
-  __device__ __forceinline__ int rows() const { return joint ? L : K; }
-  __device__ __forceinline__ int columns() const { return (joint ? K : L) * wide; }
-  __device__ __forceinline__ int at(int row, int column) const {
-    const int c = column / wide, v = column % wide;
-    return (joint ? c * L + row : row * L + c) * wide + v;
-  }
-};
-
-struct Group {
+/// The groups of patches.h: a reference's K patches.
+struct Found {
   const Similar &p;
   const Room &room;
-  const Threads team;
-  const View similar, joint;
-  const int voxels, wide;
-  char *const base;
-  const Shared &s;
-  int64_t z;
-  __device__ __forceinline__ Group(const Similar &p, const Room &room, const Shared &s)
-      : p(p), room(room), team(), similar{p.K, p.joint, s.wide, false},
-        joint{p.K, p.joint, s.wide, true}, voxels(p.voxels()), wide(s.wide),
-        base(reinterpret_cast<char *>(scratch)), s(s), z(0) {}
+  int *const corners;
+  static constexpr Others others = NEVER;
+  static constexpr bool TABLED = false;
+  /// Groups are small, and registers decide how many a processor has at a time: with 4 it is 72
+  /// for 56 a thread, 96 for 72 on the way back, and patches of 3 took 15 to 25 % longer (A40).
+  static constexpr int reads(int kind) { return kind == ALONG ? 1 : 2; }
+  static constexpr int own(int K) { return 3 * K * int(sizeof(int)); }
+  __device__ __forceinline__ Found(const Similar &p, const Room &room)
+      : p(p), room(room), corners(reinterpret_cast<int *>(scratch)) {}
 
-  __device__ __forceinline__ cx *held(int field) const {
-    return reinterpret_cast<cx *>(base + s.held) + field * p.K * p.joint * wide;
-  }
-  __device__ __forceinline__ cx *kept(int which) const {
-    return reinterpret_cast<cx *>(base + s.kept) +
-           (which ? s.each[0] + (which - 1) * s.each[1] : 0);
-  }
-  __device__ __forceinline__ int *corner(int k) const {
-    return reinterpret_cast<int *>(base + s.corners) + 3 * k;
-  }
-
-  __device__ __forceinline__ void take(int64_t plane, int64_t r) {
+  __device__ __forceinline__ void take(int64_t plane, int64_t r) const {
     const int64_t columns = p.references(2), rows = p.references(1);
     const uint16_t *const found = room.places + (plane * rows * columns + r) * p.K;
+    const Threads team;
     team.each(p.K, [&](int k) {
       int by[3];
       p.displacement(found[k], by);
-      int *const at = corner(k);
+      int *const at = corners + 3 * k;
       at[0] = int(p.reference(0, plane)) + by[0];
       at[1] = int(p.reference(1, r / columns)) + by[1];
       at[2] = int(p.reference(2, r % columns)) + by[2];
@@ -263,199 +213,44 @@ struct Group {
     team.sync();
   }
 
-  /// Entry e of what is held, voxels from v on: calls f(e, k, joint entry, its z, y, x).
-  template <class F> __device__ __forceinline__ void entries(int v, F f) const {
-    team.each(p.K * p.joint * wide, [&](int e) {
-      const int k = e / (p.joint * wide), l = e / wide % p.joint, u = v + e % wide;
-      const int *const at = corner(k);
-      const int i = u % p.side[2], j = u / p.side[2] % p.side[1], h = u / p.side[2] / p.side[1];
-      f(e, u < voxels, l, at[0] + h, at[1] + j, at[2] + i);
-    });
-  }
-  __device__ __forceinline__ void load(const cx *from, int v, cx *to) const {
-    entries(v, [&](int e, bool there, int l, int z, int y, int x) {
-      to[e] = there ? from[room.held(p, z, y, x) + l] : cx{0.f, 0.f};
-    });
-  }
-
-  /// Row i, column c of S D, and with B of S D + B M.
-  __device__ __forceinline__ cx entry(const View &u, int row, int column, const cx *S, const cx *D,
-                                      const cx *B, const cx *M) const {
-    const int k = u.rows(), n = (k + 1) & ~1;
-    cx sum{0.f, 0.f};
-    for (int j = 0; j < k; ++j) {
-      sum = sum + S[row * n + j] * D[u.at(j, column)];
-      if (B)
-        sum = sum + B[row * n + j] * M[u.at(j, column)];
+  struct Column {
+    const Found &w;
+    int z, y, x_;
+    __device__ __forceinline__ bool given() const { return true; }
+    __device__ __forceinline__ bool takes(int, bool) const { return true; }
+    __device__ __forceinline__ cx x(int l) const {
+      return w.room.x[w.room.held(w.p, z, y, x_) + l];
     }
-    return sum;
-  }
-  __device__ __forceinline__ void times(const View &u, const cx *S, const cx *D, const cx *B,
-                                        const cx *M, cx *to) const {
-    team.each(u.rows(), u.columns(), [&](int i, int c) { to[u.at(i, c)] = entry(u, i, c, S, D, B, M); });
-    team.sync();
-  }
-  /// The same, added to the image.
-  __device__ __forceinline__ void give(const View &u, int v, const cx *S, const cx *D, const cx *B,
-                                       const cx *M) const {
-    cx *const image = p.along ? p.along : p.data;
-    entries(v, [&](int e, bool there, int l, int z, int y, int x) {
-      if (!there)
-        return;
-      const int k = e / (p.joint * wide), w = e % wide;
-      const cx one = !S         ? D[e]
-                     : u.joint ? entry(u, l, k * wide + w, S, D, B, M)
-                               : entry(u, k, l * wide + w, S, D, B, M);
-      cx *const to = image + image_at(p, z, y, x) + p.joints[l];
+    __device__ __forceinline__ cx d(int l) const {
+      return w.room.g[w.room.held(w.p, z, y, x_) + l];
+    }
+    /// Added to the image.
+    __device__ __forceinline__ void put(int l, cx one, bool) const {
+      const Similar &p = w.p;
+      cx *const to = (p.along ? p.along : p.data) + image_at(p, z, y, x_) + p.joints[l];
       atomicAdd(&to->x, one.x);
       atomicAdd(&to->y, one.y);
       if (l == 0 && !p.back)
-        atomicAdd(&room.counts[room.counted(p, z, y, x)], 1.f);
-    });
-    team.sync();
-  }
-
-  /// G (+)= A C^H, and with `both` C A^H too.  Few rows leave threads over: then several
-  /// share the columns of an entry.
-  __device__ __forceinline__ void products(const View &u, const cx *A, const cx *C, cx *G,
-                                           bool both, bool more) const {
-    const int k = u.rows(), n = (k + 1) & ~1, pairs = k * (k + 1) / 2, columns = u.columns();
-    int parts = THREADS / pairs;
-    parts = parts < 1 ? 1 : parts > columns ? columns : parts;
-    cx *const some = reinterpret_cast<cx *>(base + s.parts);
-    const auto put = [&](int e, cx sum) {
-      const int i = (int(sqrtf(8.f * e + 1.f)) - 1) / 2, j = e - i * (i + 1) / 2;
-      if (more)
-        sum = sum + G[i * n + j];
-      G[i * n + j] = sum;
-      G[j * n + i] = conj(sum);
-    };
-    team.each(pairs * parts, [&](int one) {
-      const int e = one / parts, part = one % parts;
-      const int i = (int(sqrtf(8.f * e + 1.f)) - 1) / 2, j = e - i * (i + 1) / 2;
-      cx sum{0.f, 0.f};
-      for (int c = part; c < columns; c += parts) {
-        const int a = u.at(i, c), b = u.at(j, c);
-        sum = sum + A[a] * conj(C[b]);
-        if (both)
-          sum = sum + C[a] * conj(A[b]);
-      }
-      if (parts > 1)
-        some[one] = sum;
-      else
-        put(e, sum);
-    });
-    team.sync();
-    if (parts == 1)
-      return;
-    team.each(pairs, [&](int e) {
-      cx sum{0.f, 0.f};
-      for (int q = 0; q < parts; ++q)
-        sum = sum + some[e * parts + q];
-      put(e, sum);
-    });
-    team.sync();
-  }
-
-  __device__ __forceinline__ void keep(const View &u, const cx *from, int which) const {
-    const int n = (u.rows() + 1) & ~1;
-    cx *const to = kept(which);
-    team.each(n * n, [&](int e) { to[e] = from[e]; });
-    team.sync();
+        atomicAdd(&w.room.counts[w.room.counted(p, z, y, x_)], 1.f);
+    }
+  };
+  __device__ __forceinline__ Column column(int k, int u) const {
+    const int *const at = corners + 3 * k;
+    return {*this, at[0] + u / p.side[2] / p.side[1], at[1] + u / p.side[2] % p.side[1],
+            at[2] + u % p.side[2]};
   }
 };
 
-template <int KIND> __global__ void k_arrays(Similar p, Room room, Shared s, int64_t plane, double *slopes) {
-  Group g(p, room, s);
-  const Threads team;
-  const int K = p.K, L = p.joint;
-  const Work<float> wk = work((K + 1) & ~1), wl = work((L + 1) & ~1);
-  const bool similar = K > 1 && p.t_similar > 0.f, joint = L > 1 && p.t_joint > 0.f;
-  // Voxels of: the array, what the first step makes of it, and the same of the derivative.
-  cx *const M = g.held(0), *const N = g.held(1), *const D = g.held(2), *const E = g.held(3);
-  const cx *const none = nullptr;
-  double slope[2] = {0., 0.};
-  const auto pieces = [&](auto f) {
-    for (int v = 0; v < g.voxels; v += g.wide)
-      f(v);
-  };
-  const auto load = [&](int v) {
-    g.load(room.x, v, M);
-    if (KIND != STEP)
-      g.load(room.g, v, D);
-    team.sync();
-  };
-  // What the first step makes of the array, and where that lies.
-  const auto first = [&]() -> const cx * {
-    if (!similar)
-      return M;
-    g.times(g.similar, g.kept(0), M, none, none, N);
-    return N;
-  };
+template <int KIND>
+__global__ void k_arrays(Similar p, Room room, List a, Shared s, int64_t plane, double *slopes) {
+  double slope[List::SLOPES] = {};
+  const Found groups(p, room);
+  const Steps<KIND, LOWER, Found> steps(a, s, groups, slope);
   const int64_t all = p.references(1) * p.references(2);
+  SHARE_STEPS(a, s);
   for (int64_t r = blockIdx.x; r < all; r += gridDim.x) {
-    g.take(plane, r);
-    if (similar) {
-      pieces([&](int v) {
-        load(v);
-        g.products(g.similar, M, M, wk.G, false, v > 0);
-        if (KIND == ALONG)
-          g.products(g.similar, D, M, third(wk), true, v > 0);
-      });
-      if (KIND == ALONG) {
-        derivative(team, K, p.t_similar, wk, third(wk), [&](int, float part) { slope[0] += part; });
-        g.keep(g.similar, third(wk), 1);
-      } else
-        shrinkage(team, K, p.t_similar, wk);
-      g.keep(g.similar, wk.G, 0);
-    }
-    // The derivative after one of the steps: the first, or for the adjoint the second.
-    const bool turned = KIND == ALONG ? similar : KIND == BACK && joint;
-    const auto along = [&](const cx *x) -> const cx * {
-      if (!turned)
-        return D;
-      if (KIND == ALONG)
-        g.times(g.similar, g.kept(0), D, g.kept(1), M, E);
-      else
-        g.times(g.joint, g.kept(1), D, g.kept(2), x, E);
-      return E;
-    };
-    if (joint) {
-      pieces([&](int v) {
-        load(v);
-        const cx *const x = first();
-        g.products(g.joint, x, x, wl.G, false, v > 0);
-        if (KIND != STEP)
-          g.products(g.joint, KIND == ALONG ? along(x) : D, x, third(wl), true, v > 0);
-      });
-      if (KIND == STEP)
-        shrinkage(team, L, p.t_joint, wl);
-      else
-        derivative(team, L, p.t_joint, wl, third(wl), [&](int, float part) { slope[1] += part; });
-      if (KIND == BACK) {
-        g.keep(g.joint, wl.G, 1);
-        g.keep(g.joint, third(wl), 2);
-      }
-    }
-    if (KIND == BACK && similar) {
-      pieces([&](int v) {
-        load(v);
-        const cx *const d = along(first());
-        g.products(g.similar, M, M, wk.G, false, v > 0);
-        g.products(g.similar, d, M, third(wk), true, v > 0);
-      });
-      derivative(team, K, p.t_similar, wk, third(wk), [&](int, float part) { slope[0] += part; });
-    }
-    pieces([&](int v) {
-      load(v);
-      const cx *const x = first();
-      if (KIND == STEP)
-        g.give(g.joint, v, joint ? wl.G : none, x, none, none);
-      else if (KIND == ALONG)
-        g.give(g.joint, v, joint ? wl.G : none, along(x), third(wl), x);
-      else
-        g.give(g.similar, v, similar ? wk.G : none, along(x), third(wk), M);
-    });
+    groups.take(plane, r);
+    steps.run();
   }
   if (KIND != STEP && slopes) {
     collect(slopes, slope[0]);
@@ -471,7 +266,7 @@ Tiles tiles(const Similar &p) {
   Tiles t;
   int side = TILE;
   const auto cover = [&](int d) { return (side - 1) * p.step + p.side[d]; };
-  while (side > 1 && cover(1) * cover(2) > 1024)
+  while (side > 1 && cover(1) * cover(2) > COVERED)
     --side;
   for (int d = 0; d < 2; ++d) {
     t.tile[d] = int(std::min<int64_t>(side, p.references(d + 1)));
@@ -484,6 +279,21 @@ Tiles tiles(const Similar &p) {
 }
 
 int kind(const Similar &p) { return !p.along ? STEP : p.back ? BACK : ALONG; }
+
+/// First along the patches, then along the joint entries.
+List steps(const Similar &p) {
+  List a(p.K, p.joint, p.voxels());
+  if (p.K > 1 && p.t_similar > 0.f)
+    a.lower(false, p.t_similar);
+  if (p.joint > 1 && p.t_joint > 0.f)
+    a.lower(true, p.t_joint, 1);
+  return a;
+}
+
+/// As many voxels at a time as leave room for other thread blocks.
+Shared shared(const Similar &p, List &a) {
+  return Shared(a, kind(p), Found::own(p.K), THREADS, ENOUGH, SHARED);
+}
 
 /// Bytes of the parts of a pass's working memory: planes of x, those of g, counts, places.
 void parts(const Similar &p, int64_t *bytes) {
@@ -514,12 +324,15 @@ void pass(const Similar &p, char *memory, double *slopes, cudaStream_t stream) {
   if (p.looks_only())
     return;
   const int64_t plane = p.n[1] * p.n[2];
-  const auto over = [&](int64_t planes) { return blocks((planes * plane + THREADS - 1) / THREADS); };
+  const auto over = [&](int64_t planes) {
+    return blocks((planes * plane + THREADS - 1) / THREADS);
+  };
   const auto leave = [&](int64_t from, int64_t to) {
     if (to > from && !p.back)
       k_leave<<<over(to - from), THREADS, 0, stream>>>(p, room, from, to);
   };
-  const Shared s(p, kind(p), voxels_held(p, kind(p)));
+  List a = steps(p);
+  const Shared s = shared(p, a);
   const unsigned many = blocks(p.references(1) * p.references(2));
   int64_t entered = 0, left = 0;
   for (int64_t i = 0; i < p.references(0); ++i) {
@@ -530,11 +343,11 @@ void pass(const Similar &p, char *memory, double *slopes, cudaStream_t stream) {
       k_enter<<<over(high - entered), THREADS, 0, stream>>>(p, room, entered, high);
     left = low, entered = high;
     if (kind(p) == STEP)
-      k_arrays<STEP><<<many, THREADS, s.bytes, stream>>>(p, room, s, i, slopes);
+      k_arrays<STEP><<<many, THREADS, s.bytes, stream>>>(p, room, a, s, i, slopes);
     else if (kind(p) == ALONG)
-      k_arrays<ALONG><<<many, THREADS, s.bytes, stream>>>(p, room, s, i, slopes);
+      k_arrays<ALONG><<<many, THREADS, s.bytes, stream>>>(p, room, a, s, i, slopes);
     else
-      k_arrays<BACK><<<many, THREADS, s.bytes, stream>>>(p, room, s, i, slopes);
+      k_arrays<BACK><<<many, THREADS, s.bytes, stream>>>(p, room, a, s, i, slopes);
   }
   leave(left, p.n[0]);
 }
@@ -547,7 +360,8 @@ extern "C" __attribute__((visibility("default"))) int64_t
 mrlang_cuda_similar_room(const Similar *p) {
   int64_t bytes[4];
   parts(*p, bytes);
-  const bool fits = voxels_held(*p, kind(*p)) && tiles(*p).bytes <= size_t(SHARED);
+  List a = steps(*p);
+  const bool fits = shared(*p, a).wide && tiles(*p).bytes <= size_t(SHARED);
   return fits ? bytes[0] + bytes[1] + bytes[2] + bytes[3] : -1;
 }
 

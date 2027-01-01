@@ -26,18 +26,25 @@ from collections.abc import Callable, Sequence
 import torch
 import torch.autograd.forward_ad as fwAD
 
-from . import _native, _stream
+from . import _native, _steps, _stream
 from ._autograd import LINEAR, Linearized, plain, recorded, tracked
 from ._denoiser import Denoiser
 from ._dictionary import Dictionary, Projected
+from ._equation import Unreadable
 from ._field import Strained
 from ._infimal import Pair
 from ._linop import Gradient, LinearOperator
 from ._priors import (
-    _block_transform_table,
-    _BlockTransformStep,
+    LOWER,
+    SOFTEN,
+    TURN,
+    BlockStep,
+    _block_steps_table,
+    _BlockListStep,
+    _blockwise,
     _fits,
     _in_place,
+    _joint,
     _low_rank_room,
     _low_rank_table,
     _LowRankStep,
@@ -45,9 +52,10 @@ from ._priors import (
     block_threshold,
     cosines,
     low_rank_threshold,
+    mirrored,
     singular_values,
 )
-from ._runtime import block_transform_library
+from ._runtime import block_steps_library
 from ._similar import Search, Shrunk
 from ._smooth import proximal
 from ._solvers import soft_threshold
@@ -62,6 +70,7 @@ __all__ = [
     "TotalGeneralizedVariation",
     "LocallyLowRank",
     "LocallySparse",
+    "Blockwise",
     "SimilarPatches",
     "NonNegative",
     "RealAbove",
@@ -958,7 +967,61 @@ class LocallyLowRank(_OnBlocks):
         return singular_values(x, block, self.axes, self.joint_axes).sum()
 
 
-class LocallySparse(_OnBlocks):
+class _Listed(_OnBlocks):
+    """A prior whose step is a list of steps on every block, ``_steps(shape)``, or None
+    where there is no such list."""
+
+    def _shifts(self, block, shape):
+        drawn = super()._shifts(block, shape)
+        sides = zip(self.axes, block, drawn, strict=True)
+        return [s if b < shape[a] else 0 for a, b, s in sides]
+
+    def _window(self) -> int | None:
+        return 0 if self.overlapping else None
+
+    def _table(self, shape, kind, strides=None, shifts=None):
+        """The compiled step's description of an image, or None."""
+        steps = self._steps(shape)
+        if steps is None:
+            return None
+        how = shape, kind, self._grid(shape)[0], self.axes, self.joint_axes, steps
+        return _block_steps_table(*how, strides, shifts, self.overlapping)
+
+    def _room(self, shape) -> int | None:
+        """The numbers that the compiled step works in."""
+        return math.prod(shape) if self.overlapping else None
+
+    def _derived(self, shape, device):
+        table = self._table(shape, device.type)
+        if table is None or not _BlockListStep.covers(device.type, len(shape), table):
+            return None
+        return (self._room(shape),) if self.overlapping else ()
+
+    def _compiled(self, v, t, block, shifts):
+        if t <= 0:
+            return None
+        if recorded(v, t):
+            return self._recorded(v, t, block, shifts)
+        kind, back = v.device.type, shifts and [-s for s in shifts]
+        if not _fits(v, self._window()):
+            return None
+        table = self._table(v.shape, kind, v.stride(), back)
+        if table is None:
+            return None
+        lib = block_steps_library(kind)
+        _in_place("block_steps", lib, v, table, float(t), self._room(v.shape))
+        return v
+
+    def _derivable(self, v, t, block, shifts):
+        if v.dtype != torch.complex64:
+            return None
+        table = self._table(v.shape, v.device.type, None, shifts)
+        if table is None or not _BlockListStep.covers(v.device.type, v.dim(), table):
+            return None
+        return _BlockListStep.apply(v, t, table, self._room(v.shape))
+
+
+class LocallySparse(_Listed):
     """``weight * ||T x_b||_1`` summed over image blocks ``b``, with ``T`` an
     orthonormal transform of a block: the discrete cosine transform, or a matrix of
     one's own.
@@ -1023,59 +1086,14 @@ class LocallySparse(_OnBlocks):
         block, _, sizes = self._cut(shape)
         return block, sizes, self.weight
 
-    def _shifts(self, block, shape):
-        drawn = super()._shifts(block, shape)
-        sides = zip(self.axes, block, drawn, strict=True)
-        return [s if b < shape[a] else 0 for a, b, s in sides]
-
     def _strength(self, shape):
         return self._thresholds(shape, self.joint_axes)
 
-    def _window(self) -> int | None:
-        return 0 if self.overlapping else None
-
-    def _table(self, shape, kind, strides=None, shifts=None):
-        """The compiled step's description of an image, or None."""
+    def _steps(self, shape):
         block = self._grid(shape)[0]
-        how = shape, kind, block, self.axes, self.joint_axes, self._matrices(block)
-        return _block_transform_table(*how, strides, shifts, self.overlapping)
-
-    def _room(self, shape) -> int | None:
-        """The numbers that the compiled step works in."""
-        return math.prod(shape) if self.overlapping else None
-
-    def _derived(self, shape, device):
-        table = self._table(shape, device.type)
-        if table is None or not _BlockTransformStep.covers(
-            device.type, len(shape), table
-        ):
-            return None
-        return (self._room(shape),) if self.overlapping else ()
-
-    def _compiled(self, v, t, block, shifts):
-        if t <= 0:
-            return None
-        if recorded(v, t):
-            return self._recorded(v, t, block, shifts)
-        kind, back = v.device.type, shifts and [-s for s in shifts]
-        if not _fits(v, self._window()):
-            return None
-        table = self._table(v.shape, kind, v.stride(), back)
-        if table is None:
-            return None
-        lib = block_transform_library(kind)
-        _in_place("block_transform", lib, v, table, float(t), self._room(v.shape))
-        return v
-
-    def _derivable(self, v, t, block, shifts):
-        if v.dtype != torch.complex64:
-            return None
-        table = self._table(v.shape, v.device.type, None, shifts)
-        if table is None or not _BlockTransformStep.covers(
-            v.device.type, v.dim(), table
-        ):
-            return None
-        return _BlockTransformStep.apply(v, t, table, self._room(v.shape))
+        turns = [BlockStep(TURN, d, m) for d, m in enumerate(self._matrices(block))]
+        back = [s._replace(back=True) for s in turns]
+        return [*turns, BlockStep(SOFTEN, together=True), *back]
 
     def _in_pytorch(self, x, t, block):
         how = block, self.axes, self.joint_axes, self._matrices(block)
@@ -1092,8 +1110,136 @@ class LocallySparse(_OnBlocks):
         return size[0]
 
 
+class BlockSteps(_Listed):
+    """``Blockwise`` once its function is read, with a list of steps for every
+    threshold."""
+
+    _named = ("axes", "joint_axes")
+
+    def __init__(self, of: Blockwise, steps: list[BlockStep]) -> None:
+        self.__dict__.update(of.__dict__)
+        self._list = steps
+
+    def _grid(self, shape):
+        block, _, sizes = self._cut(shape)
+        return block, sizes, self.weight
+
+    def _steps(self, shape):
+        return self._list
+
+    def _self_adjoint(self, shape):
+        return super()._self_adjoint(shape) and mirrored(self._list)
+
+    def _in_pytorch(self, x, t, block):
+        return _blockwise(self.function, x, t, block, self.axes, self.joint_axes)
+
+
+class Blockwise(Prior):
+    """A step of one's own on every block of the image: ``function(x, t)`` in PyTorch.
+
+    It is given one block ``x``, complex, with ``joint_axes`` first and then ``block``
+    entries along each of ``axes``, and the threshold ``t`` as a real scalar tensor: the
+    solver's step times ``weight``.  It returns what the block becomes.  Low rank across
+    echoes after a cosine transform of the voxels::
+
+        def step(x, t):  # (echoes, 8, 8)
+            x = D @ x @ D.mT
+            u, s, v = torch.linalg.svd(x.flatten(1), full_matrices=False)
+            x = ((u * (s - t).clamp(min=0)) @ v).view(x.shape)
+            return D.mT @ x @ D
+
+        prior = mr.priors.Blockwise(step, (-2, -1), 0.01, 0)
+
+    A function made of these, in any order, is compiled as a whole, with its derivative:
+
+    - a real matrix along one of the block's axes;
+    - the size of entries, or of all joint entries of a voxel together, lowered by a
+      multiple of ``t`` down to zero;
+    - the same for the singular values of joint entries by voxels;
+    - or either times ``a + b (t / s) + c (t / s)^2`` of their size ``s``, with other
+      numbers between a few sizes: hard and firm thresholds, a largest size.
+
+    It does not matter how they are written.  Every other function runs in PyTorch, some
+    blocks at a time (``torch.vmap``).
+
+    ``joint_axes`` are by default all that are not in ``axes``; axes in neither are
+    treated one by one.  ``block``, ``randshift`` and ``overlapping`` are those of
+    ``LocallyLowRank``.  There is no value ``prior(x)``: it is not known of which
+    function this is the proximal step, if of any.
+    """
+
+    _symmetric = False
+
+    def __init__(
+        self,
+        function: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
+        axes: int | Sequence[int],
+        weight: float | torch.Tensor,
+        joint_axes: int | Sequence[int] | None = None,
+        *,
+        block: int | Sequence[int] = 8,
+        randshift: bool = True,
+        overlapping: bool = False,
+        seed: int = 0,
+    ) -> None:
+        _OnBlocks._on_blocks(self, axes, weight, block, randshift, overlapping, seed)
+        self.function = function
+        self.joint_axes = None if joint_axes is None else _axes(joint_axes)
+
+    def moved(self, order):
+        # The function is given the joint axes in the order of the image as it was.
+        axes = tuple(a % len(order) for a in self.axes)
+        other = copy.copy(self)
+        joint = _joint(len(order), axes, self.joint_axes)
+        other.axes = tuple(order.index(a) for a in axes)
+        other.joint_axes = tuple(order.index(a) for a in joint)
+        return other
+
+    def _read(self, shape, t: float | None = None) -> _OnBlocks:
+        """The prior whose steps the function has, for every threshold or for ``t``;
+        without a list where it can only be run."""
+        as_is = BlockSteps(self, None)
+        axes = [a % len(shape) for a in self.axes]
+        joint = [shape[a] for a in _joint(len(shape), axes, self.joint_axes)]
+        try:
+            steps = _steps.read(self.function, joint, as_is._cut(shape)[0], t)
+        except Unreadable:
+            return as_is
+        if [s.what for s in steps] != [LOWER] or steps[0].shape:
+            return BlockSteps(self, steps)
+        weight, how = self.weight * steps[0].per, dict(block=self.block, scaled=False)
+        how |= dict(randshift=self.randshift, overlapping=self.overlapping)
+        low = LocallyLowRank(self.axes, weight, self.joint_axes, **how)
+        low._generator = self._generator
+        return low
+
+    def prox(self, v, step):
+        prior, t = self._read(v.shape), self.weight * step
+        learned = isinstance(t, torch.Tensor) and t.requires_grad
+        if type(prior) is BlockSteps and prior._list is None and t > 0 and not learned:
+            once = copy.copy(self)
+            once.weight = 1.0
+            known = once._read(v.shape, float(t))
+            if type(known) is not BlockSteps or known._list is not None:
+                return known.prox(v, 1.0)
+        return prior.prox(v, step)
+
+    def _cost(self, x):
+        raise NotImplementedError("mr.priors.Blockwise is a step without a value")
+
+    __call__ = _cost
+
+
+def in_cpp(prior, shape):
+    """``prior``, or where a user's function on blocks could be read what it is."""
+    if type(prior) is not Blockwise or len(shape) < len(prior.axes):
+        return prior
+    found = prior._read(shape)
+    return prior if type(found) is BlockSteps and found._list is None else found
+
+
 #: Priors whose step is a compiled module's, with a derivative of its own.
-STEPS = Wavelet, LocallyLowRank, LocallySparse
+STEPS = Wavelet, LocallyLowRank, LocallySparse, BlockSteps
 
 
 class SimilarPatches(Prior):

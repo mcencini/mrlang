@@ -363,10 +363,10 @@ def low_rank_library(kind: str) -> ctypes.CDLL | None:
     return _on_blocks("low_rank", kind)
 
 
-def block_transform_library(kind: str) -> ctypes.CDLL | None:
-    """The module that shrinks a transform of image blocks in place
-    (runtime/block_transform.h), or None where it is not built."""
-    return _on_blocks("block_transform", kind)
+def block_steps_library(kind: str) -> ctypes.CDLL | None:
+    """The module that takes a list of steps on image blocks in place
+    (runtime/block_steps.h), or None where it is not built."""
+    return _on_blocks("block_steps", kind)
 
 
 _WAVELET: dict[str, ctypes.CDLL | None] = {}

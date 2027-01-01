@@ -68,6 +68,8 @@ def library(name: str, out: pathlib.Path, *flags: str) -> ctypes.CDLL:
         "swept.cuh",
         "lines/turned.cuh",
         "lines/spokes.cuh",
+        "on_blocks.h",
+        "patches.h",
         "matrices.h",
     )
     for shared in headers:

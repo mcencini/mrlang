@@ -351,6 +351,8 @@ def looks(prior, rank: int) -> tuple[int, bool]:
     axes = *(getattr(prior, "axes", None) or ()), *(
         getattr(prior, "joint_axes", None) or ()
     )
+    if kind is priors.Blockwise:
+        return EVERY if prior.joint_axes is None else _bits(axes, rank), False
     if kind is priors.LocallyLowRank:
         # Without joint axes every other one is.  A weight by the number of blocks is
         # that of the whole image (`_places._weighed`), if it is a number.

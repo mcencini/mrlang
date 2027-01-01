@@ -1007,7 +1007,7 @@ from `X X^H`.
 
 The blocks themselves, where they lie, which gives the result for an entry and in which
 order they run in place, are `runtime/blocks.h`. What is done to a block is a second
-file: `low_rank.h`, or `block_transform.h` for `priors.LocallySparse`, a cosine transform
+file: `low_rank.h`, or `block_steps.h` for `priors.LocallySparse`, a cosine transform
 (or any orthonormal matrices) of each block with coefficients shrunk together along the
 joint axes. Beside low rank across coils that is the second penalty of CLEAR (Trzasko and
 Manduca, ISMRM 2012, abstract 517). Both have the same C interface, so the solvers and

@@ -216,6 +216,81 @@ MRLANG_TEAM void by_tridiagonal(const Team &team, const int k, const T small, co
   team.sync();
 }
 
+/// What singular values, or sizes, are multiplied by: max(1 - t / s, 0).
+struct Soft {
+  float t;
+  /// Up to here it is zero.
+  MRLANG_HD float least() const { return t; }
+  template <class T> MRLANG_HD T operator()(T s) const {
+    const auto some = s > t;
+    return select(some, 1.f - t / select(some, s, all<T>(1)), all<T>(0));
+  }
+  /// Its derivative for t.
+  template <class T> MRLANG_HD T by_t(T s) const {
+    const auto on = s > t;
+    return select(on, all<T>(-1) / select(on, s, all<T>(1)), all<T>(0));
+  }
+  /// (f(a) - f(b)) / (a^2 - b^2) for a >= b.
+  template <class T> MRLANG_HD T divided(T a, T b) const {
+    const T zero = all<T>(0), one = all<T>(1);
+    const auto on = a > t, both = b > t;
+    const T high = select(on, a, one), low = select(both, b, zero);
+    const T apart = high * high - b * b; // both > 0 where only one is kept
+    const auto one_kept = apart > 0.f;
+    const T pair = t / (high * select(both, low, one) * (high + low));
+    const T single = select(one_kept, (1.f - t / high) / select(one_kept, apart, one), zero);
+    return select(on, select(both, pair, single), zero);
+  }
+};
+
+/// The same for any function that is a + b (t / s) + c (t / s)^2 between a few sizes: hard and
+/// firm thresholds, a largest size.  `f`: how many parts, and for each its end in units of t, a,
+/// b and c.  The last has no end, and the first no b and c.
+struct Shaped {
+  const float *f;
+  float t;
+  MRLANG_HD int parts() const { return int(f[0]); }
+  MRLANG_HD float least() const { return f[2] == 0.f ? t * f[1] : 0.f; }
+  /// get(part) of the part that s is in.
+  template <class T, class F> MRLANG_HD T of(T s, const F &get) const {
+    T out = all<T>(0);
+    for (int i = parts() - 1; i >= 0; --i) {
+      const float *const part = f + 1 + 4 * i;
+      const T value = get(part);
+      out = i == parts() - 1 ? value : select(s > t * part[0], out, value);
+    }
+    return out;
+  }
+  template <class T> MRLANG_HD static T over(float t, T s) {
+    const auto some = s > 0.f;
+    return select(some, t / select(some, s, all<T>(1)), all<T>(0));
+  }
+  template <class T> MRLANG_HD T operator()(T s) const {
+    const T u = over(t, s);
+    return of(s, [&](const float *p) { return p[1] + u * (p[2] + u * p[3]); });
+  }
+  template <class T> MRLANG_HD T by_t(T s) const {
+    const T u = over(t, s), v = over(1.f, s);
+    return of(s, [&](const float *p) { return v * (p[2] + u * (2.f * p[3])); });
+  }
+  template <class T> MRLANG_HD T divided(T a, T b) const {
+    const T zero = all<T>(0), one = all<T>(1);
+    const T place = of(a, [&](const float *p) { return all<T>(p[0]); });
+    const T other = of(b, [&](const float *p) { return all<T>(p[0]); });
+    // Within a part by its formula, which has no difference of numbers that are close.
+    const T u = over(t, a), v = over(t, b), sum = a + b;
+    const auto some = sum > 0.f;
+    const T by = one / select(some, sum, one);
+    const T within = of(a, [&](const float *p) {
+      return zero - select(some, (u * v) * (p[2] * by + p[3] * (u * v) / t), zero) / t;
+    });
+    const T apart = a * a - b * b;
+    const auto far = apart > 0.f;
+    const T across = select(far, ((*this)(a) - (*this)(b)) / select(far, apart, one), zero);
+    return select(place > other, across, within);
+  }
+};
+
 /// G = M M^H, k x k in rows of n  ->  its eigenvectors, the columns of V, and in
 /// `sums` the singular values of M; zeros where none of a block exceeds t.
 template <class T, class Team>
@@ -277,30 +352,28 @@ MRLANG_TEAM void decompose(const Team &team, const int k, const float t, const W
   team.sync();
 }
 
-/// max(1 - t / s, 0).
-template <class T> MRLANG_HD T kept(T s, float t) {
-  const auto some = s > t;
-  return select(some, 1.f - t / select(some, s, all<T>(1)), all<T>(0));
-}
-
-/// G = V diag(kept) V^H.
-template <class T, class Team>
-MRLANG_TEAM void compose(const Team &team, const int k, const float t, const Work<T> &w) {
+/// G = V diag(f(s)) V^H.
+template <class T, class Team, class Gain>
+MRLANG_TEAM void compose(const Team &team, const int k, const Gain &f, const Work<T> &w) {
   const int n = (k + 1) & ~1;
   team.each(k, k, [&](int i, int j) {
     Complex<T> sum{all<T>(0), all<T>(0)};
     MRLANG_EACH for (int m = 0; m < n; ++m)
-      sum = sum + w.V[i * n + m] * conj(kept(w.sums[m], t) * w.V[j * n + m]);
+      sum = sum + w.V[i * n + m] * conj(f(w.sums[m]) * w.V[j * n + m]);
     w.G[i * n + j] = sum;
   });
   team.sync();
 }
 
-/// G = M M^H, k x k in rows of n  ->  S = V diag(max(1 - t / sqrt(e), 0)) V^H.
+/// G = M M^H, k x k in rows of n  ->  S = V diag(f(sqrt(e))) V^H.
+template <class T, class Team, class Gain>
+MRLANG_TEAM void shrinkage(const Team &team, const int k, const Gain &f, const Work<T> &w) {
+  decompose(team, k, f.least(), w);
+  compose(team, k, f, w);
+}
 template <class T, class Team>
 MRLANG_TEAM void shrinkage(const Team &team, const int k, const float t, const Work<T> &w) {
-  decompose(team, k, t, w);
-  compose(team, k, t, w);
+  shrinkage(team, k, Soft{t}, w);
 }
 
 /// The derivative of M -> S(M M^H) M along D: S D + B M, with S as above in G
@@ -308,18 +381,18 @@ MRLANG_TEAM void shrinkage(const Team &team, const int k, const float t, const W
 ///
 ///   B = V (d o (V^H Q V)) V^H,   d_ij = (f(e_i) - f(e_j)) / (e_i - e_j),
 ///
-/// f = max(1 - t / sqrt(e), 0), which stays finite where singular values coincide
-/// or vanish (Daleckii and Krein; as _SpectralShrink in src/mrlang/_priors.py).
+/// which stays finite where singular values coincide or vanish (Daleckii and Krein; as
+/// _SpectralShrink in src/mrlang/_priors.py).
 /// It is its own adjoint.  Q is replaced by B; `slope(i, x)` gets for each i a part
 /// of Re <D, dS/dt M>.  Q is k x k in rows of n, with room for n x n.
-template <class T, class Team, class Slope>
-MRLANG_TEAM void derivative(const Team &team, const int k, const float t, const Work<T> &w,
+template <class T, class Team, class Gain, class Slope>
+MRLANG_TEAM void derivative(const Team &team, const int k, const Gain &f, const Work<T> &w,
                             Complex<T> *Q, const Slope &slope) {
   const int n = (k + 1) & ~1;
-  decompose(team, k, t, w);
+  decompose(team, k, f.least(), w);
   Complex<T> *const G = w.G, *const V = w.V;
   T *const s = w.sums;
-  const T zero = all<T>(0), one = all<T>(1);
+  const T zero = all<T>(0);
   // The rows and columns that make n even are zero, and so are their products.
   const auto times = [&](const Complex<T> *A, const Complex<T> *B, Complex<T> *to, bool left,
                          bool right) { // A or A^H times B or B^H
@@ -342,25 +415,23 @@ MRLANG_TEAM void derivative(const Team &team, const int k, const float t, const 
   times(Q, V, G, false, false);
   times(V, G, Q, true, false);
   team.each(n, [&](int i) {
-    const auto on = s[i] > t;
-    slope(i, select(on, -0.5f * Q[i * n + i].x / select(on, s[i], one), zero));
+    slope(i, 0.5f * Q[i * n + i].x * f.by_t(s[i]));
   });
   team.sync();
   team.each(n, n, [&](int i, int j) {
     const auto first = s[i] > s[j];
-    const T a = select(first, s[i], s[j]), b = select(first, s[j], s[i]);
-    const auto on = a > t, both = b > t;
-    const T high = select(on, a, one), low = select(both, b, zero);
-    const T apart = high * high - b * b; // both > 0 where only one is kept
-    const auto one_kept = apart > 0.f;
-    const T pair = t / (high * select(both, low, one) * (high + low));
-    const T single = select(one_kept, (1.f - t / high) / select(one_kept, apart, one), zero);
-    Q[i * n + j] = select(on, select(both, pair, single), zero) * Q[i * n + j];
+    const T high = select(first, s[i], s[j]), low = select(first, s[j], s[i]);
+    Q[i * n + j] = f.divided(high, low) * Q[i * n + j];
   });
   team.sync();
   times(V, Q, G, false, false);
   times(G, V, Q, false, true);
-  compose(team, k, t, w);
+  compose(team, k, f, w);
+}
+template <class T, class Team, class Slope>
+MRLANG_TEAM void derivative(const Team &team, const int k, const float t, const Work<T> &w,
+                            Complex<T> *Q, const Slope &slope) {
+  derivative(team, k, Soft{t}, w, Q, slope);
 }
 
 /// The problem that a table of axes (blocks.h) describes, or why there is none.

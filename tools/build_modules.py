@@ -1,6 +1,6 @@
 """Build the hand-written modules: the locally-low-rank prior
 (runtime/low_rank.h) and thresholds of transformed blocks
-(runtime/block_transform.h), wavelets of any size (runtime/wavelet.h), signal
+(runtime/block_steps.h), wavelets of any size (runtime/wavelet.h), signal
 equations that a user wrote (runtime/formula.h), filters of real images in
 k-space (runtime/real_filter.h), the solvers (runtime/solvers.h),
 steps of denoising networks and learned potentials (runtime/group_norm.h,
@@ -50,7 +50,7 @@ MODULES = (
     "call",
     "design",
     "low_rank",
-    "block_transform",
+    "block_steps",
     "networks",
     "solvers",
     "solvers64",

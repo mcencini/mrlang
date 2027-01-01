@@ -1,4 +1,4 @@
-"""Thresholds of transformed image blocks (runtime/block_transform.h): against the same
+"""Thresholds of transformed image blocks (runtime/block_steps.h): against the same
 in PyTorch, a global wavelet, and the card's kernels run on the CPU."""
 
 import ctypes
@@ -10,14 +10,14 @@ import mrlang as mr
 import pytest
 import torch
 from mrlang import _priors
-from mrlang._runtime import block_transform_library
+from mrlang._runtime import block_steps_library
 
 P = mr.priors
 DEVICES = ["cpu"] + ["cuda"] * torch.cuda.is_available()
 S = (-2, -1)
 
 pytestmark = pytest.mark.skipif(
-    block_transform_library("cpu") is None,
+    block_steps_library("cpu") is None,
     reason="the module is not built: tools/build_modules.py",
 )
 
@@ -121,7 +121,7 @@ def test_gradients(device, shape, axes, joint, options):
         t = torch.tensor(0.8, dtype=torch.float64, requires_grad=True)
         out = prior.prox(leaf, t)
         found.append((out, *torch.autograd.grad(out, (leaf, t), g.to(dtype))))
-        compiled = type(out.grad_fn).__name__.startswith("_BlockTransformStep")
+        compiled = type(out.grad_fn).__name__.startswith("_BlockListStep")
         exists = prior._table(shape, device) is not None
         assert compiled == (exists and dtype == torch.complex64)
     (out, slope, along), (want, slope_, along_) = found
@@ -195,11 +195,11 @@ def test_solvers_run_it_in_cpp(device, solver, overlapping):
 def card(tmp_path_factory):
     if card_on_host.COMPILER is None or not card_on_host.RUNTIME.is_dir():
         pytest.skip("no g++, or no C++ sources")
-    out = tmp_path_factory.mktemp("block_transform")
-    lib = card_on_host.library("block_transform", out)
-    lib.mrlang_cuda_block_transform.restype = ctypes.c_char_p
-    lib.mrlang_cuda_block_transform_derivative.restype = ctypes.c_char_p
-    lib.mrlang_cuda_block_transform_room.restype = ctypes.c_int64
+    out = tmp_path_factory.mktemp("block_steps")
+    lib = card_on_host.library("block_steps", out)
+    lib.mrlang_cuda_block_steps.restype = ctypes.c_char_p
+    lib.mrlang_cuda_block_steps_derivative.restype = ctypes.c_char_p
+    lib.mrlang_cuda_block_steps_room.restype = ctypes.c_int64
     return lib
 
 
@@ -212,29 +212,29 @@ def test_the_kernels_of_a_card(card, shape, axes, joint, options):
     if table is None:
         pytest.skip("PyTorch's")
     rank, t = len(shape), ctypes.c_float(0.9)
-    size = card.mrlang_cuda_block_transform_room(rank, table, 1)
+    size = card.mrlang_cuda_block_steps_room(rank, table, 1)
     room = torch.full((max(size, 1),), float("nan"), dtype=torch.complex64)
-    lib = block_transform_library("cpu")
+    lib = block_steps_library("cpu")
     want, out = x.clone(), x.clone()
-    assert not lib.mrlang_cpu_block_transform(
+    assert not lib.mrlang_cpu_block_steps(
         *(want.data_ptr(), rank, table, 0.9, room.data_ptr(), 4)
     )
     at = [ctypes.c_void_p(v.data_ptr()) for v in (out, room)]
-    assert not card.mrlang_cuda_block_transform(at[0], rank, table, t, at[1], None)
+    assert not card.mrlang_cuda_block_steps(at[0], rank, table, t, at[1], None)
     assert rel(out, want) < 1e-6
     kept, back, slopes = (
         x.clone(),
         [g.clone(), g.clone()],
         [ctypes.c_double() for _ in S],
     )
-    assert not lib.mrlang_cpu_block_transform_derivative(
+    assert not lib.mrlang_cpu_block_steps_derivative(
         *(x.data_ptr(), rank, table, 0.9, back[0].data_ptr()),
         *(ctypes.addressof(slopes[0]), room.data_ptr(), 4),
     )
     at = [ctypes.c_void_p(v.data_ptr()) for v in (x, back[1], room)]
     for slope in (ctypes.byref(slopes[1]), None):  # null: the weight is not learned
         back[1].copy_(g)
-        assert not card.mrlang_cuda_block_transform_derivative(
+        assert not card.mrlang_cuda_block_steps_derivative(
             *(at[0], rank, table, t, at[1], slope, at[2], None)
         )
         assert rel(back[1], back[0]) < 2e-6
