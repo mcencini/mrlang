@@ -351,8 +351,9 @@ template <int w> __global__ void k_touch(Points p, unsigned *bits) {
       unsigned *line = bits + (iz * p.fine[1] + iy) * row;
       for (int x = 0; x < count; ++x) {
         const unsigned bit = 1u << units[x] % 32;
-        if (!(line[units[x] / 32] & bit)) // most are there from a neighbour
-          atomicOr(line + units[x] / 32, bit);
+        // Neighbours can set any bit of this word concurrently. An
+        // ordinary load to skip a redundant OR races with their writes.
+        atomicOr(line + units[x] / 32, bit);
       }
     }
   }
