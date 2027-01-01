@@ -205,8 +205,12 @@ def _probe_operator(n: int, device: torch.device):
     C = Coils(maps, lead[1:])
     Z = Pad(lead, big, corner=True)
     F = FFT(big, axes=(1, 2, 3), centred=False)
-    D = Diagonal(torch.ones(big[1:], device=device), big)
+    D = Diagonal(torch.ones(big[1:], dtype=torch.float32, device=device), big)
     return _Compose([C.H, Z.H, F.H, D, F, Z, C])
+
+
+_TRANSFER = 256 << 20
+_LINE_SIDE = 96
 
 
 def measured(device: torch.device) -> Machine:
@@ -223,9 +227,9 @@ def measured(device: torch.device) -> Machine:
         out = torch.empty_like(a)
         return 24 * n / _best(lambda: torch.add(a, b, out=out), device)
 
-    small = torch.ones(8, device=device)
+    small = torch.ones(8, dtype=torch.float32, device=device)
     launch = _best(lambda: small.add_(1.0), device, least=5e-4)
-    memory = moving(256 * 2**20)
+    memory = moving(_TRANSFER)
     cache = moving(holds / 2) if holds > 1 else memory
     n = 64  # 2 MiB: what the arithmetic takes, without the way to the memory
     x = torch.ones((n, n, n), dtype=torch.complex64, device=device)
@@ -237,23 +241,53 @@ def measured(device: torch.device) -> Machine:
     library, apart = transform((0, 1, 2)), transform((0, 1))
     m = Machine(memory, cache, holds, library, apart, library, launch)
     m = replace(m, processors=float(limits["processors"] or 0))
-    waiting = torch.ones(1 << 24).pin_memory()
+    waiting = torch.ones(1 << 24, dtype=torch.float32, device="cpu", pin_memory=True)
     there = torch.empty_like(waiting, device=device)
     took = _best(lambda: there.copy_(waiting), device)
-    m = replace(m, crossing=4 * waiting.numel() / took)
+    m = replace(m, crossing=waiting.nbytes / took)
+    waiting = there = x = None
     try:
         from ._apply import _run
 
         # On a card large enough that starting its kernels is little of it.
-        op = _probe_operator(96, device)
+        op = _probe_operator(_LINE_SIDE, device)
         v = torch.ones(op.ishape, dtype=torch.complex64, device=device)
         took = _best(lambda: _run(op, v), device)
         lines = sum(p.work for p in _counts.lines(op)) / took
         m = replace(m, lines=lines, fast=lines)
+    except (MemoryError, torch.cuda.OutOfMemoryError):
+        raise
     except Exception:  # no such library here: nothing to choose either
         pass
-    x = v = op = there = small = None
-    _give_back(device)
+    finally:
+        v = op = small = None
+        _give_back(device)
+    return m
+
+
+def calibrate(device: torch.device) -> Machine:
+    """Measure and remember local rates, including on cards with shipped estimates."""
+    from . import _cuda_target
+
+    if not _wisdom.on():
+        raise ValueError("CUDA calibration requires wisdom")
+    limits = _cuda_target.facts(_cuda_target.index(device))["limits"]
+    # Fixed workload: two maps, input and output, real diagonal and
+    # two padded complex coil arrays. Additional library scratch is
+    # unknown. Never shrink a probe and publish it as the full one.
+    cells = _LINE_SIDE**3
+    lines = cells * 4 * 8 + (8 * cells) * (4 + 2 * 2 * 8)
+    room = _stream.spare(device)
+    if (trial := _WITHIN.get()) is not None:
+        room = min(room, trial)
+    need = max(_TRANSFER, (limits["l2_bytes"] or 0) // 2, lines) + 32
+    if room < need:
+        raise _stream.WorkspaceError(
+            f"CUDA calibration needs {need} bytes before library scratch, "
+            f"{room} available"
+        )
+    m = measured(device)
+    _wisdom.put("machines", name(device), asdict(m))
     return m
 
 
@@ -278,17 +312,19 @@ def raw(device: torch.device) -> Machine:
                 for n in names
             ):
                 profile = Machine(**{n: float(known[n]) for n in names})
-    if profile is not None or shipped is not None or not _wisdom.on():
-        # A foreign card's shipped rates can only be an initial estimate,
-        # never a source of hardware capacities.
-        m = profile or shipped or next(iter(_known()["MACHINES"].values()))
-        holds = limits["l2_bytes"] or (m.holds if profile or shipped else 1)
-        return replace(
-            m, holds=float(holds), processors=float(limits["processors"] or 0)
-        )
-    m = measured(device)
-    _wisdom.put("machines", called, asdict(m))
-    return m
+    if profile is None and shipped is None and _wisdom.on():
+        try:
+            return calibrate(device)
+        except (MemoryError, torch.cuda.OutOfMemoryError):
+            # Leave calibration absent so a later plan with room can retry.
+            pass
+    # A shipped estimate never supplies missing hardware capacities.
+    m = profile or shipped or next(iter(_known()["MACHINES"].values()))
+    return replace(
+        m,
+        holds=float(limits["l2_bytes"] or 1),
+        processors=float(limits["processors"] or 0),
+    )
 
 
 def processor() -> _host.Processor:
@@ -469,8 +505,10 @@ def _case(what: str, case: tuple, among, device: torch.device) -> tuple[str, str
     if device.type == "cuda" and _wisdom.on():
         from . import _cuda_target
 
-        version = version, _cuda_target.calibration(
-            _wisdom.get("machines", machine_name)
+        version = (
+            version,
+            _cuda_target.calibration(_wisdom.get("machines", machine_name)),
+            _cuda_target.arithmetic(),
         )
     if device.type == "cpu" and _wisdom.on():
         # A new calibration of the same host changes the fitted costs.

@@ -327,7 +327,7 @@ def _fixture(device):
     return mr.Sense(maps.to(device), mask=mask.to(device)).N, x.to(device), expected
 
 
-def audit(device):
+def audit(device, *, calibrate=False):
     """Profile only after checking a complete public application."""
     import dataclasses
     import statistics
@@ -342,6 +342,7 @@ def audit(device):
     if _runtime.jit_enabled():
         raise ValueError("run with MRLANG_JIT=0 to test the installed artifacts")
     with torch.no_grad(), torch.cuda.device(device):
+        fresh = _choices.calibrate(device) if calibrate else None
         op, x, expected = _fixture(device)
         y = op(x).cpu().cdouble()
         error = float((y - expected).norm() / expected.norm())
@@ -369,6 +370,8 @@ def audit(device):
         profile = _choices.raw(device)
         name = _choices.name(device)
         measured = _wisdom.get("machines", name)
+        if fresh is not None and (measured is None or profile != fresh):
+            raise RuntimeError("fresh CUDA rates unavailable to the planner")
         return dict(
             plan=row,
             relative_l2=error,
@@ -378,6 +381,7 @@ def audit(device):
             machine=name,
             rates=dataclasses.asdict(profile),
             calibration=_cuda_target.calibration(measured),
+            arithmetic=_cuda_target.arithmetic(),
             missing_stack=sum(k["stack_bytes"] is None for k in kernels),
             launches=len(kernels),
         )
@@ -395,8 +399,15 @@ def main():
     parser.add_argument(
         "--kernel", action="append", help="offline full kernel name (repeatable)"
     )
+    parser.add_argument(
+        "--calibrate",
+        action="store_true",
+        help="refresh local CUDA rates before planning",
+    )
     args = parser.parse_args()
     if args.arch or args.kernel or args.library:
+        if args.calibrate:
+            parser.error("--calibrate needs a CUDA device, not offline inputs")
         if not (args.arch and args.kernel and args.library):
             parser.error("offline inspection needs --library, --arch and --kernel")
         report = annotated(
@@ -405,7 +416,7 @@ def main():
     else:
         import torch
 
-        report = audit(torch.device("cuda", args.device))
+        report = audit(torch.device("cuda", args.device), calibrate=args.calibrate)
     print(json.dumps(report, indent=2, allow_nan=False))
 
 
