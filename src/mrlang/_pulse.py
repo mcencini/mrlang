@@ -148,7 +148,85 @@ class _Play(Once):
         return tuple(by.get(n) for n in _Play.NAMES)
 
 
-def _played(b1, dt, start, gradient, positions, off_resonance, maps, T1, T2):
+def _rotate(state, site, sample):
+    """One sampled rotation as a voxel equation. Differentiate the
+    equation itself, including the zero-field limit of both coefficients."""
+    width = sample.shape[-1]
+    *maps, px, py, pz, offset = site[..., :width].unbind(-1)
+    decay = site[..., width:].unbind(-1) if site.shape[-1] > width else ()
+    *drive, gx, gy, gz, dt = sample.unbind(-1)
+    z = offset * dt + px * gx + py * gy + pz * gz
+    x = y = 0
+    for i in range(0, len(drive), 2):
+        a, b = maps[i : i + 2]
+        r, t = drive[i : i + 2]
+        x = x + a * r - b * t
+        y = y + a * t + b * r
+    square = x * x + y * y + z * z
+    small = square < 0.25
+    angle = torch.where(small, 1.0, square).sqrt()
+    # Entire functions of theta². Keep both branches finite at zero.
+    t = torch.where(small, -0.25 * square, 0.0)
+    cosine = 1 + t / 2 * (1 + t / 12 * (1 + t / 30 * (1 + t / 56)))
+    scale = 0.5 * (1 + t / 6 * (1 + t / 20 * (1 + t / 42 * (1 + t / 72))))
+    c = torch.where(small, cosine, torch.cos(0.5 * angle))
+    k = torch.where(small, scale, torch.sin(0.5 * angle) / angle)
+    x, y, z = k * x, k * y, k * z
+
+    if state.shape[-1] == 4:
+        # Real and imaginary parts of the two complex spinor entries.
+        a, b, d, e = state.unbind(-1)
+        return torch.stack(
+            (
+                c * a + z * b + y * d + x * e,
+                c * b - z * a + x * d - y * e,
+                c * d + z * e - y * a - x * b,
+                c * e - z * d - x * a + y * b,
+            ),
+            -1,
+        )
+
+    def half(a, b, d):
+        if not decay:
+            return a, b, d
+        e1, e2 = decay
+        return e2 * a, e2 * b, 1 + e1 * (d - 1)
+
+    def cross(a, b, d):
+        return y * d - z * b, z * a - x * d, x * b - y * a
+
+    m = half(*state.unbind(-1))
+    v = cross(*m)
+    w = cross(*v)
+    moved = (a + 2 * (c * b + d) for a, b, d in zip(m, v, w, strict=True))
+    return torch.stack(half(*moved), -1)
+
+
+def _generated(drive, maps, gradient, positions, offset, dwell, keep, start):
+    """FP32 comparison path. The default segmented handwritten sweep stays."""
+    from ._formula import recurrence
+
+    samples = drive.shape[1]
+    points = start.shape[1]
+    if maps is None:
+        maps = start.new_tensor([1, 0]).expand(1, points, 2)
+    if gradient is None:
+        gradient = start.new_zeros(samples, 3)
+        positions = start.new_zeros(3, points)
+    if offset is None:
+        offset = start.new_zeros(points)
+    if dwell is None:
+        dwell = start.new_ones(samples)
+    fixed = [maps.transpose(1, 2).flatten(0, 1), positions, offset[None]]
+    if keep is not None:
+        fixed.append(keep)
+    rows = torch.cat((drive.transpose(0, 1).flatten(1), gradient, dwell[:, None]), 1)
+    return recurrence(_rotate, start, torch.cat(fixed), rows, group=4)
+
+
+def _played(
+    b1, dt, start, gradient, positions, off_resonance, maps, T1, T2, *, generated=False
+):
     b1 = torch.as_tensor(b1)
     twice = b1.dtype in (torch.complex128, torch.float64)
     real = torch.float64 if twice else torch.float32
@@ -240,9 +318,8 @@ def _played(b1, dt, start, gradient, positions, off_resonance, maps, T1, T2):
         start[0] = 1
     else:
         start = start.expand(points, 3).mT.contiguous()
-    return _Play.apply(
-        drive, maps, gradient, positions, off_resonance, dwell, keep, start
-    )
+    play = _generated if generated else _Play.apply
+    return play(drive, maps, gradient, positions, off_resonance, dwell, keep, start)
 
 
 def spinors(

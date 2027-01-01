@@ -16,6 +16,7 @@ import weakref
 import torch
 
 from . import _equation, _items, _stream
+from ._autograd import Once
 from ._linop import LinearOperator
 from ._runtime import formula_library
 
@@ -75,6 +76,116 @@ def _read(model, x: torch.Tensor) -> Formula:
         if made.program(what, 0, made.contrasts).sizes[2] > most:
             raise _equation.Unreadable("more registers than a card's kernel has")
     return made
+
+
+def _packed_state(state, fixed, rows):
+    shared = rows.reshape(-1, 1).expand(-1, state.shape[1])
+    return torch.cat((state, fixed, shared)).mT
+
+
+class _Transition(Once):
+    """Retain the carry at a group boundary, never the expanded sample matrix."""
+
+    @staticmethod
+    def forward(ctx, formula, state, fixed, rows):
+        ctx.formula = formula
+        ctx.save_for_backward(state, fixed, rows)
+        return formula.signal(_packed_state(state, fixed, rows)).real.contiguous()
+
+    @staticmethod
+    def backward(ctx, grad):
+        state, fixed, rows = ctx.saved_tensors
+        point = _packed_state(state, fixed, rows)
+        columns = ctx.formula.adjoint(point, grad.to(torch.complex64)).mT
+        a, b = len(state), len(state) + len(fixed)
+        # Shared controls collect contributions from every independent point.
+        shared = columns[b:].sum(-1, dtype=torch.float64).float().view_as(rows)
+        return None, columns[:a], columns[a:b], shared
+
+
+@functools.lru_cache(maxsize=16)
+def _group_formula(step, states, points, columns, width, length, device):
+    # Only for pure, static transitions. No references to actual sample,
+    # site or state tensors may enter the cache.
+    def model(row):
+        current = row[..., :states]
+        for i in range(length):
+            at = columns + width * i
+            current = step(current, row[..., states:columns], row[..., at : at + width])
+            if (
+                current.shape != row.shape[:-1] + (states,)
+                or current.dtype != row.dtype
+            ):
+                raise ValueError("recurrence changed its state descriptor")
+        return current
+
+    example = torch.empty(
+        1, columns + length * width, dtype=torch.float32, device=device
+    ).expand(points, -1)
+    nodes, outputs = _equation.read(model, example)
+    if nodes.maps or nodes.tables:
+        raise NotImplementedError("recurrence requires explicit inputs")
+    return Formula(nodes, outputs, example.shape[-1])
+
+
+def recurrence(step, initial, fixed, samples, *, group):
+    """Compile a real, point-local transition over bounded groups of rows.
+
+    The carry and fixed features have points last. Each sample row is
+    shared across points. The transition receives all three with features
+    last. The step must be a pure static function. Include every variable
+    in these inputs, never in the closure.
+    The compiler differentiates the whole group, including dependencies
+    through intermediate states. Only the full group and a possible shorter
+    tail need distinct programs. Like the sampled pulse, reverse mode is
+    first-order.
+    """
+    from ._call import extension
+
+    if group < 1:
+        raise ValueError("invalid recurrence group")
+    if any(
+        t.ndim != 2 or t.dtype != torch.float32 or t.device != initial.device
+        for t in (initial, fixed, samples)
+    ):
+        raise TypeError("expected FP32 recurrence matrices on one device")
+    states, points = initial.shape
+    count, width = samples.shape
+    if not states or not width or fixed.shape[1] != points:
+        raise ValueError("invalid recurrence dimensions")
+    if not count or not points:
+        return initial.clone()
+    native = extension()
+    if native is None or not serves(initial.mT):
+        raise NotImplementedError("recurrence needs native list and formula modules")
+
+    columns = states + fixed.shape[0]
+    compiled = {}
+
+    def advance(carry):
+        first, state = carry
+        stop = min(first + group, count)
+        length = stop - first
+        if length not in compiled:
+
+            made = _group_formula(
+                step, states, points, columns, width, length, initial.device
+            )
+            for what in (SIGNAL, ADJOINT):
+                if made.program(what, 0, states).sizes[2] > _most(
+                    initial.device.type, 0
+                ):
+                    raise NotImplementedError(
+                        "recurrence exceeds the formula register limit"
+                    )
+            compiled[length] = made
+        return stop, _Transition.apply(
+            compiled[length], state, fixed, samples[first:stop]
+        )
+
+    return native.recurrence(
+        (count + group - 1) // group, (0, initial), advance, advance
+    )[1]
 
 
 def _smooth(formula: Formula) -> None:
