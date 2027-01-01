@@ -10,7 +10,7 @@ def opt(text, *passes):
     return subprocess.check_output([executable, *passes], input=text, text=True)
 
 
-def outline(n=527, threads=256):
+def outline(n=527, threads=256, *, normal=False):
     """Fixed extents allow the device image to stand alone without a host ABI."""
     if not all(
         isinstance(v, int) and not isinstance(v, bool) for v in (n, threads)
@@ -20,11 +20,18 @@ def outline(n=527, threads=256):
     t = f"tensor<{n}x{elem}>"
     m = t.replace("tensor", "memref")
     op = f"!mri.linop<{t} -> {t}>"
+    # The forward product is commutative. Its normal also checks which
+    # input is the operator, and exercises fusion through an adjoint.
+    apply = f"%y = mri.apply %a, %x : {op}, {t}"
+    if normal:
+        apply = f"""%h = mri.adjoint %a : {op}
+  %u = mri.apply %a, %x : {op}, {t}
+  %y = mri.apply %h, %u : {op}, {t}"""
     text = f"""func.func @point(%xi: {m}, %wi: {m}, %yi: {m}) {{
   %x = bufferization.to_tensor %xi restrict : {m}
   %w = bufferization.to_tensor %wi restrict : {m}
   %a = mri.multiply %w : {t} as {op}
-  %y = mri.apply %a, %x : {op}, {t}
+  {apply}
   bufferization.materialize_in_destination %y in restrict writable %yi
     : ({t}, {m}) -> ()
   return

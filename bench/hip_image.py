@@ -11,7 +11,8 @@ without an MRLang installation, compiler or writable image directory:
 
     python -m bench.hip_image /tmp/diag --replay >hip-report.json
 
-Repeat with 64, 128 and 256 threads and n = 1048589 in separate folders.
+Repeat with --normal for the composed adjoint check,
+then with 64, 128 and 256 threads and n = 1048589 in separate folders.
 Require both guards and inputs intact, relative L2 below 2e-6 and successful
 device checks. Compare nine warm synchronized calls on the same host.
 Tensor peaks exclude driver and module memory. Missing device identity
@@ -68,7 +69,7 @@ def metadata(text):
     }
 
 
-def build(dest, chip, n, threads):
+def build(dest, chip, n, threads, *, normal=False):
     from bench.portable_image import opt, outline
 
     if not re.fullmatch("gfx[0-9][0-9a-f]{2,3}", chip):
@@ -85,7 +86,7 @@ def build(dest, chip, n, threads):
     )
     if not re.search(r"^\s*" + chip + r"\s+-", cpus, re.M):
         raise ValueError("chip absent from this LLVM build")
-    src = outline(n, threads)
+    src = outline(n, threads, normal=normal)
     passes = [
         "--convert-complex-to-llvm",
         "--expand-strided-metadata",
@@ -151,6 +152,8 @@ def build(dest, chip, n, threads):
         flags=flags,
         metadata=info,
     )
+    if normal:
+        row["normal"] = True
     row["id"] = fingerprint(row)
     (dest / "image.json").write_text(json.dumps(row, indent=2))
     return row
@@ -170,7 +173,8 @@ def load(dest):
     n, threads = row["n"], row["threads"]
     info = row["metadata"]
     if (
-        not integer(n)
+        not isinstance(row.get("normal", False), bool)
+        or not integer(n)
         or not 1 <= n <= 2**30
         or not integer(threads)
         or not 1 <= threads <= 1024
@@ -263,7 +267,9 @@ def run(image, row):
     torch.cuda.set_device(0)
     gen = torch.Generator().manual_seed(151)
     x, w = torch.randn(2, n, dtype=torch.complex64, generator=gen)
-    ref = x.cdouble() * w.cdouble()
+    weight = w.cdouble().abs().square() if row.get("normal") else w.cdouble()
+    ref = x.cdouble() * weight
+    del weight
     a, b = x.cuda(), w.cuda()
     out = torch.full((n + 2,), complex(7, -3), device="cuda", dtype=a.dtype)
     values = []
@@ -346,6 +352,7 @@ def main():
     parser.add_argument("--chip")
     parser.add_argument("--n", type=int)
     parser.add_argument("--threads", type=int)
+    parser.add_argument("--normal", action="store_true")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--device", action="store_true")
     mode.add_argument(
@@ -353,8 +360,8 @@ def main():
     )
     args = parser.parse_args()
     if args.replay:
-        if any(v is not None for v in (args.chip, args.n, args.threads)):
-            parser.error("replay uses the packaged chip and dimensions")
+        if args.normal or any(v is not None for v in (args.chip, args.n, args.threads)):
+            parser.error("replay uses the packaged operation, chip and dimensions")
     else:
         if args.chip is None:
             parser.error("--chip is required for build")
@@ -363,6 +370,7 @@ def main():
             args.chip,
             527 if args.n is None else args.n,
             256 if args.threads is None else args.threads,
+            normal=args.normal,
         )
     if args.device or args.replay:
         row, data = load(args.dest)
