@@ -466,7 +466,9 @@ parts (`kernels`):
   `_composed.few` asks the rule of the factors (runtime/common/cut.h) for the passes of some places
   along an axis that nothing looks along, for whatever product it is. `Few.at` packs the weights of
   those places, which are read from there in every step. The passes wait for the next solve, the
-  packed weights do not. Plain Cartesian products go this way too, without a trial (`by_rules`).
+  packed weights do not. Plain Cartesian products go this way too, without a trial (`by_rules`),
+  frames with a pattern each, all of them at a few places along the readout, and sums of such
+  products, as of shots with a phase each: every term for the same places (`_items._few_of`).
 
 `_composed.told(op, device)` tells the candidates, what is known of each, the times, what was
 taken and why. `_composed.force(op, device, name)` takes one by hand; wisdom is neither asked

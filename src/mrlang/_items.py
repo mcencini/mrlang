@@ -65,6 +65,8 @@ class Separate:
         #: Makes one operator for so many items that serves them all in turn, by its
         #: ``at(first)``, where ``one`` does not (``by_passes``).
         self.few: Callable | None = None
+        #: Whether an operator is a sum, whose terms read the image once more each.
+        self.summed = False
 
     def apart(self, rest: tuple[int, ...]) -> None:
         """Images with the axes ``rest`` behind the items, which the operator may have
@@ -120,21 +122,82 @@ def by_passes(
     else is as fast for a few of them, so there is no need to try."""
     if live(normal) or normal.ishape != normal.oshape:
         return None
-    op = _lattice.stand_in(normal, device)
-    passes = _composed.by_rules(op, device) if sure else None
-    passes = passes or _composed.chosen(op, device, torch.complex64)
-    if passes is None or op.ishape != normal.ishape:
+    few = _few_of(normal, device, sure)
+    if few is None:
         return None
     view = torch.empty(normal.ishape, device="meta")
-    for axis, count in enumerate(normal.ishape):
-        if count < 2 or axis in seen or _composed.few(passes, axis, 1, device) is None:
+    # The more there are along an axis, the less memory a few of them take.
+    for axis in sorted(range(view.dim()), key=lambda a: -view.shape[a]):
+        if view.shape[axis] < 2 or axis in seen:
             continue
-        at = _composed.few(passes, axis, 1, device).axis
-        found = Separate(view.movedim(axis, 0), None, at, view.dim())
-        found.whole, found.axes = True, (axis,)
-        found.few = lambda size, axis=axis: _composed.few(passes, axis, size, device)
+        if (one := few(axis, 1)) is None:
+            continue
+        found = Separate(view.movedim(axis, 0), None, one.axis, view.dim())
+        found.whole, found.axes, found.summed = True, (axis,), bool(_terms(normal))
+        found.few = functools.partial(few, axis)
         return found
     return None
+
+
+def _terms(op: LinearOperator) -> list[tuple]:
+    """The terms of a sum, each with what stands around the sum, as the step to a real
+    image does; none where ``op`` is not one sum."""
+    if "terms" not in op._kept:
+        factors = op._factors()
+        sums = [
+            k
+            for k, f in enumerate(factors)
+            if type(f) is _Block and (f.iaxis, f.oaxis) == (None, None)
+        ]
+        found = []
+        if len(sums) == 1:
+            (k,) = sums
+            before, after = factors[:k], factors[k + 1 :]
+            found = [
+                (a, _product([*before, *t._factors(), *after]))
+                for a, t in factors[k].terms
+            ]
+        op._kept["terms"] = found
+    return op._kept["terms"]
+
+
+def _few_of(op: LinearOperator, device, sure: bool) -> Callable | None:
+    """``few(axis, size)`` of a product as passes, or of a sum of such."""
+    if terms := _terms(op):
+        each = [_few_of(term, device, sure) for _, term in terms]
+        return None if None in each else functools.partial(_sum_of, terms, each)
+    new = _lattice.stand_in(op, device)
+    if sure:
+        passes = _composed.by_rules(new, device)
+    else:
+        passes = _composed.chosen(new, device, torch.complex64)
+    if passes is None or new.ishape != op.ishape:
+        return None
+    return lambda axis, size: _composed.few(passes, axis, size, device)
+
+
+def _sum_of(
+    terms: list[tuple], each: list[Callable], axis: int, size: int
+) -> _Few | None:
+    few = [one(axis, size) for one in each]
+    if None in few or len({one.axis for one in few}) > 1:
+        return None
+    return _Few([(a, one) for (a, _), one in zip(terms, few, strict=True)])
+
+
+class _Few(_Block):
+    """A sum for a few places: those from ``at(first)`` on."""
+
+    _refilled = True
+
+    def __init__(self, terms: list) -> None:
+        super().__init__(terms)
+        self.axis = terms[0][1].axis
+
+    def at(self, first: int) -> _Few:
+        for _, term in self.terms:
+            term.at(first)
+        return self
 
 
 class Apart:
@@ -678,13 +741,38 @@ def plan(
     from . import _places
 
     device = _stream._device(device)
-    found = separate(normal)
+    found, seen = separate(normal), None
     # Not timed on a card yet: there only where places are asked for.
-    if found is None and (device.type == "cpu" or _places._asked() > 0):
+    if device.type == "cpu" or (found is None and _places._asked() > 0):
         seen = _seen(priors, terms, b.dim())
-        found = None if seen is None else by_passes(normal, device, seen, sure)
-    if found is None:
-        return None
+    how = priors, b, device, applications, vectors, terms
+    if seen is not None and (found is None or _plain_items(found)):
+        # Of frames with a pattern each, all go through a few places along the readout:
+        # those are smaller than a frame, and lie in a cache.  Ten steps of conjugate
+        # gradients, ms: 4 threads, 20 of 24 x 128^2, 6 coils 424 for 941, 4 of 128^3, 4
+        # coils 384 for 393; 2 threads, 8 of 160^2 x 64, 4 coils 1450 for 2765.
+        sure = sure or found is not None or bool(_terms(normal))
+        few = by_passes(normal, device, seen, sure)
+        if found is None:
+            found = few
+        elif few is not None and few.axes != found.axes and few.count > found.count:
+            if (made := _planned(few, *how)) is not None:
+                return made
+    return None if found is None else _planned(found, *how)
+
+
+def _plain_items(found: Separate) -> bool:
+    """Whether an item is a plain Cartesian product, for which the general passes are as
+    fast as any other way on a processor."""
+    flat = _layout._flat(found.one(0, 0))
+    return type(flat) is _layout.Flat and flat.kernels is None
+
+
+def _planned(
+    found: Separate, priors, b, device, applications: int, vectors: float, terms
+) -> Items | None:
+    from . import _places
+
     if priors or terms:  # they know the image's axes, and those it has left
         rest = tuple(n for a, n in enumerate(b.shape) if a not in found.axes)
         # In their order too: two of one length may have changed places.
@@ -697,9 +785,12 @@ def plan(
     if any(a in found.axes for g in terms for a in g.axes):
         return None
     solve = device.type == "cuda", torch.get_num_threads(), applications
+    # A sum however small: 96^3, 6 coils, 3 shots with a phase each, 4 threads, ten
+    # steps: 184 ms for 330 of the whole.
+    most = math.inf if found.summed else float(vectors)
     size = extension().items(
         *(found.count, math.prod(found.inner), found.whole, found.few is not None),
-        *((*solve, float(vectors), 0), _places._asked()),
+        *((*solve, most, 0), _places._asked()),
     )
     if not size or _lying(found, size) is None:
         return None

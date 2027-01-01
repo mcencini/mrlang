@@ -285,3 +285,53 @@ def test_the_passes_of_a_few_places_wait_for_the_next_solve():
     assert again._passes.at == at
     with pytest.raises(RuntimeError, match="did not run"):
         again._apply_native(torch.zeros(again.ishape, dtype=torch.complex64))
+
+
+def _sum_or_frames(kind, shape=(10, 12, 14), coils=3, frames=4):
+    """Shots with a phase and a pattern each, or frames with a pattern each, both alike
+    along the last axis."""
+    g = torch.Generator().manual_seed(3)
+    image = (frames, *shape) if kind == "frames" else shape
+    full = (coils, *image)
+    C = mr.Coils(_complex((coils, *shape), g), image)
+    right = FFT(full, axes=(-3, -2, -1)) @ C
+    if kind == "frames":
+        pattern = (torch.rand((frames, *shape[:2], 1), generator=g) > 0.4).float()
+        return right.H @ Diagonal(pattern, full) @ right, _complex(image, g)
+    N = None
+    for _ in range(3):
+        phase = torch.polar(torch.ones(shape), torch.randn(shape, generator=g))
+        shot = right @ Diagonal(phase, shape)
+        pattern = (torch.rand((*shape[:2], 1), generator=g) > 0.6).float()
+        term = shot.H @ Diagonal(pattern, full) @ shot
+        N = term if N is None else N + term
+    return N, _complex(shape, g)
+
+
+@pytest.mark.parametrize("size", [1, 4])
+@pytest.mark.parametrize("kind", ["frames", "shots"])
+def test_sums_and_frames_go_a_few_places_at_a_time(kind, size, monkeypatch):
+    """Frames with a pattern each together, and a sum term by term: cg and a network's
+    gradient as with all places at once."""
+    N, b = _sum_or_frames(kind)
+    monkeypatch.setenv("MRLANG_PLACES", str(size + 1))
+    plan = _places.plan(N, [], b, CPU, 30, 4)
+    assert type(plan) is _items.Items
+    assert plan.found.axes == (b.dim() - 1,) and plan.found.few is not None
+    assert plan.size > 1
+
+    def run():
+        x = b.clone().requires_grad_()
+        weight = torch.tensor(0.02, requires_grad=True)
+        block = mr.ADMMBlock(mr.priors.L1(weight), rho=0.5, cg_iters=40, cg_tol=1e-7)
+        y = mr.Unrolled(block, 3)(N, x)
+        return (
+            mr.cg(N, b, iters=80, lam=0.2, tol=1e-7),
+            y.detach(),
+            *torch.autograd.grad(y.abs().square().sum(), (x, weight)),
+        )
+
+    few = run()
+    monkeypatch.setenv("MRLANG_PLACES", "0")
+    for got, want in zip(few, run(), strict=True):
+        assert _rel(got, want) < 1e-3

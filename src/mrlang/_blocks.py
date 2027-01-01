@@ -44,6 +44,7 @@ from ._precond import bind, chosen, held
 from ._solvers import (
     _check_untransformed,
     _inner,
+    _library_prior,
     _one_prior,
     _steps,
     kept,
@@ -321,6 +322,22 @@ def _made_of(prior, each):
 def _inside(prior):
     """The network of a prior, or the prior itself, which may be one."""
     return getattr(prior, "denoiser", getattr(prior, "net", prior))
+
+
+def given(block) -> list[torch.Tensor]:
+    """What the steps of a block, or of several in turn, are functions of beside their
+    images: its parameters, and every other tensor that its priors were given or that
+    their functions read.  A weight may be what a network says, and no parameter."""
+    from ._torchop import _tensors
+
+    found = list(block.parameters())
+    for one in getattr(block, "blocks", (block,)):
+        for prior in (q for p in getattr(one, "priors", ()) for q in each_of(p)):
+            held = list(vars(prior).values())
+            if not _library_prior(prior):
+                held += [getattr(type(prior), "prox", None), prior]
+            found += _tensors(held)
+    return list({id(t): t for t in found}.values())
 
 
 def _learns(block) -> bool:
