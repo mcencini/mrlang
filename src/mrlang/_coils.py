@@ -290,7 +290,7 @@ class CoilKernels(Coils):
     #: What the memory planner adds per coil of a slab: its maps.
     @property
     def _inflated_bytes(self) -> int:
-        return 8 * int(torch.tensor(self.spatial).prod())
+        return 8 * math.prod(self.spatial)
 
     @property
     def weights(self) -> torch.Tensor:
