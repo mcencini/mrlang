@@ -10,6 +10,7 @@
 #define MRLANG_COMMON_ARRANGE_H
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
@@ -22,6 +23,43 @@
 namespace mrlang::arrange {
 
 using cost::Shape;
+
+/// Keep the active Fourier shifts of an ordered sequence of affine ramps.
+/// A row has one coefficient per *other* axis (in coordinate order),
+/// then a constant. Half the axis lengths bound the centered coordinates.
+/// A tangent may move a stationary line. A reverse pass must gather
+/// derivatives even at zero displacement. Singleton transforms are always
+/// identities, including in the derivative. Preserve original row indices
+/// so a skipped row never changes which gradient slot is updated.
+inline std::vector<int64_t> active_ramps(const Shape &shape, const Shape &axes,
+                                         const std::vector<double> &values,
+                                         const std::vector<double> &changes, bool gather,
+                                         double tolerance) {
+  if (shape.empty() || !std::isfinite(tolerance) || tolerance < 0 ||
+      std::any_of(shape.begin(), shape.end(), [](auto n) { return n <= 0; }) ||
+      values.size() % shape.size() || values.size() / shape.size() != axes.size() ||
+      (!changes.empty() && values.size() != changes.size()))
+    throw std::invalid_argument("invalid affine ramp grid, rows or tolerance");
+  std::vector<int64_t> active;
+  for (size_t j = 0; j < axes.size(); ++j) {
+    if (axes[j] < 0 || size_t(axes[j]) >= shape.size())
+      throw std::invalid_argument("affine ramp axis outside grid");
+    const auto axis = size_t(axes[j]);
+    if (shape[axis] == 1)
+      continue;
+    auto still = [&](const std::vector<double> &rows) {
+      size_t k = j * shape.size();
+      double bound = 0;
+      for (size_t a = 0; a < shape.size(); ++a)
+        if (a != axis)
+          bound += std::abs(rows[k++]) * (0.5 * shape[a]);
+      return bound + std::abs(rows[k]) <= tolerance;
+    };
+    if (gather || !still(values) || (!changes.empty() && !still(changes)))
+      active.push_back(int64_t(j));
+  }
+  return active;
+}
 
 /// Unit axes common to every edge of a product, counted from the right
 /// because maps can introduce leading coil axes. Strip outer axes first so

@@ -1087,6 +1087,7 @@ PyMethodDef functions[] = {
     answers<mrlang::cost::segments_in_cache>("segments_in_cache", "segments_in_cache(segments, "
                                                                   "points, budget, card)"),
     answers<mrlang::arrange::item_orders>("item_orders", "Candidate permutations for items"),
+    answers<mrlang::arrange::active_ramps>("active_ramps", "Active affine Fourier ramps in order"),
     python<volume_order>("volume_order", "volume_order(rank, axes, automatic, probe): first "
                                         "independent plane order and binding"),
     answers<mrlang::arrange::volume_orders>("volume_orders", "volume_orders(rank, axes, automatic): "

@@ -24,6 +24,7 @@ import torch.autograd.forward_ad as fwAD
 
 from . import _apply, _composed, _lattice, _runtime
 from ._autograd import constant, recorded, tracked
+from ._call import extension
 from ._coils import (
     CoilKernels,
     KernelMaps,
@@ -465,17 +466,17 @@ def _by_passes(
     ends = ends if any(v is not None for v in ends) else ()
     K = None if basis is None or not ends else basis.numel()
     phase = phase if ends else None
-    # The most places that a line of each pass goes.
-    size = grid[::-1]
-    far = [[*(size[b] / 2 for b in range(3) if b != a), 1] for a in SHEAR_AXES]
-    far = torch.tensor(far, device="cpu", dtype=torch.float64)
-    most = (numbers.abs() * far).sum(-1)
-    if what == TANGENT:  # a pass that moves nothing may change
-        rates = by.to("cpu", torch.float64)
-        most = most.maximum((rates.abs() * far).sum(-1))
-    most = most + math.inf if what == GRADIENT else most
-    long = torch.tensor([size[a] > 1 for a in SHEAR_AXES], device="cpu")
-    moves = tuple(((most > STILL) & long).nonzero().ravel().tolist())
+    # Ramp rows use x, y, z coordinates. Preserve the rows themselves for
+    # binding, and give the planner only the small host-side values.
+    rates = by.to("cpu", torch.float64) if what == TANGENT else None
+    moves = extension().active_ramps(
+        tuple(reversed(grid)),
+        SHEAR_AXES,
+        tuple(numbers.flatten().tolist()),
+        () if rates is None else tuple(rates.flatten().tolist()),
+        what == GRADIENT,
+        STILL,
+    )
     if not moves and (len(work) == 2 or K is None and phase is None):
         return _still(grid, back, work, ends, basis, phase)
     device = work[0].device
