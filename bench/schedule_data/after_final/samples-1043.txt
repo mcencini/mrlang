@@ -1,0 +1,496 @@
+Samples off the grid by the passes: PR 1043 (a7fcbdc0), A40. The public call against main without PR 1035 (6e87a918), one process a run, the two versions in turn, alone on the card.
+ms a product: median (least to most) over the runs; peak: bytes held beside input and output.
+
+128x128 rank 1 A: 3+3 runs, main 0.1459 (0.1455-0.1488), pr 0.1465 (0.1456-0.1523) ms, +0.41%; peak 1.6 / 0.0 MiB; first 54 / 955 ms
+128x128 rank 1 A.H: 3+3 runs, main 0.1563 (0.1548-0.1566), pr 0.1594 (0.1583-0.1607) ms, +1.98%; peak 1.6 / 1.6 MiB; first 2 / 3 ms
+128x128 rank 1 A.H A: 3+3 runs, main 0.0665 (0.0665-0.0675), pr 0.0665 (0.0661-0.0671) ms, +0.00%; peak 0.0 / 0.0 MiB; first 874 / 32 ms
+128x128 rank 4 A: 3+3 runs, main 0.416 (0.4125-0.4187), pr 0.3957 (0.393-0.396) ms, -4.88%; peak 1.6 / 0.0 MiB; first 3 / 5 ms
+128x128 rank 4 A.H: 3+3 runs, main 0.4424 (0.441-0.4456), pr 0.4538 (0.4405-0.4654) ms, +2.58%; peak 1.6 / 1.6 MiB; first 1 / 3 ms
+128x128 rank 4 A.H A: 3+3 runs, main 0.4044 (0.4043-0.4044), pr 0.4063 (0.4025-0.4076) ms, +0.47%; peak 0.5 / 0.5 MiB; first 33 / 32 ms
+192x192 rank 1 A: 3+3 runs, main 0.1703 (0.1683-0.1715), pr 0.1707 (0.1706-0.1723) ms, +0.23%; peak 1.8 / 0.0 MiB; first 25 / 4 ms
+192x192 rank 1 A.H: 3+3 runs, main 0.181 (0.1807-0.1815), pr 0.1847 (0.1794-0.1855) ms, +2.04%; peak 1.8 / 1.8 MiB; first 1 / 2 ms
+192x192 rank 1 A.H A: 3+3 runs, main 0.131 (0.1305-0.1311), pr 0.1311 (0.1311-0.1324) ms, +0.08%; peak 0.0 / 0.0 MiB; first 36 / 6 ms
+192x192 rank 4 A: 3+3 runs, main 0.4454 (0.4444-0.4486), pr 0.4502 (0.4428-0.4652) ms, +1.08%; peak 1.8 / 1.8 MiB; first 3 / 26 ms
+192x192 rank 4 A.H: 3+3 runs, main 0.4876 (0.4855-0.4938), pr 0.4961 (0.4895-0.5097) ms, +1.74%; peak 1.8 / 1.8 MiB; first 1 / 2 ms
+192x192 rank 4 A.H A: 3+3 runs, main 0.7902 (0.79-0.7904), pr 0.7821 (0.782-0.7828) ms, -1.03%; peak 0.0 / 0.0 MiB; first 34 / 34 ms
+256x256 rank 1 A: 3+3 runs, main 0.2294 (0.2273-0.2296), pr 0.2138 (0.2109-0.2139) ms, -6.80%; peak 1.6 / 0.0 MiB; first 26 / 4 ms
+256x256 rank 1 A.H: 3+3 runs, main 0.2543 (0.2533-0.2551), pr 0.2541 (0.2527-0.2571) ms, -0.08%; peak 1.6 / 1.6 MiB; first 1 / 2 ms
+256x256 rank 1 A.H A: 3+3 runs, main 0.1698 (0.1693-0.1699), pr 0.1702 (0.1697-0.1702) ms, +0.24%; peak 0.0 / 0.0 MiB; first 4 / 4 ms
+256x256 rank 4 A: 3+3 runs, main 0.6438 (0.643-0.6461), pr 0.5754 (0.5727-0.5764) ms, -10.62%; peak 1.7 / 0.0 MiB; first 2 / 5 ms
+256x256 rank 4 A.H: 3+3 runs, main 0.7316 (0.7303-0.7343), pr 0.7329 (0.7279-0.7393) ms, +0.18%; peak 1.7 / 1.7 MiB; first 1 / 3 ms
+256x256 rank 4 A.H A: 3+3 runs, main 1.478 (1.477-1.478), pr 1.48 (1.478-1.48) ms, +0.15%; peak 0.0 / 0.0 MiB; first 10 / 11 ms
+128x128x128 rank 1 A: 3+3 runs, main 4.158 (4.155-4.16), pr 4.182 (4.18-4.189) ms, +0.57%; peak 32.0 / 32.0 MiB; first 14 / 15 ms
+128x128x128 rank 1 A.H: 3+3 runs, main 5.902 (5.899-5.909), pr 5.696 (5.694-5.703) ms, -3.49%; peak 32.0 / 0.0 MiB; first 13 / 12 ms
+128x128x128 rank 1 A.H A: 3+3 runs, main 9.982 (9.952-9.986), pr 10.01 (10.01-10.04) ms, +0.32%; peak 36.0 / 36.0 MiB; first 18 / 20 ms
+128x128x128 rank 4 A: 3+3 runs, main 16.63 (16.62-16.63), pr 16.63 (16.63-16.63) ms, +0.01%; peak 32.0 / 32.0 MiB; first 25 / 26 ms
+128x128x128 rank 4 A.H: 3+3 runs, main 23.4 (23.3-23.48), pr 23.37 (23.36-23.38) ms, -0.11%; peak 32.0 / 32.0 MiB; first 30 / 32 ms
+128x128x128 rank 4 A.H A: 3+3 runs, main 40.09 (39.89-40.1), pr 40 (39.98-40.06) ms, -0.24%; peak 36.0 / 36.0 MiB; first 50 / 52 ms
+192x192x192 rank 1 A: 3+3 runs, main 13.77 (13.75-13.79), pr 13.7 (13.69-13.72) ms, -0.54%; peak 106.0 / 106.0 MiB; first 21 / 23 ms
+192x192x192 rank 1 A.H: 3+3 runs, main 17.08 (17.07-17.08), pr 17.07 (17.05-17.1) ms, -0.03%; peak 106.0 / 106.0 MiB; first 22 / 24 ms
+192x192x192 rank 1 A.H A: 3+3 runs, main 30.81 (30.7-30.82), pr 30.83 (30.74-30.88) ms, +0.05%; peak 120.0 / 120.0 MiB; first 37 / 38 ms
+192x192x192 rank 4 A: 3+3 runs, main 55.29 (55.26-55.29), pr 55.32 (55.27-55.36) ms, +0.07%; peak 106.0 / 106.0 MiB; first 62 / 64 ms
+192x192x192 rank 4 A.H: 3+3 runs, main 68.7 (68.68-68.77), pr 68.77 (68.76-68.88) ms, +0.11%; peak 106.0 / 106.0 MiB; first 74 / 76 ms
+192x192x192 rank 4 A.H A: 3+3 runs, main 124.1 (123.6-124.2), pr 124.2 (124.1-124.2) ms, +0.08%; peak 120.0 / 120.0 MiB; first 130 / 132 ms
+256x256x256 rank 1 A: 3+3 runs, main 35.09 (35.08-35.13), pr 35.06 (35.05-35.07) ms, -0.08%; peak 250.0 / 250.0 MiB; first 44 / 45 ms
+256x256x256 rank 1 A.H: 3+3 runs, main 42.05 (42.05-42.05), pr 42.02 (42-42.12) ms, -0.08%; peak 250.0 / 250.0 MiB; first 47 / 48 ms
+256x256x256 rank 1 A.H A: 3+3 runs, main 77.23 (77.21-77.35), pr 77.23 (77.22-77.42) ms, +0.00%; peak 282.0 / 282.0 MiB; first 82 / 84 ms
+256x256x256 rank 4 A: 3+3 runs, main 142 (141.7-142.2), pr 141.6 (141.6-141.9) ms, -0.26%; peak 250.0 / 250.0 MiB; first 149 / 151 ms
+256x256x256 rank 4 A.H: 3+3 runs, main 169.8 (169.5-169.9), pr 169.7 (169.5-169.8) ms, -0.07%; peak 250.0 / 250.0 MiB; first 174 / 176 ms
+256x256x256 rank 4 A.H A: 3+3 runs, main 312.1 (311.9-312.5), pr 312 (311.9-312.1) ms, -0.04%; peak 282.0 / 282.0 MiB; first 317 / 319 ms
+
+Every way, bench/samples_in_passes.py: samples_in_passes-1043.jsonl
+
+All lines of the run:
+02:43:17
+inactive
+active
+ 02:43:17 up 2 days, 18:35,  2 users,  load average: 1.41, 3.78, 9.19
+Mem:             251           5         182           1          63         241
+pr1043: sources of the libraries as in a7fcbdc0
+the NUFFT libraries: same sources as those of 7981b70c
+pr1043 a7fcbdc03f7c20230d10a15743c7a7067959127c
+samples: exit 0, 278 lines, 02:50:08
+random_on_card: exit 0, 02:56:37
+1 cases in 0.1 minutes, 0 failed: []
+3578 MiB at most
+76 cases in 6.3 minutes, 0 failed: []
+== the public call, trials settled by run 0; main13 6e87a91855b5a9a5440e47dec91d2844773fcab1
+main13 run 0: {"case": "128x128 rank 1 A", "against_the_plain_sum": "1.52e-03", "ms_an_iteration": 0.1448, "least": 0.1413, "most": 0.1893, "peak_mib": 1.6, "first_solve_ms": 49.9, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 0: {"case": "128x128 rank 1 A.H", "ms_an_iteration": 0.1591, "least": 0.1507, "most": 0.1851, "peak_mib": 1.6, "first_solve_ms": 1.7, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 0: {"case": "128x128 rank 1 A.H A", "ms_an_iteration": 0.0659, "least": 0.0639, "most": 0.0722, "peak_mib": 0.0, "first_solve_ms": 2639.0, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 0: {"case": "128x128 rank 4 A", "against_the_plain_sum": "1.50e-03", "ms_an_iteration": 0.4085, "least": 0.4017, "most": 0.4569, "peak_mib": 1.6, "first_solve_ms": 2.8, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 0: {"case": "128x128 rank 4 A.H", "ms_an_iteration": 0.4421, "least": 0.4323, "most": 0.4744, "peak_mib": 1.6, "first_solve_ms": 1.2, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 0: {"case": "128x128 rank 4 A.H A", "ms_an_iteration": 0.4039, "least": 0.4012, "most": 0.4315, "peak_mib": 0.5, "first_solve_ms": 2358.8, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 0: {"case": "192x192 rank 1 A", "against_the_plain_sum": "1.47e-03", "ms_an_iteration": 0.1665, "least": 0.1626, "most": 0.1935, "peak_mib": 1.8, "first_solve_ms": 26.2, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 0: {"case": "192x192 rank 1 A.H", "ms_an_iteration": 0.1807, "least": 0.1768, "most": 0.2107, "peak_mib": 1.8, "first_solve_ms": 1.3, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 0: {"case": "192x192 rank 1 A.H A", "ms_an_iteration": 0.1297, "least": 0.1289, "most": 0.139, "peak_mib": 0.0, "first_solve_ms": 466.0, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 0: {"case": "192x192 rank 4 A", "against_the_plain_sum": "1.46e-03", "ms_an_iteration": 0.4441, "least": 0.4397, "most": 0.4815, "peak_mib": 1.8, "first_solve_ms": 2.7, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 0: {"case": "192x192 rank 4 A.H", "ms_an_iteration": 0.4847, "least": 0.4799, "most": 0.5399, "peak_mib": 1.8, "first_solve_ms": 1.2, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 0: {"case": "192x192 rank 4 A.H A", "ms_an_iteration": 0.7846, "least": 0.7768, "most": 0.7985, "peak_mib": 0.0, "first_solve_ms": 1103.2, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 0: {"case": "256x256 rank 1 A", "against_the_plain_sum": "1.45e-03", "ms_an_iteration": 0.2229, "least": 0.2206, "most": 0.2534, "peak_mib": 1.6, "first_solve_ms": 26.1, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 0: {"case": "256x256 rank 1 A.H", "ms_an_iteration": 0.2486, "least": 0.2465, "most": 0.2781, "peak_mib": 1.6, "first_solve_ms": 1.4, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 0: {"case": "256x256 rank 1 A.H A", "ms_an_iteration": 0.1671, "least": 0.1652, "most": 0.177, "peak_mib": 0.0, "first_solve_ms": 145.0, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 0: {"case": "256x256 rank 4 A", "against_the_plain_sum": "1.45e-03", "ms_an_iteration": 0.6365, "least": 0.6345, "most": 0.6685, "peak_mib": 1.7, "first_solve_ms": 2.6, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 0: {"case": "256x256 rank 4 A.H", "ms_an_iteration": 0.7217, "least": 0.7191, "most": 0.744, "peak_mib": 1.7, "first_solve_ms": 1.5, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 0: {"case": "256x256 rank 4 A.H A", "ms_an_iteration": 1.4808, "least": 1.4773, "most": 1.4846, "peak_mib": 0.0, "first_solve_ms": 868.2, "took": "2d 8*[4*line1(1|0) 4*line2 matrix= 4*line2 4*line1(0|1)] / images 4", "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 0: {"case": "128x128x128 rank 1 A", "against_the_plain_sum": "1.82e-03", "ms_an_iteration": 4.1563, "least": 4.1278, "most": 4.2964, "peak_mib": 32.0, "first_solve_ms": 14.5, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 0: {"case": "128x128x128 rank 1 A.H", "ms_an_iteration": 5.8608, "least": 5.8325, "most": 5.8854, "peak_mib": 32.0, "first_solve_ms": 12.3, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 0: {"case": "128x128x128 rank 1 A.H A", "ms_an_iteration": 9.93, "least": 9.9188, "most": 9.9617, "peak_mib": 36.0, "first_solve_ms": 2223.4, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 0: {"case": "128x128x128 rank 4 A", "against_the_plain_sum": "1.81e-03", "ms_an_iteration": 16.4223, "least": 16.3437, "most": 16.4648, "peak_mib": 32.0, "first_solve_ms": 25.0, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 0: {"case": "128x128x128 rank 4 A.H", "ms_an_iteration": 23.2429, "least": 23.2188, "most": 23.2857, "peak_mib": 32.0, "first_solve_ms": 30.7, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 0: {"case": "128x128x128 rank 4 A.H A", "ms_an_iteration": 39.491, "least": 39.4139, "most": 39.6511, "peak_mib": 36.0, "first_solve_ms": 2257.8, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 0: {"case": "192x192x192 rank 1 A", "against_the_plain_sum": "1.79e-03", "ms_an_iteration": 13.6758, "least": 13.601, "most": 14.1409, "peak_mib": 106.0, "first_solve_ms": 21.0, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 0: {"case": "192x192x192 rank 1 A.H", "ms_an_iteration": 16.9841, "least": 16.9557, "most": 17.0872, "peak_mib": 106.0, "first_solve_ms": 22.3, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 0: {"case": "192x192x192 rank 1 A.H A", "ms_an_iteration": 30.4127, "least": 30.3847, "most": 30.4862, "peak_mib": 120.0, "first_solve_ms": 36.5, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 0: {"case": "192x192x192 rank 4 A", "against_the_plain_sum": "1.80e-03", "ms_an_iteration": 54.6817, "least": 54.5638, "most": 56.5128, "peak_mib": 106.0, "first_solve_ms": 62.1, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 0: {"case": "192x192x192 rank 4 A.H", "ms_an_iteration": 67.9687, "least": 67.9443, "most": 68.3513, "peak_mib": 106.0, "first_solve_ms": 74.2, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 0: {"case": "192x192x192 rank 4 A.H A", "ms_an_iteration": 122.5702, "least": 122.0452, "most": 123.6025, "peak_mib": 120.0, "first_solve_ms": 128.9, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 0: {"case": "256x256x256 rank 1 A", "against_the_plain_sum": "1.79e-03", "ms_an_iteration": 34.7827, "least": 34.6408, "most": 36.2577, "peak_mib": 250.0, "first_solve_ms": 42.7, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 0: {"case": "256x256x256 rank 1 A.H", "ms_an_iteration": 41.7419, "least": 41.7152, "most": 41.8792, "peak_mib": 250.0, "first_solve_ms": 46.8, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 0: {"case": "256x256x256 rank 1 A.H A", "ms_an_iteration": 76.739, "least": 76.4544, "most": 77.4613, "peak_mib": 282.0, "first_solve_ms": 82.0, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 0: {"case": "256x256x256 rank 4 A", "against_the_plain_sum": "1.77e-03", "ms_an_iteration": 140.6898, "least": 140.2159, "most": 143.9109, "peak_mib": 250.0, "first_solve_ms": 148.0, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 0: {"case": "256x256x256 rank 4 A.H", "ms_an_iteration": 168.7585, "least": 168.2066, "most": 169.2852, "peak_mib": 250.0, "first_solve_ms": 173.6, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 0: {"case": "256x256x256 rank 4 A.H A", "ms_an_iteration": 309.9901, "least": 309.605, "most": 310.4963, "peak_mib": 282.0, "first_solve_ms": 314.5, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 0: {"case": "128x128 rank 1 A", "against_the_plain_sum": "1.52e-03", "ms_an_iteration": 0.1501, "least": 0.1472, "most": 0.1737, "peak_mib": 0.0, "first_solve_ms": 1057.7, "took": "2d 8*[line1(2|0) line2(1|0) call(0|1)] / launches 8", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 0: {"case": "128x128 rank 1 A.H", "ms_an_iteration": 0.1635, "least": 0.1566, "most": 0.1964, "peak_mib": 1.6, "first_solve_ms": 91.0, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 0: {"case": "128x128 rank 1 A.H A", "ms_an_iteration": 0.0642, "least": 0.0635, "most": 0.071, "peak_mib": 0.0, "first_solve_ms": 197.3, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 0: {"case": "128x128 rank 4 A", "against_the_plain_sum": "1.50e-03", "ms_an_iteration": 0.3974, "least": 0.3956, "most": 0.421, "peak_mib": 0.0, "first_solve_ms": 113.2, "took": "2d 32*[line1(2|0) line2(1|0) call(0|2)] / launches 32", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 0: {"case": "128x128 rank 4 A.H", "ms_an_iteration": 0.4453, "least": 0.4322, "most": 0.4817, "peak_mib": 1.6, "first_solve_ms": 114.0, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 0: {"case": "128x128 rank 4 A.H A", "ms_an_iteration": 0.4027, "least": 0.3989, "most": 0.4188, "peak_mib": 0.5, "first_solve_ms": 1284.7, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 0: {"case": "192x192 rank 1 A", "against_the_plain_sum": "1.47e-03", "ms_an_iteration": 0.1747, "least": 0.171, "most": 0.2244, "peak_mib": 0.0, "first_solve_ms": 110.2, "took": "2d 8*[line1(2|0) line2(1|0) call(0|1)] / launches 8", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 0: {"case": "192x192 rank 1 A.H", "ms_an_iteration": 0.1829, "least": 0.1781, "most": 0.2063, "peak_mib": 1.8, "first_solve_ms": 93.8, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 0: {"case": "192x192 rank 1 A.H A", "ms_an_iteration": 0.1311, "least": 0.1299, "most": 0.1398, "peak_mib": 0.0, "first_solve_ms": 138.7, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 0: {"case": "192x192 rank 4 A", "against_the_plain_sum": "1.46e-03", "ms_an_iteration": 0.4478, "least": 0.4425, "most": 0.4674, "peak_mib": 1.8, "first_solve_ms": 115.2, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 0: {"case": "192x192 rank 4 A.H", "ms_an_iteration": 0.485, "least": 0.4789, "most": 0.5089, "peak_mib": 1.8, "first_solve_ms": 122.3, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 0: {"case": "192x192 rank 4 A.H A", "ms_an_iteration": 0.7979, "least": 0.7925, "most": 0.8136, "peak_mib": 0.0, "first_solve_ms": 402.0, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 0: {"case": "256x256 rank 1 A", "against_the_plain_sum": "1.45e-03", "ms_an_iteration": 0.2137, "least": 0.2119, "most": 0.2374, "peak_mib": 0.0, "first_solve_ms": 111.4, "took": "2d 8*[line1(2|0) line2(1|0) call(0|1)] / launches 8", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 0: {"case": "256x256 rank 1 A.H", "ms_an_iteration": 0.254, "least": 0.2522, "most": 0.2752, "peak_mib": 1.6, "first_solve_ms": 93.3, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 0: {"case": "256x256 rank 1 A.H A", "ms_an_iteration": 0.1708, "least": 0.1678, "most": 0.1787, "peak_mib": 0.0, "first_solve_ms": 142.3, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 0: {"case": "256x256 rank 4 A", "against_the_plain_sum": "1.45e-03", "ms_an_iteration": 0.5758, "least": 0.5732, "most": 0.594, "peak_mib": 0.0, "first_solve_ms": 116.3, "took": "2d 32*[line1(2|0) line2(1|0) call(0|2)] / launches 32", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 0: {"case": "256x256 rank 4 A.H", "ms_an_iteration": 0.7318, "least": 0.7297, "most": 0.7528, "peak_mib": 1.7, "first_solve_ms": 123.6, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 0: {"case": "256x256 rank 4 A.H A", "ms_an_iteration": 1.4712, "least": 1.4695, "most": 1.4812, "peak_mib": 0.0, "first_solve_ms": 391.8, "took": "2d 8*[4*line1(1|0) 4*line2 matrix= 4*line2 4*line1(0|1)] / images 4", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 0: {"case": "128x128x128 rank 1 A", "against_the_plain_sum": "1.82e-03", "ms_an_iteration": 4.1679, "least": 4.1343, "most": 4.3087, "peak_mib": 32.0, "first_solve_ms": 427.1, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 0: {"case": "128x128x128 rank 1 A.H", "ms_an_iteration": 5.6605, "least": 5.6511, "most": 5.6939, "peak_mib": 0.0, "first_solve_ms": 334.1, "took": "3d 8*[call(1|0) line2 line1(1|0) line0(1|2)] / launches 2", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 0: {"case": "128x128x128 rank 1 A.H A", "ms_an_iteration": 9.9254, "least": 9.9067, "most": 9.9547, "peak_mib": 36.0, "first_solve_ms": 483.1, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 0: {"case": "128x128x128 rank 4 A", "against_the_plain_sum": "1.81e-03", "ms_an_iteration": 16.4234, "least": 16.359, "most": 16.5435, "peak_mib": 32.0, "first_solve_ms": 810.8, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 0: {"case": "128x128x128 rank 4 A.H", "ms_an_iteration": 23.2817, "least": 23.2589, "most": 23.3039, "peak_mib": 32.0, "first_solve_ms": 955.3, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 0: {"case": "128x128x128 rank 4 A.H A", "ms_an_iteration": 39.8356, "least": 39.6898, "most": 39.9536, "peak_mib": 36.0, "first_solve_ms": 1615.0, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 0: {"case": "192x192x192 rank 1 A", "against_the_plain_sum": "1.79e-03", "ms_an_iteration": 13.6737, "least": 13.626, "most": 14.0098, "peak_mib": 106.0, "first_solve_ms": 535.4, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 0: {"case": "192x192x192 rank 1 A.H", "ms_an_iteration": 17.0738, "least": 16.9967, "most": 17.4392, "peak_mib": 106.0, "first_solve_ms": 618.5, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 0: {"case": "192x192x192 rank 1 A.H A", "ms_an_iteration": 30.6138, "least": 30.4796, "most": 30.6444, "peak_mib": 120.0, "first_solve_ms": 1031.7, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 0: {"case": "192x192x192 rank 4 A", "against_the_plain_sum": "1.80e-03", "ms_an_iteration": 54.8524, "least": 54.6147, "most": 56.8244, "peak_mib": 106.0, "first_solve_ms": 1563.0, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 0: {"case": "192x192x192 rank 4 A.H", "ms_an_iteration": 68.3271, "least": 68.2488, "most": 68.6287, "peak_mib": 106.0, "first_solve_ms": 1781.6, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 0: {"case": "192x192x192 rank 4 A.H A", "ms_an_iteration": 123.3558, "least": 122.8391, "most": 124.2238, "peak_mib": 120.0, "first_solve_ms": 2998.9, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 0: {"case": "256x256x256 rank 1 A", "against_the_plain_sum": "1.79e-03", "ms_an_iteration": 34.9667, "least": 34.8275, "most": 36.4163, "peak_mib": 250.0, "first_solve_ms": 1019.2, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 0: {"case": "256x256x256 rank 1 A.H", "ms_an_iteration": 42.0003, "least": 41.8883, "most": 42.0485, "peak_mib": 250.0, "first_solve_ms": 1070.1, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 0: {"case": "256x256x256 rank 1 A.H A", "ms_an_iteration": 77.1294, "least": 76.9124, "most": 77.4851, "peak_mib": 282.0, "first_solve_ms": 1960.6, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 0: {"case": "256x256x256 rank 4 A", "against_the_plain_sum": "1.77e-03", "ms_an_iteration": 140.8753, "least": 140.504, "most": 143.9671, "peak_mib": 250.0, "first_solve_ms": 3026.6, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 0: {"case": "256x256x256 rank 4 A.H", "ms_an_iteration": 169.139, "least": 168.7828, "most": 169.6802, "peak_mib": 250.0, "first_solve_ms": 3023.0, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 0: {"case": "256x256x256 rank 4 A.H A", "ms_an_iteration": 311.1904, "least": 310.383, "most": 311.7806, "peak_mib": 282.0, "first_solve_ms": 5004.3, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+== timed
+main13 run 1: {"case": "128x128 rank 1 A", "ms_an_iteration": 0.1459, "least": 0.1421, "most": 0.1916, "peak_mib": 1.6, "first_solve_ms": 54.2, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 1: {"case": "128x128 rank 1 A.H", "ms_an_iteration": 0.1563, "least": 0.152, "most": 0.1863, "peak_mib": 1.6, "first_solve_ms": 1.7, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 1: {"case": "128x128 rank 1 A.H A", "ms_an_iteration": 0.0665, "least": 0.0651, "most": 0.0723, "peak_mib": 0.0, "first_solve_ms": 874.6, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 1: {"case": "128x128 rank 4 A", "ms_an_iteration": 0.416, "least": 0.4078, "most": 0.4438, "peak_mib": 1.6, "first_solve_ms": 3.0, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 1: {"case": "128x128 rank 4 A.H", "ms_an_iteration": 0.4456, "least": 0.4355, "most": 0.4853, "peak_mib": 1.6, "first_solve_ms": 1.4, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 1: {"case": "128x128 rank 4 A.H A", "ms_an_iteration": 0.4043, "least": 0.403, "most": 0.421, "peak_mib": 0.5, "first_solve_ms": 32.7, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 1: {"case": "192x192 rank 1 A", "ms_an_iteration": 0.1715, "least": 0.1628, "most": 0.1985, "peak_mib": 1.8, "first_solve_ms": 24.7, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 1: {"case": "192x192 rank 1 A.H", "ms_an_iteration": 0.1815, "least": 0.1783, "most": 0.2044, "peak_mib": 1.8, "first_solve_ms": 1.3, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 1: {"case": "192x192 rank 1 A.H A", "ms_an_iteration": 0.131, "least": 0.1288, "most": 0.1383, "peak_mib": 0.0, "first_solve_ms": 36.3, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 1: {"case": "192x192 rank 4 A", "ms_an_iteration": 0.4486, "least": 0.4424, "most": 0.4847, "peak_mib": 1.8, "first_solve_ms": 2.6, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 1: {"case": "192x192 rank 4 A.H", "ms_an_iteration": 0.4938, "least": 0.4835, "most": 0.5233, "peak_mib": 1.8, "first_solve_ms": 1.2, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 1: {"case": "192x192 rank 4 A.H A", "ms_an_iteration": 0.79, "least": 0.7847, "most": 0.8153, "peak_mib": 0.0, "first_solve_ms": 34.2, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 1: {"case": "256x256 rank 1 A", "ms_an_iteration": 0.2294, "least": 0.225, "most": 0.2496, "peak_mib": 1.6, "first_solve_ms": 25.9, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 1: {"case": "256x256 rank 1 A.H", "ms_an_iteration": 0.2543, "least": 0.2519, "most": 0.2827, "peak_mib": 1.6, "first_solve_ms": 1.4, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 1: {"case": "256x256 rank 1 A.H A", "ms_an_iteration": 0.1698, "least": 0.1671, "most": 0.1842, "peak_mib": 0.0, "first_solve_ms": 4.0, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 1: {"case": "256x256 rank 4 A", "ms_an_iteration": 0.6461, "least": 0.6439, "most": 0.6863, "peak_mib": 1.7, "first_solve_ms": 2.6, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 1: {"case": "256x256 rank 4 A.H", "ms_an_iteration": 0.7343, "least": 0.7317, "most": 0.7526, "peak_mib": 1.7, "first_solve_ms": 1.4, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 1: {"case": "256x256 rank 4 A.H A", "ms_an_iteration": 1.4774, "least": 1.4725, "most": 1.4816, "peak_mib": 0.0, "first_solve_ms": 10.4, "took": "2d 8*[4*line1(1|0) 4*line2 matrix= 4*line2 4*line1(0|1)] / images 4", "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 1: {"case": "128x128x128 rank 1 A", "ms_an_iteration": 4.1552, "least": 4.1333, "most": 4.1773, "peak_mib": 32.0, "first_solve_ms": 14.0, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 1: {"case": "128x128x128 rank 1 A.H", "ms_an_iteration": 5.8993, "least": 5.8935, "most": 5.9348, "peak_mib": 32.0, "first_solve_ms": 13.2, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 1: {"case": "128x128x128 rank 1 A.H A", "ms_an_iteration": 9.9519, "least": 9.9198, "most": 9.9751, "peak_mib": 36.0, "first_solve_ms": 17.9, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 1: {"case": "128x128x128 rank 4 A", "ms_an_iteration": 16.6333, "least": 16.4863, "most": 16.6659, "peak_mib": 32.0, "first_solve_ms": 24.9, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 1: {"case": "128x128x128 rank 4 A.H", "ms_an_iteration": 23.2976, "least": 23.279, "most": 23.315, "peak_mib": 32.0, "first_solve_ms": 30.3, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 1: {"case": "128x128x128 rank 4 A.H A", "ms_an_iteration": 39.8854, "least": 39.8486, "most": 40.1869, "peak_mib": 36.0, "first_solve_ms": 49.9, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 1: {"case": "192x192x192 rank 1 A", "ms_an_iteration": 13.7479, "least": 13.5766, "most": 13.7832, "peak_mib": 106.0, "first_solve_ms": 21.2, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 1: {"case": "192x192x192 rank 1 A.H", "ms_an_iteration": 17.0715, "least": 17.018, "most": 17.2395, "peak_mib": 106.0, "first_solve_ms": 22.3, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 1: {"case": "192x192x192 rank 1 A.H A", "ms_an_iteration": 30.7024, "least": 30.6813, "most": 30.7354, "peak_mib": 120.0, "first_solve_ms": 36.6, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 1: {"case": "192x192x192 rank 4 A", "ms_an_iteration": 55.2853, "least": 55.0537, "most": 56.3148, "peak_mib": 106.0, "first_solve_ms": 62.1, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 1: {"case": "192x192x192 rank 4 A.H", "ms_an_iteration": 68.6795, "least": 68.4149, "most": 69.7373, "peak_mib": 106.0, "first_solve_ms": 74.2, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 1: {"case": "192x192x192 rank 4 A.H A", "ms_an_iteration": 123.5593, "least": 123.4308, "most": 124.6765, "peak_mib": 120.0, "first_solve_ms": 129.5, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 1: {"case": "256x256x256 rank 1 A", "ms_an_iteration": 35.0842, "least": 35.0109, "most": 35.1043, "peak_mib": 250.0, "first_solve_ms": 43.6, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 1: {"case": "256x256x256 rank 1 A.H", "ms_an_iteration": 42.0502, "least": 42.0211, "most": 42.1216, "peak_mib": 250.0, "first_solve_ms": 47.1, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 1: {"case": "256x256x256 rank 1 A.H A", "ms_an_iteration": 77.2067, "least": 76.9715, "most": 77.7459, "peak_mib": 282.0, "first_solve_ms": 82.6, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 1: {"case": "256x256x256 rank 4 A", "ms_an_iteration": 141.6795, "least": 141.1774, "most": 143.7941, "peak_mib": 250.0, "first_solve_ms": 148.7, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 1: {"case": "256x256x256 rank 4 A.H", "ms_an_iteration": 169.4582, "least": 169.2707, "most": 170.2924, "peak_mib": 250.0, "first_solve_ms": 174.1, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 1: {"case": "256x256x256 rank 4 A.H A", "ms_an_iteration": 311.9109, "least": 311.4692, "most": 313.0413, "peak_mib": 282.0, "first_solve_ms": 316.7, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 1: {"case": "128x128 rank 1 A", "ms_an_iteration": 0.1456, "least": 0.1427, "most": 0.1754, "peak_mib": 0.0, "first_solve_ms": 954.8, "took": "2d 8*[line1(2|0) line2(1|0) call(0|1)] / launches 8", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 1: {"case": "128x128 rank 1 A.H", "ms_an_iteration": 0.1583, "least": 0.1519, "most": 0.1939, "peak_mib": 1.6, "first_solve_ms": 3.1, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 1: {"case": "128x128 rank 1 A.H A", "ms_an_iteration": 0.0661, "least": 0.0648, "most": 0.0732, "peak_mib": 0.0, "first_solve_ms": 31.6, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 1: {"case": "128x128 rank 4 A", "ms_an_iteration": 0.393, "least": 0.389, "most": 0.4165, "peak_mib": 0.0, "first_solve_ms": 4.9, "took": "2d 32*[line1(2|0) line2(1|0) call(0|2)] / launches 32", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 1: {"case": "128x128 rank 4 A.H", "ms_an_iteration": 0.4405, "least": 0.4309, "most": 0.4756, "peak_mib": 1.6, "first_solve_ms": 2.8, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 1: {"case": "128x128 rank 4 A.H A", "ms_an_iteration": 0.4025, "least": 0.4012, "most": 0.4171, "peak_mib": 0.5, "first_solve_ms": 32.0, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 1: {"case": "192x192 rank 1 A", "ms_an_iteration": 0.1707, "least": 0.1681, "most": 0.1911, "peak_mib": 0.0, "first_solve_ms": 4.0, "took": "2d 8*[line1(2|0) line2(1|0) call(0|1)] / launches 8", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 1: {"case": "192x192 rank 1 A.H", "ms_an_iteration": 0.1794, "least": 0.1781, "most": 0.2037, "peak_mib": 1.8, "first_solve_ms": 2.3, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 1: {"case": "192x192 rank 1 A.H A", "ms_an_iteration": 0.1311, "least": 0.1302, "most": 0.1395, "peak_mib": 0.0, "first_solve_ms": 5.5, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 1: {"case": "192x192 rank 4 A", "ms_an_iteration": 0.4428, "least": 0.4392, "most": 0.4766, "peak_mib": 1.8, "first_solve_ms": 25.6, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 1: {"case": "192x192 rank 4 A.H", "ms_an_iteration": 0.4895, "least": 0.4837, "most": 0.5389, "peak_mib": 1.8, "first_solve_ms": 2.5, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 1: {"case": "192x192 rank 4 A.H A", "ms_an_iteration": 0.782, "least": 0.7767, "most": 0.7986, "peak_mib": 0.0, "first_solve_ms": 34.0, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 1: {"case": "256x256 rank 1 A", "ms_an_iteration": 0.2109, "least": 0.2086, "most": 0.2365, "peak_mib": 0.0, "first_solve_ms": 4.1, "took": "2d 8*[line1(2|0) line2(1|0) call(0|1)] / launches 8", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 1: {"case": "256x256 rank 1 A.H", "ms_an_iteration": 0.2527, "least": 0.2507, "most": 0.2777, "peak_mib": 1.6, "first_solve_ms": 2.5, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 1: {"case": "256x256 rank 1 A.H A", "ms_an_iteration": 0.1702, "least": 0.1679, "most": 0.1782, "peak_mib": 0.0, "first_solve_ms": 3.8, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 1: {"case": "256x256 rank 4 A", "ms_an_iteration": 0.5727, "least": 0.5684, "most": 0.5888, "peak_mib": 0.0, "first_solve_ms": 4.9, "took": "2d 32*[line1(2|0) line2(1|0) call(0|2)] / launches 32", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 1: {"case": "256x256 rank 4 A.H", "ms_an_iteration": 0.7279, "least": 0.7246, "most": 0.7508, "peak_mib": 1.7, "first_solve_ms": 2.7, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 1: {"case": "256x256 rank 4 A.H A", "ms_an_iteration": 1.4775, "least": 1.4748, "most": 1.4832, "peak_mib": 0.0, "first_solve_ms": 11.0, "took": "2d 8*[4*line1(1|0) 4*line2 matrix= 4*line2 4*line1(0|1)] / images 4", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 1: {"case": "128x128x128 rank 1 A", "ms_an_iteration": 4.1818, "least": 4.1679, "most": 4.2031, "peak_mib": 32.0, "first_solve_ms": 16.4, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 1: {"case": "128x128x128 rank 1 A.H", "ms_an_iteration": 5.6955, "least": 5.6834, "most": 5.7183, "peak_mib": 0.0, "first_solve_ms": 11.6, "took": "3d 8*[call(1|0) line2 line1(1|0) line0(1|2)] / launches 2", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 1: {"case": "128x128x128 rank 1 A.H A", "ms_an_iteration": 10.008, "least": 9.976, "most": 10.2175, "peak_mib": 36.0, "first_solve_ms": 19.8, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 1: {"case": "128x128x128 rank 4 A", "ms_an_iteration": 16.627, "least": 16.4861, "most": 16.7281, "peak_mib": 32.0, "first_solve_ms": 26.7, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 1: {"case": "128x128x128 rank 4 A.H", "ms_an_iteration": 23.3766, "least": 23.2821, "most": 23.406, "peak_mib": 32.0, "first_solve_ms": 32.2, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 1: {"case": "128x128x128 rank 4 A.H A", "ms_an_iteration": 39.9779, "least": 39.8147, "most": 40.1884, "peak_mib": 36.0, "first_solve_ms": 52.0, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 1: {"case": "192x192x192 rank 1 A", "ms_an_iteration": 13.6865, "least": 13.5612, "most": 13.7141, "peak_mib": 106.0, "first_solve_ms": 22.6, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 1: {"case": "192x192x192 rank 1 A.H", "ms_an_iteration": 17.0527, "least": 17.0401, "most": 17.086, "peak_mib": 106.0, "first_solve_ms": 24.5, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 1: {"case": "192x192x192 rank 1 A.H A", "ms_an_iteration": 30.7371, "least": 30.685, "most": 30.7967, "peak_mib": 120.0, "first_solve_ms": 38.3, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 1: {"case": "192x192x192 rank 4 A", "ms_an_iteration": 55.2651, "least": 55.1697, "most": 56.4787, "peak_mib": 106.0, "first_solve_ms": 64.1, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 1: {"case": "192x192x192 rank 4 A.H", "ms_an_iteration": 68.7738, "least": 68.7054, "most": 69.6088, "peak_mib": 106.0, "first_solve_ms": 75.8, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 1: {"case": "192x192x192 rank 4 A.H A", "ms_an_iteration": 124.2204, "least": 123.576, "most": 125.3407, "peak_mib": 120.0, "first_solve_ms": 131.7, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 1: {"case": "256x256x256 rank 1 A", "ms_an_iteration": 35.055, "least": 34.9689, "most": 35.0866, "peak_mib": 250.0, "first_solve_ms": 44.7, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 1: {"case": "256x256x256 rank 1 A.H", "ms_an_iteration": 42.1193, "least": 41.9827, "most": 42.4085, "peak_mib": 250.0, "first_solve_ms": 48.4, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 1: {"case": "256x256x256 rank 1 A.H A", "ms_an_iteration": 77.2329, "least": 77.125, "most": 78.3169, "peak_mib": 282.0, "first_solve_ms": 84.1, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 1: {"case": "256x256x256 rank 4 A", "ms_an_iteration": 141.5573, "least": 141.3688, "most": 144.4453, "peak_mib": 250.0, "first_solve_ms": 150.6, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 1: {"case": "256x256x256 rank 4 A.H", "ms_an_iteration": 169.5102, "least": 169.128, "most": 170.3027, "peak_mib": 250.0, "first_solve_ms": 175.8, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 1: {"case": "256x256x256 rank 4 A.H A", "ms_an_iteration": 312.1015, "least": 310.9805, "most": 312.5778, "peak_mib": 282.0, "first_solve_ms": 319.2, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 2: {"case": "128x128 rank 1 A", "ms_an_iteration": 0.1465, "least": 0.1425, "most": 0.1743, "peak_mib": 0.0, "first_solve_ms": 959.2, "took": "2d 8*[line1(2|0) line2(1|0) call(0|1)] / launches 8", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 2: {"case": "128x128 rank 1 A.H", "ms_an_iteration": 0.1594, "least": 0.154, "most": 0.1933, "peak_mib": 1.6, "first_solve_ms": 3.1, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 2: {"case": "128x128 rank 1 A.H A", "ms_an_iteration": 0.0671, "least": 0.0661, "most": 0.0724, "peak_mib": 0.0, "first_solve_ms": 31.3, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 2: {"case": "128x128 rank 4 A", "ms_an_iteration": 0.3957, "least": 0.3935, "most": 0.4166, "peak_mib": 0.0, "first_solve_ms": 5.0, "took": "2d 32*[line1(2|0) line2(1|0) call(0|2)] / launches 32", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 2: {"case": "128x128 rank 4 A.H", "ms_an_iteration": 0.4538, "least": 0.4403, "most": 0.4946, "peak_mib": 1.6, "first_solve_ms": 2.8, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 2: {"case": "128x128 rank 4 A.H A", "ms_an_iteration": 0.4076, "least": 0.4041, "most": 0.4215, "peak_mib": 0.5, "first_solve_ms": 32.1, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 2: {"case": "192x192 rank 1 A", "ms_an_iteration": 0.1706, "least": 0.1689, "most": 0.1884, "peak_mib": 0.0, "first_solve_ms": 4.1, "took": "2d 8*[line1(2|0) line2(1|0) call(0|1)] / launches 8", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 2: {"case": "192x192 rank 1 A.H", "ms_an_iteration": 0.1847, "least": 0.1804, "most": 0.2052, "peak_mib": 1.8, "first_solve_ms": 2.4, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 2: {"case": "192x192 rank 1 A.H A", "ms_an_iteration": 0.1311, "least": 0.1296, "most": 0.1379, "peak_mib": 0.0, "first_solve_ms": 5.5, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 2: {"case": "192x192 rank 4 A", "ms_an_iteration": 0.4502, "least": 0.4455, "most": 0.4844, "peak_mib": 1.8, "first_solve_ms": 25.4, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 2: {"case": "192x192 rank 4 A.H", "ms_an_iteration": 0.4961, "least": 0.4893, "most": 0.5248, "peak_mib": 1.8, "first_solve_ms": 2.5, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 2: {"case": "192x192 rank 4 A.H A", "ms_an_iteration": 0.7821, "least": 0.7788, "most": 0.8033, "peak_mib": 0.0, "first_solve_ms": 34.1, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 2: {"case": "256x256 rank 1 A", "ms_an_iteration": 0.2138, "least": 0.2078, "most": 0.2359, "peak_mib": 0.0, "first_solve_ms": 4.2, "took": "2d 8*[line1(2|0) line2(1|0) call(0|1)] / launches 8", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 2: {"case": "256x256 rank 1 A.H", "ms_an_iteration": 0.2541, "least": 0.2528, "most": 0.2831, "peak_mib": 1.6, "first_solve_ms": 2.5, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 2: {"case": "256x256 rank 1 A.H A", "ms_an_iteration": 0.1702, "least": 0.1673, "most": 0.1821, "peak_mib": 0.0, "first_solve_ms": 3.8, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 2: {"case": "256x256 rank 4 A", "ms_an_iteration": 0.5754, "least": 0.571, "most": 0.5911, "peak_mib": 0.0, "first_solve_ms": 5.0, "took": "2d 32*[line1(2|0) line2(1|0) call(0|2)] / launches 32", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 2: {"case": "256x256 rank 4 A.H", "ms_an_iteration": 0.7329, "least": 0.7303, "most": 0.7583, "peak_mib": 1.7, "first_solve_ms": 2.7, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 2: {"case": "256x256 rank 4 A.H A", "ms_an_iteration": 1.4798, "least": 1.4754, "most": 1.4851, "peak_mib": 0.0, "first_solve_ms": 11.0, "took": "2d 8*[4*line1(1|0) 4*line2 matrix= 4*line2 4*line1(0|1)] / images 4", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 2: {"case": "128x128x128 rank 1 A", "ms_an_iteration": 4.1894, "least": 4.1702, "most": 4.2127, "peak_mib": 32.0, "first_solve_ms": 13.6, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 2: {"case": "128x128x128 rank 1 A.H", "ms_an_iteration": 5.7028, "least": 5.6854, "most": 5.7254, "peak_mib": 0.0, "first_solve_ms": 11.6, "took": "3d 8*[call(1|0) line2 line1(1|0) line0(1|2)] / launches 2", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 2: {"case": "128x128x128 rank 1 A.H A", "ms_an_iteration": 10.0363, "least": 10.005, "most": 10.058, "peak_mib": 36.0, "first_solve_ms": 19.9, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 2: {"case": "128x128x128 rank 4 A", "ms_an_iteration": 16.6333, "least": 16.558, "most": 16.7627, "peak_mib": 32.0, "first_solve_ms": 26.5, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 2: {"case": "128x128x128 rank 4 A.H", "ms_an_iteration": 23.3726, "least": 23.3416, "most": 23.4389, "peak_mib": 32.0, "first_solve_ms": 32.0, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 2: {"case": "128x128x128 rank 4 A.H A", "ms_an_iteration": 40.0583, "least": 39.8617, "most": 40.1539, "peak_mib": 36.0, "first_solve_ms": 52.0, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 2: {"case": "192x192x192 rank 1 A", "ms_an_iteration": 13.7157, "least": 13.5677, "most": 13.7793, "peak_mib": 106.0, "first_solve_ms": 23.3, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 2: {"case": "192x192x192 rank 1 A.H", "ms_an_iteration": 17.0718, "least": 17.052, "most": 17.2412, "peak_mib": 106.0, "first_solve_ms": 24.1, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 2: {"case": "192x192x192 rank 1 A.H A", "ms_an_iteration": 30.8304, "least": 30.7829, "most": 30.8704, "peak_mib": 120.0, "first_solve_ms": 38.5, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 2: {"case": "192x192x192 rank 4 A", "ms_an_iteration": 55.3215, "least": 55.2484, "most": 56.6749, "peak_mib": 106.0, "first_solve_ms": 64.4, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 2: {"case": "192x192x192 rank 4 A.H", "ms_an_iteration": 68.8799, "least": 68.7264, "most": 69.3405, "peak_mib": 106.0, "first_solve_ms": 75.7, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 2: {"case": "192x192x192 rank 4 A.H A", "ms_an_iteration": 124.1357, "least": 123.652, "most": 126.0198, "peak_mib": 120.0, "first_solve_ms": 132.0, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 2: {"case": "256x256x256 rank 1 A", "ms_an_iteration": 35.072, "least": 34.9779, "most": 35.1245, "peak_mib": 250.0, "first_solve_ms": 45.2, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 2: {"case": "256x256x256 rank 1 A.H", "ms_an_iteration": 42.0035, "least": 41.9596, "most": 42.5644, "peak_mib": 250.0, "first_solve_ms": 48.3, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 2: {"case": "256x256x256 rank 1 A.H A", "ms_an_iteration": 77.225, "least": 77.1355, "most": 78.3595, "peak_mib": 282.0, "first_solve_ms": 84.5, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 2: {"case": "256x256x256 rank 4 A", "ms_an_iteration": 141.9087, "least": 141.3938, "most": 144.5429, "peak_mib": 250.0, "first_solve_ms": 151.1, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 2: {"case": "256x256x256 rank 4 A.H", "ms_an_iteration": 169.7265, "least": 169.2057, "most": 170.6897, "peak_mib": 250.0, "first_solve_ms": 175.8, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 2: {"case": "256x256x256 rank 4 A.H A", "ms_an_iteration": 311.9233, "least": 311.497, "most": 312.8916, "peak_mib": 282.0, "first_solve_ms": 318.8, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 2: {"case": "128x128 rank 1 A", "ms_an_iteration": 0.1455, "least": 0.1421, "most": 0.1914, "peak_mib": 1.6, "first_solve_ms": 52.4, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 2: {"case": "128x128 rank 1 A.H", "ms_an_iteration": 0.1566, "least": 0.1515, "most": 0.1779, "peak_mib": 1.6, "first_solve_ms": 1.6, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 2: {"case": "128x128 rank 1 A.H A", "ms_an_iteration": 0.0675, "least": 0.0649, "most": 0.0749, "peak_mib": 0.0, "first_solve_ms": 869.4, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 2: {"case": "128x128 rank 4 A", "ms_an_iteration": 0.4187, "least": 0.4085, "most": 0.4645, "peak_mib": 1.6, "first_solve_ms": 2.9, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 2: {"case": "128x128 rank 4 A.H", "ms_an_iteration": 0.441, "least": 0.4328, "most": 0.4771, "peak_mib": 1.6, "first_solve_ms": 1.3, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 2: {"case": "128x128 rank 4 A.H A", "ms_an_iteration": 0.4044, "least": 0.4008, "most": 0.4283, "peak_mib": 0.5, "first_solve_ms": 32.7, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 2: {"case": "192x192 rank 1 A", "ms_an_iteration": 0.1703, "least": 0.1618, "most": 0.1914, "peak_mib": 1.8, "first_solve_ms": 24.6, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 2: {"case": "192x192 rank 1 A.H", "ms_an_iteration": 0.1807, "least": 0.1787, "most": 0.2096, "peak_mib": 1.8, "first_solve_ms": 1.3, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 2: {"case": "192x192 rank 1 A.H A", "ms_an_iteration": 0.1305, "least": 0.1285, "most": 0.1385, "peak_mib": 0.0, "first_solve_ms": 36.0, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 2: {"case": "192x192 rank 4 A", "ms_an_iteration": 0.4454, "least": 0.4425, "most": 0.4995, "peak_mib": 1.8, "first_solve_ms": 2.4, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 2: {"case": "192x192 rank 4 A.H", "ms_an_iteration": 0.4876, "least": 0.4829, "most": 0.521, "peak_mib": 1.8, "first_solve_ms": 1.2, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 2: {"case": "192x192 rank 4 A.H A", "ms_an_iteration": 0.7904, "least": 0.7859, "most": 0.8066, "peak_mib": 0.0, "first_solve_ms": 34.3, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 2: {"case": "256x256 rank 1 A", "ms_an_iteration": 0.2296, "least": 0.2252, "most": 0.2553, "peak_mib": 1.6, "first_solve_ms": 25.8, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 2: {"case": "256x256 rank 1 A.H", "ms_an_iteration": 0.2551, "least": 0.2506, "most": 0.2815, "peak_mib": 1.6, "first_solve_ms": 1.4, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 2: {"case": "256x256 rank 1 A.H A", "ms_an_iteration": 0.1693, "least": 0.167, "most": 0.1803, "peak_mib": 0.0, "first_solve_ms": 4.0, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 2: {"case": "256x256 rank 4 A", "ms_an_iteration": 0.6438, "least": 0.6415, "most": 0.6686, "peak_mib": 1.7, "first_solve_ms": 2.5, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 2: {"case": "256x256 rank 4 A.H", "ms_an_iteration": 0.7303, "least": 0.7271, "most": 0.7495, "peak_mib": 1.7, "first_solve_ms": 1.4, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 2: {"case": "256x256 rank 4 A.H A", "ms_an_iteration": 1.4776, "least": 1.4756, "most": 1.482, "peak_mib": 0.0, "first_solve_ms": 10.3, "took": "2d 8*[4*line1(1|0) 4*line2 matrix= 4*line2 4*line1(0|1)] / images 4", "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 2: {"case": "128x128x128 rank 1 A", "ms_an_iteration": 4.1601, "least": 4.1444, "most": 4.1765, "peak_mib": 32.0, "first_solve_ms": 15.4, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 2: {"case": "128x128x128 rank 1 A.H", "ms_an_iteration": 5.9015, "least": 5.8941, "most": 5.9289, "peak_mib": 32.0, "first_solve_ms": 13.0, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 2: {"case": "128x128x128 rank 1 A.H A", "ms_an_iteration": 9.9817, "least": 9.9342, "most": 10.0194, "peak_mib": 36.0, "first_solve_ms": 17.8, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 2: {"case": "128x128x128 rank 4 A", "ms_an_iteration": 16.6278, "least": 16.4864, "most": 16.6679, "peak_mib": 32.0, "first_solve_ms": 24.6, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 2: {"case": "128x128x128 rank 4 A.H", "ms_an_iteration": 23.3987, "least": 23.304, "most": 23.418, "peak_mib": 32.0, "first_solve_ms": 30.2, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 2: {"case": "128x128x128 rank 4 A.H A", "ms_an_iteration": 40.0924, "least": 39.9614, "most": 40.1305, "peak_mib": 36.0, "first_solve_ms": 49.8, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 2: {"case": "192x192x192 rank 1 A", "ms_an_iteration": 13.7742, "least": 13.6205, "most": 13.8433, "peak_mib": 106.0, "first_solve_ms": 21.3, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 2: {"case": "192x192x192 rank 1 A.H", "ms_an_iteration": 17.0827, "least": 17.0331, "most": 17.2398, "peak_mib": 106.0, "first_solve_ms": 22.2, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 2: {"case": "192x192x192 rank 1 A.H A", "ms_an_iteration": 30.8146, "least": 30.7173, "most": 30.8573, "peak_mib": 120.0, "first_solve_ms": 36.6, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 2: {"case": "192x192x192 rank 4 A", "ms_an_iteration": 55.2879, "least": 55.2059, "most": 56.7802, "peak_mib": 106.0, "first_solve_ms": 64.4, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 2: {"case": "192x192x192 rank 4 A.H", "ms_an_iteration": 68.7663, "least": 68.4079, "most": 70.0796, "peak_mib": 106.0, "first_solve_ms": 74.2, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 2: {"case": "192x192x192 rank 4 A.H A", "ms_an_iteration": 124.1791, "least": 123.3999, "most": 125.0875, "peak_mib": 120.0, "first_solve_ms": 129.6, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 2: {"case": "256x256x256 rank 1 A", "ms_an_iteration": 35.0866, "least": 34.9757, "most": 35.1385, "peak_mib": 250.0, "first_solve_ms": 43.4, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 2: {"case": "256x256x256 rank 1 A.H", "ms_an_iteration": 42.052, "least": 42.0306, "most": 42.446, "peak_mib": 250.0, "first_solve_ms": 47.2, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 2: {"case": "256x256x256 rank 1 A.H A", "ms_an_iteration": 77.2327, "least": 77.1404, "most": 78.1498, "peak_mib": 282.0, "first_solve_ms": 82.3, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 2: {"case": "256x256x256 rank 4 A", "ms_an_iteration": 142.1557, "least": 141.6284, "most": 145.0174, "peak_mib": 250.0, "first_solve_ms": 148.6, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 2: {"case": "256x256x256 rank 4 A.H", "ms_an_iteration": 169.8449, "least": 169.5444, "most": 170.4542, "peak_mib": 250.0, "first_solve_ms": 174.0, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 2: {"case": "256x256x256 rank 4 A.H A", "ms_an_iteration": 312.5311, "least": 312.0028, "most": 313.2738, "peak_mib": 282.0, "first_solve_ms": 316.8, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 3: {"case": "128x128 rank 1 A", "ms_an_iteration": 0.1488, "least": 0.1441, "most": 0.1851, "peak_mib": 1.6, "first_solve_ms": 55.7, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 3: {"case": "128x128 rank 1 A.H", "ms_an_iteration": 0.1548, "least": 0.15, "most": 0.1847, "peak_mib": 1.6, "first_solve_ms": 1.6, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 3: {"case": "128x128 rank 1 A.H A", "ms_an_iteration": 0.0665, "least": 0.0645, "most": 0.0737, "peak_mib": 0.0, "first_solve_ms": 874.3, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 3: {"case": "128x128 rank 4 A", "ms_an_iteration": 0.4125, "least": 0.4034, "most": 0.4437, "peak_mib": 1.6, "first_solve_ms": 3.0, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 3: {"case": "128x128 rank 4 A.H", "ms_an_iteration": 0.4424, "least": 0.4303, "most": 0.4855, "peak_mib": 1.6, "first_solve_ms": 1.4, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 3: {"case": "128x128 rank 4 A.H A", "ms_an_iteration": 0.4044, "least": 0.4015, "most": 0.4187, "peak_mib": 0.5, "first_solve_ms": 32.7, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 3: {"case": "192x192 rank 1 A", "ms_an_iteration": 0.1683, "least": 0.1643, "most": 0.1931, "peak_mib": 1.8, "first_solve_ms": 24.7, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 3: {"case": "192x192 rank 1 A.H", "ms_an_iteration": 0.181, "least": 0.1773, "most": 0.2054, "peak_mib": 1.8, "first_solve_ms": 1.3, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 3: {"case": "192x192 rank 1 A.H A", "ms_an_iteration": 0.1311, "least": 0.1293, "most": 0.1415, "peak_mib": 0.0, "first_solve_ms": 35.9, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 3: {"case": "192x192 rank 4 A", "ms_an_iteration": 0.4444, "least": 0.4405, "most": 0.4741, "peak_mib": 1.8, "first_solve_ms": 2.6, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 3: {"case": "192x192 rank 4 A.H", "ms_an_iteration": 0.4855, "least": 0.4806, "most": 0.5203, "peak_mib": 1.8, "first_solve_ms": 1.2, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 3: {"case": "192x192 rank 4 A.H A", "ms_an_iteration": 0.7902, "least": 0.7844, "most": 0.8052, "peak_mib": 0.0, "first_solve_ms": 34.6, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 3: {"case": "256x256 rank 1 A", "ms_an_iteration": 0.2273, "least": 0.225, "most": 0.255, "peak_mib": 1.6, "first_solve_ms": 25.8, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 3: {"case": "256x256 rank 1 A.H", "ms_an_iteration": 0.2533, "least": 0.249, "most": 0.2861, "peak_mib": 1.6, "first_solve_ms": 1.3, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 3: {"case": "256x256 rank 1 A.H A", "ms_an_iteration": 0.1699, "least": 0.1675, "most": 0.1841, "peak_mib": 0.0, "first_solve_ms": 4.0, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 3: {"case": "256x256 rank 4 A", "ms_an_iteration": 0.643, "least": 0.6406, "most": 0.6699, "peak_mib": 1.7, "first_solve_ms": 2.5, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 3: {"case": "256x256 rank 4 A.H", "ms_an_iteration": 0.7316, "least": 0.7265, "most": 0.7611, "peak_mib": 1.7, "first_solve_ms": 1.4, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 3: {"case": "256x256 rank 4 A.H A", "ms_an_iteration": 1.4778, "least": 1.475, "most": 1.4842, "peak_mib": 0.0, "first_solve_ms": 10.3, "took": "2d 8*[4*line1(1|0) 4*line2 matrix= 4*line2 4*line1(0|1)] / images 4", "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 3: {"case": "128x128x128 rank 1 A", "ms_an_iteration": 4.1582, "least": 4.1472, "most": 4.1743, "peak_mib": 32.0, "first_solve_ms": 12.6, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 3: {"case": "128x128x128 rank 1 A.H", "ms_an_iteration": 5.9089, "least": 5.8981, "most": 5.936, "peak_mib": 32.0, "first_solve_ms": 12.7, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 3: {"case": "128x128x128 rank 1 A.H A", "ms_an_iteration": 9.9858, "least": 9.9201, "most": 10.0267, "peak_mib": 36.0, "first_solve_ms": 17.9, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 3: {"case": "128x128x128 rank 4 A", "ms_an_iteration": 16.6225, "least": 16.5167, "most": 16.6738, "peak_mib": 32.0, "first_solve_ms": 24.8, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 3: {"case": "128x128x128 rank 4 A.H", "ms_an_iteration": 23.4803, "least": 23.3756, "most": 23.5186, "peak_mib": 32.0, "first_solve_ms": 30.1, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 3: {"case": "128x128x128 rank 4 A.H A", "ms_an_iteration": 40.101, "least": 39.8546, "most": 40.4011, "peak_mib": 36.0, "first_solve_ms": 50.0, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 3: {"case": "192x192x192 rank 1 A", "ms_an_iteration": 13.7919, "least": 13.6482, "most": 13.8243, "peak_mib": 106.0, "first_solve_ms": 21.2, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 3: {"case": "192x192x192 rank 1 A.H", "ms_an_iteration": 17.0762, "least": 17.0357, "most": 17.2714, "peak_mib": 106.0, "first_solve_ms": 22.3, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 3: {"case": "192x192x192 rank 1 A.H A", "ms_an_iteration": 30.8248, "least": 30.7123, "most": 30.8669, "peak_mib": 120.0, "first_solve_ms": 36.7, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 3: {"case": "192x192x192 rank 4 A", "ms_an_iteration": 55.2623, "least": 54.9696, "most": 57.3436, "peak_mib": 106.0, "first_solve_ms": 62.0, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 3: {"case": "192x192x192 rank 4 A.H", "ms_an_iteration": 68.6979, "least": 68.2843, "most": 70.0385, "peak_mib": 106.0, "first_solve_ms": 74.1, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 3: {"case": "192x192x192 rank 4 A.H A", "ms_an_iteration": 124.117, "least": 123.4351, "most": 125.1031, "peak_mib": 120.0, "first_solve_ms": 129.7, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 3: {"case": "256x256x256 rank 1 A", "ms_an_iteration": 35.1346, "least": 35.0709, "most": 35.2263, "peak_mib": 250.0, "first_solve_ms": 43.5, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 3: {"case": "256x256x256 rank 1 A.H", "ms_an_iteration": 42.0459, "least": 42.0095, "most": 42.5452, "peak_mib": 250.0, "first_solve_ms": 47.2, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 3: {"case": "256x256x256 rank 1 A.H A", "ms_an_iteration": 77.3543, "least": 77.1253, "most": 78.5115, "peak_mib": 282.0, "first_solve_ms": 82.3, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 3: {"case": "256x256x256 rank 4 A", "ms_an_iteration": 141.9948, "least": 141.6843, "most": 145.0331, "peak_mib": 250.0, "first_solve_ms": 149.3, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 3: {"case": "256x256x256 rank 4 A.H", "ms_an_iteration": 169.9175, "least": 169.3104, "most": 170.3312, "peak_mib": 250.0, "first_solve_ms": 174.0, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+main13 run 3: {"case": "256x256x256 rank 4 A.H A", "ms_an_iteration": 312.1189, "least": 311.6585, "most": 313.5008, "peak_mib": 282.0, "first_solve_ms": 316.6, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 3: {"case": "128x128 rank 1 A", "ms_an_iteration": 0.1523, "least": 0.1442, "most": 0.172, "peak_mib": 0.0, "first_solve_ms": 952.8, "took": "2d 8*[line1(2|0) line2(1|0) call(0|1)] / launches 8", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 3: {"case": "128x128 rank 1 A.H", "ms_an_iteration": 0.1607, "least": 0.1565, "most": 0.1946, "peak_mib": 1.6, "first_solve_ms": 3.1, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 3: {"case": "128x128 rank 1 A.H A", "ms_an_iteration": 0.0665, "least": 0.0646, "most": 0.0742, "peak_mib": 0.0, "first_solve_ms": 31.5, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 3: {"case": "128x128 rank 4 A", "ms_an_iteration": 0.396, "least": 0.3933, "most": 0.4196, "peak_mib": 0.0, "first_solve_ms": 5.0, "took": "2d 32*[line1(2|0) line2(1|0) call(0|2)] / launches 32", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 3: {"case": "128x128 rank 4 A.H", "ms_an_iteration": 0.4654, "least": 0.4562, "most": 0.5167, "peak_mib": 1.6, "first_solve_ms": 2.8, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 3: {"case": "128x128 rank 4 A.H A", "ms_an_iteration": 0.4063, "least": 0.4035, "most": 0.4223, "peak_mib": 0.5, "first_solve_ms": 32.6, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 3: {"case": "192x192 rank 1 A", "ms_an_iteration": 0.1723, "least": 0.1703, "most": 0.1947, "peak_mib": 0.0, "first_solve_ms": 4.1, "took": "2d 8*[line1(2|0) line2(1|0) call(0|1)] / launches 8", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 3: {"case": "192x192 rank 1 A.H", "ms_an_iteration": 0.1855, "least": 0.1817, "most": 0.2046, "peak_mib": 1.8, "first_solve_ms": 2.3, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 3: {"case": "192x192 rank 1 A.H A", "ms_an_iteration": 0.1324, "least": 0.1305, "most": 0.1415, "peak_mib": 0.0, "first_solve_ms": 5.5, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 3: {"case": "192x192 rank 4 A", "ms_an_iteration": 0.4652, "least": 0.4548, "most": 0.5135, "peak_mib": 1.8, "first_solve_ms": 25.5, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 3: {"case": "192x192 rank 4 A.H", "ms_an_iteration": 0.5097, "least": 0.5001, "most": 0.5646, "peak_mib": 1.8, "first_solve_ms": 2.6, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 3: {"case": "192x192 rank 4 A.H A", "ms_an_iteration": 0.7828, "least": 0.7752, "most": 0.8069, "peak_mib": 0.0, "first_solve_ms": 34.4, "took": null, "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 3: {"case": "256x256 rank 1 A", "ms_an_iteration": 0.2139, "least": 0.2121, "most": 0.232, "peak_mib": 0.0, "first_solve_ms": 4.1, "took": "2d 8*[line1(2|0) line2(1|0) call(0|1)] / launches 8", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 3: {"case": "256x256 rank 1 A.H", "ms_an_iteration": 0.2571, "least": 0.2544, "most": 0.3, "peak_mib": 1.6, "first_solve_ms": 2.5, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 3: {"case": "256x256 rank 1 A.H A", "ms_an_iteration": 0.1697, "least": 0.1678, "most": 0.1822, "peak_mib": 0.0, "first_solve_ms": 3.8, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 3: {"case": "256x256 rank 4 A", "ms_an_iteration": 0.5764, "least": 0.5728, "most": 0.5977, "peak_mib": 0.0, "first_solve_ms": 5.0, "took": "2d 32*[line1(2|0) line2(1|0) call(0|2)] / launches 32", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 3: {"case": "256x256 rank 4 A.H", "ms_an_iteration": 0.7393, "least": 0.7361, "most": 0.7707, "peak_mib": 1.7, "first_solve_ms": 2.7, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 3: {"case": "256x256 rank 4 A.H A", "ms_an_iteration": 1.4798, "least": 1.4738, "most": 1.484, "peak_mib": 0.0, "first_solve_ms": 11.1, "took": "2d 8*[4*line1(1|0) 4*line2 matrix= 4*line2 4*line1(0|1)] / images 4", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 3: {"case": "128x128x128 rank 1 A", "ms_an_iteration": 4.1802, "least": 4.164, "most": 4.1946, "peak_mib": 32.0, "first_solve_ms": 14.8, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 3: {"case": "128x128x128 rank 1 A.H", "ms_an_iteration": 5.6941, "least": 5.68, "most": 5.7216, "peak_mib": 0.0, "first_solve_ms": 11.7, "took": "3d 8*[call(1|0) line2 line1(1|0) line0(1|2)] / launches 2", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 3: {"case": "128x128x128 rank 1 A.H A", "ms_an_iteration": 10.014, "least": 9.9844, "most": 10.0519, "peak_mib": 36.0, "first_solve_ms": 19.9, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 3: {"case": "128x128x128 rank 4 A", "ms_an_iteration": 16.6289, "least": 16.489, "most": 16.665, "peak_mib": 32.0, "first_solve_ms": 26.5, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 3: {"case": "128x128x128 rank 4 A.H", "ms_an_iteration": 23.3619, "least": 23.2785, "most": 23.3915, "peak_mib": 32.0, "first_solve_ms": 32.2, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 3: {"case": "128x128x128 rank 4 A.H A", "ms_an_iteration": 39.998, "least": 39.8397, "most": 40.0755, "peak_mib": 36.0, "first_solve_ms": 52.1, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 3: {"case": "192x192x192 rank 1 A", "ms_an_iteration": 13.6996, "least": 13.4495, "most": 13.7184, "peak_mib": 106.0, "first_solve_ms": 22.9, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 3: {"case": "192x192x192 rank 1 A.H", "ms_an_iteration": 17.1025, "least": 17.0781, "most": 17.2397, "peak_mib": 106.0, "first_solve_ms": 24.2, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 3: {"case": "192x192x192 rank 1 A.H A", "ms_an_iteration": 30.8785, "least": 30.7281, "most": 30.9218, "peak_mib": 120.0, "first_solve_ms": 38.5, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 3: {"case": "192x192x192 rank 4 A", "ms_an_iteration": 55.362, "least": 55.1083, "most": 57.1973, "peak_mib": 106.0, "first_solve_ms": 65.2, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 3: {"case": "192x192x192 rank 4 A.H", "ms_an_iteration": 68.7622, "least": 68.4346, "most": 69.6154, "peak_mib": 106.0, "first_solve_ms": 75.8, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 3: {"case": "192x192x192 rank 4 A.H A", "ms_an_iteration": 124.2198, "least": 124.1141, "most": 125.4429, "peak_mib": 120.0, "first_solve_ms": 131.9, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 3: {"case": "256x256x256 rank 1 A", "ms_an_iteration": 35.0582, "least": 35.013, "most": 35.1672, "peak_mib": 250.0, "first_solve_ms": 45.5, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 3: {"case": "256x256x256 rank 1 A.H", "ms_an_iteration": 42.0173, "least": 41.9881, "most": 42.1978, "peak_mib": 250.0, "first_solve_ms": 48.2, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 3: {"case": "256x256x256 rank 1 A.H A", "ms_an_iteration": 77.4204, "least": 77.1439, "most": 78.5599, "peak_mib": 282.0, "first_solve_ms": 84.3, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 3: {"case": "256x256x256 rank 4 A", "ms_an_iteration": 141.6288, "least": 141.3934, "most": 144.342, "peak_mib": 250.0, "first_solve_ms": 150.9, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 3: {"case": "256x256x256 rank 4 A.H", "ms_an_iteration": 169.8207, "least": 169.1458, "most": 170.648, "peak_mib": 250.0, "first_solve_ms": 176.0, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+pr1043 run 3: {"case": "256x256x256 rank 4 A.H A", "ms_an_iteration": 311.9901, "least": 311.4343, "most": 312.8116, "peak_mib": 282.0, "first_solve_ms": 318.7, "took": "kernels", "clock_mhz_memory_mhz_celsius": "-"}
+== old against new, a part of every answer
+128x128 rank 1 A: 5.60e-07
+128x128 rank 1 A.H: 1.46e-08
+128x128 rank 1 A.H A: 0.00e+00, equal bytes
+128x128 rank 4 A: 5.67e-07
+128x128 rank 4 A.H: 5.79e-09
+128x128 rank 4 A.H A: 1.44e-07
+192x192 rank 1 A: 6.00e-07
+192x192 rank 1 A.H: 4.86e-08
+192x192 rank 1 A.H A: 0.00e+00, equal bytes
+192x192 rank 4 A: 0.00e+00, equal bytes
+192x192 rank 4 A.H: 4.41e-08
+192x192 rank 4 A.H A: 1.64e-07
+256x256 rank 1 A: 5.91e-07
+256x256 rank 1 A.H: 5.29e-08
+256x256 rank 1 A.H A: 1.48e-07
+256x256 rank 4 A: 5.95e-07
+256x256 rank 4 A.H: 5.56e-08
+256x256 rank 4 A.H A: 1.92e-07
+128x128x128 rank 1 A: 0.00e+00, equal bytes
+128x128x128 rank 1 A.H: 7.01e-07
+128x128x128 rank 1 A.H A: 3.53e-07
+128x128x128 rank 4 A: 0.00e+00, equal bytes
+128x128x128 rank 4 A.H: 5.05e-07
+128x128x128 rank 4 A.H A: 4.24e-07
+192x192x192 rank 1 A: 0.00e+00, equal bytes
+192x192x192 rank 1 A.H: 5.85e-07
+192x192x192 rank 1 A.H A: 4.13e-07
+192x192x192 rank 4 A: 0.00e+00, equal bytes
+192x192x192 rank 4 A.H: 5.80e-07
+192x192x192 rank 4 A.H A: 4.97e-07
+256x256x256 rank 1 A: 0.00e+00, equal bytes
+256x256x256 rank 1 A.H: 5.71e-07
+256x256x256 rank 1 A.H A: 3.98e-07
+256x256x256 rank 4 A: 0.00e+00, equal bytes
+256x256x256 rank 4 A.H: 5.65e-07
+256x256x256 rank 4 A.H A: 4.84e-07
+03:03:57
+== nufft_host: src/tests/test_nufft_on_host.py | exit 0, 12 s
+============================= 63 passed in 11.09s ==============================
+== composed: src/tests/test_composed.py | exit 0, 402 s
+SKIPPED [12] src/tests/test_composed.py:954: a processor keeps the samples apart
+SKIPPED [16] src/tests/test_composed.py:1002: a processor's solvers have loops of their own
+SKIPPED [1] src/tests/test_composed.py:1045: on a processor they are a line kernel
+SKIPPED [1] src/tests/test_composed.py:1083: a processor's solvers have loops of their own
+SKIPPED [1] src/tests/test_composed.py:2035: a processor has strips
+SKIPPED [1] src/tests/test_composed.py:2070: a processor has strips
+SKIPPED [5] src/tests/test_composed.py:2093: a processor has strips
+SKIPPED [1] src/tests/test_composed.py:2120: a processor has strips
+SKIPPED [1] src/tests/test_composed.py:2147: a processor has no launches
+SKIPPED [1] src/tests/test_composed.py:2170: a processor has no launches
+SKIPPED [1] src/tests/test_composed.py:2196: a processor keeps tables apart
+SKIPPED [4] src/tests/test_composed.py:2270: a processor has strips
+SKIPPED [1] src/tests/test_composed.py:2321: a processor has strips
+SKIPPED [2] src/tests/test_composed.py:2346: a processor has strips
+SKIPPED [2] src/tests/test_composed.py:2400: a processor has strips
+SKIPPED [2] src/tests/test_composed.py:2454: a processor has strips
+SKIPPED [3] src/tests/test_composed.py:1216: a card takes a pass after the other
+SKIPPED [1] src/tests/test_composed.py:1228: the processor joins transforms
+SKIPPED [3] src/tests/test_composed.py:1472: a card's threads one by one take minutes
+SKIPPED [16] src/tests/test_composed.py:1488: a card's threads one by one take minutes
+SKIPPED [4] src/tests/test_composed.py:1572: processor register widths
+================= 1242 passed, 79 skipped in 400.90s (0:06:40) =================
+03:10:51
+
+random_on_card.py:
+0 slices 12.2 s {'encoding': 5.9, 'solve': 0.2, 'gradient': 4.5, 'long': 1.6} 4846 by line kernels
+1 cine 6.1 s {'encoding': 6.0, 'solve': 0.1} 5642 by line kernels
+2 volume 27.6 s {'encoding': 23.4, 'solve': 3.9} 198 by line kernels
+pr1043/src/mrlang/_encodings.py:959: UserWarning: Converting a tensor with requires_grad=True to a scalar may lead to unexpected behavior.
+Consider using tensor.detach() first. (Triggered internally at /__w/pytorch/pytorch/torch/csrc/autograd/generated/python_variable_methods.cpp:820.)
+  if float((per_shot[:, 0] - whole).abs().max()) > _ON_GRID:
+3 stack 11.3 s {'encoding': 7.5, 'solve': 0.5, 'gradient': 3.3} 268 by line kernels
+4 lines 1.0 s {'encoding': 0.6, 'solve': 0.3} 0 by line kernels
+5 basis 3.1 s {'encoding': 1.8, 'solve': 1.3} 0 by line kernels
+6 cine 7.5 s {'encoding': 5.3, 'solve': 0.1, 'gradient': 1.2, 'long': 0.9} 4549 by line kernels
+7 radial 12.1 s {'encoding': 9.7, 'solve': 2.4} 239 by line kernels
+8 slices 3.5 s {'encoding': 3.3, 'solve': 0.1} 696 by line kernels
+9 wave 1.7 s {'encoding': 0.4, 'solve': 0.2, 'gradient': 1.1} 0 by line kernels
+10 lines 8.9 s {'encoding': 3.6, 'solve': 4.9} 628 by line kernels
+11 coefficients 1.5 s {'encoding': 1.3, 'solve': 0.2} 17 by line kernels
+12 shots 3.3 s {'encoding': 1.9, 'solve': 0.4, 'long': 1.0} 806 by line kernels
+13 stack 4.6 s {'encoding': 3.3, 'solve': 1.2} 64 by line kernels
+14 volume 1.0 s {'encoding': 0.6, 'solve': 0.4} 0 by line kernels
+15 flat 1.9 s {'encoding': 1.7, 'solve': 0.1} 81 by line kernels
+16 slices 2.5 s {'encoding': 1.6, 'solve': 0.7} 118 by line kernels
+17 cine 0.3 s {'encoding': 0.1, 'solve': 0.1} 0 by line kernels
+18 volume 2.7 s {'encoding': 1.1, 'solve': 0.4, 'gradient': 0.4, 'long': 0.8} 4528 by line kernels
+19 stack 5.5 s {'encoding': 4.1, 'solve': 1.4} 168 by line kernels
+20 lines 8.0 s {'encoding': 1.6, 'solve': 6.5} 391 by line kernels
+21 basis 1.6 s {'encoding': 1.4, 'solve': 0.2} 97 by line kernels
+22 cine 9.7 s {'encoding': 9.4, 'solve': 0.3} 1874 by line kernels
+23 radial 16.4 s {'encoding': 11.2, 'solve': 5.1} 1087 by line kernels
+24 slices 1.9 s {'encoding': 0.2, 'solve': 0.0, 'gradient': 0.4, 'long': 1.2} 806 by line kernels
+25 wave 3.5 s {'encoding': 3.4, 'solve': 0.1} 926 by line kernels
+26 lines 2.3 s {'encoding': 2.0, 'solve': 0.2} 16 by line kernels
+27 coefficients 0.8 s {'encoding': 0.7, 'solve': 0.1} 40 by line kernels
+28 shots 1.3 s {'encoding': 0.8, 'solve': 0.5} 0 by line kernels
+29 stack 1.9 s {'encoding': 1.4, 'solve': 0.5} 111 by line kernels
+30 volume 5.2 s {'encoding': 1.5, 'solve': 0.8, 'long': 2.6} 210 by line kernels
+31 flat 6.8 s {'encoding': 1.9, 'solve': 5.0} 691 by line kernels
+32 slices 1.1 s {'encoding': 0.6, 'solve': 0.4} 298 by line kernels
+33 cine 0.6 s {'encoding': 0.2, 'solve': 0.1, 'gradient': 0.3} 0 by line kernels
+34 volume 2.8 s {'encoding': 1.8, 'solve': 1.0} 555 by line kernels
+35 stack 1.2 s {'encoding': 0.9, 'solve': 0.3} 1508 by line kernels
+36 lines 3.1 s {'encoding': 0.7, 'solve': 0.2, 'gradient': 1.3, 'long': 1.0} 2222 by line kernels
+37 basis 6.8 s {'encoding': 6.2, 'solve': 0.6} 239 by line kernels
+38 cine 1.6 s {'encoding': 1.3, 'solve': 0.3} 1412 by line kernels
+39 radial 23.1 s {'encoding': 4.7, 'solve': 18.3} 323 by line kernels
+40 slices 0.9 s {'encoding': 0.7, 'solve': 0.2} 0 by line kernels
+41 wave 0.6 s {'encoding': 0.5, 'solve': 0.1} 820 by line kernels
+42 lines 3.9 s {'encoding': 2.3, 'solve': 0.3, 'long': 1.2} 469 by line kernels
+43 coefficients 4.0 s {'encoding': 2.1, 'solve': 1.9} 250 by line kernels
+44 shots 3.9 s {'encoding': 3.4, 'solve': 0.5} 43 by line kernels
+45 stack 8.9 s {'encoding': 6.3, 'solve': 2.6} 2547 by line kernels
+46 volume 1.0 s {'encoding': 0.9, 'solve': 0.1} 1270 by line kernels
+47 flat 2.4 s {'encoding': 2.2, 'solve': 0.1} 345 by line kernels
+48 slices 7.3 s {'encoding': 0.2, 'solve': 0.0, 'gradient': 0.5, 'long': 6.6} 4955 by line kernels
+49 cine 3.4 s {'encoding': 3.3, 'solve': 0.1} 2864 by line kernels
+50 volume 2.6 s {'encoding': 1.7, 'solve': 0.7} 42 by line kernels
+51 stack 1.3 s {'encoding': 0.4, 'solve': 0.1, 'gradient': 0.8} 816 by line kernels
+52 lines 1.8 s {'encoding': 1.2, 'solve': 0.6} 198 by line kernels
+53 basis 9.8 s {'encoding': 8.0, 'solve': 1.7} 497 by line kernels
+54 cine 5.9 s {'encoding': 0.1, 'solve': 0.2, 'gradient': 0.4, 'long': 5.2} 716 by line kernels (243 products to the plain kernel, 716 not: lengths [82, 262])
+55 radial 12.7 s {'encoding': 9.8, 'solve': 2.8} 142 by line kernels
+56 slices 5.3 s {'encoding': 0.0, 'solve': 5.3} 230 by line kernels
+57 wave 3.2 s {'encoding': 1.8, 'solve': 1.2} 282 by line kernels
+58 lines 1.4 s {'encoding': 1.0, 'solve': 0.4} 1204 by line kernels
+59 coefficients 1.6 s {'encoding': 1.3, 'solve': 0.3} 0 by line kernels
+60 shots 2.1 s {'encoding': 1.1, 'solve': 0.0, 'gradient': 0.5, 'long': 0.5} 486 by line kernels
+61 stack 3.5 s {'encoding': 2.5, 'solve': 1.0} 2 by line kernels
+62 volume 1.0 s {'encoding': 0.8, 'solve': 0.1} 1132 by line kernels
+63 flat 7.1 s {'encoding': 4.9, 'solve': 0.1, 'gradient': 2.1} 1919 by line kernels
+64 slices 0.8 s {'encoding': 0.6, 'solve': 0.2} 582 by line kernels
+65 cine 0.2 s {'encoding': 0.1, 'solve': 0.1} 0 by line kernels
+66 volume 1.1 s {'encoding': 0.1, 'solve': 0.4, 'long': 0.6} 0 by line kernels
+67 stack 11.8 s {'encoding': 8.5, 'solve': 3.2} 75 by line kernels (5 products to the plain kernel, 75 not: lengths [15])
+68 lines 0.6 s {'encoding': 0.1, 'solve': 0.4} 0 by line kernels
+69 basis 17.2 s {'encoding': 3.1, 'solve': 14.1} 60 by line kernels
+70 cine 1.0 s {'encoding': 0.4, 'solve': 0.6} 0 by line kernels (465 products to the plain kernel, 0 not: lengths [74])
+71 radial 19.3 s {'encoding': 12.9, 'solve': 6.4} 15 by line kernels
+615166 volume 7.5 s {'encoding': 6.3, 'solve': 0.9} 203 by line kernels
+615164 shots 3.1 s {'encoding': 1.2, 'solve': 1.9} 390 by line kernels
+700043 coefficients 2.8 s {'encoding': 2.7, 'solve': 0.1} 1 by line kernels (390 products to the plain kernel, 1 not: 17 coefficients)
+700652 with {'MRLANG_PLANES': '0'}:
+700652 shots 5.3 s {'encoding': 1.2, 'solve': 3.9} 0 by line kernels
+1034 MiB at most
+1 cases in 0.1 minutes, 0 failed: []
+3578 MiB at most
+76 cases in 6.3 minutes, 0 failed: []
