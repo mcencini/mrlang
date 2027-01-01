@@ -118,6 +118,9 @@ struct Program {
   void *context;
   int64_t count;
   Ends *ends; // null where its last kernel cannot
+  // The image is known to be real, and only the real part of a product counts, which
+  // nothing has taken yet: `cg` does.
+  int32_t is_real;
 };
 
 using mrlang_lines_call::Caller;
@@ -301,7 +304,7 @@ int64_t cg(V &v, const System &K, int64_t n, int started, double tol, int64_t it
   void *z = plain ? r : buffers[K.z];
   v.solving(plain);
   if (plain) {
-    v.start(r, p, started, n); // p = r;  rs = |r|^2;  size = rs unless started
+    v.start(r, p, started, n, K.normal->is_real); // p = r;  rs = |r|^2 = size unless started
   } else {
     if (apply(v, *K.inverse, CG_R, K.z))
       return -1;
@@ -336,7 +339,7 @@ int64_t cg(V &v, const System &K, int64_t n, int started, double tol, int64_t it
     }
     if (ends)
       ends->parts = nullptr; // asked for this product alone
-    v.reduce(r, q, n);       // a = rs / pq;  r -= a q;  rs' = |r|^2
+    v.reduce(r, q, n, K.normal->is_real); // a = rs / pq;  r -= a q;  rs' = |r|^2
     // After the step, as in BART: a warm start always moves at least once.
     const bool done = (tol > 0 || drop > 0) && (i + 1) % check == 0 &&
                       (drop > 0 ? v.fallen(tol, drop, plain, first) : v.converged(tol));
