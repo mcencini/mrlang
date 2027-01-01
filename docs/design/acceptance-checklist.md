@@ -127,7 +127,7 @@ Physical checks transfer to Claude once the relevant build is available.
 | #259 | Matched setup, convergence, time and host/device peak under both A40 budgets for automatic and locked choices. [CPU evidence](solver-workload.md) covers the host decision. |
 | #290 | [A40 baseline](https://github.com/mcencini/mrlang/issues/290#issuecomment-8258484879) needs the constrained replay with corrected counts (#961), true residuals, state and total peaks. Keep explicit solver locks. |
 | #151, #173, #254, #287, #294, #412 | Implementation and device gates in the matrix and parent decisions below. #590 separately needs AMD and Apple query, build and execution evidence on each backend. |
-| #257 | #993 fixes one invalidation and ownership path. Whole-program dependency tracking, targeted reuse and measured benefit after edits remain open. |
+| #257 | #993, #1071, #1086 and #1091 cover coordinate and Gram reuse. General dependency tracking and benefit across complete edited reconstructions remain open. |
 | #230 | Reusable sensitivity and full nonlinear fallback passed host controls (#1075). Statistical contracts across composed solves and device validation remain open. #881 needs volume variance peaks. |
 | #258 | Legal partitioning, communication and placement costs, equivalence and scaling on multiple devices. |
 | #283 | End-to-end training graph, memory scheduling and matched loss, gradient and optimizer-state evidence under budgets. |
@@ -267,6 +267,53 @@ Physical checks transfer to Claude once the relevant build is available.
   `python -I tools/check_precision_cuda.py --distribution` on complete
   release wheels, then add `--device`. Missing full FFT and NUFFT
   artifacts invalidate distribution evidence. The subset is insufficient.
+
+- [x] #1083 and #1092. The native list visits overlapping slabs in the
+  chosen order, including tangents and adjoints. Newton iterations can
+  call an opaque update and retain the differentiable tail. Two Lean
+  results establish unique prefix ownership and index bounds under the
+  [stated premises](step-layout.md). 30 integrated checks passed.
+  Rebuild the call extension and replay the split tests above and
+  `python -m pytest -q src/tests/test_random_solves.py` on device.
+  Arbitrary user callbacks remain Python boundaries.
+- [x] #1084, #1087 and #1090. Pin wide reductions and correct double
+  precision rescoring. 1,632 tie and near-unit checks, including a
+  rank-511 failure control. The budgeted workload now measures plain
+  and replayed gradients separately. At 8 MiB on the host the BF16
+  subspace residual was 1.28e-7 and Hessian drift 4.71e-5. Require
+  the device comparison below before promoting any format.
+- [x] #1085 and #1088. Repeat the portable commands above with
+  `--normal` on both backends. 527 entries, 128 threads, 20 checks
+  and 14 subtests offline. Verify both compiled artifact replay and
+  cold and warm execution. Neither target has full solver coverage.
+- [x] #1086 and #1091. Reusing the Gram on a map edit reduced host
+  median from 32.93 to 15.77 ms on 17 frames of 96², rank six and
+  two coils. 516,096 bytes retained at 64 MiB were refused at 2 MiB
+  with identical output. Recheck basis misses separately on device,
+  including setup and peak. No claim of faster cold execution.
+- [x] #1089. Grouped and pair-stored diagonals passed 120 CPU and 120
+  emulation cases with nine assembled SM86 images. Apply the same
+  [real-filter](real-filters.md) device comparison as for #1077.
+- [x] #1093 and #1096. Grouped sensitivity probes and two to eight
+  reduction lanes passed 111 host and emulation checks, 66 ABI and
+  651,844 numerical comparisons. SM86 reports 32 registers, no spills
+  and 128 bytes of stack. Repeat the #230 device checks above, including
+  the actual peak of the grouped reduction.
+- [x] #1094. Required narrow cuts survived the host JIT path. All 31
+  memory cases passed with JIT both off and on using matching libraries.
+- [x] #1095, #1097–99 and #1101. Fixed FP32 allocation, operand lengths,
+  stream borrowing and invalidation of device copies. 76 network checks,
+  74 map checks, 41 voxel and solver checks, 228 simulation tests and
+  205 cache checks in overlapping suites. Follow [denoiser checks](denoisers.md)
+  and run `python -m pytest -q -rs src/tests/test_{voxel_abi,between,pulse,pools,epg_profile,rigid,composed}.py`.
+  Include temporary image bindings and nested partial plans. Require
+  reference agreement under allocator reuse on separate streams.
+  The caller orders producers. Writes bypassing version counters
+  cannot be detected by the cache.
+- [x] #1100. 30 checks plus offline CUDA 12.6 assembly and packaging.
+  Run the [launch audit](schedule-audit.md) with `--calibrate` on each
+  target and verify invalidation across devices, modes and processes.
+  Static limits alone cannot establish sustained throughput.
 
 For **173.04 and 173.05**, run the numerical replay below as well as the
 device probe and pytest cases. The new runner passed both CPU controls

@@ -1119,3 +1119,22 @@ def test_pose_tables_ignore_default_device(device, kind):
     with torch.device("meta"):
         actual = run()
     torch.testing.assert_close(actual, expected)
+
+
+@pytest.mark.parametrize("default", [torch.float16, torch.float64])
+def test_pose_column_storage_matches_complex_image(device, default):
+    cols = _rigid._Columns(True)
+    rows = cplx(3, 7, seed=12).to(device)
+
+    def column(i, into):
+        into.copy_(rows[i])
+        return torch.eye(3, dtype=torch.float64, device="cpu")[i]
+
+    before = torch.get_default_dtype()
+    try:
+        torch.set_default_dtype(default)
+        cols.make(3, 7, device, column)
+    finally:
+        torch.set_default_dtype(before)
+    assert cols.poses.dtype == cols.image.dtype == torch.float32
+    torch.testing.assert_close(cols.image, torch.view_as_real(rows).flatten(1))

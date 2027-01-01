@@ -35,6 +35,7 @@ _ATTRIBUTES = {
     "registers_per_sm": 82,
     "shared_optin": 97,
     "blocks_per_sm": 106,
+    "reserved_per_block": 111,
 }
 _PROPERTIES = {
     "processors": "multi_processor_count",

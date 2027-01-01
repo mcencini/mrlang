@@ -259,6 +259,7 @@ def _written(A: LinearOperator, x: torch.Tensor, out: torch.Tensor) -> bool:
     run = _product_kernel(text, x.device.type)
     if run is None:
         return False
+    _composed._retain((x, *weights, out))
     args = []
     for t in (x, *weights, out):
         args += _placed(t.data_ptr(), t.shape, t.stride())
@@ -418,6 +419,8 @@ def _turned(
     args = [*volume, *weights, *other] if back else [*other, *weights, *volume]
     args = [ctypes.c_int64(v) for v in args]
     adds = _runtime.adding(device, spend=True) if back and images else nullcontext()
+    if work[0].is_cuda:
+        _composed._retain((*work, *ends, numbers, by, phase, row))
     with adds:
         return bool(run(*args, instead=False))
 
@@ -498,9 +501,12 @@ def _by_passes(
     there = (work, images or work) if back else (images or work, work)
     with alone:
         passes.given(rows, given)
-        if not passes.between(*there, work, by if what == GRADIENT else None):
-            return False
-        passes._apply_native(work[0], work[0], add=back and bool(ends))
+        try:
+            if not passes.between(*there, work, by if what == GRADIENT else None):
+                return False
+            passes._apply_native(work[0], work[0], add=back and bool(ends))
+        finally:
+            passes.between(None, None, ())
     return True
 
 
@@ -1455,7 +1461,7 @@ class _Posed(torch.autograd.Function):
     def jvp(ctx, dx, dlive, _):
         op, (x,) = ctx.op, ctx.saved_tensors
         given = [None if t is None else t.resolve_conj().contiguous() for t in (x, dx)]
-        zero = torch.zeros(len(op.shots), 5, 3)
+        zero = torch.zeros_like(op._passes)
         return op._along_poses(*given, zero if dlive is None else dlive)
 
 
@@ -1887,7 +1893,9 @@ class _Columns:
         """``column(i, into)`` adds the volume of number ``i`` to ``into`` and
         returns its row of the small matrix."""
         if self.image is None:
-            self.image = torch.empty(count, 2 * size, device=device)
+            self.image = torch.empty(
+                count, 2 * size, device=device, dtype=torch.float32
+            )
         self.image.zero_()
         rows = [
             column(i, torch.view_as_complex(self.image[i].view(-1, 2))).cpu()
@@ -1997,15 +2005,18 @@ class _TurnedNormal(LinearOperator):
         scan, (traj, weights) = self.scan, (constant(v) for v in self._live)
         grid, device = scan.grid, x.device
         nz, ny, nx = grid
-        total = torch.zeros([2 * n for n in grid], device=device)
+        total = torch.zeros([2 * n for n in grid], device=device, dtype=torch.float32)
         # exp(-i pi r / n): half a step of an axis.
         half = [
-            torch.polar(torch.ones(n, device=device), -math.pi / n * _count(n, device))
+            torch.polar(
+                torch.ones(n, device=device, dtype=torch.float32),
+                -math.pi / n * _count(n, device),
+            )
             for n in grid
         ]
         moved = torch.empty((2, *grid), dtype=torch.complex64, device=device)
         one, other = torch.empty((2, *grid), dtype=torch.complex64, device=device)
-        part = torch.empty(grid, device=device)
+        part = torch.empty(grid, device=device, dtype=torch.float32)
         for shift in itertools.product((0, 1), repeat=3):
             # On the image and not on every coil's.
             for v, into in zip((x, g), moved, strict=True):
@@ -2190,7 +2201,7 @@ class _SampledJacobian(LinearOperator):
             rates = self._rates(x[size:].real.to(torch.float64).reshape(-1, 6))
         if self.adjoint or self.normal:
             into = out[:size].reshape(self.image.shape)
-            sums = torch.zeros((4, *F.samples), device=device)
+            sums = torch.zeros((4, *F.samples), device=device, dtype=torch.float32)
         for c in range(self.scan.maps.shape[0]):
             sens = self.scan._map(c)
             seen = self._seen(c, sens)
