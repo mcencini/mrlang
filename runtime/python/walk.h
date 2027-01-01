@@ -74,9 +74,10 @@ struct Walk {
   /// Everything the driver may wait in, without the interpreter's lock.
   template <class F> static bool freely(F f) {
     int code;
-    Py_BEGIN_ALLOW_THREADS;
-    code = f();
-    Py_END_ALLOW_THREADS;
+    {
+      Unlocked unlocked;
+      code = f();
+    }
     return good(code);
   }
   bool note(Driver::Event &e, Driver::Stream on) {

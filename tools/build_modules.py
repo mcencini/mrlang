@@ -85,10 +85,12 @@ EXACT = ("design", "trains", "call")
 # train.  3 MB more in the wheel.
 READY = ["-gencode", "arch=compute_60,code=sm_80"]
 FLAGS = ["-O3", "-std=c++17", "-fPIC", "-fvisibility=hidden"]
+# Independent static unwinders abort if a kernel throws through the call module.
+# Keep C++ symbols private but share the manylinux exception unwinder.
 LINK = [
     "-shared",
     "-static-libstdc++",
-    "-static-libgcc",
+    "-shared-libgcc",
     "-Wl,--exclude-libs,ALL",
     "-Wl,-z,undefs",
     f"-Wl,--version-script={ROOT / 'tools' / 'own.map'}",
