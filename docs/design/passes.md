@@ -467,6 +467,11 @@ parts (`kernels`):
   along an axis that nothing looks along, for whatever product it is. `Few.at` packs the weights of
   those places, which are read from there in every step. The passes wait for the next solve, the
   packed weights do not. Plain Cartesian products go this way too, without a trial (`by_rules`).
+  Maps that are made from k-space kernels are made in full for those places, once for all steps,
+  where a memory budget leaves room for them beside the solver's vectors, and in every step
+  otherwise. 16 coils, 24 x 24 x 24 samples each, 128 x 128 x 128, 10 steps of conjugate gradients
+  on 1, 2 and 4 threads of a cloud processor: 2.06, 1.04 and 0.54 s with 27, 37 and 57 MiB beside the
+  images (`Flat.kernels`, the way before: 2.04, 1.04 and 0.54 s, 28, 40 and 63 MiB).
 
 `_composed.told(op, device)` tells the candidates, what is known of each, the times, what was
 taken and why. `_composed.force(op, device, name)` takes one by hand; wisdom is neither asked

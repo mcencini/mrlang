@@ -63,7 +63,8 @@ class Separate:
         #: Whether an operator of ``one`` has weights of its own, in a copy.
         self.copies = False
         #: Makes one operator for so many items that serves them all in turn, by its
-        #: ``at(first)``, where ``one`` does not (``by_passes``).
+        #: ``at(first)``, where ``one`` does not (``by_passes``).  ``few(size, most)``:
+        #: for its maps alone it may take so many bytes.
         self.few: Callable | None = None
 
     def apart(self, rest: tuple[int, ...]) -> None:
@@ -132,7 +133,9 @@ def by_passes(
         at = _composed.few(passes, axis, 1, device).axis
         found = Separate(view.movedim(axis, 0), None, at, view.dim())
         found.whole, found.axes = True, (axis,)
-        found.few = lambda size, axis=axis: _composed.few(passes, axis, size, device)
+        found.few = lambda size, most, axis=axis: _composed.few(
+            passes, axis, size, device, most
+        )
         return found
     return None
 
@@ -527,7 +530,12 @@ class Items:
         flat = _lying(found, size)
         self.flat = types.SimpleNamespace(**flat, fill=lambda *_: None)
         #: One operator for all parts, told which they are.
-        self.few = found.few and found.few(size)
+        # What a budget leaves beside the solver's vectors is for maps that are made.
+        budget = _stream.given_budget()
+        most = 2**62
+        if budget is not None:
+            most = max(0, budget - int(8 * held * size * math.prod(inner)))
+        self.few = found.few and found.few(size, most if applications > 1 else 0)
 
     def vectors(self) -> list[torch.Tensor]:
         """The vectors of a linear solve, the same for all: x and r, and p and q

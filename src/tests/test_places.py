@@ -9,7 +9,16 @@ import math
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _choices, _coils, _counts, _lattice, _layout, _linop, _places
+from mrlang import (
+    _choices,
+    _coils,
+    _composed,
+    _counts,
+    _lattice,
+    _layout,
+    _linop,
+    _places,
+)
 from mrlang._call import extension
 from test_algebra import cplx, rel
 
@@ -264,7 +273,9 @@ def test_maps_kept_as_kernels(monkeypatch, axis, rank, wide):
         given["basis"] = torch.linalg.qr(torch.randn(5, 3, generator=g))[0].T
         given["mask"] = _linop.as_given(E._factors()[0])
     monkeypatch.setenv("MRLANG_PLACES", "4")
-    monkeypatch.setattr(_coils._Bank, "make", None)  # the whole bank never exists
+    # The whole bank never exists, but where it is as small as what a core keeps.
+    monkeypatch.setattr(_composed, "WHOLE_MAPS", 0)
+    monkeypatch.setattr(_coils._Bank, "make", None)
     x = mr.cg(mr.Sense(C, **given).N, b, lam=0.1, iters=8)
     _close(mr.cg(mr.Sense(full, **given).N, b, lam=0.1, iters=8), x, 2e-6)
 

@@ -59,7 +59,9 @@ def test_a_few_places_alone_are_the_product_there(seed, kernels, monkeypatch):
         pytest.skip(passes)
     count = op.ishape[axis]
     size = int(torch.randint(1, count + 1, (1,), generator=g))
-    few = _composed.few(passes, axis, size, CPU)
+    # Maps from kernels are made once for all runs on the same places, or in each.
+    most = int(torch.randint(0, 2, (1,), generator=g)) << 40
+    few = _composed.few(passes, axis, size, CPU, most)
     assert few is not None
     want = passes._apply_native(x)
     for first in {0, (count - size) // 2, count - size}:
@@ -285,3 +287,38 @@ def test_the_passes_of_a_few_places_wait_for_the_next_solve():
     assert again._passes.at == at
     with pytest.raises(RuntimeError, match="did not run"):
         again._apply_native(torch.zeros(again.ishape, dtype=torch.complex64))
+
+
+def _from_kernels():
+    g = torch.Generator().manual_seed(8)
+    shape = 64, 96, 80
+    C = mr.CoilKernels(_complex((4, 9, 9, 9), g), shape)
+    F = FFT(C.oshape, axes=(-3, -2, -1))
+    A = (
+        mr.Sampling((torch.rand(1, 96, 80, generator=g) < 0.5).float(), F.oshape)
+        @ F
+        @ C
+    )
+    return A, _complex(shape, g)
+
+
+@pytest.mark.parametrize("budget", [None, 3 * 2**19])
+def test_a_solve_makes_its_maps_once_where_they_fit(budget, monkeypatch):
+    """Otherwise every iteration makes them, and holds a few numbers meanwhile."""
+    monkeypatch.setattr(_composed, "WHOLE_MAPS", 0)
+    monkeypatch.setenv("MRLANG_PLACES", "4")
+    A, x = _from_kernels()
+    asked, few = [], _composed.few
+
+    def told(passes, axis, size, device, most=0):
+        asked.append((size, most))
+        return few(passes, axis, size, device, most)
+
+    want = mr.cg(A.N, x, iters=6, lam=0.5)
+    monkeypatch.setattr(_composed, "few", told)
+    with mr.memory(budget=budget):
+        got = mr.cg(A.N, x, iters=6, lam=0.5)
+    assert _rel(got, want) < 1e-5
+    size, most = asked[-1]
+    full = 8 * 4 * size * 96 * 80
+    assert most >= full if budget is None else 0 <= most < full

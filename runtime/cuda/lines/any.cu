@@ -10,6 +10,7 @@
 #include <map>
 #include <memory>
 #include <new>
+#include <numeric>
 #include <optional>
 
 using namespace mrlang_lines;
@@ -5942,6 +5943,34 @@ extern "C" void mrlang_lines_any_given(void* any, const double* numbers, int64_t
 	a.spends = 0 != spends;
 }
 
+#ifdef MRLANG_LINES_LIBRARY
+/* The weights of so many places, made in full from the numbers of each. */
+static void make_whole(const compose::Cut::Move& m, int64_t first, int64_t places, char* to)
+{
+	const int64_t images = m.images(), rows = m.rows() / images;
+	const uint64_t all = ++Expanding::runs();
+
+	over_threads((size_t)(places * images), [&](size_t begin, size_t end) {
+
+		Array<cplx> numbers((size_t)m.bytes() / sizeof(cplx));
+
+		Expanding::within() = all;
+
+		for (int64_t at = (int64_t)begin; at < (int64_t)end; at++) {
+
+			const int64_t image = at % images;
+			char* const own = (char*)numbers.data();
+
+			m.pack(first + at / images, 1, own, image * rows, (image + 1) * rows);
+			Expanding::alone() = ++Expanding::runs();
+			Expanding::mine().whole(Boxed{ own + image * (m.bytes() / images), m.rest, m.n }, (cplx*)(to + at * m.image()));
+		}
+
+		Expanding::alone() = 0;
+	});
+}
+#endif
+
 /* From now on the passes of `mrlang_lines_any_few` are those of the places from `first` on. */
 extern "C" int mrlang_lines_any_at(void* any, int64_t first)
 {
@@ -5964,11 +5993,17 @@ extern "C" int mrlang_lines_any_at(void* any, int64_t first)
 		const int64_t places = (0 != m.step) ? a.places : 1;
 		const bool there = (0 == m.step) && !a.packs[k].empty();
 
-		a.packs[k].resize((size_t)(places * m.bytes()));
+		a.packs[k].resize((size_t)(places * m.images() * m.image()));
 		a.given[k] = a.packs[k].data();
 
 		if (there)
 			continue;
+
+		if (m.whole()) {
+
+			make_whole(m, first, places, a.packs[k].data());
+			continue;
+		}
 
 		over_threads((size_t)m.rows(), [&](size_t begin, size_t end) {
 
@@ -5984,11 +6019,23 @@ extern "C" int mrlang_lines_any_at(void* any, int64_t first)
  * to another (runtime/common/cut.h), or null: `why` there are none.  `mrlang_lines_any_at` says
  * which; on a card they are the first ones until then.  A card runs them together, on an image whose axes lie as they
  * did, and reads the weights where they are.  A processor has the places in front, and runs one
- * after the other (`mrlang_lines_any_row`), whose weights stay in its cache. */
-extern "C" void* mrlang_lines_any_few(const void* any, int64_t axis, int64_t size, int64_t* found, const char** why)
+ * after the other (`mrlang_lines_any_row`), whose weights stay in its cache.  Those that are made
+ * it makes once for all runs on the same places, where they take no more than `most` bytes. */
+extern "C" void* mrlang_lines_any_few(const void* any, int64_t axis, int64_t size, int64_t most, int64_t* found, const char** why)
 {
 #ifdef MRLANG_LINES_LIBRARY
-	const compose::Cut c = compose::cut(static_cast<const Any*>(any)->factors, axis, 1, nullptr, nullptr, true);
+	const auto places = [&](bool whole) { return compose::cut(static_cast<const Any*>(any)->factors, axis, 1, nullptr, nullptr, true, whole); };
+	const auto bytes = [&](const compose::Cut& all) {
+
+		return std::accumulate(all.moves.begin(), all.moves.end(), (int64_t)0, [&](int64_t sum, const compose::Cut::Move& m) {
+
+			return sum + (m.whole() ? size * m.images() * m.image() : 0);
+		});
+	};
+	compose::Cut c = places(0 < most);
+
+	if (bytes(c) > most)
+		c = places(false);
 #else
 	const compose::Cut c = compose::cut(static_cast<const Any*>(any)->factors, axis, size);
 #endif
