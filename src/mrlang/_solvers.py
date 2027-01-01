@@ -1052,7 +1052,7 @@ def fista(
     times, parts = iters * count + (0 if step is not None else EIG_ITERS), None
     if monitor is None:
         iteration = None
-        if not tol and one.device.type == "cpu":
+        if not tol and one.device.type in ("cpu", "cuda"):
             iteration = functools.partial(
                 _loops.place_gradient, prior, start is not None, pqr
             )

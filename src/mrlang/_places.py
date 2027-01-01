@@ -215,10 +215,10 @@ def plan(
     if (
         iteration is not None
         and type(flat) in (_layout.Flat, _layout.Several)
-        and device.type == "cpu"
+        and device.type in ("cpu", "cuda")
     ):
         placed = iteration(flat, size, priors)
-    few = Places(flat, priors, b, device, size, real, weight, placed=placed)
+    few = Places(flat, priors, b, device, size, real, weight, placed)
     few.held = vectors
     few.terms = [Gradient(few.like.shape, g.axes, g.scales) for g in terms]
     return few
@@ -333,7 +333,7 @@ class Places(_Solve):
     at hand."""
 
     def __init__(
-        self, flat, priors, b, device, size: int, real=None, weight=None, *, placed=None
+        self, flat, priors, b, device, size: int, real=None, weight=None, placed=None
     ) -> None:
         self.flat, self.priors, self.b, self.device = flat, priors, b, device
         self.size, self.count = size, flat.image[0]

@@ -13,6 +13,13 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+@pytest.fixture(params=["cpu", "cuda"])
+def layout_device(request):
+    if request.param == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA execution requires a device")
+    return request.param
+
+
 def gradient(shape, *, masks=(0, 0), checked=0, room=()):
     return _loops._gradient(shape, room, checked, True, (1, 1, 4), 0, masks)
 
@@ -91,10 +98,11 @@ def test_solve_inside_step_stays_whole():
 @pytest.mark.parametrize("kind", ["cg", "fista", "pogm"])
 @pytest.mark.parametrize("axis,rank", [(0, 0), (2, 0), (1, 2), (2, 2)])
 @pytest.mark.parametrize("started", [True, False])
-def test_native_solver_carries(monkeypatch, kind, axis, rank, started):
+def test_native_solver_carries(monkeypatch, kind, axis, rank, started, layout_device):
     """Nonleading and uneven cuts, grouped prior, and stacked right sides."""
     monkeypatch.setenv("MRLANG_HALVES", "0")
     E, rhs, *_ = _problem(rank, axis, (7, 8, 11))
+    rhs = rhs.to(layout_device)
     b = torch.stack([rhs, 0.4 * rhs]).transpose(-2, -1).contiguous().transpose(-2, -1)
     start = 0.13 * b if started else None
     original = b.clone()
@@ -140,16 +148,25 @@ def test_native_solver_carries(monkeypatch, kind, axis, rank, started):
         assert residual.norm() <= 1.1e-5 * b.norm()
 
 
-def test_multishot_layout_and_stopping_guard(monkeypatch):
+@pytest.mark.parametrize("shape", [(8, 10, 12), (7, 9, 11)])
+def test_multishot_layout_and_stopping_guard(monkeypatch, shape):
     """The sum shares the same spatial layout even when every shot has its own phase."""
     g = torch.Generator().manual_seed(151)
-    shape = (7, 9, 11)
     maps = torch.randn(3, *shape, generator=g, dtype=torch.complex64)
     phases = torch.polar(torch.ones(2, *shape), 6 * torch.rand(2, *shape, generator=g))
     masks = (torch.rand(2, *shape[:2], 1, generator=g) < 0.6).float()
+
+    def encode(mask):
+        if not shape[-1] % 2:
+            return mr.Sense(maps, mask=mask)
+        # Odd centered transforms include modulations along every transformed
+        # axis. Here make the independent spatial axis explicit.
+        coil = mr.Coils(maps, shape)
+        fft = mr.FFT(coil.oshape, axes=(1, 2))
+        return mr.Sampling(mask, coil.oshape) @ fft @ coil
+
     shots = [
-        mr.Sense(maps, mask=k) @ mr.Diagonal(p, shape)
-        for k, p in zip(masks, phases, strict=True)
+        encode(k) @ mr.Diagonal(p, shape) for k, p in zip(masks, phases, strict=True)
     ]
     n = mr.stack(shots).N
     b = torch.randn(*shape, generator=g, dtype=torch.complex64)
@@ -157,7 +174,7 @@ def test_multishot_layout_and_stopping_guard(monkeypatch):
     pack = _native.parts_of
 
     def observe(places, *args):
-        seen.append(places.placed is not None)
+        seen.append(getattr(places, "placed", None) is not None)
         return pack(places, *args)
 
     monkeypatch.setattr(_native, "parts_of", observe)
@@ -228,10 +245,11 @@ def test_frames_and_inner_places(monkeypatch, kind, case, width):
 
 @pytest.mark.parametrize("kind", ["l1", "joint", "l2", "nonnegative", "two"])
 @pytest.mark.parametrize("started", [True, False])
-def test_admm_local_residuals(monkeypatch, kind, started):
+def test_admm_local_residuals(monkeypatch, kind, started, layout_device):
     monkeypatch.setenv("MRLANG_HALVES", "0")
     monkeypatch.setenv("MRLANG_PLACES", "3")
     a, b, *_ = _problem(2, 2, (7, 8, 11))
+    b = b.to(layout_device)
     p = {
         "l1": mr.priors.L1(0.01),
         "joint": mr.priors.L1(0.02, joint_axes=(0,)),
@@ -243,7 +261,7 @@ def test_admm_local_residuals(monkeypatch, kind, started):
     pack = _native.parts_of
 
     def observe(places, *args):
-        seen.append(places.placed is not None)
+        seen.append(getattr(places, "placed", None) is not None)
         return pack(places, *args)
 
     monkeypatch.setattr(_native, "parts_of", observe)
@@ -339,15 +357,16 @@ def test_native_frame_compression(monkeypatch):
 @pytest.mark.parametrize("kind", ["tv", "tv+identity", "wavelet", "sparse", "low-rank"])
 @pytest.mark.parametrize("axis", [0, 2])
 @pytest.mark.parametrize("precision", [0, 1])
-def test_local_fields_and_scratch(monkeypatch, kind, axis, precision):
+def test_local_fields_and_scratch(monkeypatch, kind, axis, precision, layout_device):
     monkeypatch.setenv("MRLANG_HALVES", str(precision))
     monkeypatch.setenv("MRLANG_PLACES", "3")
     e, b, axes, _ = _problem(2, axis, (7, 8, 11))
+    b = b.to(layout_device)
     seen = []
     pack = _native.parts_of
 
     def observe(places, *args):
-        seen.append(places.placed is not None)
+        seen.append(getattr(places, "placed", None) is not None)
         return pack(places, *args)
 
     monkeypatch.setattr(_native, "parts_of", observe)
@@ -416,3 +435,30 @@ def test_wrong_shape_cannot_be_a_field():
     before = step.key()
     assert step.by_parts((2, 0, 1), 3, (), 0, True) is None
     assert step.key() == before
+
+
+@pytest.mark.parametrize(
+    "shape,order", [((5, 3, 7), (2, 1, 0)), ((3, 5, 2, 7), (1, 3, 0, 2))]
+)
+def test_device_list_before_pairing(shape, order):
+    # The host can compile both devices' solve lists, including assignment
+    # of card-only paired storage, without an allocator or a CUDA context.
+    def local(s, card):
+        step = _call.extension().Step()
+        b = step.array(s)
+        step.system(0, 1, (), 0.0, 0.0, 6, False)
+        step.mixes(0, 0)
+        x = step.add(_loops.SOLVE, ((1.0, -1, b),), 0, (1.0, 0), 0, s, False)
+        step.finish((x,), (), -1, card)
+        return step
+
+    for size in (1, 2, shape[order[0]]):
+        host, card = local(shape, False), local(shape, True)
+        tile = card.by_places(order, size)
+        assert tile is not None and tile == host.by_places(order, size)
+        reference = local(tile[0], True)
+        assert card.key() == reference.key()
+        for step in (card, reference):
+            run = step.forward(None, (True,), (True,))
+            run.linear_solve(0.1, 1, False, False)
+            run.begin(0.0)

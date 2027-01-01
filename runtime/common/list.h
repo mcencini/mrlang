@@ -1808,7 +1808,8 @@ public:
 
   Tile by_places(const std::vector<int> &order, int64_t size, Shape strides = {},
                  int at = 0, bool local_solve = false) {
-    if (shapes.empty() || outputs.empty() || card || measured || count || !kept.empty())
+    // Card-specific pairing runs later in Compiled, on the local shapes.
+    if (shapes.empty() || outputs.empty() || measured || count || !kept.empty())
       return {};
     const Shape &whole = shapes.front();
     const int rank = int(order.size());

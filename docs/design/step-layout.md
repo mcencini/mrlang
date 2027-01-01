@@ -1,6 +1,6 @@
 # Applying a layout to a solver step (#151, part 2.1)
 
-The CPU pass starts from the original image, after `finish` has recorded
+The native pass starts from the original image, after `finish` has recorded
 dependencies and before `forward` or `repeated` assigns storage. A normal
 can couple all axes except the place that the existing product analysis
 certified independent. A prior declares its own dependencies. The pass
@@ -23,9 +23,15 @@ A frame axis drops out for a batch of one, otherwise returning to its
 operator's axis. For a spatial cut within a frame the inner solver gets
 the layout pass and the outer loop uses the native compressed frame
 descriptors. Full-volume permutations leave all dependencies intact,
-including a grouped prior that looks across the leading axis.
+including a grouped prior that looks across the leading axis. For TV,
+the gradient direction axis stays in front of the transformed image.
+Wavelet, local sparse and low-rank handles declare their local scratch
+before assignment. A rejected ADMM layout rebuilds the list in local
+coordinates. An odd centered Fourier factor can introduce phases that
+prevent proving independence. Explicit transforms of only the remaining
+axes still allow this pass.
 
-CPU width and order rules are in `arrange.h`. Python still discovers
+Width and order rules are in `arrange.h`. Python still discovers
 candidate products, binds reordered priors, copies or lends whole arrays
 and arranges nested runners. A measured iteration, an unsafe split,
 an unrecognized prior, a saved differentiation tape or a missing
@@ -86,3 +92,36 @@ working builds of each path, before broadening coverage.
 Concurrent builds shared the CPU quota. Wall times varied widely and
 FISTA cost more CPU in both paired runs. These results do not establish
 the no-regression criterion.
+
+
+## Device validation for #151
+
+Both backends use the same host-side frame compression and solver list
+transformation. A non-dense frame view is ineligible. The CUDA paired
+storage pass runs after the permutation. The host can compile both
+descriptors and check local list identity without a CUDA context.
+Actual device carries, pairing, residuals, peak allocator use and
+throughput require the target. Use an installed package with matching
+native bindings, CUDA line kernels and solver libraries.
+
+```sh
+export MRLANG_JIT=0 MRLANG_WISDOM=0
+python -c 'import torch; assert torch.cuda.is_available()'
+python -m pytest -q -rs src/tests/test_step_layout.py
+python -m bench.step_layout --device cuda --cases 300
+python -m bench.step_layout --device cuda --admm --cases 100
+for kind in cg fista pogm admm; do
+  for flag in --legacy ''; do python -m bench.step_layout --device cuda --time "$kind" $flag; done
+done
+python -m bench.step_layout --device cuda --paired
+python -m bench.step_layout --device cuda --paired --admm
+```
+
+Require entry to the native layout pass on the prescribed solves and
+bitwise agreement with the previous split solver for the same backend
+and storage. Compare to the independent host reference at relative
+residual below 1.1e-5 for CG and relative solution error below 4e-6 for
+the finite iterations. Report cold and warm synchronized wall time,
+paired medians, allocated and reserved peaks and RSS in separate arms.
+The transformation preserves the selected width and solver budget.
+No new performance or hardware acceptance threshold is implied.

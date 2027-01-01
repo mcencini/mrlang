@@ -359,7 +359,9 @@ def _simple(prior):
 
 def ordered(order, b, priors):
     """The original domain when the solver only changes the axis order."""
-    if b.device.type != "cpu" or not hasattr(_call.extension().Step, "by_parts"):
+    if b.device.type not in ("cpu", "cuda") or not hasattr(
+        _call.extension().Step, "by_parts"
+    ):
         return None
     if not all(map(_simple, priors)):
         return None
@@ -373,7 +375,9 @@ def partition(parts):
     """The innermost partition that will run this list, after _each selected it."""
     from . import _items, _layout
 
-    if parts.device.type != "cpu" or not hasattr(_call.extension().Step, "by_parts"):
+    if parts.device.type not in ("cpu", "cuda") or not hasattr(
+        _call.extension().Step, "by_parts"
+    ):
         return None, None
     if isinstance(parts, _items.Items):
         parts = parts.places or parts

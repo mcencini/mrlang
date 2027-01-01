@@ -588,7 +588,6 @@ class Items:
         applications: int,
         held=4,
         terms=(),
-        *,
         flat=None,
     ) -> None:
         from ._places import replay
@@ -841,9 +840,7 @@ def _planned(
         for g in terms
         for axes in ([kept.index(a) for a in g.axes],)
     ]
-    return Items(
-        found, priors, b, device, size, applications, vectors, terms, flat=flat
-    )
+    return Items(found, priors, b, device, size, applications, vectors, terms, flat)
 
 
 class Turns:
