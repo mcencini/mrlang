@@ -268,7 +268,7 @@ class Pool:
         return result
 
 
-PLACES = -1
+PLACES = -1  # runtime/solvers.h, also used by composed line arguments
 
 
 def _scattered(step, held: list) -> tuple[list[int], int] | None:
@@ -307,7 +307,7 @@ def _gather(step) -> Gather:
     raise AssertionError("no scattered weight")
 
 
-def _moves(step, words: list[int], slot: int) -> list[int] | None:
+def _moves(step, words: list[int], slot: int, entry: int) -> list[int] | None:
     """What one place more along the first axis of the image changes in the
     arguments of a kernel, where each place is a problem of its own: no factor
     transforms or mixes along it.  0: nothing; ``PLACES``: it is their number;
@@ -325,56 +325,53 @@ def _moves(step, words: list[int], slot: int) -> list[int] | None:
         if type(g) is FFT:
             if axis in g.axes or g._forward is not None:
                 return None
+            continue
         elif type(g) is Mix:
             # Its matrix has the last axes of the image but the mixed one.
             if not g.packed or g.places is not None or g.axis <= axis:
                 return None
             if g.weights.dim() - 1 >= rank - 1:
                 return None
-            along[plain_tensor(g.weights).data_ptr()] = -1
+            address, change = plain_tensor(g.weights).data_ptr(), -1
         elif isinstance(g, Multiply):
             w = resolved(fleeting(g) or g.weights)
             at = w.dim() - bool(g.pairs) - rank
             alike = at < 0 or w.shape[at] == 1
-            along[plain_tensor(w).data_ptr()] = -1 if alike else at
+            address, change = plain_tensor(w).data_ptr(), -1 if alike else at
         else:
             return None
-    moves = [0] * len(words)
-
-    def array(at: int, dims: int, axis: int, size: int) -> None:
-        moves[at] = moves[at + 1] = size * words[at + 3 + dims + axis]
-        moves[at + 3 + axis] = PLACES
-
-    array(0, rank, 0, 8)
-    array(slot, rank, 0, 8)
-    at = 3 + 2 * rank
+        if along.setdefault(address, change) != change:
+            return None  # same address, distinct broadcast semantics
+    weights = []
     for w in step.weights:
         w = w.view if isinstance(w, Scattered) else resolved(w)
         if not isinstance(w, torch.Tensor):
-            at += 1
+            weights.append(())
             continue
-        axis = along.get(plain_tensor(w).data_ptr())
-        if axis is None:
+        address = plain_tensor(w).data_ptr()
+        if address not in along:
             return None
-        if axis >= 0:
-            array(at, w.dim(), axis, w.element_size())
-        at += 3 + 2 * w.dim()
-    return moves
+        weights.append((w.dim(), along[address], w.element_size(), address))
+    moves = _call.extension().place_moves(
+        tuple(words), slot, rank, places, tuple(weights), entry
+    )
+    return list(moves) if moves else None
 
 
 def _pieces_of(op: _Block) -> list[tuple[int, int]] | None:
-    """The first entries of what each term reads and writes; None where these do not
-    lie one after the other, or nothing is written."""
+    """Offsets for contiguous block terms. Shared arguments start at zero."""
     ends = []
-    of = (op.iaxis, op.ishape, "ishape"), (op.oaxis, op.oshape, "oshape")
-    for axis, shape, name in of:
-        if axis is None:
-            ends.append([0] * len(op.terms))
-            continue
-        if math.prod(shape[: range(len(shape))[axis]]) != 1:
+    for axis, shape, name in (
+        (op.iaxis, op.ishape, "ishape"),
+        (op.oaxis, op.oshape, "oshape"),
+    ):
+        parts = tuple(getattr(term, name) for _, term in op.terms)
+        offsets = _call.extension().block_offsets(
+            shape, -1 if axis is None else range(len(shape))[axis], parts
+        )
+        if not offsets:
             return None
-        sizes = [math.prod(getattr(term, name)) for _, term in op.terms]
-        ends.append(list(itertools.accumulate(sizes, initial=0))[:-1])
+        ends.append(offsets)
     if op.oaxis is not None and any(isinstance(t, Zero) for _, t in op.terms):
         return None
     return list(zip(*ends, strict=True))
@@ -674,7 +671,8 @@ class Program:
             return
         first = len(self._kept)
         scattered = _scattered(step, self._kept)
-        moves = scattered and _moves(step, *scattered)
+        entry = self.pool.dtype.itemsize
+        moves = scattered and _moves(step, *scattered, entry)
         if moves is None:  # not a place at a time: a scattered weight is copied
             scattered = None
         words, slot = scattered or step.words(self.device, self._kept)
@@ -696,7 +694,9 @@ class Program:
             )
             self.call(fn, words, slot, x, y, keep=step, plain=plain)
             self.steps[-1].tune = tune and ctypes.cast(tune, ctypes.c_void_p)
-            self._apart(step, moves or _moves(step, words, slot), bool(scattered))
+            self._apart(
+                step, moves or _moves(step, words, slot, entry), bool(scattered)
+            )
             return
         alone = (x, y) == (INPUT, OUTPUT) and self.pool.dtype == torch.complex64
         if lines is not None and not scattered:

@@ -24,6 +24,79 @@ namespace mrlang::arrange {
 
 using cost::Shape;
 
+/// Compile the per-place changes to a packed call. A scalar occupies one
+/// word. Memrefs contain two addresses, an offset, extents and strides.
+/// Reject an ambiguous shared address rather than move a broadcast view.
+inline Shape place_moves(const Shape &words, int64_t slot, int64_t rank, int64_t places,
+                         const std::vector<Shape> &weights, int64_t entry) {
+  constexpr auto limit = std::numeric_limits<int64_t>::max();
+  if (rank < 2 || rank > 8 || places < 2 || words.size() > 160 ||
+      slot < 3 + 2 * rank || slot != int64_t(words.size()) - (3 + 2 * rank))
+    return {};
+  Shape moves(words.size());
+  auto array = [&](int64_t at, int64_t dims, int64_t axis, int64_t bytes) {
+    if (axis < 0 || axis >= dims || (bytes != 1 && bytes != 2 && bytes != 4 &&
+                                    bytes != 8 && bytes != 16))
+      return false;
+    int64_t stride = words[at + 3 + dims + axis];
+    int64_t ptr = words[at];
+    if (ptr < 0 || ptr != words[at + 1] || words[at + 2] != 0 ||
+        words[at + 3 + axis] != places || stride < 0 ||
+        stride > (limit - ptr) / bytes / (places - 1))
+      return false;
+    moves[at] = moves[at + 1] = stride * bytes;
+    moves[at + 3 + axis] = -1; // PLACES
+    return true;
+  };
+  if (!array(0, rank, 0, entry) || !array(slot, rank, 0, entry))
+    return {};
+  int64_t at = 3 + 2 * rank;
+  for (const auto &w : weights) {
+    if (at >= slot)
+      return {};
+    if (w.empty()) {
+      ++at;
+      continue;
+    }
+    if (w.size() != 4 || w[0] < 0 || w[0] > (slot - at - 3) / 2 || slot - at < 3 ||
+        w[1] < -1 || w[3] != words[at] ||
+        (w[1] != -1 && !array(at, w[0], w[1], w[2])))
+      return {};
+    at += 3 + 2 * w[0];
+  }
+  return at == slot ? moves : Shape{};
+}
+
+/// Leading blocks are contiguous only when all preceding axes are units.
+/// A shared operand stays in place. Otherwise check the exact partition.
+inline Shape block_offsets(const Shape &domain, int64_t axis, const std::vector<Shape> &parts) {
+  auto size = [](const Shape &shape) -> int64_t {
+    int64_t n = 1;
+    for (auto dim : shape) {
+      if (dim <= 0 || dim > std::numeric_limits<int64_t>::max() / 16 / n)
+        return 0;
+      n *= dim;
+    }
+    return n;
+  };
+  int64_t total = size(domain), start = 0;
+  if (!total || axis < -1 || axis >= int64_t(domain.size()))
+    return {};
+  for (int64_t i = 0; i < axis; ++i)
+    if (domain[i] != 1)
+      return {};
+  Shape offsets;
+  for (const auto &part : parts) {
+    int64_t n = size(part);
+    if (!n || n > total - start || (axis < 0 && n != total))
+      return {};
+    offsets.push_back(start);
+    if (axis >= 0)
+      start += n;
+  }
+  return axis < 0 || start == total ? offsets : Shape{};
+}
+
 /// Cycles of the in-place return of ADMM split components. Validate the
 /// complete permutation before any of the caller's storage is overwritten.
 inline std::vector<Shape> split_cycles(const Shape &source) {
