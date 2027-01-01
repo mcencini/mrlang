@@ -2356,6 +2356,23 @@ struct AtBorder {
 template <class T>
 using Working = std::vector<T, AtBorder<T>>;
 
+/* The same for what is written before it is read: nobody fills it with zeros first. */
+template <class T>
+struct Unset : AtBorder<T> {
+
+	template <class U>
+	struct rebind { typedef Unset<U> other; };
+
+	Unset(void) = default;
+	template <class U>
+	Unset(const Unset<U>&) {}
+
+	template <class U>
+	void construct(U* p) { ::new ((void*)p) U; }
+	template <class U, class... A>
+	void construct(U* p, A&&... a) { ::new ((void*)p) U(std::forward<A>(a)...); }
+};
+
 /* The arrays of the run that a thread is in, in place of those that the passes keep: so several
  * threads run the same passes, each on arrays of its own (`mrlang_lines_any_places`). */
 inline const std::vector<const char*>*& arrays_here(void)

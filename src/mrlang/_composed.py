@@ -609,6 +609,9 @@ def _entries(lib):
         lib.mrlang_lines_any_few.argtypes = [place, count, count, place, place]
         lib.mrlang_lines_any_few.restype = place
         lib.mrlang_lines_any_at.argtypes = [place, count]
+    if hasattr(lib, "mrlang_lines_any_rest"):
+        lib.mrlang_lines_any_rest.argtypes = [place]
+        lib.mrlang_lines_any_rest.restype = None
     return lib
 
 
@@ -803,7 +806,8 @@ class Few(Composed):
     """The passes for ``size`` neighbours along ``axis`` of the image, where no factor
     of ``whole`` looks from one to another: those from ``at(first)`` on.  On a card the
     axes stay as they are; a processor has the places in front, and goes through one
-    after the other.  One of them goes without its axis."""
+    after the other, whose weights are packed by ``at``.  One of them goes without its
+    axis."""
 
     _made_of_others = True  # its adjoint may be itself
 
@@ -814,7 +818,7 @@ class Few(Composed):
         self.axis = 0 if hasattr(whole._lib, "mrlang_lines_any_row") else axis
         shape = *rest[: self.axis], *some, *rest[self.axis :]
         self.op, self.ishape, self.oshape = whole.op, shape, shape
-        self._passes, self._lib = _Passes(whole._lib, passes[0]), whole._lib
+        self._passes, self._lib = passes[0], whole._lib
         self._held, self._size = [whole], size
         self._along, self._device, self._first = axis, device, 0
         self._refilled = True  # what is found out about it holds for these places alone
@@ -856,13 +860,28 @@ class Few(Composed):
 
 
 def few(passes: Composed, axis: int, size: int, device) -> Few | None:
-    """The rule is runtime/common/cut.h."""
-    ask = getattr(passes._lib, "mrlang_lines_any_few", None)
+    """The rule is runtime/common/cut.h.  The passes wait for the next solve, as putting
+    them together takes as long as some of its steps; what they packed does not."""
+    lib, idle = passes._lib, passes._kept.setdefault("few", {})
+    ask = getattr(lib, "mrlang_lines_any_few", None)
     if ask is None or passes.oshape != passes.ishape:
         return None
-    found, why = (ctypes.c_int64 * 5)(), ctypes.c_char_p()
-    made = ask(passes._passes.at, axis, size, found, ctypes.byref(why))
-    return Few(passes, axis, size, (made, *found), device) if made else None
+    made = idle.pop((axis, size), None)  # nobody else's meanwhile
+    if made is None:
+        found, why = (ctypes.c_int64 * 5)(), ctypes.c_char_p()
+        at = ask(passes._passes.at, axis, size, found, ctypes.byref(why))
+        if not at:
+            return None
+        made = _Passes(lib, at), *found
+    some = Few(passes, axis, size, made, device)
+    weakref.finalize(some, _rest, idle, (axis, size), made).atexit = False
+    return some if some.called else some.at(0)  # a card packs nothing
+
+
+def _rest(idle: dict, key: tuple, made: tuple) -> None:
+    if (rest := getattr(made[0].lib, "mrlang_lines_any_rest", None)) is not None:
+        rest(made[0].at)
+    idle[key] = made
 
 
 #: As many arrays may move with a place (``MRLANG_ANY_MOVES`` of any.cu).
@@ -1410,6 +1429,16 @@ def _leave(before: list[tuple[dict, dict]], op, taken: Composed | None, device) 
                 if places(runs) & dropped:
                     del now[k]
     _choices._give_back(device)
+
+
+def by_rules(op: LinearOperator, device: torch.device) -> Composed | None:
+    """``op`` as passes wherever there are any, without a trial.  That would run all of
+    it, and write out in full what its kernels read so."""
+    key = "by rules", device
+    if key not in op._kept:
+        made = (composed(form, device) for form in _forms(op, device).values())
+        op._kept[key] = next((m for m in made if isinstance(m, Composed)), None)
+    return op._kept[key]
 
 
 def chosen(op: LinearOperator, device: torch.device, dtype) -> Composed | None:

@@ -1524,7 +1524,7 @@ def test_fista_from_zero_starts_without_a_product(pqr, tol, monkeypatch):
 def test_solves_with_a_gradient_leave_nothing_behind(kind, device, monkeypatch):
     """The operator keeps the plans of small solves, but not those that hold the arrays
     of a solve: a card lost 14 images with every one of them."""
-    from mrlang import _places
+    from mrlang import _items, _places
 
     monkeypatch.setenv("MRLANG_PLACES", "4")
     made = {}
@@ -1540,7 +1540,7 @@ def test_solves_with_a_gradient_leave_nothing_behind(kind, device, monkeypatch):
 
     # The derivative of a prior holds the image that it is taken at.
     slope = mr.priors.Tangent if kind == "l1" else mr.priors.Slope
-    count(_places.Places)
+    count(_items.Items if device == "cpu" else _places.Places)
     count(slope)
     g = torch.Generator().manual_seed(5)
     shape, axes = (32, 32, 32), (-3, -2, -1)
