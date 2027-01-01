@@ -1116,7 +1116,10 @@ def _composed_step(device, coils, monkeypatch):
     single = _composed.composed(product(device, (2,)), device)
     assert single.passes == coils
     run(single, False, expected((2,)))
-    monkeypatch.setenv("MRLANG_STEP_INSIDE", "0")
+    for value in ("0", "10", "yes", ""):
+        monkeypatch.setenv("MRLANG_STEP_INSIDE", value)
+        run(made, False, y)
+    monkeypatch.delenv("MRLANG_STEP_INSIDE")
     run(made, False, y)
 
     # The physical solver goes through the native Lines ABI. Compare the

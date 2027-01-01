@@ -1488,20 +1488,36 @@ def test_gradients_of_weights_inside_priors(solver, made):
         P.L1(0.13, -1),
     ],
 )
-def test_optimized_prox_keeps_unprojected_momentum(device, check, prior):
+def test_optimized_prox_keeps_unprojected_momentum(device, check, prior, monkeypatch):
     """LEAP's second output uses the pre-proximal iterate. A residual check
     separates the product from the update. A joint prior stays separate too."""
     b = cplx(5, 7, 9, seed=3).to(device)
     weights = torch.linspace(0.1, 1.0, b.numel(), device=device).reshape(b.shape)
     normal = mr.Diagonal(weights, b.shape)
     steps = [(0.23 + 0.01 * i, 0.16 - 0.005 * i) for i in range(8)]
-    got, _ = _loops.fista(
-        normal, b, prior, None, steps, 1e-10 if check else 0.0, check, "optimized", None
-    )
+
+    def solve():
+        return _loops.fista(
+            normal,
+            b,
+            prior,
+            None,
+            steps,
+            1e-10 if check else 0.0,
+            check,
+            "optimized",
+            None,
+        )[0]
+
+    monkeypatch.delenv("MRLANG_STEP_INSIDE", raising=False)
+    default = solve()
+    monkeypatch.setenv("MRLANG_STEP_INSIDE", "1")
+    got = solve()
     want = _solvers._pogm(
         lambda x: weights * x, b, prior.prox, torch.zeros_like(b), steps, None, 1, None
     )
     torch.testing.assert_close(got, want, atol=3e-6, rtol=3e-6)
+    torch.testing.assert_close(default, want, atol=3e-6, rtol=3e-6)
 
 
 @pytest.mark.parametrize("device", DEVICES)

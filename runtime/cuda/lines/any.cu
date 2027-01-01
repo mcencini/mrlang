@@ -5368,7 +5368,8 @@ struct Any {
 		const Completion last;
 #else
 		const bool whole = !keep && sums();
-		Ends* const step = whole ? descent_for(src, written()) : nullptr;
+		const bool trial = whole && (nullptr != asked()) && (nullptr != asked()->b) && mrlang_point::trial_on_card();
+		Ends* const step = trial ? descent_for(src, written()) : nullptr;
 		Ends* ends = whole ? ends_for(written()) : nullptr;
 		Completion last = { last_of(ends, true, 0), {} };
 

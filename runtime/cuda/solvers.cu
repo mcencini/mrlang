@@ -394,6 +394,7 @@ struct Cuda : Passes<Cuda> {
   Nothing alone() const { return {}; }
   Nothing trips(const Program &) const { return {}; }
   static constexpr bool Fetches = true;
+  static bool joins_leap() { return mrlang_point::trial_on_card(); }
   /// f(a proximal step of one entry), which a kernel is told of as it runs.
   template <class F> static auto with(const mrlang_point::Any<real> &then, F f) { return f(then); }
   // A window of double precision is larger than the memory that a block's threads share.

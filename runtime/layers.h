@@ -697,6 +697,8 @@ template <class V> int64_t layer(V &v, Layer &f, Rooms &rooms, bool ahead = fals
   mrlang_point::Any<real> then = {};
   auto steps = [&](int64_t i) {
     then = {};
+    if (f.ops[i].kind == LEAP && !V::joins_leap())
+      return false;
     if (i + 1 < f.count && due(f.ops[i + 1]) && stepped(f.ops[i], f.ops[i + 1], then))
       return true;
     then = {};

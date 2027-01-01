@@ -654,7 +654,10 @@ The compiler checks that the last pass of every part in that launch reads
 an intermediate, and that no work array borrows the input. A single-pass
 product, fused planes, interleaved passes, split arrays, a partial output or
 an additive call keep the separate step. Coupled proximal maps still run
-after the product. Set `MRLANG_STEP_INSIDE=0` to compare.
+after the product. Both the composed store and the optimized momentum
+fusion on a card require `MRLANG_STEP_INSIDE=1` until device measurements
+are available. Leave it unset for the baseline. This gate preserves the
+existing behavior of the specialized line kernels and CPU loops.
 
 Run `python -m pytest -q src/tests/test_composed.py -k composed_step` with
 the lines and solver libraries built. The emulated and physical card tests

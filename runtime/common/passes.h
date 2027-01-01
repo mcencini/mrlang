@@ -497,6 +497,7 @@ public:
   /// Whether every pass reads its arrays from memory again: then it is worth more to join
   /// two of them than where they share their trips through a cache (cpu/sweep.h).
   static constexpr bool Fetches = false;
+  static constexpr bool joins_leap() { return true; }
   /// Whether several passes can share one way through memory, see `swept` in layers.h.
   static constexpr bool Sweeps = false;
 
