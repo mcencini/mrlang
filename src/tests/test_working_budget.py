@@ -207,6 +207,7 @@ def test_gridded_sort_then_one_coil_workspace(monkeypatch, planned, count):
         grid=lambda: ((2, 3, 5), ()),
         count=count,
         version=0,
+        private_on=None,
         places=torch.empty(count, 3),
         _look=lambda _: (None, False),
         lib=SimpleNamespace(
