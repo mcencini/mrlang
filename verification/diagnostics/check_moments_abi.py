@@ -2,9 +2,11 @@
 
 Run from a source checkout with Python stdlib, a C++17 compiler and OpenMP:
     python verification/diagnostics/check_moments_abi.py
-Only valid bounded descriptors; no packaged/GPU or general proof claim.
+Add --lean to compare compiled descriptor guards, packed counters and
+nonlinear centred sums with Lean 4.19 on PATH. No packaged/GPU claim.
 """
 
+import argparse
 import ast
 import ctypes as C
 import itertools
@@ -47,6 +49,9 @@ def layout_code(types):
         '#include "runtime/moments.h"',
         "#include <cstddef>",
         "using namespace mrlang_moments;",
+        'extern "C" int draw_ok(const Draw *d, int back) { return valid(*d, back); }',
+        'extern "C" int sum_ok(const Sums *s) { return valid(*s, PRODUCTS); }',
+        'extern "C" uint64_t word(uint64_t n, int k) { return counter_word(n, k); }',
     ]
     values = ["OUTPUTS", "PRODUCTS", "CENTRED", "MERGE"]
     for native, py in types:
@@ -127,7 +132,107 @@ def joined(run, desc, n, count, pairs, left, right, threads):
     return list(total), list(mean)
 
 
+def guard_witnesses(env, lib, run, tmp):
+    """The actual C++ guards run on bounded and deliberately extreme
+    descriptors. No pointer from an extreme descriptor is dereferenced."""
+    draw, sums = env["_Draw"], env["_Sums"]
+    lib.draw_ok.argtypes = [C.POINTER(draw), C.c_int]
+    lib.sum_ok.argtypes = [C.POINTER(sums)]
+    lib.word.restype = C.c_uint64
+    lib.word.argtypes = [C.c_uint64, C.c_int]
+    checks = []
+
+    def guard(test, result):
+        checks.append(f"#guard ({test}) == {str(bool(result)).lower()}")
+
+    dummy = C.c_float(0)
+    ptr = C.addressof(dummy)
+    top = 2**63 - 1
+    base = dict(outer=3, inner=7, C=5, first=1, channels=4, parts=2, number=7)
+    changes = [
+        {},
+        {"outer": 0},
+        {"inner": 0},
+        {"outer": top},
+        {"inner": top},
+        {"outer": top // 56},
+        {"outer": top // 56 + 1},
+        {"first": 0, "channels": 5},
+        {"first": 5},
+        {"channels": 0},
+        {"parts": 0},
+        {"parts": 3},
+        {"number": 2**44 - 1},
+        {"number": 2**44},
+        {"offset": top - 21},
+        {"offset": top - 20},
+        {"C": 32768},
+        {"C": 32769},
+        {"C": 2**21},
+        {"C": 2**21 + 1},
+        {"step": (top // 4, 0, 0)},
+        {"step": (0, top, 1)},
+        {"step": (0, 0, top // 24)},
+        {"step": (0, 0, top // 24 + 1)},
+    ]
+    for more, mixed, back in itertools.product(changes, (False, True), (False, True)):
+        fields = base | more
+        steps = fields.pop("step", (35, 7, 1))
+        offset = fields.pop("offset", 0)
+        d = draw(**fields, out=ptr, factor=ptr if mixed else None, scale=ptr)
+        setattr(d, "from", offset)
+        d.step[:] = steps
+        numbers = " ".join(
+            map(
+                str,
+                [
+                    d.outer,
+                    d.inner,
+                    d.C,
+                    d.first,
+                    d.channels,
+                    d.parts,
+                    offset,
+                    d.number,
+                    *steps,
+                ],
+            )
+        )
+        args = f"{numbers} {mixed} {back} true".lower()
+        guard(f"accepts {args}", lib.draw_ok(C.byref(d), back))
+
+    for n, step in itertools.product((1, 2, 1025, top // 4, top), (0, 1, 2, 3, top)):
+        s = sums(outputs=1, count=1, voxels=n, more=1, sum=ptr, pairs=ptr)
+        s.v[0], s.step[0] = ptr, step
+        guard(
+            f"decide ({n} ≤ room+1) && fits room ({n}-1) {step}", lib.sum_ok(C.byref(s))
+        )
+
+    for number, k in itertools.product((0, 1, 2**44 - 1), (0, 1, 2, 32767, 2**21 - 1)):
+        checks.append(f"#guard (counter {number} {k}).1 == {lib.word(number, k)}")
+
+    for law in ([-1, 1] * 4, [-2, 2] + [0] * 6):
+        draws = [[[x * x], [2 * x * x]] for x in law]
+        total, _ = moments(run, sums, 1, 2, 1, [(0, 1)], [1, 1], draws, 1)
+        rounded = round(total[0])
+        assert abs(rounded - total[0]) < 1e-5
+        checks.append(f"#guard cross {law} 1 2 == {rounded}")
+
+    source = ROOT / "verification/MriVerification/SourcePartition.lean"
+    out = tmp / "MomentEvidence.lean"
+    out.write_text(
+        source.read_text()
+        + "\nopen MriVerification.SourcePartition\n"
+        + "\n".join(checks)
+    )
+    subprocess.run(["lean", str(out)], check=True)
+    print(f"{len(checks)} native guard, counter and centred-law comparisons with Lean")
+
+
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--lean", action="store_true")
+    args = parser.parse_args()
     env = declarations()
     types = [("Draw", env["_Draw"]), ("Sums", env["_Sums"])]
     with tempfile.TemporaryDirectory() as tmp:
@@ -166,6 +271,8 @@ def main():
         run = lib.mrlang_cpu_moments
         run.argtypes = [C.POINTER(env["_Sums"]), C.c_int32, C.c_int32]
         run.restype = C.c_int64
+        if args.lean:
+            guard_witnesses(env, lib, run, tmp)
         checks = 0
         for n, count in [(1, 1), (17, 32), (1025, 3), (2049, 7)]:
             pairs = list(itertools.combinations_with_replacement(range(count), 2))

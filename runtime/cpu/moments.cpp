@@ -53,6 +53,8 @@ void add_block(const Sums &s, int32_t way, int64_t first, float *held) {
 /// back: factor_back in place of unit_draws.
 extern "C" MRLANG_EXPORT int64_t mrlang_cpu_draws(const Draw *given, int32_t back,
                                                   int32_t threads) {
+  if (!given || threads < 1 || !valid(*given, back))
+    return 1;
   const Draw d = *given;
   const uint64_t key = key_of(d);
 #pragma omp parallel for schedule(static) num_threads(threads)
@@ -63,7 +65,12 @@ extern "C" MRLANG_EXPORT int64_t mrlang_cpu_draws(const Draw *given, int32_t bac
 
 extern "C" MRLANG_EXPORT int64_t mrlang_cpu_moments(const Sums *given, int32_t way,
                                                     int32_t threads) {
+  if (!given || threads < 1 || !valid(*given, way))
+    return 1;
   const Sums s = *given;
+  for (int i = 0; i < 2 * s.count; ++i)
+    if (s.pairs[i] < 0 || s.pairs[i] >= s.outputs)
+      return 1;
 #pragma omp parallel num_threads(threads)
   {
     alignas(64) float held[OUTPUTS * BLOCK];
