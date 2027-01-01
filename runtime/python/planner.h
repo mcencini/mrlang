@@ -9,6 +9,7 @@
 #include "../common/arrange.h"
 #include "../common/budget.h"
 #include "../common/card.h"
+#include "../common/copy.h"
 #include "../common/cost.h"
 #include "../common/host.h"
 #include "../common/indexed_lines.h"
@@ -23,6 +24,34 @@
 #include "list.h" // object()
 
 namespace {
+
+/// Pack exactly the layout read by the solver. No Python address is used
+/// as a writable destination. Unsupported views retain their host path.
+PyObject *solver_copy_layout(PyObject *kind, mrlang::copies::Shape input,
+                             mrlang::copies::Shape output, mrlang::copies::Shape args,
+                             bool adjoint, int64_t threads) {
+  if (PyErr_Occurred())
+    return nullptr;
+  using mrlang::copies::Form;
+  if (!PyUnicode_Check(kind))
+    return none();
+  auto is = [&](const char *name) { return PyUnicode_CompareWithASCIIString(kind, name) == 0; };
+  Form form;
+  if (is("permute"))
+    form = Form::Permute;
+  else if (is("extract"))
+    form = Form::Extract;
+  else if (is("wrap"))
+    form = Form::Wrap;
+  else if (is("constant"))
+    form = Form::Constant;
+  else
+    return none();
+  mrlang_solvers::SolverCopy copy;
+  if (!mrlang::copies::compile(copy, form, input, output, args, adjoint, threads))
+    return none();
+  return PyBytes_FromStringAndSize(reinterpret_cast<const char *>(&copy), sizeof(copy));
+}
 
 /// "torch" and "mkl" are oneMKL, "built-in" is DUCC0 (_runtime.fft_library).
 template <> struct From<mrlang::cost::Library> {
