@@ -368,6 +368,20 @@ def test_native_frame_compression():
                 assert actual == (
                     None if ref is None else (ref["image"], ref["far"], ref["near"])
                 )
+                if view.ndim <= 4:
+                    # Carry a compact view and retain the operator's logical axes.
+                    step = gradient(found.shape)
+                    order = tuple(range(view.ndim))
+                    image, shape, far, near = step.by_parts(
+                        order, size, found.stride, at, False
+                    )
+                    expected = inner if size == 1 else (*inner[:at], size, *inner[at:])
+                    assert image == expected
+                    pad = 4 - len(ref["image"])
+                    assert shape == (size, *(1,) * pad, *ref["image"][1:])
+                    for actual_stride, key in ((far, "far"), (near, "near")):
+                        stride = ref[key]
+                        assert actual_stride == (stride[0], *(0,) * pad, *stride[1:])
     assert native((3, 4, 5), (20, 5, 1), 3, 2) is None
     assert native((3, 4, 5), (20, 5, 1), 0, 4) is None
     for stride in ((0, 5, 1), (19, 5, 1), (20, 4, 1), (21, 5, 1), (-20, 5, 1)):

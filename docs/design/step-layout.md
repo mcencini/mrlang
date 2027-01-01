@@ -50,7 +50,7 @@ export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 OMP_WAIT_POLIC
 python tools/build_modules.py "$MRLANG_KERNELS" --only call
 taskset -c 4 python -m pytest -q -p no:cacheprovider src/tests/test_step_layout.py src/tests/test_places.py src/tests/test_items.py -k 'test_step_layout or (test_fista_takes_the_same_steps and not wavelet) or (test_shots_with_a_phase and cg) or (test_a_solve_goes_item_by_item and (planes or volumes or contrasts) and not radial) or test_conjugate_gradients or test_what_looks or test_the_step_is_that' --tb=short
 taskset -c 4 python bench/step_layout.py
-taskset -c 4 python bench/step_layout.py --paired
+taskset -c 4 python bench/step_layout.py --paired --pairs 128
 taskset -c 4 python bench/step_layout.py --admm --cases 100
 for flag in --legacy ''; do taskset -c 4 python bench/step_layout.py --time admm $flag; done
 taskset -c 4 python bench/step_layout.py --paired --admm
@@ -93,6 +93,29 @@ Concurrent builds shared the CPU quota. Wall times varied widely and
 FISTA cost more CPU in both paired runs. These results do not establish
 the no-regression criterion.
 
+
+### Rechecking the paired CPU comparison
+
+The frame loop collapsed the adjacent 48 × 64 axes into a single
+3072-entry copy. The specialized list kept both axes in the copy as well
+as in the operator. They now use the same test for adjacency in **both**
+address spaces. Only the copy descriptor changes. The solver still sees
+the original logical axes. The paired warmups check that the bypass and
+the specialized list actually ran, and the standalone peak measurement
+releases each previous result before starting the next solve.
+
+With the release solver and rebuilt call extension, the two FISTA paths
+gave bitwise identical images (relative error 1.47e-7). Separate processes
+measured cold 56.28 / 41.40 ms, warm 28.81 / 29.79 ms and peak RSS
+298496 / 297920 KiB. For 128 alternating pairs the warm process CPU
+medians were 29.96 / 29.28 ms. The median within-pair change was
+−0.70 ms with an interquartile range of −3.02 to +2.13 ms. CG measured
+26.62 / 25.51 ms and POGM 29.44 / 28.87 ms. These measurements did
+not reproduce the old FISTA regression on this single-thread fixture.
+The spread and the fresh-process wall times preclude a general
+speedup claim. The 300 small checks gave maximum relative errors 8.35e-6
+for CG, 2.13e-7 for FISTA and 2.90e-7 for POGM. The separate 100 ADMM
+checks reached 6.15e-7.
 
 ## Device validation for #151
 
