@@ -11,7 +11,8 @@ from mrlang import _compile
 
 
 class Packed(test_lowering.Form):
-    def __init__(self, seed, dims, centered, inverse, dual, double):
+    def __init__(self, seed, dims, centered, inverse, dual, double, storage="plain"):
+        self.storage = storage
         self.dims, self.centered, self.inverse, self.dual, self.fp64 = (
             dims,
             centered,
@@ -38,9 +39,16 @@ class Packed(test_lowering.Form):
         if self.dual is None:
             fft = (name, n, n)
             layout = n[1:] if self.seed % 3 == 2 and len(n) > 1 else n
-            diagonal = self.weights(
-                n, w=layout, kind="real" if self.seed % 4 == 2 else "complex"
-            )
+            kind = "real" if self.seed % 4 == 2 else "complex"
+            attrs = ()
+            if self.storage != "plain":
+                layout = list(n)
+                if "each" in self.storage:
+                    layout[1] //= 2
+                    attrs = ("each",)
+                if "pairs" in self.storage:
+                    kind = "pairs"
+            diagonal = self.weights(n, w=layout, kind=kind, attrs=attrs)
             if self.seed % 5 == 1:
                 diagonal = self.adjoint(diagonal)
             return self.kernel(
@@ -59,7 +67,11 @@ class Packed(test_lowering.Form):
 
         x = self.x.astype(np.complex128)
         if self.dual is None:
-            weights = self.values[0]
+            weights = test_lowering.exact(self.values[0])
+            if "pairs" in self.storage:
+                weights = weights[..., 0] + 1j * weights[..., 1]
+            if "each" in self.storage:
+                weights = weights.repeat(2, axis=1)
             x = transform(x.view(np.float64)) * (
                 weights.conj() if self.seed % 5 == 1 else weights
             )
@@ -90,6 +102,13 @@ def test_half_length_fft(card, monkeypatch):
         (False, True),
     ):
         cases.append(Packed(len(cases), dims, centered, inverse, None, double))
+    for dims, centered, storage, inverse in itertools.product(
+        ((3, 10), (5, 6, 14)),
+        (False, True),
+        ("each", "pairs", "each-pairs"),
+        (False, True),
+    ):
+        cases.append(Packed(len(cases), dims, centered, inverse, None, False, storage))
     monkeypatch.setattr(
         test_lowering, "rewritten", lambda text: {f"s{c.seed}": None for c in cases}
     )
@@ -125,9 +144,15 @@ def test_packed_ir():
     assert lowered.count("linalg.generic") == 1
 
 
-@pytest.mark.parametrize("dual", [False, True, None])
-@pytest.mark.parametrize("double", [False, True])
-def test_device_image(tmp_path, dual, double):
+@pytest.mark.parametrize(
+    "dual,double,storage",
+    [
+        *itertools.product((False, True, None), (False, True), ("plain",)),
+        (None, False, "each-pairs"),
+        (None, True, "each"),
+    ],
+)
+def test_device_image(tmp_path, dual, double, storage):
     """Assemble the actual deployed images even on hosts without a driver."""
     import ctypes
     import shutil
@@ -141,7 +166,8 @@ def test_device_image(tmp_path, dual, double):
     assembler = shutil.which("ptxas")
     if not assembler and not torch.cuda.is_available():
         pytest.skip("needs ptxas or a CUDA device")
-    case = Packed(0, (17, 127, 190), True, False, dual, double)
+    shape = (17, 127, 190) if storage == "plain" else (7, 126, 190)
+    case = Packed(0, shape, True, False, dual, double, storage)
     packed = case.text.replace("@s0", "@mrlang_kernel")
     full = packed.replace(", mri.packed_real", "")
     path = tmp_path / "compare.so"
@@ -203,3 +229,5 @@ def test_device_image(tmp_path, dual, double):
         )
         assert error < (1e-11 if double else 2e-5)
         np.testing.assert_array_equal(x.cpu().numpy(), case.x)
+        for actual, expected in zip(weights, case.values, strict=True):
+            np.testing.assert_array_equal(actual.cpu().numpy(), expected)
