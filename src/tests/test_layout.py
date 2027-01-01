@@ -674,7 +674,7 @@ def test_frames_with_lines_of_their_own_at_a_size_where_places_are_listed(
 
 
 @pytest.mark.parametrize("known", [False, True])
-@pytest.mark.parametrize("solver", ["admm", "fista"])
+@pytest.mark.parametrize("solver", ["admm", "admm in halves", "fista"])
 def test_real_images_are_turned_on_a_card_as_complex_ones_are(
     solver, known, monkeypatch
 ):
@@ -683,6 +683,7 @@ def test_real_images_are_turned_on_a_card_as_complex_ones_are(
     every product.  Here the plan of a card with the kernels of a processor."""
     from mrlang import _composed, _places, _solvers
 
+    monkeypatch.setenv("MRLANG_HALVES", str(int("halves" in solver)))
     g = torch.Generator().manual_seed(3)
     shape = 24, 28, 32
     maps = torch.randn(6, *shape, dtype=torch.complex64, generator=g)
@@ -753,7 +754,10 @@ def test_real_images_are_turned_on_a_card_as_complex_ones_are(
     assert not any(isinstance(f, mr.RealPart) for op in tried for f in op._factors())
     assert orders == [(2, 0, 1), None]  # turned once
     assert volumes == [shape] * known
-    if solver == "admm":
-        assert pairs == [(32, 24, 14)]
+    if solver != "fista":
+        # With the duals in halves the whole image takes no more memory than pairs and
+        # the two volumes around each of their products.
+        whole = "halves" in solver and not known
+        assert pairs == [(32, 24, 28 if whole else 14)]
     assert (got - want).norm() < 2e-4 * want.norm()
     assert not got.imag.any()

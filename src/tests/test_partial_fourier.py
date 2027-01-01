@@ -659,14 +659,19 @@ def test_admm_solves_for_a_real_image_in_half_the_memory(kind, known, monkeypatc
         with torch.no_grad():
             monkeypatch.setattr(_solvers, "PAIRED", ())
             want = mr.admm(N, b, priors, x0=x0, **how)
-            with monkeypatch.context() as m:
+        assert float((want - x).norm()) > 1e-2 * float(x.norm())
+        # On pairs, or on the whole image with the imaginary part dropped inside the
+        # conjugate gradients, which takes more memory with many duals.
+        for whole in (False, True):
+            with torch.no_grad(), monkeypatch.context() as m:
                 m.setattr(_solvers, "PAIRED", (device.type,))
                 m.setattr(_solvers, "_in_pairs", seen)
+                m.setattr(_solvers, "_whole_or_pairs", lambda *_, w=whole: w)
                 got = mr.admm(N, b, priors, x0=x0, **how)
-        assert used[-1] is not None and math.prod(used[-1][0].ishape) == 280
-        assert float((want - x).norm()) > 1e-2 * float(x.norm())
-        assert not got.imag.any()
-        close(got, want, 1e-5 if halves == "0" else 1e-3)
+            assert used[-1] is not None
+            assert math.prod(used[-1][0].ishape) == (560 if whole else 280)
+            assert not got.imag.any()
+            close(got, want, 1e-5 if halves == "0" else 1e-3)
 
 
 def test_arrays_go_where_the_data_are_whatever_the_default_device(monkeypatch):

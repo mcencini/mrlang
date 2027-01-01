@@ -53,7 +53,7 @@ from ._autograd import (
 )
 from ._carried import WITHIN
 from ._field import Strained
-from ._linop import Gradient, LinearOperator, real_images
+from ._linop import Gradient, LinearOperator, _product, real_images
 from ._norms import above
 from ._real import Pairs, halved, in_complex, is_real, norm
 from ._rewrite import _plain
@@ -450,7 +450,7 @@ def _cg(
         x = _cg_of_pairs(normal, b, lam, x0, iters, tol, check, noise)
         if x is not None:
             return x
-    if precond is None:
+    if precond is None and not _is_real(normal):
         at = _where(b) if device == b.device else device
         parts = _places.plan(normal, [], one, at, iters * count, 4)
         if parts is not None:
@@ -517,9 +517,54 @@ def _halved(normal, device):
     return halved(normal, device, filters=device.type not in PAIRED)
 
 
+def _dropping(N):
+    """The product inside ``N``, which is that on the pairs of a real image, for
+    conjugate gradients on the whole image that drop the imaginary part as they read it
+    (``Program::is_real`` in runtime/solvers.h).  So the product needs no pass before it
+    and none behind, and its last store takes sums of the solver's.  None where there is
+    a phase, or a kernel of its own for pairs."""
+    inside = N.__dict__.get("_inside")
+    if inside is None:
+        return None
+    made = _product(inside._factors())
+    made.__dict__ |= {
+        k: v for k, v in inside.__dict__.items() if k in ("_in_lines", "_whole")
+    }
+    made._kept.update(inside._kept)
+    made._is_real = True
+    return made
+
+
+def _is_real(normal) -> bool:
+    return getattr(normal, "_is_real", False)
+
+
+def _stays_real(prior) -> bool:
+    """Whether the prior's step, and what it looks at, are real for a real image."""
+    from . import priors as P
+
+    known = P.TotalVariation, P.TotalGeneralizedVariation, P.Wavelet
+    return type(prior) in (*known, P.L1, P.L2, P.NonNegative)
+
+
+def _whole_or_pairs(priors, balance, b) -> bool:
+    """Whether ADMM for a real image goes whole: on pairs the product takes two volumes
+    beside arrays of half the size.  So that is all that pairs save: half the duals,
+    for two passes more in every product (A40, 192^3, 8 coils, total variation: 40 ms an
+    iteration for 32, 284 MiB for 298).  Not where a budget is set by hand."""
+    duals = 0.0
+    for p in priors:
+        G = p.transform(tuple(b.shape))
+        n = b.numel() if G is None else math.prod(G.oshape)
+        duals += n / (2 if _native.halved(p, G, balance, b, True) else 1)
+    by_hand = _stream._SETTINGS.get().budget is not None
+    return not by_hand and duals <= 2 * b.numel()
+
+
 def _in_pairs(normal, b, x0, priors, balance, auto: bool, device):
-    """ADMM's operator, right-hand side and start on the pairs of an image that is known
-    to be real, and the way back to that image; None for others."""
+    """ADMM's operator, right-hand side and start for an image that is known to be real,
+    on its pairs with the way back to that image, or whole (``_dropping``) and None; or
+    None for others."""
     if b.device != device or b.dtype != torch.complex64:
         return None
     if _native.library(b, device) is None or (auto and _precond.held(normal, b)):
@@ -531,9 +576,16 @@ def _in_pairs(normal, b, x0, priors, balance, auto: bool, device):
     if any(bool(v.imag.any()) for v in (b, given) if v is not None):
         return None
     like = b.new_empty(1).expand(N.ishape)
-    if not all(
+    paired = all(
         _native.in_pairs(p, p.transform(N.ishape), balance, like) for p in priors
+    )
+    if all(map(_stays_real, priors)) and (
+        not paired or _whole_or_pairs(priors, balance, b)
     ):
+        whole = _dropping(N)
+        if whole is not None:
+            return whole, b, x0, None
+    if not paired:
         return None
     pairs = Pairs(b.real)
     start = None
@@ -587,6 +639,10 @@ def _cg_of_pairs(normal, b, lam, x0, *more) -> torch.Tensor | None:
     N = _halved(normal, b.device)
     if N is None or any(bool(v.imag.any()) for v in (b, x0) if v is not None):
         return None
+    whole = None if _native.library(b, b.device) is None else _dropping(N)
+    if whole is not None:  # four volumes either way
+        iters, tol, check, noise = more
+        return _cg(whole, b, lam, x0, iters, tol, check, noise=noise)
     pairs = Pairs(b.real)
     start = None if x0 is None else pairs.join(x0.real).view(N.ishape)
     iters, tol, check, noise = more
@@ -1650,7 +1706,9 @@ def admm(
     # A prior looks across the readout, or the duals are asked for: the linear
     # solves are still a problem of its own for every place (runtime/parts.h).
     few = None
-    if native and split is None and precond is None and all(g is None for g in G):
+    known = _is_real(normal)
+    each = native and split is None and precond is None and not known
+    if each and all(g is None for g in G):
         turns = iters * solve["iters"]
         few = _places.plan(normal, [], b, device, turns, 4)
         if few is None and any(
@@ -1659,7 +1717,7 @@ def admm(
             few = _places.within(normal, [], b, device or b.device, turns)
     if few is not None:
         vectors += 4 * few.size / few.count - 1
-    elif auto and len(rhos) == 1 and not (hogwild or dynamic_rho):
+    elif auto and not known and len(rhos) == 1 and not (hogwild or dynamic_rho):
         precond = _precond.chosen(normal, b, device, iters)
     like = b.new_empty(1, device=device).expand(b.shape)
     images = [g.gradient if type(g) is Strained else g for g in G]
@@ -1745,7 +1803,8 @@ def _run_admm(
 
     balance = balance or _Balance(0.0, 0.0, False, False, False, 3.0, 20.0)
     device = b.device if device is None else device
-    if precond is None and not apart and places is None and not paired:
+    whole = not paired and not _is_real(normal)
+    if precond is None and not apart and places is None and whole:
         products = iters * inner["iters"]
         own = isinstance(x0, list)  # its only holder, who lets go of it here
         with _layout.Lending(priors, [b, None if own else x0], monitor) as lend:

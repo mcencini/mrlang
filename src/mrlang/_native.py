@@ -133,6 +133,7 @@ class _Program(ctypes.Structure):
         ("context", ctypes.c_void_p),
         ("count", ctypes.c_int64),
         ("ends", ctypes.POINTER(Ends)),
+        ("is_real", ctypes.c_int32),
     ]
 
 
@@ -398,6 +399,9 @@ class Program:
         self._tune = host_settings() if single else None  # of the line kernels
         self._pieces: set[int] = set()  # steps on parts of arrays
         self._series = False  # whether they are those of one image of many
+        #: Of an image that is known to be real the conjugate gradients take the real
+        #: part of the product, which ``op`` has not (``_solvers._dropping``).
+        self.is_real = op.__dict__.get("_is_real", False)
         self._closed = False  # whether steps read arrays that only they know of
         first = len(pool.buffers)
         if isinstance(op, LinearOperator):
@@ -739,6 +743,7 @@ class Program:
             None,
             len(self.steps),
             None if ends is None else ctypes.pointer(ends),
+            self.is_real,
         )
 
 
