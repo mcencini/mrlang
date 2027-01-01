@@ -137,3 +137,57 @@ export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
 taskset -c 4 python -m bench.dictionary_arithmetic
 taskset -c 4 python -m pytest -q bench/test_dictionary_arithmetic.py bench/test_subspace_arithmetic.py
 ```
+
+## CUDA comparison and package check (#254.05, .07, .08, .14)
+
+The [CUDA experiment](../../bench/dictionary_cuda.py) uses the four
+fixtures above. It returns complex scales too. It requires SM80 or
+newer and CUDA PyTorch with FP32 `mm(out_dtype=...)` for half and
+BF16 and signed `_int_mm` for INT8. It disables TF32 and reduced
+precision reductions. INT8 accumulates in INT32. Even the maximum
+component at rank 512, 1024 × 127², is below 2²⁴. The inputs are padded
+with zeros for the GEMMs. CPU tests widen half and BF16 operands in
+software and run the same ranking, bounds and recovery code.
+
+The ninth score plus both chord errors bounds omitted correlations
+in real arithmetic. The FP32 safety margin is empirical. The guarded
+method rechecks eight rows in FP32, falls back on ambiguous results
+and reports misses separately. Exact mode always uses the public
+exhaustive matcher until arithmetic and ranking errors are certified.
+Require identical labels and scales there. A candidate for deployment
+also needs zero guarded misses, scale agreement at rtol 2e-5 and
+atol 2e-6, and a measured end-to-end benefit at no greater peak memory.
+The benchmark reports synchronized setup, first and warm times in ms
+and absolute PyTorch allocator peaks in bytes, including the retained
+reference table and temporary buffers. These exclude driver and library
+allocations. Check process memory separately before claiming savings.
+
+With matching installed CPU, CUDA and CUDA lines wheels, the first
+command checks SHA256 records, unpacking, exported symbols and formula
+capacity without a compiler or card. The second checks runtime library
+identity and compares labels exactly and complex scales and FP32/BF16
+coil forward and adjoint actions against independent double references
+at the tolerances above. Both disable JIT and remove compiler paths.
+
+```sh
+python -I tools/check_precision_cuda.py
+python -I tools/check_precision_cuda.py --device
+export PYTHONPATH=$PWD:$PWD/src/tests MRLANG_JIT=0 MRLANG_WISDOM=0
+python -m pytest -q bench/test_dictionary_cuda.py bench/test_precision_cuda_wheel.py
+python -m bench.dictionary_cuda --rounds 9
+python -m bench.dictionary_cuda --atoms 65536 --rounds 9
+for mode in fp32 fp16 bf16 int8; do
+  ncu --metrics sm__inst_executed_pipe_tensor.sum -o "dictionary-$mode" \
+    python -m bench.dictionary_cuda --family random --mode "$mode" --rounds 1
+done
+```
+
+Attribute Tensor Core usage only to score GEMMs with matching
+profiler counters and HMMA or IMMA instructions. Record SIMT or
+unsupported runs separately. Use the unprofiled runs for timing.
+No GPU result or change of production dispatch is implied.
+
+Portable replay of one pass at 4,096 atoms across all 16 combinations
+gave zero guarded label misses and maximum relative scale norm error
+1.17e-7. The INT8 prefix omitted 50/64 near and 55/64 clustered winners.
+These are CPU checks of the recovery logic, with no CUDA timing evidence.

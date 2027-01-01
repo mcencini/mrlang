@@ -162,7 +162,7 @@ def cg(
     These derivatives assume converged solves. Other trainable operators,
     callable normals and unshifted systems support first derivatives only.
 
-    For float32 or complex64 CPU right hand sides, torch.func.grad and
+    For float32 or complex64 CPU or CUDA right hand sides, torch.func.grad and
     torch.func.jvp support the positive-shift systems above with default
     x0 and device, optionally with a fixed linear preconditioner.
     vmap supports independent right hand sides and scalar shifts sharing
@@ -1726,7 +1726,8 @@ def admm(
     _, parts = _native.movable(priors, G, balance, x0, precond, b, rough, paired)
     if not native:
         parts = []
-    apart = _stream.apart(b, vectors, device, parts)
+    need = -1 if precond is not None else _stream.needed(normal, device)
+    apart = _stream.apart(b, vectors, device, parts, need)
     vectors -= sum(parts[:apart])
     where = {"device": device, "apart": apart, "places": few}
     with _stream.reserve(b, vectors, device), torch.no_grad():

@@ -689,10 +689,10 @@ def _entries(lib):
     if hasattr(lib, "mrlang_lines_any_cut"):
         lib.mrlang_lines_any_cut.argtypes = [place] * 8
         lib.mrlang_lines_any_cut.restype = place
-    if hasattr(lib, "mrlang_lines_any_few"):
-        lib.mrlang_lines_any_few.argtypes = [place, *[count] * 3, *[place] * 2]
-        lib.mrlang_lines_any_few.restype = place
-        lib.mrlang_lines_any_at.argtypes = [place, count, place, count]
+    if hasattr(lib, "mrlang_lines_any_few_v2"):
+        lib.mrlang_lines_any_few_v2.argtypes = [place, *[count] * 3, *[place] * 2]
+        lib.mrlang_lines_any_few_v2.restype = place
+        lib.mrlang_lines_any_at_v2.argtypes = [place, count, place, count]
     if hasattr(lib, "mrlang_lines_any_rest"):
         lib.mrlang_lines_any_rest.argtypes = [place]
         lib.mrlang_lines_any_rest.restype = None
@@ -918,7 +918,7 @@ class Few(Composed):
         """``others``: of the same places already, whose weights are read and not packed
         again where they are those of these passes too.  They outlive this one."""
         there = (ctypes.c_void_p * len(others))(*(o._passes.at for o in others))
-        self._lib.mrlang_lines_any_at(self._passes.at, first, there, len(others))
+        self._lib.mrlang_lines_any_at_v2(self._passes.at, first, there, len(others))
         self._first = first
         if (back := self._kept.get("H")) is not None:
             back.at(first)
@@ -958,7 +958,7 @@ def few(passes: Composed, axis: int, size: int, device, most: int = 0) -> Few | 
     that are made are made once for all runs on the same places where they take no more
     than ``most`` bytes, and in every run otherwise."""
     lib, idle = passes._lib, passes._kept.setdefault("few", {})
-    ask = getattr(lib, "mrlang_lines_any_few", None)
+    ask = getattr(lib, "mrlang_lines_any_few_v2", None)
     if ask is None or passes.oshape != passes.ishape:
         return None
     made = idle.pop((axis, size, most), None)  # nobody else's meanwhile
@@ -1566,6 +1566,24 @@ def chosen(op: LinearOperator, device: torch.device, dtype) -> Composed | None:
                 op._kept[key] = _taken(op, found, device)
                 break
         _leave(before, op, op._kept[key], device)
+    return op._kept[key]
+
+
+def needed(op: LinearOperator, device: torch.device) -> int:
+    """Bytes that ``op`` works in beside its input and output, by the rules and without
+    a trial; -1 where it is not known, and never more than is assumed then."""
+    most = 2 * 8 * math.prod(op.ishape)
+    if op.__dict__.get("_whole") and "_around" not in op.__dict__:
+        # Turned for a solve: a few planes of every coil (``_layout._on_card``).
+        plane = max(math.prod(f.oshape) for f in op._factors()) // op.ishape[0]
+        return min(8 * 8 * plane, most)
+    if op.__dict__.get("_no_passes"):
+        return -1
+    key = "needed", device
+    if key not in op._kept:
+        found = (composed(f, device) for f in _forms(op, device).values())
+        made = next((f for f in found if isinstance(f, Composed)), None)
+        op._kept[key] = -1 if made is None else min(8 * made.work, most)
     return op._kept[key]
 
 

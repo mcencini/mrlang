@@ -3,7 +3,7 @@
 import torch
 
 from ._autograd import live
-from ._cg_steps import _cg_solver, _check_steps
+from ._cg_steps import _cg_solver, _check_steps, _replay_check
 from ._echoes import InversionMultiEcho, MultiEcho
 from ._joint import LookLocker, LookLockerT1
 from ._linop import FFT, Coils, LinearOperator, Sampling, _Compose, as_given, refilled
@@ -83,7 +83,7 @@ def gauss_newton_steps(
 ) -> torch.Tensor:
     """Take exactly ``iters`` undamped Gauss–Newton steps from x0.
 
-    Fit one complex64 CPU data set to unsmoothed MultiEcho or
+    Fit one complex64 CPU or CUDA data set to unsmoothed MultiEcho or
     InversionMultiEcho, or to LookLocker or LookLockerT1 without
     interpolation, with a positive quadratic penalty centred at x0.
     Each full update uses exactly ``cg_iters`` unpreconditioned CG steps
@@ -129,9 +129,11 @@ def gauss_newton_steps(
             "encoded checkpointing supports autograd reverse mode only"
         )
     _check_steps(cg_iters, checkpoint_every)
+    penalty = lam
+    check = None
     if type(model) is SignalModel:
         signal = _voxel_signal(model, y, x0, encoding)
-        lam = _penalty(lam)
+        lam = _penalty(lam, x0.device)
     else:
         lam = _fit_penalty(model, y, x0, lam, encoding)
         signal = _fit_signal(model)
@@ -146,8 +148,14 @@ def gauss_newton_steps(
         # Bind the linearization at each outer step for checkpoint
         # replay. One real CG recurrence covers real and complex points.
         normal = _Normal(signal, x, pull, encoding, prediction)
+
+        def apply(p, normal=normal):
+            if check is not None:
+                check()
+            return normal(p) + lam * p
+
         solve = _cg_solver(
-            lambda p, normal=normal: normal(p) + lam * p,
+            apply,
             lambda r: (r, _dot(r, r)),
             cg_iters,
             checkpoint_every,
@@ -156,6 +164,16 @@ def gauss_newton_steps(
         x = x + step
         if not bool(torch.isfinite(x).all()):
             raise ArithmeticError("nonfinite Gauss–Newton iterate")
+    if checkpoint_every is not None and x.requires_grad:
+        # A segment can close over the encoding and model without saving
+        # their tensors as checkpoint arguments. Guard higher-order replays
+        # even when they no longer traverse the final output.
+        check = _replay_check(
+            "gauss_newton_steps",
+            {"encoding": encoding},
+            {**vars(model), "start": x0, "data": y, "penalty": penalty},
+        )
+        x.register_hook(lambda grad: check())
     return x
 
 
@@ -175,11 +193,14 @@ def _voxel_signal(model, y, x0, encoding):
         raise NotImplementedError("SignalModel steps require automatic derivatives")
     for arg, dtype in ((x0, torch.float32), (y, torch.complex64)):
         if (
-            arg.device.type != "cpu"
+            arg.device.type not in ("cpu", "cuda")
+            or arg.device != x0.device
             or arg.dtype != dtype
             or arg.layout != torch.strided
         ):
-            raise TypeError(f"expected a strided CPU tensor of dtype {dtype}")
+            raise TypeError(
+                f"expected a strided tensor on the start device of dtype {dtype}"
+            )
         if not arg.numel() or not torch.isfinite(arg).all():
             raise ValueError("expected finite, nonempty data and start")
     if not 2 <= x0.ndim <= 5:
@@ -188,8 +209,8 @@ def _voxel_signal(model, y, x0, encoding):
 
     def signal(p):
         z = model.model(p)
-        if z.device.type != "cpu" or z.dtype not in (torch.float32, torch.complex64):
-            raise TypeError("expected a single-precision CPU signal")
+        if z.device != x0.device or z.dtype not in (torch.float32, torch.complex64):
+            raise TypeError("expected a single-precision signal on the start device")
         if z.shape[:-1] != x0.shape[:-1] or (z.shape[-1], *z.shape[:-1]) != shape:
             raise ValueError(
                 "expected a contrast-last equation matching the acquisition"
@@ -220,15 +241,19 @@ def _nufft_shape(encoding, x0, y):
     maps = as_given(coils)
     weight_type = None if n._sample_parameter is None else n._sample_parameter[1]
     if (
-        n.traj.device.type != "cpu"
+        n.traj.device != x0.device
         or n.traj.dtype != torch.float32
-        or maps.device.type != "cpu"
+        or maps.device != x0.device
         or maps.dtype != torch.complex64
         or n._basis_dtype not in (None, torch.float32, torch.complex64)
         or weight_type not in (None, torch.float32, torch.complex64)
     ):
-        raise TypeError("expected single-precision CPU encoding parameters")
+        raise TypeError(
+            "expected single-precision encoding parameters on the start device"
+        )
     for value in (maps, n.traj, n.weights, n.basis):
+        if value is not None and value.device != x0.device:
+            raise ValueError("encoding parameters must be on the start device")
         if value is not None and not torch.isfinite(value).all():
             raise ValueError("expected finite encoding parameters")
     if y.shape != encoding.oshape:
@@ -236,7 +261,7 @@ def _nufft_shape(encoding, x0, y):
     return encoding.ishape
 
 
-def _encoded_shape(model, encoding):
+def _encoded_shape(model, encoding, device):
     if not isinstance(encoding, _Compose) or tuple(map(type, encoding.factors)) not in (
         (FFT, Coils),
         (Sampling, FFT, Coils),
@@ -252,8 +277,10 @@ def _encoded_shape(model, encoding):
     for factor in [coils, *masks]:
         tensor = as_given(factor)
         dtype = torch.complex64 if factor is coils else torch.float32
-        if tensor.device.type != "cpu" or tensor.dtype != dtype or factor._rounded:
-            raise TypeError("expected single-precision CPU maps and sampling")
+        if tensor.device != device or tensor.dtype != dtype or factor._rounded:
+            raise TypeError(
+                "expected single-precision maps and sampling on the start device"
+            )
     return (model.oshape[0], *encoding.oshape)
 
 
@@ -271,31 +298,34 @@ def _fit_penalty(model, y, x0, lam, encoding=None):
     elif (
         type(model) not in (MultiEcho, InversionMultiEcho) or model._smooth is not None
     ):
-        raise NotImplementedError("expected an unsmoothed CPU echo model")
+        raise NotImplementedError("expected an unsmoothed echo model")
     if torch.is_inference_mode_enabled():
         raise RuntimeError("linearization needs autograd, use no_grad for evaluation")
     if any(
-        isinstance(v, torch.Tensor) and v.device.type != "cpu"
+        isinstance(v, torch.Tensor) and v.device != x0.device
         for v in vars(model).values()
     ):
-        raise ValueError("model tensors must be on CPU")
-    data_shape = model.oshape if encoding is None else _encoded_shape(model, encoding)
+        raise ValueError("model tensors must be on the start device")
+    data_shape = (
+        model.oshape if encoding is None else _encoded_shape(model, encoding, x0.device)
+    )
     for arg, shape in ((x0, model.ishape), (y, data_shape)):
         if (
-            arg.device.type != "cpu"
+            arg.device.type not in ("cpu", "cuda")
+            or arg.device != x0.device
             or arg.dtype != torch.complex64
             or arg.layout != torch.strided
         ):
-            raise TypeError("expected complex64 CPU images")
+            raise TypeError("expected complex64 images on the same CPU or CUDA device")
         if tuple(arg.shape) != shape or not arg.numel():
             raise ValueError(f"expected a nonempty image of shape {shape}")
-    return _penalty(lam)
+    return _penalty(lam, x0.device)
 
 
-def _penalty(lam):
+def _penalty(lam, device):
     if isinstance(lam, torch.Tensor):
-        if lam.device.type != "cpu" or lam.ndim or not lam.is_floating_point():
-            raise ValueError("lam must be a real scalar on CPU")
+        if lam.device != device or lam.ndim or not lam.is_floating_point():
+            raise ValueError("lam must be a real scalar on the start device")
         lam = lam.float()
         value = float(lam.detach())
     elif type(lam) in (float, int):

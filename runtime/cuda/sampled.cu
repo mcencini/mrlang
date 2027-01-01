@@ -53,6 +53,16 @@ extern "C" __attribute__((visibility("default"))) int64_t mrlang_cuda_sampled(co
 }
 
 
+/// A solver step uses the same stream for clearing and scattering.
+extern "C" __attribute__((visibility("default"))) int64_t
+mrlang_cuda_sampled_step(const cx *in, const cx *, cx *out, cx *, const Problem *given,
+                         void *queue) {
+  Problem p = *given;
+  p.in = in;
+  p.out = out;
+  return mrlang_cuda_sampled(&p, queue);
+}
+
 __global__ void k_gram(GramProblem p, int64_t count) {
   for (int64_t n = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; n < count;
        n += int64_t(gridDim.x) * blockDim.x) {
